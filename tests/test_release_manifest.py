@@ -1127,6 +1127,250 @@ def test_build_cli_rolls_back_candidate_when_guard_exit_close_fails(
         assert valid_release.manifest_path.read_bytes() == prior
 
 
+@pytest.mark.parametrize("prior", [None, b"exact-prior-authority\n"])
+@pytest.mark.parametrize("schedule", ["rollback_first", "competitor_first"])
+def test_guard_exit_rollback_serializes_with_real_competing_publisher(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prior: bytes | None,
+    schedule: str,
+) -> None:
+    """Breaks if guard-exit rollback can race a governed publisher."""
+    build_release_manifest(valid_release.settings)
+    failed_candidate = valid_release.manifest_path.read_bytes()
+    competing_authority = failed_candidate.rstrip(b"\n") + b" \n"
+    if prior is None:
+        valid_release.manifest_path.unlink()
+    else:
+        valid_release.manifest_path.write_bytes(prior)
+
+    publisher_thread = threading.current_thread()
+    allow_competitor_lock = threading.Event()
+    competitor_waiting = threading.Event()
+    competitor_kernel_wait_started = threading.Event()
+    competitor_entered = threading.Event()
+    competitor_finished = threading.Event()
+    rollback_reacquired = threading.Event()
+    competitor_errors: list[BaseException] = []
+    competitor_observed: list[bytes | None] = []
+    competitor_bindings: list[tuple[int, int]] = []
+    failed_candidate_bindings: list[tuple[int, int]] = []
+    rollback_was_guarded: list[bool] = []
+    completion_order: list[str] = []
+    real_guard = release_lock.release_guard
+    original_lock_file = release_lock._lock_file
+    rollback_guard_active = False
+    publication_guard_calls = 0
+
+    def scheduled_lock_file(lock_file: object, *, exclusive: bool) -> None:
+        if threading.current_thread() is competitor:
+            competitor_waiting.set()
+            if not allow_competitor_lock.wait(timeout=5):
+                raise AssertionError("competitor lock schedule was never released")
+            competitor_kernel_wait_started.set()
+        original_lock_file(lock_file, exclusive=exclusive)  # type: ignore[arg-type]
+
+    def competing_publisher() -> None:
+        try:
+            with real_guard(valid_release.root, "v0.1", exclusive=True):
+                competitor_entered.set()
+                competitor_observed.append(
+                    valid_release.manifest_path.read_bytes()
+                    if valid_release.manifest_path.exists()
+                    else None
+                )
+                release_manifest._atomic_replace_bytes(
+                    valid_release.root,
+                    valid_release.manifest_path,
+                    competing_authority,
+                )
+                result = release_manifest._verify_release_manifest_locked(
+                    valid_release.manifest_path,
+                    valid_release.root,
+                    "v0.1",
+                )
+                assert result.valid is True
+                installed = valid_release.manifest_path.stat()
+                competitor_bindings.append((installed.st_dev, installed.st_ino))
+                completion_order.append("competitor")
+        except (AssertionError, ManifestError, OSError, posters.PosterError) as exc:
+            competitor_errors.append(exc)
+        finally:
+            competitor_finished.set()
+
+    competitor = threading.Thread(
+        target=competing_publisher,
+        name=f"governed-competitor-{schedule}",
+        daemon=True,
+    )
+
+    @contextmanager
+    def scheduled_publication_guard(
+        root: Path, release_version: str, *, exclusive: bool
+    ) -> Iterator[None]:
+        nonlocal publication_guard_calls, rollback_guard_active
+        if threading.current_thread() is not publisher_thread:
+            with real_guard(root, release_version, exclusive=exclusive):
+                yield
+            return
+
+        publication_guard_calls += 1
+        call = publication_guard_calls
+        if call == 2 and schedule == "competitor_first":
+            assert competitor_finished.wait(timeout=5)
+        with real_guard(root, release_version, exclusive=exclusive):
+            if call == 2:
+                rollback_guard_active = True
+                rollback_reacquired.set()
+            try:
+                yield
+            finally:
+                should_release_competitor = (
+                    call == 1 and schedule == "competitor_first"
+                ) or (call == 2 and schedule == "rollback_first")
+                if should_release_competitor:
+                    allow_competitor_lock.set()
+                    assert competitor_kernel_wait_started.wait(timeout=5)
+                    assert not competitor_entered.is_set()
+                if call == 2:
+                    rollback_guard_active = False
+
+    original_rebind = release_manifest._rebind_release_artifacts
+    competitor_started = False
+
+    def start_competitor_after_install(*args: object, **kwargs: object) -> None:
+        nonlocal competitor_started
+        original_rebind(*args, **kwargs)
+        if (
+            threading.current_thread() is publisher_thread
+            and kwargs.get("require_manifest") is True
+            and kwargs.get("lock") is False
+            and not competitor_started
+        ):
+            competitor_started = True
+            installed = valid_release.manifest_path.stat()
+            failed_candidate_bindings.append((installed.st_dev, installed.st_ino))
+            competitor.start()
+            assert competitor_waiting.wait(timeout=5)
+            assert not competitor_entered.is_set()
+
+    original_rollback = release_manifest._rollback_release_manifest
+
+    def observe_guarded_rollback(*args: object, **kwargs: object) -> None:
+        guarded = rollback_guard_active
+        rollback_was_guarded.append(guarded)
+        if schedule == "competitor_first" and not guarded:
+            assert competitor_finished.wait(timeout=5)
+        try:
+            original_rollback(*args, **kwargs)
+            completion_order.append("rollback")
+        finally:
+            if schedule == "rollback_first" and not guarded:
+                allow_competitor_lock.set()
+
+    original_fdopen = release_lock.os.fdopen
+    close_failure_injected = False
+
+    def close_failing_fdopen(*args: object, **kwargs: object) -> object:
+        nonlocal close_failure_injected
+        opened = original_fdopen(*args, **kwargs)
+        if close_failure_injected:
+            return opened
+        close_failure_injected = True
+        return _CloseFailingLockFile(opened)
+
+    monkeypatch.setattr(release_lock, "_lock_file", scheduled_lock_file)
+    monkeypatch.setattr(release_manifest, "_release_guard", scheduled_publication_guard)
+    monkeypatch.setattr(
+        release_manifest, "_rebind_release_artifacts", start_competitor_after_install
+    )
+    monkeypatch.setattr(
+        release_manifest, "_rollback_release_manifest", observe_guarded_rollback
+    )
+    monkeypatch.setattr(release_lock.os, "fdopen", close_failing_fdopen)
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", ["hk-movie-rag", "build-manifest"])
+
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    finally:
+        allow_competitor_lock.set()
+        if competitor_started:
+            competitor_finished.wait(timeout=5)
+            competitor.join(timeout=1)
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "synthetic raw close failure" in captured.err
+    assert "Traceback" not in captured.err
+    assert publication_guard_calls == 2
+    assert rollback_reacquired.is_set()
+    assert rollback_was_guarded == [True]
+    assert competitor_errors == []
+    assert competitor_finished.is_set()
+    assert len(failed_candidate_bindings) == 1
+    assert len(competitor_bindings) == 1
+    assert failed_candidate_bindings != competitor_bindings
+    if schedule == "rollback_first":
+        assert completion_order == ["rollback", "competitor"]
+        assert competitor_observed == [prior]
+    else:
+        assert completion_order == ["competitor", "rollback"]
+        assert competitor_observed == [failed_candidate]
+    assert valid_release.manifest_path.read_bytes() == competing_authority
+    final = valid_release.manifest_path.stat()
+    assert (final.st_dev, final.st_ino) == competitor_bindings[0]
+    assert valid_release.manifest_path.read_bytes() != failed_candidate
+    assert verify_release_manifest(valid_release.manifest_path).valid is True
+
+
+def test_guard_exit_rollback_reacquire_failure_never_touches_new_authority(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if failed rollback reacquisition still mutates the manifest name."""
+    build_release_manifest(valid_release.settings)
+    failed_candidate = valid_release.manifest_path.read_bytes()
+    competing_authority = failed_candidate.rstrip(b"\n") + b" \n"
+    valid_release.manifest_path.unlink()
+    guard_calls = 0
+    rollback_called = False
+
+    @contextmanager
+    def failing_reacquire_guard(*args: object, **kwargs: object) -> Iterator[None]:
+        nonlocal guard_calls
+        del args, kwargs
+        guard_calls += 1
+        if guard_calls == 1:
+            yield
+            release_manifest._atomic_replace_bytes(
+                valid_release.root,
+                valid_release.manifest_path,
+                competing_authority,
+            )
+            raise ReleaseLockError("synthetic guard exit failure")
+        raise ReleaseLockError("synthetic rollback reacquire failure")
+
+    def forbidden_rollback(*args: object, **kwargs: object) -> None:
+        nonlocal rollback_called
+        del args, kwargs
+        rollback_called = True
+
+    monkeypatch.setattr(release_manifest, "_release_guard", failing_reacquire_guard)
+    monkeypatch.setattr(
+        release_manifest, "_rollback_release_manifest", forbidden_rollback
+    )
+
+    with pytest.raises(ReleaseLockError, match="rollback reacquire"):
+        build_release_manifest(valid_release.settings)
+
+    assert guard_calls == 2
+    assert rollback_called is False
+    assert valid_release.manifest_path.read_bytes() == competing_authority
+
+
 def _make_release(root: Path) -> ReleaseFixture:
     release_dir = root / "data" / "release" / "v0.1"
     schema_dir = root / "schemas"

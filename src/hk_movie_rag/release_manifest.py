@@ -382,13 +382,16 @@ def _release_manifest_publication_guard(
     except ReleaseLockError:
         if publication.installed:
             try:
-                _rollback_release_manifest(
-                    root,
-                    manifest_path,
-                    publication.previous_manifest,
-                    failed_binding=publication.candidate_binding,
-                    failed_content=publication.candidate_content,
-                )
+                with _release_guard(root, release_version, exclusive=True):
+                    _rollback_release_manifest(
+                        root,
+                        manifest_path,
+                        publication.previous_manifest,
+                        failed_binding=publication.candidate_binding,
+                        failed_content=publication.candidate_content,
+                    )
+            except ReleaseLockError:
+                raise
             except (ManifestError, PosterError, OSError) as restore_exc:
                 raise ManifestError(
                     "cannot restore prior release manifest after Release lock failure"
