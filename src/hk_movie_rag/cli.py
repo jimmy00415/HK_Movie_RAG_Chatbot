@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import Settings
 from .inventory import build_inventory, write_inventory
+from .release_data import build_release_data
 
 
 def main() -> None:
@@ -15,13 +16,20 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command")
     inventory_parser = subparsers.add_parser("inventory")
     inventory_parser.add_argument("--output", required=True, type=Path)
+    subparsers.add_parser("build-release-data")
     args = parser.parse_args()
-    if args.command != "inventory":
+    if args.command is None:
         parser.print_help()
         return
     settings = Settings.load(Path.cwd())
-    output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
-    write_inventory(build_inventory(settings), output)
+    if args.command == "inventory":
+        output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
+        write_inventory(build_inventory(settings), output)
+    elif args.command == "build-release-data":
+        build_release_data(
+            settings,
+            settings.repo_root / "data" / "release" / settings.release_version,
+        )
 
 
 def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Path]) -> Path:

@@ -35,5 +35,7 @@ posters1/
 
 # Generated outputs
 data/generated/
+data/release/*/*
+!data/release/*/release_manifest.json
 assets/generated/
 artifacts/

@@ -1,0 +1,108 @@
+import re
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from hk_movie_rag.config import Settings
+from hk_movie_rag.hashing import sha256_file
+from hk_movie_rag.release_data import build_release_data
+
+
+def test_v12_release_reconciles_exactly(repo_root: Path) -> None:
+    """Breaks if any governed Release population or source-boundary count drifts."""
+    settings = Settings.load(repo_root)
+    source_paths = _source_paths(settings)
+    source_hashes_before = {path: sha256_file(path) for path in source_paths}
+    output_dir = repo_root / "data" / "release" / "v1.2"
+
+    first = build_release_data(settings, output_dir)
+    first_hashes = _artifact_hashes(output_dir)
+    second = build_release_data(settings, output_dir)
+    second_hashes = _artifact_hashes(output_dir)
+
+    assert first.movie_count == 4658
+    assert first.unique_movie_ids == 4658
+    assert first.tier_counts == {"S": 50, "A": 313, "B": 4295}
+    assert first.pilot_count == 24
+    assert first.provenance_count == 1008
+    assert first.quarantine_overlap == 0
+    assert second == first
+    assert second_hashes == first_hashes
+    assert {path: sha256_file(path) for path in source_paths} == source_hashes_before
+
+
+def test_v12_release_artifact_schemas_are_exact(repo_root: Path) -> None:
+    """Breaks if generated artifacts expose source-only columns or rename storage fields."""
+    output_dir = repo_root / "data" / "release" / "v1.2"
+    build_release_data(Settings.load(repo_root), output_dir)
+
+    assert pq.read_schema(output_dir / "movies.parquet").names == [
+        "movie_id",
+        "chinese_title",
+        "english_title",
+        "release_date",
+        "production_region",
+        "director",
+        "screenwriter",
+        "cast",
+        "genre",
+        "runtime_minutes",
+        "production_company",
+        "data_source",
+    ]
+    assert pq.read_schema(output_dir / "movie_tiers.parquet").names == [
+        "movie_id",
+        "tier",
+        "tier_reason",
+        "human_review",
+        "pilot_movie",
+    ]
+    assert pq.read_schema(output_dir / "pilot_movies.parquet").names == [
+        "movie_id",
+        "handbook_genre",
+        "evidence_note",
+        "evidence_url",
+        "source_record_id",
+    ]
+    assert pq.read_schema(output_dir / "enrichment_provenance.parquet").names == [
+        "movie_id",
+        "chinese_title",
+        "release_date",
+        "field_name",
+        "original_value",
+        "filled_value",
+        "source_label",
+        "source_url",
+        "source_record_id",
+        "match_method",
+        "confidence",
+        "matched_imdb_id",
+        "retrieved_at",
+        "notes",
+    ]
+    provenance_dates = pq.read_table(
+        output_dir / "enrichment_provenance.parquet", columns=["release_date"]
+    ).column("release_date").to_pylist()
+    assert all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) for value in provenance_dates)
+    csv_bytes = (output_dir / "movies.csv").read_bytes()
+    assert b"\r\n" not in csv_bytes
+    assert csv_bytes.startswith(b"movie_id,chinese_title,english_title,")
+
+
+def _artifact_hashes(output_dir: Path) -> dict[str, str]:
+    return {
+        path.name: sha256_file(path)
+        for path in sorted(output_dir.iterdir())
+        if path.is_file()
+    }
+
+
+def _source_paths(settings: Settings) -> tuple[Path, ...]:
+    return (
+        settings.source_manifest,
+        settings.source_validation,
+        settings.movies_csv,
+        settings.movies_xlsx,
+        settings.tiers_xlsx,
+        settings.issue_ledger_xlsx,
+    )
