@@ -1,4 +1,5 @@
 import os
+import subprocess
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -6,13 +7,16 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 
+from hk_movie_rag import posters
 from hk_movie_rag.config import PosterRoot, Settings
 from hk_movie_rag.hashing import sha256_file
 from hk_movie_rag.posters import (
     PosterError,
+    PosterScanResult,
     build_posters,
     classify_hash_groups,
     inspect_image,
+    materialize_posters,
     scan_candidate,
     scan_posters,
 )
@@ -192,6 +196,117 @@ def test_consecutive_builds_are_byte_deterministic(repo_root: Path, tmp_path: Pa
     assert _generated_hashes(output_root) == first_hashes
 
 
+@pytest.mark.parametrize("next_state", ["missing", "placeholder", "content_conflict"])
+def test_state_transition_rejects_stale_active_paths_before_any_mutation(
+    tmp_path: Path, next_state: str
+) -> None:
+    """Breaks if a non-active rebuild leaves prior active bytes beside its new manifest."""
+    output_root = tmp_path / "output"
+    output_root.mkdir()
+    source = tmp_path / "1970_GSQ_001.jpg"
+    source.write_bytes(valid_jpeg_bytes())
+    active = inspect_image(source, "1970_GSQ_001")
+    materialize_posters(_scan(active), output_root)
+    before = _generated_tree_state(output_root)
+
+    if next_state == "missing":
+        transitioned = replace(
+            active,
+            source_path=None,
+            detected_format="",
+            detected_mime_type="",
+            detected_extension="",
+            width=None,
+            height=None,
+            mode="",
+            byte_length=None,
+            content_sha256="",
+            quality_status="missing",
+        )
+    else:
+        transitioned = replace(active, quality_status=next_state)
+
+    with pytest.raises(PosterError, match="stale generated poster path"):
+        materialize_posters(_scan(transitioned), output_root)
+
+    assert _generated_tree_state(output_root) == before
+
+
+def test_format_transition_rejects_obsolete_original_before_any_mutation(
+    tmp_path: Path,
+) -> None:
+    """Breaks if a detected-extension change leaves the obsolete original in place."""
+    output_root = tmp_path / "output"
+    output_root.mkdir()
+    jpeg_source = tmp_path / "first.jpg"
+    jpeg_source.write_bytes(valid_jpeg_bytes())
+    materialize_posters(
+        _scan(inspect_image(jpeg_source, "1970_GSQ_001")), output_root
+    )
+    before = _generated_tree_state(output_root)
+    png_source = tmp_path / "second.jpg"
+    png_source.write_bytes(valid_png_bytes())
+
+    with pytest.raises(PosterError, match="stale generated poster path"):
+        materialize_posters(
+            _scan(inspect_image(png_source, "1970_GSQ_001")), output_root
+        )
+
+    assert _generated_tree_state(output_root) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction race regression")
+def test_ancestor_swap_during_install_cannot_redirect_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if an output ancestor can be replaced while an atomic write is installing."""
+    output_root = tmp_path / "output"
+    output_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    protected = outside / "1970_GSQ_001.jpg"
+    protected.write_bytes(b"protected-outside-bytes")
+    source = tmp_path / "source.jpg"
+    source.write_bytes(valid_jpeg_bytes())
+    scan = _scan(inspect_image(source, "1970_GSQ_001"))
+    real_fsync = os.fsync
+    attack = {"attempted": False, "blocked": False}
+    original_parent = output_root / "assets/posters/originals"
+    displaced_parent = original_parent.with_name("originals-displaced")
+
+    def fsync_with_ancestor_swap(file_descriptor: int) -> None:
+        real_fsync(file_descriptor)
+        if attack["attempted"]:
+            return
+        attack["attempted"] = True
+        try:
+            os.rename(original_parent, displaced_parent)
+        except OSError:
+            attack["blocked"] = True
+            return
+        junction = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(original_parent), str(outside)],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+        )
+        assert junction.returncode == 0, junction.stderr
+
+    monkeypatch.setattr(posters.os, "fsync", fsync_with_ancestor_swap)
+
+    materialize_posters(scan, output_root)
+
+    assert attack == {"attempted": True, "blocked": True}
+    assert protected.read_bytes() == b"protected-outside-bytes"
+    assert sorted(path.name for path in outside.iterdir()) == ["1970_GSQ_001.jpg"]
+    assert (output_root / "assets/posters/originals/1970_GSQ_001.jpg").read_bytes() == (
+        valid_jpeg_bytes()
+    )
+    assert not list(output_root.rglob(".*.tmp"))
+
+
 @pytest.fixture
 def release_ids() -> set[str]:
     return {"1970_GSQ_001"}
@@ -212,9 +327,27 @@ def _poster_settings(repo_root: Path, *roots: Path) -> Settings:
     )
 
 
+def _scan(row: posters.PosterRow) -> PosterScanResult:
+    detected_formats = {row.detected_format: 1} if row.detected_format else {}
+    return PosterScanResult(
+        release_version="v1.2",
+        rows=(row,),
+        present_keys=int(row.source_path is not None),
+        orphan_keys=frozenset(),
+        detected_formats=detected_formats,
+    )
+
+
 def _generated_hashes(output_root: Path) -> dict[str, str]:
     return {
         path.relative_to(output_root).as_posix(): sha256_file(path)
         for path in sorted(output_root.rglob("*"))
         if path.is_file()
+    }
+
+
+def _generated_tree_state(output_root: Path) -> dict[str, str | None]:
+    return {
+        path.relative_to(output_root).as_posix(): sha256_file(path) if path.is_file() else None
+        for path in sorted(output_root.rglob("*"))
     }

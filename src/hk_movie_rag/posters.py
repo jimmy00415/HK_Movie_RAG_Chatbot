@@ -7,7 +7,8 @@ import io
 import os
 import stat
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -64,6 +65,19 @@ class PosterBuildResult:
     present_keys: int
     orphan_keys: frozenset[str]
     detected_formats: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _DirectoryIdentity:
+    path: Path
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class _AncestorGuard:
+    identities: tuple[_DirectoryIdentity, ...]
+    parent_handle: int | None
 
 
 def inspect_image(path: Path, movie_id: str) -> PosterRow:
@@ -219,6 +233,8 @@ def scan_posters(settings: Settings, movie_ids: set[str]) -> PosterScanResult:
 def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuildResult:
     """Atomically write governed poster outputs below *output_root*."""
     root = _safe_output_root(output_root)
+    expected_files, expected_directories = _expected_generated_paths(scan)
+    _assert_generated_tree_compatible(root, expected_files, expected_directories)
     release_dir = _safe_directory(root, Path("data") / "release" / scan.release_version)
     originals_dir = _safe_directory(root, Path("assets") / "posters" / "originals")
     derived_dir = _safe_directory(root, Path("assets") / "posters" / "derived")
@@ -244,9 +260,12 @@ def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuil
             )
             content = _verified_source_bytes(row)
             _atomic_replace_bytes(
-                _safe_destination(root, originals_dir, original_relative.name), content
+                root,
+                _safe_destination(root, originals_dir, original_relative.name),
+                content,
             )
             _atomic_replace_bytes(
+                root,
                 _safe_destination(root, derived_dir, derived_relative.name),
                 _webp_derivative(content, row),
             )
@@ -263,6 +282,7 @@ def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuil
             hash_dir = _safe_directory(root, hash_relative)
             quarantine_relative = hash_relative / f"{row.movie_id}{row.detected_extension}"
             _atomic_replace_bytes(
+                root,
                 _safe_destination(
                     root,
                     hash_dir,
@@ -300,7 +320,7 @@ def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuil
         )
 
     manifest_path = _safe_destination(root, release_dir, "poster_manifest.parquet")
-    _write_manifest(manifest_path, manifest_rows)
+    _write_manifest(root, manifest_path, manifest_rows)
     return PosterBuildResult(
         manifest_path=manifest_path,
         state_counts=dict(
@@ -369,7 +389,9 @@ def _webp_derivative(content: bytes, row: PosterRow) -> bytes:
     return destination.getvalue()
 
 
-def _write_manifest(path: Path, rows: Sequence[dict[str, object]]) -> None:
+def _write_manifest(
+    root: Path, path: Path, rows: Sequence[dict[str, object]]
+) -> None:
     schema = pa.schema(
         [
             ("asset_id", pa.string()),
@@ -405,7 +427,101 @@ def _write_manifest(path: Path, rows: Sequence[dict[str, object]]) -> None:
         use_dictionary=False,
         write_statistics=True,
     )
-    _atomic_replace_bytes(path, sink.getvalue().to_pybytes())
+    _atomic_replace_bytes(root, path, sink.getvalue().to_pybytes())
+
+
+def _expected_generated_paths(
+    scan: PosterScanResult,
+) -> tuple[frozenset[Path], frozenset[Path]]:
+    files: set[Path] = set()
+    directories = {
+        Path("assets/posters"),
+        Path("assets/posters/originals"),
+        Path("assets/posters/derived"),
+        Path("data/quarantine/poster_conflicts"),
+    }
+    for row in scan.rows:
+        if row.quality_status == "machine_passed":
+            files.add(
+                Path("assets/posters/originals")
+                / _safe_generated_filename(row.movie_id, row.detected_extension)
+            )
+            files.add(
+                Path("assets/posters/derived")
+                / _safe_generated_filename(row.movie_id, ".webp")
+            )
+        elif row.quality_status == "content_conflict":
+            if not _is_sha256(row.content_sha256):
+                raise PosterError("conflict poster hash is invalid")
+            hash_directory = (
+                Path("data/quarantine/poster_conflicts") / row.content_sha256
+            )
+            directories.add(hash_directory)
+            files.add(
+                hash_directory
+                / _safe_generated_filename(row.movie_id, row.detected_extension)
+            )
+        elif row.quality_status not in {"placeholder", "missing"}:
+            raise PosterError(f"unsupported poster quality state: {row.quality_status}")
+    return frozenset(files), frozenset(directories)
+
+
+def _safe_generated_filename(movie_id: str, extension: str) -> str:
+    filename = f"{movie_id}{extension}"
+    if Path(filename).name != filename or filename in {"", ".", ".."}:
+        raise PosterError("output filename is unsafe")
+    return filename
+
+
+def _is_sha256(value: str) -> bool:
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
+def _assert_generated_tree_compatible(
+    root: Path,
+    expected_files: frozenset[Path],
+    expected_directories: frozenset[Path],
+) -> None:
+    for relative_tree in (
+        Path("assets/posters"),
+        Path("data/quarantine/poster_conflicts"),
+    ):
+        tree = root / relative_tree
+        try:
+            tree_stat = tree.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PosterError("generated poster tree is unreadable") from exc
+        if not stat.S_ISDIR(tree_stat.st_mode) or _is_reparse(tree_stat):
+            raise PosterError("output path contains a followed link")
+        _capture_ancestor_identities(root, tree)
+        pending = [tree]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name)
+            except OSError as exc:
+                raise PosterError("generated poster tree is unreadable") from exc
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(root)
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise PosterError("generated poster tree is unreadable") from exc
+                if _is_reparse(entry_stat):
+                    raise PosterError("output path contains a followed link")
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    if relative not in expected_directories:
+                        raise PosterError(f"stale generated poster path: {relative.as_posix()}")
+                    pending.append(path)
+                elif stat.S_ISREG(entry_stat.st_mode):
+                    if relative not in expected_files:
+                        raise PosterError(f"stale generated poster path: {relative.as_posix()}")
+                else:
+                    raise PosterError(f"stale generated poster path: {relative.as_posix()}")
 
 
 def _safe_output_root(output_root: Path) -> Path:
@@ -430,10 +546,14 @@ def _safe_directory(root: Path, relative: Path) -> Path:
             if not stat.S_ISDIR(current_stat.st_mode) or _is_reparse(current_stat):
                 raise PosterError("output path contains a followed link")
         else:
-            try:
-                current.mkdir()
-            except OSError as exc:
-                raise PosterError(f"cannot create output directory: {relative}") from exc
+            with _locked_output_ancestors(root, current.parent):
+                try:
+                    current.mkdir()
+                except OSError as exc:
+                    raise PosterError(f"cannot create output directory: {relative}") from exc
+                current_stat = current.lstat()
+                if not stat.S_ISDIR(current_stat.st_mode) or _is_reparse(current_stat):
+                    raise PosterError("output path contains a followed link")
     resolved = current.resolve(strict=True)
     if not resolved.is_relative_to(root):
         raise PosterError("output path is outside output root")
@@ -452,27 +572,315 @@ def _safe_destination(root: Path, parent: Path, filename: str) -> Path:
     return destination
 
 
-def _atomic_replace_bytes(path: Path, content: bytes) -> None:
+def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
     temporary_path: Path | None = None
+    install_handle: int | None = None
+    committed = False
+    with _locked_output_ancestors(root, path.parent) as guard:
+        try:
+            _require_ancestor_identities(root, path.parent, guard.identities)
+            with NamedTemporaryFile(
+                mode="wb",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+            if os.name == "nt":
+                install_handle = _open_windows_install_handle(temporary_path)
+                _require_ancestor_identities(root, path.parent, guard.identities)
+                _write_windows_file_handle(install_handle, content)
+            else:
+                with temporary_path.open("wb") as temporary:
+                    temporary.write(content)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+            _require_ancestor_identities(root, path.parent, guard.identities)
+            if os.name == "nt":
+                assert install_handle is not None
+                assert guard.parent_handle is not None
+                _rename_windows_file_handle(install_handle, guard.parent_handle, path.name)
+            else:
+                os.replace(temporary_path, path)
+            _require_ancestor_identities(root, path.parent, guard.identities)
+            installed_stat = path.lstat()
+            if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(installed_stat):
+                raise PosterError(f"cannot write poster artifact: {path.name}")
+            committed = True
+            temporary_path = None
+        except OSError as exc:
+            raise PosterError(f"cannot write poster artifact: {path.name}") from exc
+        finally:
+            if install_handle is not None:
+                if not committed:
+                    _delete_windows_file_handle(install_handle)
+                _close_windows_handle(install_handle)
+            elif temporary_path is not None:
+                try:
+                    _require_ancestor_identities(root, path.parent, guard.identities)
+                except PosterError:
+                    pass
+                else:
+                    temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _locked_output_ancestors(
+    root: Path, parent: Path
+) -> Iterator[_AncestorGuard]:
+    identities = _capture_ancestor_identities(root, parent)
+    handles: list[int] = []
     try:
-        with NamedTemporaryFile(
-            mode="wb",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(content)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, path)
-        temporary_path = None
-    except OSError as exc:
-        raise PosterError(f"cannot write poster artifact: {path.name}") from exc
+        if os.name == "nt":
+            for identity in identities:
+                handles.append(_open_windows_directory_lock(identity.path))
+        _require_ancestor_identities(root, parent, identities)
+        yield _AncestorGuard(
+            identities=identities,
+            parent_handle=handles[-1] if handles else None,
+        )
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        for handle in reversed(handles):
+            _close_windows_handle(handle)
+
+
+def _capture_ancestor_identities(
+    root: Path, parent: Path
+) -> tuple[_DirectoryIdentity, ...]:
+    try:
+        relative = parent.relative_to(root)
+    except ValueError as exc:
+        raise PosterError("output path is outside output root") from exc
+    paths = [root]
+    current = root
+    for part in relative.parts:
+        current = current / part
+        paths.append(current)
+    identities: list[_DirectoryIdentity] = []
+    for path in paths:
+        try:
+            path_stat = path.lstat()
+        except OSError as exc:
+            raise PosterError("output ancestor is unreadable") from exc
+        if not stat.S_ISDIR(path_stat.st_mode) or _is_reparse(path_stat):
+            raise PosterError("output path contains a followed link")
+        identities.append(
+            _DirectoryIdentity(path=path, device=path_stat.st_dev, inode=path_stat.st_ino)
+        )
+    if not parent.resolve(strict=True).is_relative_to(root):
+        raise PosterError("output path is outside output root")
+    return tuple(identities)
+
+
+def _require_ancestor_identities(
+    root: Path,
+    parent: Path,
+    expected: tuple[_DirectoryIdentity, ...],
+) -> None:
+    if _capture_ancestor_identities(root, parent) != expected:
+        raise PosterError("output ancestor identity changed")
+
+
+def _open_windows_directory_lock(path: Path) -> int:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    handle = create_file(
+        str(path),
+        0x1 | 0x80,  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+        0x1 | 0x2,  # FILE_SHARE_READ | FILE_SHARE_WRITE (intentionally no DELETE)
+        None,
+        3,  # OPEN_EXISTING
+        0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        error = ctypes.get_last_error()
+        raise PosterError(f"cannot lock output ancestor: {path}") from OSError(error, os.strerror(error))
+    return int(handle)
+
+
+def _open_windows_install_handle(path: Path) -> int:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    handle = create_file(
+        str(path),
+        0x40000000 | 0x00010000 | 0x80,  # GENERIC_WRITE | DELETE | READ_ATTRIBUTES
+        0x1 | 0x2 | 0x4,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        error = ctypes.get_last_error()
+        raise PosterError("cannot bind poster temporary file") from OSError(
+            error, os.strerror(error)
+        )
+    return int(handle)
+
+
+def _write_windows_file_handle(file_handle: int, content: bytes) -> None:
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    current_process = kernel32.GetCurrentProcess()
+    duplicate = ctypes.c_void_p()
+    duplicate_handle = kernel32.DuplicateHandle
+    duplicate_handle.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    duplicate_handle.restype = ctypes.c_int
+    if not duplicate_handle(
+        current_process,
+        ctypes.c_void_p(file_handle),
+        current_process,
+        ctypes.byref(duplicate),
+        0,
+        False,
+        0x2,  # DUPLICATE_SAME_ACCESS
+    ):
+        error = ctypes.get_last_error()
+        raise PosterError("cannot duplicate poster temporary handle") from OSError(
+            error, os.strerror(error)
+        )
+    try:
+        descriptor = msvcrt.open_osfhandle(
+            int(duplicate.value), os.O_BINARY | os.O_WRONLY
+        )
+    except OSError:
+        _close_windows_handle(int(duplicate.value))
+        raise
+    with os.fdopen(descriptor, "wb") as temporary:
+        temporary.write(content)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+
+
+def _rename_windows_file_handle(
+    file_handle: int, parent_handle: int, filename: str
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    class FileRenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * (len(filename) + 1)),
+        ]
+
+    class IoStatusBlock(ctypes.Structure):
+        _fields_ = [
+            ("Status", ctypes.c_void_p),
+            ("Information", ctypes.c_size_t),
+        ]
+
+    information = FileRenameInfo()
+    information.Flags = 0x1  # FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+    information.RootDirectory = ctypes.c_void_p(parent_handle)
+    information.FileNameLength = len(filename.encode("utf-16-le"))
+    information.FileName = filename
+    ntdll = ctypes.WinDLL("ntdll")
+    set_information = ntdll.NtSetInformationFile
+    set_information.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(IoStatusBlock),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_int,
+    ]
+    set_information.restype = ctypes.c_long
+    io_status = IoStatusBlock()
+    status = set_information(
+        ctypes.c_void_p(file_handle),
+        ctypes.byref(io_status),
+        ctypes.byref(information),
+        ctypes.sizeof(information),
+        10,  # FileRenameInformation
+    )
+    if status < 0:
+        convert_status = ntdll.RtlNtStatusToDosError
+        convert_status.argtypes = [ctypes.c_long]
+        convert_status.restype = wintypes.ULONG
+        error = convert_status(status)
+        raise PosterError("cannot install poster artifact by directory identity") from OSError(
+            error, os.strerror(error)
+        )
+
+
+def _delete_windows_file_handle(file_handle: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    class FileDispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOL)]
+
+    information = FileDispositionInfo(DeleteFile=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_information = kernel32.SetFileInformationByHandle
+    set_information.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    set_information.restype = wintypes.BOOL
+    if not set_information(
+        ctypes.c_void_p(file_handle),
+        4,  # FileDispositionInfo
+        ctypes.byref(information),
+        ctypes.sizeof(information),
+    ):
+        error = ctypes.get_last_error()
+        raise PosterError("cannot clean poster temporary file") from OSError(
+            error, os.strerror(error)
+        )
+
+
+def _close_windows_handle(handle: int) -> None:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.CloseHandle(ctypes.c_void_p(handle)):
+        error = ctypes.get_last_error()
+        raise PosterError("cannot release output ancestor lock") from OSError(
+            error, os.strerror(error)
+        )
 
 
 def _is_reparse(path_stat: os.stat_result) -> bool:
