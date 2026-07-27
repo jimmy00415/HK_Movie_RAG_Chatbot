@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -68,9 +69,16 @@ def main() -> None:
         write_inventory(build_inventory(settings), output)
     elif args.command == "gcp-preflight":
         try:
-            output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
+            output = _resolve_preflight_output(
+                settings.repo_root, args.output, settings.inventory_roots
+            )
             report = run_preflight(settings, GcloudJsonRunner())
-            write_preflight_report(report, output, repo_root=settings.repo_root)
+            write_preflight_report(
+                report,
+                output,
+                repo_root=settings.repo_root,
+                protected_roots=settings.inventory_roots,
+            )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(report_to_json(report))
@@ -156,6 +164,20 @@ def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Pat
     if any(resolved_output.is_relative_to(root.resolve(strict=True)) for root in inventory_roots):
         raise ValueError("output path is under a protected source root")
     return resolved_output
+
+
+def _resolve_preflight_output(
+    repo_root: Path, output: Path, inventory_roots: Sequence[Path]
+) -> Path:
+    if output.is_absolute() or ".." in output.parts:
+        raise ValueError("output path is outside workspace")
+    resolved_repo = repo_root.resolve(strict=True)
+    lexical_output = Path(os.path.abspath(resolved_repo / output))
+    if not lexical_output.is_relative_to(resolved_repo):
+        raise ValueError("output path is outside workspace")
+    if any(lexical_output.is_relative_to(root.resolve(strict=True)) for root in inventory_roots):
+        raise ValueError("output path is under a protected source root")
+    return lexical_output
 
 
 def _resolve_staging_path(

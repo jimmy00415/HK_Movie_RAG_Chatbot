@@ -5,15 +5,22 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import stat
 import subprocess
-import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from .config import Settings
+from .posters import (
+    PosterError,
+    _atomic_replace_bytes,
+    _capture_ancestor_identities,
+    _is_reparse,
+    _require_ancestor_identities,
+    _safe_directory,
+    _safe_output_root,
+)
 
 
 class GcloudCommandError(RuntimeError):
@@ -51,6 +58,8 @@ class GcloudJsonRunner:
             or any(not isinstance(part, str) or not part or "\0" in part for part in command)
         ):
             raise ValueError("invalid bounded gcloud argv")
+        if not _is_allowed_read_only_command(command, expect_json=expect_json):
+            raise ValueError("gcloud command is outside the read-only allowlist")
         command[0] = self._executable
         try:
             completed = subprocess.run(
@@ -182,8 +191,11 @@ def run_preflight(settings: Settings, runner: CommandRunner) -> GcpPreflightRepo
         )
         if not isinstance(project, dict):
             raise TypeError
-        project_number = _optional_string(project.get("projectNumber"))
+        described_project = _optional_string(project.get("projectId"))
+        project_number = _project_number(project.get("projectNumber"))
         project_lifecycle = _optional_string(project.get("lifecycleState"))
+        if described_project != settings.gcp.project_id:
+            blockers.append("project_id_mismatch")
         if project_lifecycle != "ACTIVE":
             blockers.append("project_not_active")
         if project_number is None:
@@ -233,6 +245,8 @@ def run_preflight(settings: Settings, runner: CommandRunner) -> GcpPreflightRepo
     except TypeError:
         blockers.append("iam_visibility_invalid")
 
+    enabled_services: set[str] | None = None
+    available_services: set[str] | None = None
     try:
         services = runner.run(
             [
@@ -244,17 +258,44 @@ def run_preflight(settings: Settings, runner: CommandRunner) -> GcpPreflightRepo
                 "--format=json",
             ]
         )
-        enabled_services = _enabled_service_names(services)
-        required_services = {
-            name: "ENABLED" if name in enabled_services else "DISABLED"
-            for name in settings.gcp.required_services
-        }
-        if any(state != "ENABLED" for state in required_services.values()):
-            blockers.append("required_services_disabled")
+        enabled_services = _service_names(services, enabled_only=True)
     except GcloudCommandError as exc:
         blockers.append(_failure_blocker("services_lookup", exc.reason))
     except TypeError:
         blockers.append("services_lookup_invalid")
+
+    try:
+        services = runner.run(
+            [
+                "gcloud",
+                "services",
+                "list",
+                "--available",
+                f"--project={settings.gcp.project_id}",
+                "--format=json",
+            ]
+        )
+        available_services = _service_names(services, enabled_only=False)
+    except GcloudCommandError as exc:
+        blockers.append(_failure_blocker("services_availability_lookup", exc.reason))
+    except TypeError:
+        blockers.append("services_availability_lookup_invalid")
+
+    if enabled_services is not None:
+        required_services = {
+            name: (
+                "ENABLED"
+                if name in enabled_services
+                else (
+                    "ELIGIBLE"
+                    if available_services is not None and name in available_services
+                    else "UNAVAILABLE" if available_services is not None else "UNKNOWN"
+                )
+            )
+            for name in settings.gcp.required_services
+        }
+        if "UNAVAILABLE" in required_services.values():
+            blockers.append("required_services_unavailable")
 
     try:
         buckets = runner.run(
@@ -311,44 +352,55 @@ def write_preflight_report(
     output: Path,
     *,
     repo_root: Path,
+    protected_roots: Sequence[Path] = (),
 ) -> None:
-    """Atomically publish a deterministic report below a no-follow workspace path."""
+    """Publish below a lexical no-follow path using the hardened atomic installer."""
 
-    root = repo_root.resolve(strict=True)
+    try:
+        root = _safe_output_root(repo_root)
+    except PosterError:
+        raise ValueError("preflight report root is unsafe") from None
     candidate = output if output.is_absolute() else root / output
     lexical = Path(os.path.abspath(candidate))
     if lexical == root or not lexical.is_relative_to(root):
         raise ValueError("output path is outside workspace")
-    _ensure_safe_parent(root, lexical.parent)
-    if lexical.exists() or lexical.is_symlink():
-        try:
-            output_stat = lexical.lstat()
-        except OSError:
-            raise OSError("preflight report output is unsafe") from None
-        if _is_reparse(output_stat) or stat.S_ISDIR(output_stat.st_mode):
-            raise ValueError("preflight report output is unsafe")
-    content = (report_to_json(report) + "\n").encode("utf-8")
-    temp_path: Path | None = None
+    protected = tuple(_protected_root(root, path) for path in protected_roots)
+    _validate_lexical_separation(lexical, protected)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=lexical.parent,
-            prefix=f".{lexical.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temp_file:
-            temp_path = Path(temp_file.name)
-            temp_file.write(content)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-        os.replace(temp_path, lexical)
-    except OSError:
-        if temp_path is not None:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        parent = _safe_directory(root, lexical.parent.relative_to(root))
+        expected_ancestors = _capture_ancestor_identities(root, parent)
+    except PosterError:
+        raise ValueError("preflight report output is unsafe") from None
+    destination = parent / lexical.name
+    content = (report_to_json(report) + "\n").encode("utf-8")
+
+    def validate_destination() -> None:
+        _require_ancestor_identities(root, parent, expected_ancestors)
+        _validate_lexical_separation(destination, protected)
+        try:
+            destination_stat = destination.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise ValueError("preflight report output is unsafe") from None
+        if (
+            not destination.is_file()
+            or _is_reparse(destination_stat)
+            or destination_stat.st_nlink != 1
+        ):
+            raise ValueError("preflight report output is unsafe")
+
+    try:
+        _atomic_replace_bytes(
+            root,
+            destination,
+            content,
+            pre_install=validate_destination,
+        )
+    except PosterError:
         raise OSError("preflight report could not be published") from None
+    except ValueError:
+        raise
 
 
 def _report(
@@ -408,7 +460,7 @@ def _optional_string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _enabled_service_names(value: Any) -> set[str]:
+def _service_names(value: Any, *, enabled_only: bool) -> set[str]:
     if not isinstance(value, list):
         raise TypeError
     result: set[str] = set()
@@ -420,9 +472,73 @@ def _enabled_service_names(value: Any) -> set[str]:
         state = entry.get("state", "ENABLED")
         if not isinstance(name, str) or not isinstance(state, str):
             raise TypeError
-        if state.upper() == "ENABLED":
-            result.add(name)
+        if enabled_only and state.upper() != "ENABLED":
+            raise TypeError
+        result.add(name)
     return result
+
+
+def _project_number(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return str(value)
+    if isinstance(value, str) and value.isdigit():
+        return value
+    return None
+
+
+def _is_allowed_read_only_command(command: list[str], *, expect_json: bool) -> bool:
+    parts = tuple(command)
+    if parts == ("gcloud", "auth", "print-access-token", "--format=none"):
+        return expect_json is False
+    if not expect_json:
+        return False
+    if parts == (
+        "gcloud",
+        "auth",
+        "list",
+        "--filter=status:ACTIVE",
+        "--format=json",
+    ) or parts == ("gcloud", "config", "get", "project", "--format=json"):
+        return True
+    if len(parts) == 5 and parts[1:3] == ("projects", "describe"):
+        return _safe_project(parts[3]) and parts[4] == "--format=json"
+    if len(parts) == 6 and parts[1:4] == ("billing", "projects", "describe"):
+        return _safe_project(parts[4]) and parts[5] == "--format=json"
+    if len(parts) == 6 and parts[1:3] == ("projects", "get-iam-policy"):
+        project = parts[3]
+        return (
+            _safe_project(project)
+            and parts[4] == f"--project={project}"
+            and parts[5] == "--format=json"
+        )
+    if len(parts) == 6 and parts[1:3] == ("services", "list"):
+        project_flag = parts[4]
+        return (
+            parts[3] in {"--enabled", "--available"}
+            and project_flag.startswith("--project=")
+            and _safe_project(project_flag.removeprefix("--project="))
+            and parts[5] == "--format=json"
+        )
+    if len(parts) == 6 and parts[1:4] in {
+        ("storage", "buckets", "list"),
+        ("sql", "instances", "list"),
+    }:
+        project_flag = parts[4]
+        return (
+            project_flag.startswith("--project=")
+            and _safe_project(project_flag.removeprefix("--project="))
+            and parts[5] == "--format=json"
+        )
+    return False
+
+
+def _safe_project(project: str) -> bool:
+    return bool(project) and not project.startswith("-") and all(
+        character.islower() or character.isdigit() or character in {"-", ":", "."}
+        for character in project
+    )
 
 
 def _inventory_names(value: Any) -> list[str]:
@@ -442,28 +558,13 @@ def _failure_blocker(operation: str, reason: str) -> str:
     return f"{operation}_failed"
 
 
-def _ensure_safe_parent(root: Path, parent: Path) -> None:
-    if not parent.is_relative_to(root):
-        raise ValueError("output path is outside workspace")
-    current = root
-    for part in parent.relative_to(root).parts:
-        current = current / part
-        try:
-            current_stat = current.lstat()
-        except FileNotFoundError:
-            try:
-                current.mkdir()
-                current_stat = current.lstat()
-            except OSError:
-                raise OSError("preflight report parent could not be created") from None
-        except OSError:
-            raise OSError("preflight report parent is unreadable") from None
-        if _is_reparse(current_stat) or not stat.S_ISDIR(current_stat.st_mode):
-            raise ValueError("preflight report parent is unsafe")
+def _protected_root(root: Path, protected: Path) -> Path:
+    lexical = Path(os.path.abspath(protected))
+    if not lexical.is_relative_to(root):
+        raise ValueError("protected source root is outside workspace")
+    return lexical
 
 
-def _is_reparse(path_stat: os.stat_result) -> bool:
-    attributes = getattr(path_stat, "st_file_attributes", 0)
-    return stat.S_ISLNK(path_stat.st_mode) or bool(
-        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    )
+def _validate_lexical_separation(path: Path, protected_roots: Sequence[Path]) -> None:
+    if any(path.is_relative_to(protected) for protected in protected_roots):
+        raise ValueError("output path is under a protected source root")
