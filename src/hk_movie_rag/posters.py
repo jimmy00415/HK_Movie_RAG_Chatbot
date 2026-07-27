@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import secrets
 import stat
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
@@ -12,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import BinaryIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -78,6 +80,7 @@ class _DirectoryIdentity:
 class _AncestorGuard:
     identities: tuple[_DirectoryIdentity, ...]
     parent_handle: int | None
+    lock_handles: list[int]
 
 
 def inspect_image(path: Path, movie_id: str) -> PosterRow:
@@ -574,49 +577,67 @@ def _safe_destination(root: Path, parent: Path, filename: str) -> Path:
 
 def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
     temporary_path: Path | None = None
-    install_handle: int | None = None
     committed = False
     with _locked_output_ancestors(root, path.parent) as guard:
         try:
             _require_ancestor_identities(root, path.parent, guard.identities)
-            with NamedTemporaryFile(
-                mode="wb",
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temporary:
-                temporary_path = Path(temporary.name)
             if os.name == "nt":
-                install_handle = _open_windows_install_handle(temporary_path)
-                _require_ancestor_identities(root, path.parent, guard.identities)
-                _write_windows_file_handle(install_handle, content)
+                import msvcrt
+
+                temporary, temporary_path = _create_windows_temporary_file(path)
+                with temporary:
+                    install_handle = msvcrt.get_osfhandle(temporary.fileno())
+                    temporary.write(content)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                    _require_ancestor_identities(root, path.parent, guard.identities)
+                    assert guard.parent_handle is not None
+                    _release_windows_directory_locks(guard)
+                    try:
+                        _rename_windows_file_handle(
+                            install_handle, guard.parent_handle, path.name
+                        )
+                        _acquire_windows_directory_locks(guard)
+                        _require_ancestor_identities(
+                            root, path.parent, guard.identities
+                        )
+                        installed_stat = os.fstat(temporary.fileno())
+                        if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(
+                            installed_stat
+                        ):
+                            raise PosterError(
+                                f"cannot write poster artifact: {path.name}"
+                            )
+                        committed = True
+                    finally:
+                        if not committed:
+                            _set_windows_file_disposition(
+                                install_handle, delete_file=True
+                            )
             else:
+                with NamedTemporaryFile(
+                    mode="wb",
+                    dir=path.parent,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as temporary:
+                    temporary_path = Path(temporary.name)
                 with temporary_path.open("wb") as temporary:
                     temporary.write(content)
                     temporary.flush()
                     os.fsync(temporary.fileno())
-            _require_ancestor_identities(root, path.parent, guard.identities)
-            if os.name == "nt":
-                assert install_handle is not None
-                assert guard.parent_handle is not None
-                _rename_windows_file_handle(install_handle, guard.parent_handle, path.name)
-            else:
+                _require_ancestor_identities(root, path.parent, guard.identities)
                 os.replace(temporary_path, path)
-            _require_ancestor_identities(root, path.parent, guard.identities)
-            installed_stat = path.lstat()
-            if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(installed_stat):
-                raise PosterError(f"cannot write poster artifact: {path.name}")
-            committed = True
-            temporary_path = None
+                _require_ancestor_identities(root, path.parent, guard.identities)
+                installed_stat = path.lstat()
+                if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(installed_stat):
+                    raise PosterError(f"cannot write poster artifact: {path.name}")
+                committed = True
         except OSError as exc:
             raise PosterError(f"cannot write poster artifact: {path.name}") from exc
         finally:
-            if install_handle is not None:
-                if not committed:
-                    _delete_windows_file_handle(install_handle)
-                _close_windows_handle(install_handle)
-            elif temporary_path is not None:
+            if temporary_path is not None:
                 try:
                     _require_ancestor_identities(root, path.parent, guard.identities)
                 except PosterError:
@@ -630,19 +651,28 @@ def _locked_output_ancestors(
     root: Path, parent: Path
 ) -> Iterator[_AncestorGuard]:
     identities = _capture_ancestor_identities(root, parent)
-    handles: list[int] = []
+    parent_handle: int | None = None
+    lock_handles: list[int] = []
     try:
         if os.name == "nt":
-            for identity in identities:
-                handles.append(_open_windows_directory_lock(identity.path))
+            parent_handle = _open_windows_directory_handle(
+                parent, share_write=True
+            )
+            _acquire_windows_directory_locks(
+                _AncestorGuard(identities, parent_handle, lock_handles)
+            )
         _require_ancestor_identities(root, parent, identities)
         yield _AncestorGuard(
             identities=identities,
-            parent_handle=handles[-1] if handles else None,
+            parent_handle=parent_handle,
+            lock_handles=lock_handles,
         )
     finally:
-        for handle in reversed(handles):
+        for handle in reversed(lock_handles):
             _close_windows_handle(handle)
+        lock_handles.clear()
+        if parent_handle is not None:
+            _close_windows_handle(parent_handle)
 
 
 def _capture_ancestor_identities(
@@ -682,7 +712,7 @@ def _require_ancestor_identities(
         raise PosterError("output ancestor identity changed")
 
 
-def _open_windows_directory_lock(path: Path) -> int:
+def _open_windows_directory_handle(path: Path, *, share_write: bool) -> int:
     import ctypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -700,7 +730,7 @@ def _open_windows_directory_lock(path: Path) -> int:
     handle = create_file(
         str(path),
         0x1 | 0x80,  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-        0x1 | 0x2,  # FILE_SHARE_READ | FILE_SHARE_WRITE (intentionally no DELETE)
+        0x1 | (0x2 if share_write else 0),  # never share DELETE
         None,
         3,  # OPEN_EXISTING
         0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
@@ -713,8 +743,22 @@ def _open_windows_directory_lock(path: Path) -> int:
     return int(handle)
 
 
-def _open_windows_install_handle(path: Path) -> int:
+def _release_windows_directory_locks(guard: _AncestorGuard) -> None:
+    for handle in reversed(guard.lock_handles):
+        _close_windows_handle(handle)
+    guard.lock_handles.clear()
+
+
+def _acquire_windows_directory_locks(guard: _AncestorGuard) -> None:
+    for identity in guard.identities:
+        guard.lock_handles.append(
+            _open_windows_directory_handle(identity.path, share_write=False)
+        )
+
+
+def _create_windows_temporary_file(path: Path) -> tuple[BinaryIO, Path]:
     import ctypes
+    import msvcrt
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     create_file = kernel32.CreateFileW
@@ -728,66 +772,38 @@ def _open_windows_install_handle(path: Path) -> int:
         ctypes.c_void_p,
     ]
     create_file.restype = ctypes.c_void_p
-    handle = create_file(
-        str(path),
-        0x40000000 | 0x00010000 | 0x80,  # GENERIC_WRITE | DELETE | READ_ATTRIBUTES
-        0x1 | 0x2 | 0x4,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        None,
-        3,  # OPEN_EXISTING
-        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
-        None,
-    )
     invalid_handle = ctypes.c_void_p(-1).value
-    if handle == invalid_handle:
-        error = ctypes.get_last_error()
-        raise PosterError("cannot bind poster temporary file") from OSError(
-            error, os.strerror(error)
+    for _ in range(100):
+        temporary_path = path.with_name(
+            f".{path.name}.{secrets.token_hex(8)}.tmp"
         )
-    return int(handle)
-
-
-def _write_windows_file_handle(file_handle: int, content: bytes) -> None:
-    import ctypes
-    import msvcrt
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    current_process = kernel32.GetCurrentProcess()
-    duplicate = ctypes.c_void_p()
-    duplicate_handle = kernel32.DuplicateHandle
-    duplicate_handle.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_uint32,
-        ctypes.c_int,
-        ctypes.c_uint32,
-    ]
-    duplicate_handle.restype = ctypes.c_int
-    if not duplicate_handle(
-        current_process,
-        ctypes.c_void_p(file_handle),
-        current_process,
-        ctypes.byref(duplicate),
-        0,
-        False,
-        0x2,  # DUPLICATE_SAME_ACCESS
-    ):
-        error = ctypes.get_last_error()
-        raise PosterError("cannot duplicate poster temporary handle") from OSError(
-            error, os.strerror(error)
+        handle = create_file(
+            str(temporary_path),
+            0x40000000 | 0x00010000 | 0x80,  # GENERIC_WRITE | DELETE | READ_ATTRIBUTES
+            0x1 | 0x2,  # share READ and WRITE, but not DELETE
+            None,
+            1,  # CREATE_NEW
+            0x100 | 0x00200000,  # TEMPORARY | OPEN_REPARSE_POINT
+            None,
         )
+        if handle != invalid_handle:
+            break
+        error = ctypes.get_last_error()
+        if error not in {80, 183}:  # FILE_EXISTS | ALREADY_EXISTS
+            raise PosterError("cannot create poster temporary file") from OSError(
+                error, os.strerror(error)
+            )
+    else:
+        raise PosterError("cannot create unique poster temporary file")
+
     try:
         descriptor = msvcrt.open_osfhandle(
-            int(duplicate.value), os.O_BINARY | os.O_WRONLY
+            int(handle), os.O_BINARY | os.O_WRONLY
         )
     except OSError:
-        _close_windows_handle(int(duplicate.value))
+        _close_windows_handle(int(handle))
         raise
-    with os.fdopen(descriptor, "wb") as temporary:
-        temporary.write(content)
-        temporary.flush()
-        os.fsync(temporary.fileno())
+    return os.fdopen(descriptor, "wb"), temporary_path
 
 
 def _rename_windows_file_handle(
@@ -843,14 +859,14 @@ def _rename_windows_file_handle(
         )
 
 
-def _delete_windows_file_handle(file_handle: int) -> None:
+def _set_windows_file_disposition(file_handle: int, *, delete_file: bool) -> None:
     import ctypes
     from ctypes import wintypes
 
     class FileDispositionInfo(ctypes.Structure):
         _fields_ = [("DeleteFile", wintypes.BOOL)]
 
-    information = FileDispositionInfo(DeleteFile=True)
+    information = FileDispositionInfo(DeleteFile=delete_file)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     set_information = kernel32.SetFileInformationByHandle
     set_information.argtypes = [

@@ -1,8 +1,10 @@
+import ctypes
 import os
-import subprocess
+import struct
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from typing import Self
 
 import pyarrow.parquet as pq
 import pytest
@@ -255,52 +257,128 @@ def test_format_transition_rejects_obsolete_original_before_any_mutation(
     assert _generated_tree_state(output_root) == before
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows junction race regression")
-def test_ancestor_swap_during_install_cannot_redirect_output(
+@pytest.mark.skipif(os.name != "nt", reason="Windows hard-link race regression")
+def test_temporary_path_substitution_cannot_redirect_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Breaks if an output ancestor can be replaced while an atomic write is installing."""
+    """Breaks if the create-time temp handle is closed and reopened by pathname."""
     output_root = tmp_path / "output"
     output_root.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    protected = outside / "1970_GSQ_001.jpg"
+    protected = tmp_path / "protected.bin"
     protected.write_bytes(b"protected-outside-bytes")
     source = tmp_path / "source.jpg"
     source.write_bytes(valid_jpeg_bytes())
     scan = _scan(inspect_image(source, "1970_GSQ_001"))
-    real_fsync = os.fsync
+    real_create_temporary = posters._create_windows_temporary_file
     attack = {"attempted": False, "blocked": False}
-    original_parent = output_root / "assets/posters/originals"
-    displaced_parent = original_parent.with_name("originals-displaced")
+    displaced_temporary: list[Path] = []
 
-    def fsync_with_ancestor_swap(file_descriptor: int) -> None:
-        real_fsync(file_descriptor)
+    def substitute_temporary_path(temporary_path: Path) -> None:
         if attack["attempted"]:
             return
         attack["attempted"] = True
+        displaced = temporary_path.with_name(f"{temporary_path.name}.displaced")
         try:
-            os.rename(original_parent, displaced_parent)
-        except OSError:
+            os.replace(temporary_path, displaced)
+        except PermissionError:
             attack["blocked"] = True
             return
-        junction = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(original_parent), str(outside)],
-            capture_output=True,
-            check=False,
-            encoding="utf-8",
-            errors="replace",
-            text=True,
-        )
-        assert junction.returncode == 0, junction.stderr
+        os.link(protected, temporary_path)
+        displaced_temporary.append(displaced)
 
-    monkeypatch.setattr(posters.os, "fsync", fsync_with_ancestor_swap)
+    class AttackingTemporary:
+        def __init__(self, inner: object, temporary_path: Path) -> None:
+            self._inner = inner
+            self._temporary_path = temporary_path
+
+        def __enter__(self) -> Self:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> object:
+            result = self._inner.__exit__(*args)
+            if not attack["attempted"]:
+                substitute_temporary_path(self._temporary_path)
+            return result
+
+        def flush(self) -> None:
+            self._inner.flush()
+            substitute_temporary_path(self._temporary_path)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def attacking_create_temporary(path: Path) -> tuple[object, Path]:
+        temporary, temporary_path = real_create_temporary(path)
+        return AttackingTemporary(temporary, temporary_path), temporary_path
+
+    monkeypatch.setattr(
+        posters, "_create_windows_temporary_file", attacking_create_temporary
+    )
 
     materialize_posters(scan, output_root)
 
     assert attack == {"attempted": True, "blocked": True}
     assert protected.read_bytes() == b"protected-outside-bytes"
-    assert sorted(path.name for path in outside.iterdir()) == ["1970_GSQ_001.jpg"]
+    assert (output_root / "assets/posters/originals/1970_GSQ_001.jpg").read_bytes() == (
+        valid_jpeg_bytes()
+    )
+    assert all(not path.exists() for path in displaced_temporary)
+    assert not list(output_root.rglob(".*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows reparse race regression")
+def test_in_place_reparse_mutation_cannot_redirect_temp_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if guarded output ancestors share write access with an attacker."""
+    output_root = tmp_path / "output"
+    output_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    protected = outside / "protected.bin"
+    protected.write_bytes(b"protected-outside-bytes")
+    source = tmp_path / "source.jpg"
+    source.write_bytes(valid_jpeg_bytes())
+    scan = _scan(inspect_image(source, "1970_GSQ_001"))
+    real_create_temporary = posters._create_windows_temporary_file
+    real_fsync = posters.os.fsync
+    attack: dict[str, object] = {
+        "attempted": False,
+        "mutated": False,
+        "error": None,
+        "outside_write_observed": False,
+    }
+
+    def attacking_create_temporary(path: Path) -> tuple[object, Path]:
+        parent = path.parent
+        if parent.name == "originals" and not attack["attempted"]:
+            attack["attempted"] = True
+            mutated, error = _try_set_directory_mount_point(parent, outside)
+            attack["mutated"] = mutated
+            attack["error"] = error
+        return real_create_temporary(path)
+
+    def fsync_observing_outside(file_descriptor: int) -> None:
+        real_fsync(file_descriptor)
+        attack["outside_write_observed"] = any(
+            path != protected and path.is_file() and path.stat().st_size > 0
+            for path in outside.iterdir()
+        )
+
+    monkeypatch.setattr(
+        posters, "_create_windows_temporary_file", attacking_create_temporary
+    )
+    monkeypatch.setattr(posters.os, "fsync", fsync_observing_outside)
+
+    materialize_posters(scan, output_root)
+
+    assert attack["attempted"] is True
+    assert attack["mutated"] is False
+    assert attack["error"] in {5, 32}
+    assert attack["outside_write_observed"] is False
+    assert protected.read_bytes() == b"protected-outside-bytes"
+    assert sorted(path.name for path in outside.iterdir()) == ["protected.bin"]
     assert (output_root / "assets/posters/originals/1970_GSQ_001.jpg").read_bytes() == (
         valid_jpeg_bytes()
     )
@@ -318,6 +396,77 @@ def valid_jpeg_bytes() -> bytes:
 
 def valid_png_bytes() -> bytes:
     return (FIXTURES / "mislabeled.jpg").read_bytes()
+
+
+def _try_set_directory_mount_point(path: Path, target: Path) -> tuple[bool, int]:
+    """Attempt the exact in-place reparse mutation covered by the race test."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.DeviceIoControl.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    )
+    kernel32.DeviceIoControl.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x40000000,  # GENERIC_WRITE, required by FSCTL_SET_REPARSE_POINT
+        0x00000001 | 0x00000002 | 0x00000004,
+        None,
+        3,  # OPEN_EXISTING
+        0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        return False, ctypes.get_last_error()
+
+    try:
+        substitute_name = f"\\??\\{target.resolve()}".encode("utf-16-le")
+        print_name = str(target.resolve()).encode("utf-16-le")
+        path_buffer = substitute_name + b"\x00\x00" + print_name + b"\x00\x00"
+        reparse_buffer = struct.pack(
+            "<IHHHHHH",
+            0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT
+            8 + len(path_buffer),
+            0,
+            0,
+            len(substitute_name),
+            len(substitute_name) + 2,
+            len(print_name),
+        ) + path_buffer
+        raw_buffer = ctypes.create_string_buffer(reparse_buffer)
+        bytes_returned = ctypes.c_uint32()
+        succeeded = kernel32.DeviceIoControl(
+            handle,
+            0x000900A4,  # FSCTL_SET_REPARSE_POINT
+            raw_buffer,
+            len(reparse_buffer),
+            None,
+            0,
+            ctypes.byref(bytes_returned),
+            None,
+        )
+        return bool(succeeded), 0 if succeeded else ctypes.get_last_error()
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _poster_settings(repo_root: Path, *roots: Path) -> Settings:
