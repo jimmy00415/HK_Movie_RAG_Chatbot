@@ -327,6 +327,68 @@ def test_temporary_path_substitution_cannot_redirect_writes(
     assert not list(output_root.rglob(".*.tmp"))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows live-handle sharing regression")
+def test_live_temporary_file_denies_second_writer_and_rebinds_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if another writer can alter the live temp after the intended flush."""
+    output_root = tmp_path / "output"
+    output_root.mkdir()
+    destination = output_root / "assets/posters/originals/1970_GSQ_001.jpg"
+    destination.parent.mkdir(parents=True)
+    protected = tmp_path / "protected-sentinel.bin"
+    sentinel = b"protected-sentinel-bytes"
+    protected.write_bytes(sentinel)
+    os.link(protected, destination)
+    source = tmp_path / "source.jpg"
+    intended = valid_jpeg_bytes()
+    source.write_bytes(intended)
+    scan = _scan(inspect_image(source, "1970_GSQ_001"))
+    real_create_temporary = posters._create_windows_temporary_file
+    attempt = {"attempted": False, "opened": False, "error": None}
+
+    class SecondWriterTemporary:
+        def __init__(self, inner: object, temporary_path: Path) -> None:
+            self._inner = inner
+            self._temporary_path = temporary_path
+
+        def __enter__(self) -> Self:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> object:
+            return self._inner.__exit__(*args)
+
+        def flush(self) -> None:
+            self._inner.flush()
+            if not attempt["attempted"]:
+                attempt["attempted"] = True
+                opened, error = _try_append_with_windows_writer(
+                    self._temporary_path, b"attacker-appended-bytes"
+                )
+                attempt["opened"] = opened
+                attempt["error"] = error
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def attacking_create_temporary(path: Path) -> tuple[object, Path]:
+        temporary, temporary_path = real_create_temporary(path)
+        return SecondWriterTemporary(temporary, temporary_path), temporary_path
+
+    monkeypatch.setattr(
+        posters, "_create_windows_temporary_file", attacking_create_temporary
+    )
+
+    materialize_posters(scan, output_root)
+
+    assert attempt == {"attempted": True, "opened": False, "error": 32}
+    assert destination.read_bytes() == intended
+    assert protected.read_bytes() == sentinel
+    assert not os.path.samefile(protected, destination)
+    assert not list(output_root.rglob(".*.tmp"))
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse race regression")
 def test_in_place_reparse_mutation_cannot_redirect_temp_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -334,6 +396,16 @@ def test_in_place_reparse_mutation_cannot_redirect_temp_creation(
     """Breaks if guarded output ancestors share write access with an attacker."""
     output_root = tmp_path / "output"
     output_root.mkdir()
+    unlocked = tmp_path / "unlocked-control"
+    unlocked.mkdir()
+    unlocked_target = tmp_path / "unlocked-target"
+    unlocked_target.mkdir()
+    control_mutated, control_error = _try_set_directory_mount_point(
+        unlocked, unlocked_target
+    )
+    assert (control_mutated, control_error) == (True, 0)
+    unlocked.rmdir()
+    assert unlocked_target.is_dir()
     outside = tmp_path / "outside"
     outside.mkdir()
     protected = outside / "protected.bin"
@@ -465,6 +537,76 @@ def _try_set_directory_mount_point(path: Path, target: Path) -> tuple[bool, int]
             None,
         )
         return bool(succeeded), 0 if succeeded else ctypes.get_last_error()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _try_append_with_windows_writer(path: Path, payload: bytes) -> tuple[bool, int]:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.SetFilePointerEx.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_longlong,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    kernel32.SetFilePointerEx.restype = ctypes.c_int
+    kernel32.WriteFile.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    )
+    kernel32.WriteFile.restype = ctypes.c_int
+    kernel32.FlushFileBuffers.argtypes = (ctypes.c_void_p,)
+    kernel32.FlushFileBuffers.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x40000000,  # GENERIC_WRITE
+        0x00000001 | 0x00000002 | 0x00000004,
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # OPEN_REPARSE_POINT
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        return False, ctypes.get_last_error()
+
+    try:
+        if not kernel32.SetFilePointerEx(handle, 0, None, 2):  # FILE_END
+            error = ctypes.get_last_error()
+            raise OSError(error, os.strerror(error))
+        buffer = ctypes.create_string_buffer(payload)
+        written = ctypes.c_uint32()
+        if not kernel32.WriteFile(
+            handle,
+            buffer,
+            len(payload),
+            ctypes.byref(written),
+            None,
+        ):
+            error = ctypes.get_last_error()
+            raise OSError(error, os.strerror(error))
+        if written.value != len(payload):
+            raise OSError("short Windows test write")
+        if not kernel32.FlushFileBuffers(handle):
+            error = ctypes.get_last_error()
+            raise OSError(error, os.strerror(error))
+        return True, 0
     finally:
         kernel32.CloseHandle(handle)
 

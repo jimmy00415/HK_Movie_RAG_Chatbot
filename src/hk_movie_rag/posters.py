@@ -608,6 +608,15 @@ def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
                             raise PosterError(
                                 f"cannot write poster artifact: {path.name}"
                             )
+                        temporary.seek(0)
+                        installed_content = temporary.read()
+                        if (
+                            installed_stat.st_size != len(content)
+                            or installed_content != content
+                        ):
+                            raise PosterError(
+                                f"installed poster artifact content changed: {path.name}"
+                            )
                         committed = True
                     finally:
                         if not committed:
@@ -779,8 +788,9 @@ def _create_windows_temporary_file(path: Path) -> tuple[BinaryIO, Path]:
         )
         handle = create_file(
             str(temporary_path),
-            0x40000000 | 0x00010000 | 0x80,  # GENERIC_WRITE | DELETE | READ_ATTRIBUTES
-            0x1 | 0x2,  # share READ and WRITE, but not DELETE
+            0x80000000 | 0x40000000 | 0x00010000 | 0x80,
+            # GENERIC_READ | GENERIC_WRITE | DELETE | READ_ATTRIBUTES
+            0x1,  # share READ, but not WRITE or DELETE
             None,
             1,  # CREATE_NEW
             0x100 | 0x00200000,  # TEMPORARY | OPEN_REPARSE_POINT
@@ -798,12 +808,12 @@ def _create_windows_temporary_file(path: Path) -> tuple[BinaryIO, Path]:
 
     try:
         descriptor = msvcrt.open_osfhandle(
-            int(handle), os.O_BINARY | os.O_WRONLY
+            int(handle), os.O_BINARY | os.O_RDWR
         )
     except OSError:
         _close_windows_handle(int(handle))
         raise
-    return os.fdopen(descriptor, "wb"), temporary_path
+    return os.fdopen(descriptor, "w+b"), temporary_path
 
 
 def _rename_windows_file_handle(
