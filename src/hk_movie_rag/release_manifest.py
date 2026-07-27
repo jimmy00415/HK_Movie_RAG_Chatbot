@@ -97,6 +97,16 @@ class VerificationResult:
     movie_count: int
 
 
+@dataclass(frozen=True)
+class _FileBinding:
+    device: int
+    inode: int
+    size_bytes: int
+    modified_ns: int
+    changed_ns: int
+    sha256: str
+
+
 _MOVIE_SCHEMA = "schemas/movie.schema.json"
 _MEDIA_SCHEMA = "schemas/media_asset.schema.json"
 _MANIFEST_SCHEMA = "schemas/release_manifest.schema.json"
@@ -172,6 +182,48 @@ _V12_POSTER_COUNTS = {
     "placeholder": 9,
     "missing": 31,
 }
+_V12_SOURCE_MANIFEST_SHA256 = (
+    "cbd529e126e8b72dccac302d9746fcfa63318caecbcda24548c05e282e13f974"
+)
+_V12_SOURCE_GENERATED_AT = "2026-07-17T04:08:41.762998+00:00"
+_V12_EXPECTED_COUNTS = {
+    "release_movies": 4658,
+    "quarantine_movies": 1264,
+    "tier_counts": {"S": 50, "A": 313, "B": 4295},
+    "pilot_movies": 24,
+    "audit_rows": 1008,
+}
+_V12_CANONICAL_SEMANTIC_SHA256 = {
+    "enrichment_provenance.parquet": "04e5b5712c7f8ee04e7696ee08b5d2821a6108759948c134b3ef237d57506ba0",
+    "movie_tiers.parquet": "0070331c8ed428f4702f698ba94a653c8388183803ee632f37a5214deeb755c9",
+    "movies.csv": "a0ce946130ff9e53042004ff9ca68a90b399fc81c949d5896df799a5c40dd567",
+    "movies.parquet": "a0ce946130ff9e53042004ff9ca68a90b399fc81c949d5896df799a5c40dd567",
+    "pilot_movies.parquet": "4d35ee6df54a018000bafa7efde29d6fa53c3efba4bde20a5f3a6e22b2c3f862",
+}
+_V12_VALIDATION_CODES = (
+    "COLUMN_CONTRACT",
+    "RELEASE_ROW_COUNT",
+    "RELEASE_ID_UNIQUE",
+    "REQUIRED_FIELDS_COMPLETE",
+    "DATE_FORMAT_AND_RANGE",
+    "RUNTIME_POSITIVE_INTEGER",
+    "NO_SENTINELS",
+    "CSV_XLSX_EXACT_ALIGNMENT",
+    "DATA_TIER_METADATA_ALIGNMENT",
+    "SUPPLEMENT_AUDIT_COMPLETE",
+    "AUDIT_SOURCE_TRACEABLE",
+    "AUDIT_ISSUE_LEDGER_ALIGNMENT",
+    "TIER_COUNTS",
+    "PILOT_ALIGNMENT",
+    "S_TIER_COMPLETE",
+    "RELEASE_QUARANTINE_DISJOINT",
+    "CANDIDATE_RECONCILIATION",
+    "SOURCE_FIDELITY_TITLE_FORMAT",
+    "WORKBOOK_ERROR_SCAN",
+    "MERGED_LEDGER_ROW_COUNTS",
+    "MERGED_LEDGER_ENTITY_ALIGNMENT",
+    "MERGED_LEDGER_ENCODING_AND_DATE_PRESERVATION",
+)
 
 
 def build_release_manifest(settings: Settings) -> ReleaseManifest:
@@ -182,7 +234,9 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
     _require_release_namespace(release_dir, allow_manifest=True)
 
     source = _load_source_evidence(settings, root)
-    artifact_bytes = _read_and_bind_artifacts(root, settings.release_version)
+    artifact_bytes, artifact_bindings = _read_and_bind_artifacts(
+        root, settings.release_version
+    )
     rows = _parse_release_rows(artifact_bytes, root)
     counts = _verify_release_content(rows, settings, source)
 
@@ -232,28 +286,31 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
             root,
             manifest_path,
             content,
-            pre_install=lambda: _scan_release_namespace(
-                release_dir, allow_manifest=True
+            pre_install=lambda: _rebind_release_artifacts(
+                root,
+                release_dir,
+                artifact_bindings,
+                artifact_bytes,
+                require_manifest=False,
+                lock=False,
             ),
-            post_install=lambda: _scan_release_namespace(
-                release_dir, allow_manifest=True
+            post_install=lambda: _verify_installed_release_authority(
+                root,
+                release_dir,
+                artifact_bindings,
+                artifact_bytes,
             ),
         )
     except (ManifestError, PosterError) as exc:
-        if previous_manifest is not None and not manifest_path.exists():
-            try:
-                _atomic_replace_bytes(root, manifest_path, previous_manifest)
-            except PosterError as restore_exc:
-                raise ManifestError(
-                    "cannot restore prior release manifest after failed publication"
-                ) from restore_exc
+        try:
+            _rollback_release_manifest(root, manifest_path, previous_manifest)
+        except (ManifestError, PosterError) as restore_exc:
+            raise ManifestError(
+                "cannot restore prior release manifest after failed publication"
+            ) from restore_exc
         if isinstance(exc, ManifestError):
             raise
         raise ManifestError(f"cannot publish release manifest: {exc}") from exc
-    installed = _read_safe_bytes(root, manifest_path, "release manifest")
-    if installed != content:
-        raise ManifestError("installed release manifest content changed")
-    _require_release_namespace(release_dir, allow_manifest=True)
     return manifest
 
 
@@ -262,9 +319,10 @@ def verify_release_manifest(path: Path) -> VerificationResult:
     manifest_path, root = _locate_manifest(path)
 
     # 1. Schema validity: strict JSON, canonical shape/path set, and valid schemas.
-    payload = _read_json_bytes(
-        _read_safe_bytes(root, manifest_path, "release manifest"), "release manifest"
+    manifest_content, manifest_binding = _read_bound_file(
+        root, manifest_path, "release manifest"
     )
+    payload = _read_json_bytes(manifest_content, "release manifest")
     _validate_manifest_schema(payload, root, manifest_path)
     release_version = _required_string(payload, "release_version", "release manifest")
 
@@ -286,7 +344,9 @@ def verify_release_manifest(path: Path) -> VerificationResult:
 
     # 3. Artifact existence and canonical namespace completeness.
     release_dir = _canonical_release_dir(root, release_version)
-    _require_release_namespace(release_dir, allow_manifest=True)
+    _require_release_namespace(
+        release_dir, allow_manifest=True, require_manifest=True
+    )
     artifact_paths: dict[str, Path] = {}
     for filename, entry in artifacts.items():
         artifact_path = root / str(entry["relative_path"])
@@ -300,14 +360,18 @@ def verify_release_manifest(path: Path) -> VerificationResult:
 
     # 4. Size and digest binding. Bytes are retained so later phases cannot reopen paths.
     artifact_bytes: dict[str, bytes] = {}
+    artifact_bindings: dict[str, _FileBinding] = {}
     for filename in sorted(artifacts):
-        content = _read_safe_bytes(root, artifact_paths[filename], f"artifact {filename}")
+        content, binding = _read_bound_file(
+            root, artifact_paths[filename], f"artifact {filename}"
+        )
         entry = artifacts[filename]
         if _sha256_bytes(content) != entry["sha256"]:
             raise ManifestError(f"artifact SHA-256 mismatch: {filename}")
         if len(content) != entry["size_bytes"]:
             raise ManifestError(f"artifact size mismatch: {filename}")
         artifact_bytes[filename] = content
+        artifact_bindings[filename] = binding
 
     rows = _parse_release_rows(artifact_bytes, root)
 
@@ -342,7 +406,15 @@ def verify_release_manifest(path: Path) -> VerificationResult:
         raise ManifestError(
             f"Quarantine disjointness failed: overlap={sorted(overlap)[:5]}"
         )
-    _require_release_namespace(release_dir, allow_manifest=True)
+    _rebind_release_artifacts(
+        root,
+        release_dir,
+        artifact_bindings,
+        artifact_bytes,
+        require_manifest=True,
+        manifest_binding=manifest_binding,
+        manifest_content=manifest_content,
+    )
     return VerificationResult(
         valid=True,
         release_version=release_version,
@@ -442,11 +514,22 @@ def _load_source_evidence(settings: Settings, root: Path) -> _SourceEvidence:
                 )
         expected_counts = _source_expected_counts(manifest, settings)
         _validate_source_validation(
-            source_bytes[settings.source_validation.name]
+            source_bytes[settings.source_validation.name], settings.release_version
         )
         canonical_rows = _derive_canonical_source_rows(settings, source_bytes)
+        manifest_sha256 = _sha256_bytes(content)
+        _verify_v12_frozen_authority(
+            release_version=settings.release_version,
+            source_manifest_sha256=manifest_sha256,
+            source_generated_at=generated_at,
+            expected_counts=expected_counts,
+            canonical_digests={
+                filename: _poster_semantic_sha256(rows)
+                for filename, rows in canonical_rows.items()
+            },
+        )
         return _SourceEvidence(
-            manifest_sha256=_sha256_bytes(content),
+            manifest_sha256=manifest_sha256,
             generated_at=generated_at,
             expected_counts=expected_counts,
             source_bytes=source_bytes,
@@ -486,7 +569,7 @@ def _source_expected_counts(
     return expected
 
 
-def _validate_source_validation(content: bytes) -> None:
+def _validate_source_validation(content: bytes, release_version: str) -> None:
     report = _read_json_bytes(content, "source validation")
     checks = report.get("checks")
     if (
@@ -498,6 +581,39 @@ def _validate_source_validation(content: bytes) -> None:
         or any(not isinstance(check, dict) or check.get("ok") is not True for check in checks)
     ):
         raise ManifestError("source validation must be ok=true and 22/22")
+    assert isinstance(checks, list)
+    if (
+        report.get("version") != release_version
+        or tuple(check.get("code") for check in checks) != _V12_VALIDATION_CODES
+        or any(
+            set(check) != {"code", "ok", "severity", "evidence"}
+            or check.get("severity") != "blocking"
+            or not isinstance(check.get("evidence"), str)
+            or not check.get("evidence")
+            for check in checks
+        )
+    ):
+        raise ManifestError("source validation failed: expected exact 22 identities")
+
+
+def _verify_v12_frozen_authority(
+    *,
+    release_version: str,
+    source_manifest_sha256: str,
+    source_generated_at: str,
+    expected_counts: Mapping[str, object],
+    canonical_digests: Mapping[str, str],
+) -> None:
+    if release_version != "v1.2":
+        return
+    if (
+        source_manifest_sha256 != _V12_SOURCE_MANIFEST_SHA256
+        or source_generated_at != _V12_SOURCE_GENERATED_AT
+        or dict(expected_counts) != _V12_EXPECTED_COUNTS
+    ):
+        raise ManifestError("source-manifest identity mismatch: frozen source manifest")
+    if dict(canonical_digests) != _V12_CANONICAL_SEMANTIC_SHA256:
+        raise ManifestError("source-manifest identity mismatch: frozen canonical semantics")
 
 
 def _derive_canonical_source_rows(
@@ -602,18 +718,23 @@ def _read_source_sheet_rows(
         ) from exc
 
 
-def _read_and_bind_artifacts(root: Path, release_version: str) -> dict[str, bytes]:
+def _read_and_bind_artifacts(
+    root: Path, release_version: str
+) -> tuple[dict[str, bytes], dict[str, _FileBinding]]:
     release_dir = _canonical_release_dir(root, release_version)
     content: dict[str, bytes] = {}
+    bindings: dict[str, _FileBinding] = {}
     for filename in sorted(_ARTIFACT_SCHEMAS):
         path = release_dir / filename
         try:
-            content[filename] = _read_safe_bytes(root, path, f"artifact {filename}")
+            content[filename], bindings[filename] = _read_bound_file(
+                root, path, f"artifact {filename}"
+            )
         except ManifestError as exc:
             if "does not exist" in str(exc):
                 raise ManifestError(f"authoritative artifact missing: {filename}") from exc
             raise
-    return content
+    return content, bindings
 
 
 def _parse_release_rows(
@@ -1201,21 +1322,32 @@ def _canonical_release_dir(root: Path, release_version: str) -> Path:
     return path
 
 
-def _require_release_namespace(release_dir: Path, *, allow_manifest: bool) -> None:
+def _require_release_namespace(
+    release_dir: Path, *, allow_manifest: bool, require_manifest: bool = False
+) -> None:
     root = release_dir.parents[2]
     try:
         with _locked_output_ancestors(root, release_dir):
-            _scan_release_namespace(release_dir, allow_manifest=allow_manifest)
+            _scan_release_namespace(
+                release_dir,
+                allow_manifest=allow_manifest,
+                require_manifest=require_manifest,
+            )
     except ManifestError:
         raise
     except (OSError, PosterError) as exc:
         raise ManifestError("authoritative release directory is unreadable") from exc
 
 
-def _scan_release_namespace(release_dir: Path, *, allow_manifest: bool) -> None:
+def _scan_release_namespace(
+    release_dir: Path, *, allow_manifest: bool, require_manifest: bool = False
+) -> None:
     allowed = set(_ARTIFACT_SCHEMAS)
     if allow_manifest:
         allowed.add("release_manifest.json")
+    required = set(_ARTIFACT_SCHEMAS)
+    if require_manifest:
+        required.add("release_manifest.json")
     root = release_dir.parents[2]
     _require_safe_directory(root, release_dir, "authoritative release directory")
     observed: set[str] = set()
@@ -1230,6 +1362,126 @@ def _scan_release_namespace(release_dir: Path, *, allow_manifest: bool) -> None:
     extras = sorted(observed - allowed)
     if extras:
         raise ManifestError(f"unexpected authoritative artifact: {extras[0]}")
+    missing = sorted(required - observed)
+    if missing:
+        if missing[0] == "release_manifest.json":
+            raise ManifestError("release manifest missing: release_manifest.json")
+        raise ManifestError(f"authoritative artifact missing: {missing[0]}")
+
+
+def _rebind_release_artifacts(
+    root: Path,
+    release_dir: Path,
+    expected_bindings: Mapping[str, _FileBinding],
+    expected_content: Mapping[str, bytes],
+    *,
+    require_manifest: bool,
+    lock: bool = True,
+    manifest_binding: _FileBinding | None = None,
+    manifest_content: bytes | None = None,
+) -> None:
+    if lock:
+        try:
+            with _locked_output_ancestors(root, release_dir):
+                _rebind_release_artifacts(
+                    root,
+                    release_dir,
+                    expected_bindings,
+                    expected_content,
+                    require_manifest=require_manifest,
+                    lock=False,
+                    manifest_binding=manifest_binding,
+                    manifest_content=manifest_content,
+                )
+            return
+        except ManifestError:
+            raise
+        except (OSError, PosterError) as exc:
+            raise ManifestError("artifact changed after binding") from exc
+    try:
+        _scan_release_namespace(
+            release_dir,
+            allow_manifest=True,
+            require_manifest=require_manifest,
+        )
+        for filename in sorted(_ARTIFACT_SCHEMAS):
+            content, binding = _read_bound_file(
+                root, release_dir / filename, f"artifact {filename}"
+            )
+            if (
+                binding != expected_bindings[filename]
+                or content != expected_content[filename]
+            ):
+                raise ManifestError(f"artifact changed after binding: {filename}")
+        if manifest_binding is not None:
+            if manifest_content is None:
+                raise ManifestError("release manifest changed after binding")
+            try:
+                current_content, current_binding = _read_bound_file(
+                    root, release_dir / "release_manifest.json", "release manifest"
+                )
+            except ManifestError as exc:
+                raise ManifestError("release manifest changed after binding") from exc
+            if (
+                current_binding != manifest_binding
+                or current_content != manifest_content
+            ):
+                raise ManifestError("release manifest changed after binding")
+        _scan_release_namespace(
+            release_dir,
+            allow_manifest=True,
+            require_manifest=require_manifest,
+        )
+    except ManifestError:
+        raise
+    except (OSError, PosterError, KeyError) as exc:
+        raise ManifestError("artifact changed after binding") from exc
+
+
+def _verify_installed_release_authority(
+    root: Path,
+    release_dir: Path,
+    artifact_bindings: Mapping[str, _FileBinding],
+    artifact_content: Mapping[str, bytes],
+) -> None:
+    _rebind_release_artifacts(
+        root,
+        release_dir,
+        artifact_bindings,
+        artifact_content,
+        require_manifest=True,
+        lock=False,
+    )
+
+
+def _rollback_release_manifest(
+    root: Path, manifest_path: Path, previous_manifest: bytes | None
+) -> None:
+    if previous_manifest is not None:
+        _atomic_replace_bytes(root, manifest_path, previous_manifest)
+        _require_exact_manifest_bytes(root, manifest_path, previous_manifest)
+        return
+    try:
+        with _locked_output_ancestors(root, manifest_path.parent):
+            try:
+                manifest_path.lstat()
+            except FileNotFoundError:
+                return
+            manifest_path.unlink()
+            try:
+                manifest_path.lstat()
+            except FileNotFoundError:
+                return
+            raise ManifestError("cannot remove failed release manifest")
+    except (OSError, PosterError) as exc:
+        raise ManifestError("cannot remove failed release manifest") from exc
+
+
+def _require_exact_manifest_bytes(
+    root: Path, manifest_path: Path, expected: bytes
+) -> None:
+    if _read_safe_bytes(root, manifest_path, "release manifest") != expected:
+        raise ManifestError("restored release manifest content changed")
 
 
 def _require_repo_root(root: Path) -> Path:
@@ -1278,6 +1530,24 @@ def _require_safe_regular_file(root: Path, path: Path, label: str) -> os.stat_re
     if not stat.S_ISREG(path_stat.st_mode) or _is_reparse(path_stat):
         raise ManifestError(f"{label} violates no-follow containment")
     return path_stat
+
+
+def _read_bound_file(
+    root: Path, path: Path, label: str
+) -> tuple[bytes, _FileBinding]:
+    before = _require_safe_regular_file(root, path, label)
+    content = _read_safe_bytes(root, path, label)
+    after = _require_safe_regular_file(root, path, label)
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise ManifestError(f"{label} changed during binding")
+    return content, _FileBinding(
+        device=after.st_dev,
+        inode=after.st_ino,
+        size_bytes=after.st_size,
+        modified_ns=after.st_mtime_ns,
+        changed_ns=after.st_ctime_ns,
+        sha256=_sha256_bytes(content),
+    )
 
 
 def _read_safe_bytes(root: Path, path: Path, label: str) -> bytes:

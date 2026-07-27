@@ -70,7 +70,37 @@ def test_load_rejects_configured_reparse_escape(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stderr
     _replace_local_value(configured_root, "inventory_roots", ["inputs/escape"])
 
-    with pytest.raises(ConfigError, match="outside workspace"):
+    with pytest.raises(ConfigError, match="no-follow containment"):
+        Settings.load(configured_root)
+
+
+def test_load_rejects_configured_source_reparse_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    """Breaks if resolve() erases a configured source's linked ancestry."""
+    configured_root = _configured_repo(tmp_path)
+    real_source = configured_root / "inputs" / "real-source"
+    real_source.mkdir()
+    (real_source / "manifest.json").touch()
+    source_link = configured_root / "inputs" / "source-link"
+    try:
+        source_link.symlink_to(real_source, target_is_directory=True)
+    except OSError:
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(source_link), str(real_source)],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+        )
+        if result.returncode != 0:
+            pytest.skip(f"cannot create a source reparse fixture: {result.stderr}")
+    _replace_local_value(
+        configured_root, "source_manifest", "inputs/source-link/manifest.json"
+    )
+
+    with pytest.raises(ConfigError, match="no-follow"):
         Settings.load(configured_root)
 
 

@@ -23,6 +23,31 @@ from hk_movie_rag.release_manifest import (
     verify_release_manifest,
 )
 
+_VALIDATION_CODES = (
+    "COLUMN_CONTRACT",
+    "RELEASE_ROW_COUNT",
+    "RELEASE_ID_UNIQUE",
+    "REQUIRED_FIELDS_COMPLETE",
+    "DATE_FORMAT_AND_RANGE",
+    "RUNTIME_POSITIVE_INTEGER",
+    "NO_SENTINELS",
+    "CSV_XLSX_EXACT_ALIGNMENT",
+    "DATA_TIER_METADATA_ALIGNMENT",
+    "SUPPLEMENT_AUDIT_COMPLETE",
+    "AUDIT_SOURCE_TRACEABLE",
+    "AUDIT_ISSUE_LEDGER_ALIGNMENT",
+    "TIER_COUNTS",
+    "PILOT_ALIGNMENT",
+    "S_TIER_COMPLETE",
+    "RELEASE_QUARANTINE_DISJOINT",
+    "CANDIDATE_RECONCILIATION",
+    "SOURCE_FIDELITY_TITLE_FORMAT",
+    "WORKBOOK_ERROR_SCAN",
+    "MERGED_LEDGER_ROW_COUNTS",
+    "MERGED_LEDGER_ENTITY_ALIGNMENT",
+    "MERGED_LEDGER_ENCODING_AND_DATE_PRESERVATION",
+)
+
 
 @dataclass(frozen=True)
 class ReleaseFixture:
@@ -129,7 +154,7 @@ def test_manifest_verifier_enforces_fail_closed_order(
     _restore_release_artifacts(valid_release)
     _write_manifest(valid_release.manifest_path, original)
     movies_csv.unlink()
-    with pytest.raises(ManifestError, match="artifact does not exist"):
+    with pytest.raises(ManifestError, match="authoritative artifact missing"):
         verify_release_manifest(valid_release.manifest_path)
 
     _restore_release_artifacts(valid_release)
@@ -492,11 +517,20 @@ def test_post_install_namespace_failure_removes_new_manifest(
     original_scan = release_manifest._scan_release_namespace
     calls = 0
 
-    def fail_post_install(release_dir: Path, *, allow_manifest: bool) -> None:
+    def fail_post_install(
+        release_dir: Path,
+        *,
+        allow_manifest: bool,
+        require_manifest: bool = False,
+    ) -> None:
         nonlocal calls
         calls += 1
-        original_scan(release_dir, allow_manifest=allow_manifest)
-        if calls == 3:
+        original_scan(
+            release_dir,
+            allow_manifest=allow_manifest,
+            require_manifest=require_manifest,
+        )
+        if require_manifest:
             raise ManifestError("unexpected authoritative artifact: late.parquet")
 
     monkeypatch.setattr(
@@ -522,6 +556,205 @@ def test_v12_poster_authority_cannot_be_weakened_by_config() -> None:
             },
             semantic_sha256="0" * 64,
         )
+
+
+@pytest.mark.parametrize("mutation", ["delete", "replace", "in_place", "hardlink"])
+def test_builder_rebinds_artifacts_immediately_before_publication(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """Breaks if semantic bytes stay authoritative after their paths drift."""
+    original_writer = release_manifest._atomic_replace_bytes
+    artifact = valid_release.release_dir / "movies.csv"
+
+    def mutate_then_publish(
+        root: Path, path: Path, content: bytes, **kwargs: object
+    ) -> None:
+        _mutate_bound_artifact(artifact, mutation)
+        original_writer(root, path, content, **kwargs)
+
+    monkeypatch.setattr(
+        release_manifest, "_atomic_replace_bytes", mutate_then_publish
+    )
+
+    with pytest.raises(ManifestError, match="artifact.*(?:missing|changed)"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+@pytest.mark.parametrize("mutation", ["delete", "replace", "in_place", "hardlink"])
+def test_verifier_rebinds_artifacts_before_returning_valid(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """Breaks if a late path mutation can race the valid=True boundary."""
+    build_release_manifest(valid_release.settings)
+    artifact = valid_release.release_dir / "movies.csv"
+    original_reader = release_manifest._read_quarantine_ids
+
+    def mutate_after_semantics(content: bytes) -> tuple[set[str], int]:
+        result = original_reader(content)
+        _mutate_bound_artifact(artifact, mutation)
+        return result
+
+    monkeypatch.setattr(
+        release_manifest, "_read_quarantine_ids", mutate_after_semantics
+    )
+
+    with pytest.raises(ManifestError, match="artifact.*(?:missing|changed)"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+@pytest.mark.parametrize("mutation", ["delete", "replace", "in_place"])
+def test_verifier_rebinds_manifest_before_returning_valid(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    """Breaks if valid=True can describe manifest bytes no longer installed."""
+    build_release_manifest(valid_release.settings)
+    original_reader = release_manifest._read_quarantine_ids
+
+    def mutate_after_semantics(content: bytes) -> tuple[set[str], int]:
+        result = original_reader(content)
+        _mutate_bound_artifact(valid_release.manifest_path, mutation)
+        return result
+
+    monkeypatch.setattr(
+        release_manifest, "_read_quarantine_ids", mutate_after_semantics
+    )
+
+    with pytest.raises(ManifestError, match="release manifest.*(?:missing|changed)"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+@pytest.mark.parametrize("prior", [None, b"exact-prior-authority\n"])
+def test_post_writer_gate_failure_rolls_back_exact_manifest(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    prior: bytes | None,
+) -> None:
+    """Breaks if a gate after install falls outside rollback ownership."""
+    if prior is not None:
+        valid_release.manifest_path.write_bytes(prior)
+    original_rebind = release_manifest._rebind_release_artifacts
+
+    def fail_post_install(*args: object, **kwargs: object) -> None:
+        if kwargs.get("require_manifest") is True and kwargs.get("lock") is False:
+            raise ManifestError("installed release manifest rebind failed")
+        original_rebind(*args, **kwargs)
+
+    monkeypatch.setattr(
+        release_manifest, "_rebind_release_artifacts", fail_post_install
+    )
+
+    with pytest.raises(ManifestError, match="installed release manifest rebind"):
+        build_release_manifest(valid_release.settings)
+    if prior is None:
+        assert not valid_release.manifest_path.exists()
+    else:
+        assert valid_release.manifest_path.read_bytes() == prior
+
+
+def test_v12_rejects_coordinated_source_and_config_drift() -> None:
+    """Breaks if coordinated mutable inputs can redefine the v1.2 authority."""
+    with pytest.raises(ManifestError, match="frozen source manifest"):
+        release_manifest._verify_v12_frozen_authority(
+            release_version="v1.2",
+            source_manifest_sha256="f" * 64,
+            source_generated_at="2030-01-01T00:00:00+00:00",
+            expected_counts={
+                "release_movies": 1,
+                "quarantine_movies": 0,
+                "tier_counts": {"S": 1},
+                "pilot_movies": 0,
+                "audit_rows": 0,
+            },
+            canonical_digests={},
+        )
+
+
+def test_v12_rejects_nonposter_semantic_drift() -> None:
+    """Breaks if coordinated canonical bytes can replace frozen movie semantics."""
+    canonical_digests = {
+        "enrichment_provenance.parquet": "04e5b5712c7f8ee04e7696ee08b5d2821a6108759948c134b3ef237d57506ba0",
+        "movie_tiers.parquet": "0070331c8ed428f4702f698ba94a653c8388183803ee632f37a5214deeb755c9",
+        "movies.csv": "a0ce946130ff9e53042004ff9ca68a90b399fc81c949d5896df799a5c40dd567",
+        "movies.parquet": "a0ce946130ff9e53042004ff9ca68a90b399fc81c949d5896df799a5c40dd567",
+        "pilot_movies.parquet": "0" * 64,
+    }
+    with pytest.raises(ManifestError, match="frozen canonical semantics"):
+        release_manifest._verify_v12_frozen_authority(
+            release_version="v1.2",
+            source_manifest_sha256="cbd529e126e8b72dccac302d9746fcfa63318caecbcda24548c05e282e13f974",
+            source_generated_at="2026-07-17T04:08:41.762998+00:00",
+            expected_counts={
+                "release_movies": 4658,
+                "quarantine_movies": 1264,
+                "tier_counts": {"S": 50, "A": 313, "B": 4295},
+                "pilot_movies": 24,
+                "audit_rows": 1008,
+            },
+            canonical_digests=canonical_digests,
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["duplicate", "wrong_identity", "wrong_order", "wrong_version", "wrong_severity", "extra_field"],
+)
+def test_source_validation_requires_exact_22_check_identities(mutation: str) -> None:
+    """Breaks if 22 arbitrary truthy dictionaries can impersonate validation."""
+    report = _validation_report("v1.2")
+    checks = report["checks"]
+    assert isinstance(checks, list)
+    if mutation == "duplicate":
+        checks[1]["code"] = checks[0]["code"]
+    elif mutation == "wrong_identity":
+        checks[0]["code"] = "DUMMY"
+    elif mutation == "wrong_order":
+        checks[0], checks[1] = checks[1], checks[0]
+    elif mutation == "wrong_version":
+        report["version"] = "v9.9"
+    elif mutation == "wrong_severity":
+        checks[0]["severity"] = "notice"
+    else:
+        checks[0]["dummy"] = True
+
+    with pytest.raises(ManifestError, match="source validation.*22 identities"):
+        release_manifest._validate_source_validation(
+            json.dumps(report).encode("utf-8"), "v1.2"
+        )
+
+
+@pytest.mark.parametrize("command", ["build-manifest", "verify-release"])
+def test_cli_converts_malformed_yaml_to_status_2(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """Breaks if malformed YAML escapes the governed argparse boundary."""
+    if command == "verify-release":
+        build_release_manifest(valid_release.settings)
+    (valid_release.root / "config" / "local.yaml").write_text(
+        "expected: [\n", encoding="utf-8"
+    )
+    argv = ["hk-movie-rag", command]
+    if command == "verify-release":
+        argv.append(str(valid_release.manifest_path))
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "configuration YAML is invalid" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def _make_release(root: Path) -> ReleaseFixture:
@@ -647,15 +880,7 @@ def _make_release(root: Path) -> ReleaseFixture:
     _write_source_movies_workbook(placeholders["movies.xlsx"])
     _write_source_tiers_workbook(placeholders["tiers.xlsx"])
     placeholders["validation.json"].write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "checks_passed": 22,
-                "checks_total": 22,
-                "checks": [{"ok": True} for _ in range(22)],
-            },
-            sort_keys=True,
-        ),
+        json.dumps(_validation_report("v0.1"), sort_keys=True),
         encoding="utf-8",
     )
     source_manifest = source_dir / "manifest_v1.2.json"
@@ -1054,6 +1279,43 @@ def _rebind_source_file(fixture: ReleaseFixture, path: Path) -> None:
     else:
         raise AssertionError(f"source artifact is undeclared: {path.name}")
     _write_manifest(fixture.source_manifest, payload)
+
+
+def _validation_report(version: str) -> dict[str, object]:
+    return {
+        "version": version,
+        "ok": True,
+        "checks_passed": 22,
+        "checks_total": 22,
+        "checks": [
+            {
+                "code": code,
+                "ok": True,
+                "severity": "blocking",
+                "evidence": f"fixture:{code}",
+            }
+            for code in _VALIDATION_CODES
+        ],
+    }
+
+
+def _mutate_bound_artifact(path: Path, mutation: str) -> None:
+    content = path.read_bytes()
+    if mutation == "delete":
+        path.unlink()
+    elif mutation == "replace":
+        path.unlink()
+        path.write_bytes(content)
+    elif mutation == "in_place":
+        changed = bytes([content[0] ^ 1]) + content[1:]
+        path.write_bytes(changed)
+    elif mutation == "hardlink":
+        alias = path.parents[3] / f"hardlink-{path.name}"
+        os.link(path, alias)
+        changed = bytes([content[0] ^ 1]) + content[1:]
+        alias.write_bytes(changed)
+    else:
+        raise AssertionError(f"unsupported mutation: {mutation}")
 
 
 def _write_manifest(path: Path, payload: dict[str, object]) -> None:

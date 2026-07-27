@@ -28,6 +28,46 @@ from hk_movie_rag.posters import (
 FIXTURES = Path(__file__).parent / "fixtures" / "images"
 
 
+def test_atomic_writer_detects_post_install_name_replacement(tmp_path: Path) -> None:
+    """Covers POSIX replacement detection and Windows delete-share exclusion."""
+    destination = tmp_path / "authority.json"
+
+    def replace_installed_name() -> None:
+        destination.unlink()
+        destination.write_bytes(b"foreign")
+
+    with pytest.raises(PosterError, match="cannot write poster artifact"):
+        posters._atomic_replace_bytes(
+            tmp_path,
+            destination,
+            b"governed",
+            post_install=replace_installed_name,
+        )
+    if os.name == "nt":
+        assert not destination.exists()
+    else:
+        assert destination.read_bytes() == b"foreign"
+
+
+def test_atomic_writer_detects_post_install_hardlink_mutation(tmp_path: Path) -> None:
+    """Breaks if installed content is checked only before the post-install gate."""
+    destination = tmp_path / "authority.json"
+    alias = tmp_path / "authority-alias.json"
+
+    def mutate_installed_inode() -> None:
+        os.link(destination, alias)
+        alias.write_bytes(b"mutated!")
+
+    with pytest.raises(PosterError, match="cannot write poster artifact|content changed"):
+        posters._atomic_replace_bytes(
+            tmp_path,
+            destination,
+            b"governed",
+            post_install=mutate_installed_inode,
+        )
+    assert not destination.exists()
+
+
 def test_unknown_filename_stem_is_rejected(release_ids: set[str], tmp_path: Path) -> None:
     """Breaks if poster candidates are joined fuzzily or unknown keys are ignored."""
     image = tmp_path / "unknown.jpg"

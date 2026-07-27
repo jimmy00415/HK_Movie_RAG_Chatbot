@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,19 +109,40 @@ def _resolve_input(repo_root: Path, relative_path: str) -> Path:
     candidate = Path(relative_path)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ConfigError("input path is outside workspace")
+    lexical = Path(os.path.abspath(repo_root / candidate))
+    if not lexical.is_relative_to(repo_root):
+        raise ConfigError("input path is outside workspace")
+    current = repo_root
+    relative_parts = lexical.relative_to(repo_root).parts
     try:
-        resolved = (repo_root / candidate).resolve(strict=True)
+        for index, part in enumerate(relative_parts):
+            current = current / part
+            current_stat = current.lstat()
+            if _is_reparse(current_stat):
+                raise ConfigError(
+                    f"configured input violates no-follow containment: {relative_path}"
+                )
+            if index < len(relative_parts) - 1 and not stat.S_ISDIR(current_stat.st_mode):
+                raise ConfigError(f"configured input is missing: {relative_path}")
     except FileNotFoundError as exc:
         raise ConfigError(f"configured input is missing: {relative_path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"configured input is unreadable: {relative_path}") from exc
+    try:
+        resolved = lexical.resolve(strict=True)
+    except OSError as exc:
+        raise ConfigError(f"configured input is unreadable: {relative_path}") from exc
     if not resolved.is_relative_to(repo_root):
         raise ConfigError("input path is outside workspace")
-    return resolved
+    return lexical
 
 
 def _load_yaml(path: Path) -> Mapping[str, Any]:
     try:
         with path.open(encoding="utf-8") as file:
             content = yaml.safe_load(file)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"configuration YAML is invalid: {path}") from exc
     except OSError as exc:
         raise ConfigError(f"configuration file is missing: {path}") from exc
     if not isinstance(content, dict):
@@ -175,3 +198,10 @@ def _integer_mapping(data: Mapping[str, Any], key: str) -> Mapping[str, int]:
                for name, count in value.items()):
         raise ConfigError(f"configuration key must map strings to integers: {key}")
     return value
+
+
+def _is_reparse(path_stat: os.stat_result) -> bool:
+    attributes = getattr(path_stat, "st_file_attributes", 0)
+    return stat.S_ISLNK(path_stat.st_mode) or bool(
+        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )

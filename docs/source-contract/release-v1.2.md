@@ -50,6 +50,17 @@ pilot, and enrichment rows from those bound CSV/workbook bytes and requires exac
 agreement with the five canonical artifacts. The Quarantine workbook is read only
 from those already-bound bytes during the final disjointness check.
 
+Release v1.2 is a frozen snapshot, not a moving agreement between configuration and
+source files. Its source-manifest SHA-256, source timestamp, counts, exact ordered
+22-check validation identities, and semantic digests for every canonical dataset are
+pinned in the verifier. Coordinated edits to configuration, source evidence,
+canonical artifacts, and a regenerated manifest cannot redefine the `v1.2` name.
+
+All 4,658 poster rows in this snapshot have `rights_status=unknown`,
+`publishable=false`, and `is_primary=false`. Machine quality does not imply cleared
+rights: even the 4,545 `machine_passed` rows remain blocked from publication until a
+future, separately governed rights review produces a new release contract.
+
 ## Verification order
 
 Verification stops at the first blocking failure in this order:
@@ -73,9 +84,12 @@ Verification stops at the first blocking failure in this order:
 All reads require physical repository containment and reject symbolic links,
 reparse points, non-regular files, and identity changes during the read. Verification
 uses the hash-bound bytes retained in memory for later checks rather than reopening
-artifact paths. Manifest publication occurs only after every gate passes and uses a
-same-directory, atomic, no-follow replacement. The namespace is rechecked after
-installation, and a failed post-install gate removes the new manifest or restores
+artifact paths. The six artifact names, their physical identities, sizes, and hashes
+are rebound after semantic checks and at the final `valid=true`/publication boundary;
+the manifest identity is likewise rebound by the verifier. Manifest publication
+occurs only after every gate passes and uses a same-directory, atomic, no-follow
+replacement. The exact namespace is rechecked after installation, and a failed
+post-install content, namespace, or rebind gate removes the new manifest or restores
 the exact previous manifest bytes; a failed build does not publish a partial
 authority.
 

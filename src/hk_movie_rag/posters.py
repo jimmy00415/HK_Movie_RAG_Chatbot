@@ -641,6 +641,28 @@ def _atomic_replace_bytes(
                             _require_ancestor_identities(
                                 root, path.parent, guard.identities
                             )
+                        temporary.seek(0)
+                        final_handle_stat = os.fstat(temporary.fileno())
+                        if (
+                            final_handle_stat.st_size != len(content)
+                            or temporary.read() != content
+                        ):
+                            raise PosterError(
+                                f"installed poster artifact content changed: {path.name}"
+                            )
+                        installed_name_stat = path.lstat()
+                        if (
+                            not stat.S_ISREG(installed_name_stat.st_mode)
+                            or _is_reparse(installed_name_stat)
+                            or (
+                                installed_name_stat.st_dev,
+                                installed_name_stat.st_ino,
+                            )
+                            != (installed_stat.st_dev, installed_stat.st_ino)
+                        ):
+                            raise PosterError(
+                                f"cannot write poster artifact: {path.name}"
+                            )
                         committed = True
                     finally:
                         if not committed:
@@ -656,21 +678,59 @@ def _atomic_replace_bytes(
                     delete=False,
                 ) as temporary:
                     temporary_path = Path(temporary.name)
-                with temporary_path.open("wb") as temporary:
+                with temporary_path.open("w+b") as temporary:
                     temporary.write(content)
                     temporary.flush()
                     os.fsync(temporary.fileno())
-                _require_ancestor_identities(root, path.parent, guard.identities)
-                os.replace(temporary_path, path)
-                _require_ancestor_identities(root, path.parent, guard.identities)
-                installed_stat = path.lstat()
-                if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(installed_stat):
-                    raise PosterError(f"cannot write poster artifact: {path.name}")
-                installed_identity = (installed_stat.st_dev, installed_stat.st_ino)
-                if post_install is not None:
-                    post_install()
                     _require_ancestor_identities(root, path.parent, guard.identities)
-                committed = True
+                    os.replace(temporary_path, path)
+                    _require_ancestor_identities(root, path.parent, guard.identities)
+                    installed_stat = path.lstat()
+                    handle_stat = os.fstat(temporary.fileno())
+                    installed_identity = (installed_stat.st_dev, installed_stat.st_ino)
+                    if (
+                        not stat.S_ISREG(installed_stat.st_mode)
+                        or _is_reparse(installed_stat)
+                        or installed_identity
+                        != (handle_stat.st_dev, handle_stat.st_ino)
+                    ):
+                        raise PosterError(f"cannot write poster artifact: {path.name}")
+                    temporary.seek(0)
+                    if (
+                        handle_stat.st_size != len(content)
+                        or temporary.read() != content
+                    ):
+                        raise PosterError(
+                            f"installed poster artifact content changed: {path.name}"
+                        )
+                    if post_install is not None:
+                        post_install()
+                        _require_ancestor_identities(
+                            root, path.parent, guard.identities
+                        )
+                    temporary.seek(0)
+                    final_handle_stat = os.fstat(temporary.fileno())
+                    if (
+                        final_handle_stat.st_size != len(content)
+                        or temporary.read() != content
+                    ):
+                        raise PosterError(
+                            f"installed poster artifact content changed: {path.name}"
+                        )
+                    installed_name_stat = path.lstat()
+                    if (
+                        not stat.S_ISREG(installed_name_stat.st_mode)
+                        or _is_reparse(installed_name_stat)
+                        or (
+                            installed_name_stat.st_dev,
+                            installed_name_stat.st_ino,
+                        )
+                        != installed_identity
+                    ):
+                        raise PosterError(
+                            f"cannot write poster artifact: {path.name}"
+                        )
+                    committed = True
         except OSError as exc:
             raise PosterError(f"cannot write poster artifact: {path.name}") from exc
         finally:
