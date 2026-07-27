@@ -1,6 +1,8 @@
+import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from hk_movie_rag.config import ConfigError, Settings
 
@@ -17,3 +19,119 @@ def test_resolve_input_rejects_escape(repo_root: Path) -> None:
     settings = Settings.load(repo_root)
     with pytest.raises(ConfigError, match="outside workspace"):
         settings.resolve_input("../outside.csv")
+
+
+def test_load_retains_declared_inputs_as_resolved_workspace_paths(tmp_path: Path) -> None:
+    configured_root = _configured_repo(tmp_path)
+
+    settings = Settings.load(configured_root)
+
+    assert settings.movies_csv == (configured_root / "inputs" / "movies.csv").resolve()
+    assert settings.inventory_roots == ((configured_root / "inputs" / "inventory").resolve(),)
+    assert settings.resolve_input("inputs/movies.csv") == settings.movies_csv
+
+
+@pytest.mark.parametrize(
+    ("configured_path", "error"),
+    [
+        ("../outside.csv", "outside workspace"),
+        ("absolute", "outside workspace"),
+        ("inputs/missing.csv", "configured input is missing"),
+    ],
+)
+def test_load_rejects_invalid_configured_input_paths(
+    tmp_path: Path, configured_path: str, error: str
+) -> None:
+    configured_root = _configured_repo(tmp_path)
+    if configured_path == "absolute":
+        configured_path = str((tmp_path / "outside.csv").resolve())
+    _replace_local_value(configured_root, "source_manifest", configured_path)
+
+    with pytest.raises(ConfigError, match=error):
+        Settings.load(configured_root)
+
+
+def test_load_rejects_configured_reparse_escape(tmp_path: Path) -> None:
+    configured_root = _configured_repo(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape_link = configured_root / "inputs" / "escape"
+    try:
+        escape_link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(escape_link), str(outside)],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    _replace_local_value(configured_root, "inventory_roots", ["inputs/escape"])
+
+    with pytest.raises(ConfigError, match="outside workspace"):
+        Settings.load(configured_root)
+
+
+def _configured_repo(tmp_path: Path) -> Path:
+    repo_root = tmp_path / "repo"
+    local_config = {
+        "release_version": "v1.2",
+        "source_manifest": "inputs/manifest.json",
+        "source_validation": "inputs/validation.json",
+        "movies_csv": "inputs/movies.csv",
+        "movies_xlsx": "inputs/movies.xlsx",
+        "tiers_xlsx": "inputs/tiers.xlsx",
+        "issue_ledger_xlsx": "inputs/issues.xlsx",
+        "inventory_roots": ["inputs/inventory"],
+        "canonical_poster_roots": [{"path": "inputs/posters", "recursive": False}],
+        "expected": {
+            "release_movies": 4658,
+            "quarantine_movies": 1264,
+            "tier_counts": {"S": 50, "A": 313, "B": 4295},
+            "pilot_movies": 24,
+            "audit_rows": 1008,
+            "poster_states": {
+                "machine_passed": 4545,
+                "content_conflict": 73,
+                "placeholder": 9,
+                "missing": 31,
+            },
+        },
+    }
+    gcp_config = {
+        "project_id": "motionexpaiweb",
+        "region": "us-central1",
+        "required_account": "admin@motionexp.com",
+        "archive_bucket_template": "{project_id}-{project_number}-hk-movie-rag-source-archive",
+        "archive_prefix": "source/v1.2",
+        "required_services": ["storage.googleapis.com"],
+    }
+    (repo_root / "config").mkdir(parents=True)
+    with (repo_root / "config" / "local.yaml").open("w", encoding="utf-8") as file:
+        yaml.safe_dump(local_config, file, allow_unicode=True)
+    with (repo_root / "config" / "gcp.yaml").open("w", encoding="utf-8") as file:
+        yaml.safe_dump(gcp_config, file, allow_unicode=True)
+    (repo_root / "inputs").mkdir()
+    for relative_path in (
+        "inputs/manifest.json",
+        "inputs/validation.json",
+        "inputs/movies.csv",
+        "inputs/movies.xlsx",
+        "inputs/tiers.xlsx",
+        "inputs/issues.xlsx",
+    ):
+        (repo_root / relative_path).touch()
+    (repo_root / "inputs" / "inventory").mkdir()
+    (repo_root / "inputs" / "posters").mkdir()
+    return repo_root
+
+
+def _replace_local_value(repo_root: Path, key: str, value: object) -> None:
+    config_path = repo_root / "config" / "local.yaml"
+    with config_path.open(encoding="utf-8") as file:
+        local_config = yaml.safe_load(file)
+    local_config[key] = value
+    with config_path.open("w", encoding="utf-8") as file:
+        yaml.safe_dump(local_config, file, allow_unicode=True)

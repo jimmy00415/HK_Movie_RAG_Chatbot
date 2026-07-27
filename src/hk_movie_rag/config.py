@@ -36,7 +36,7 @@ class GcpSettings:
 
 @dataclass(frozen=True)
 class PosterRoot:
-    path: str
+    path: Path
     recursive: bool
 
 
@@ -44,13 +44,13 @@ class PosterRoot:
 class Settings:
     repo_root: Path
     release_version: str
-    source_manifest: str
-    source_validation: str
-    movies_csv: str
-    movies_xlsx: str
-    tiers_xlsx: str
-    issue_ledger_xlsx: str
-    inventory_roots: tuple[str, ...]
+    source_manifest: Path
+    source_validation: Path
+    movies_csv: Path
+    movies_xlsx: Path
+    tiers_xlsx: Path
+    issue_ledger_xlsx: Path
+    inventory_roots: tuple[Path, ...]
     canonical_poster_roots: tuple[PosterRoot, ...]
     expected: ExpectedCounts
     gcp: GcpSettings
@@ -64,15 +64,21 @@ class Settings:
         return cls(
             repo_root=resolved_root,
             release_version=_string(local, "release_version"),
-            source_manifest=_string(local, "source_manifest"),
-            source_validation=_string(local, "source_validation"),
-            movies_csv=_string(local, "movies_csv"),
-            movies_xlsx=_string(local, "movies_xlsx"),
-            tiers_xlsx=_string(local, "tiers_xlsx"),
-            issue_ledger_xlsx=_string(local, "issue_ledger_xlsx"),
-            inventory_roots=tuple(_strings(local, "inventory_roots")),
+            source_manifest=_resolve_input(resolved_root, _string(local, "source_manifest")),
+            source_validation=_resolve_input(resolved_root, _string(local, "source_validation")),
+            movies_csv=_resolve_input(resolved_root, _string(local, "movies_csv")),
+            movies_xlsx=_resolve_input(resolved_root, _string(local, "movies_xlsx")),
+            tiers_xlsx=_resolve_input(resolved_root, _string(local, "tiers_xlsx")),
+            issue_ledger_xlsx=_resolve_input(resolved_root, _string(local, "issue_ledger_xlsx")),
+            inventory_roots=tuple(
+                _resolve_input(resolved_root, path)
+                for path in _strings(local, "inventory_roots")
+            ),
             canonical_poster_roots=tuple(
-                PosterRoot(path=_string(root, "path"), recursive=_boolean(root, "recursive"))
+                PosterRoot(
+                    path=_resolve_input(resolved_root, _string(root, "path")),
+                    recursive=_boolean(root, "recursive"),
+                )
                 for root in _mappings(local, "canonical_poster_roots")
             ),
             expected=ExpectedCounts(
@@ -94,16 +100,20 @@ class Settings:
         )
 
     def resolve_input(self, relative_path: str) -> Path:
-        candidate = Path(relative_path)
-        if candidate.is_absolute() or ".." in candidate.parts:
-            raise ConfigError("input path is outside workspace")
-        try:
-            resolved = (self.repo_root / candidate).resolve(strict=True)
-        except FileNotFoundError as exc:
-            raise ConfigError(f"configured input is missing: {relative_path}") from exc
-        if not resolved.is_relative_to(self.repo_root):
-            raise ConfigError("input path is outside workspace")
-        return resolved
+        return _resolve_input(self.repo_root, relative_path)
+
+
+def _resolve_input(repo_root: Path, relative_path: str) -> Path:
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ConfigError("input path is outside workspace")
+    try:
+        resolved = (repo_root / candidate).resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"configured input is missing: {relative_path}") from exc
+    if not resolved.is_relative_to(repo_root):
+        raise ConfigError("input path is outside workspace")
+    return resolved
 
 
 def _load_yaml(path: Path) -> Mapping[str, Any]:

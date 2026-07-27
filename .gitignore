@@ -7,6 +7,9 @@
 !.env.example
 credentials/
 service-account*.json
+service_account*.json
+key.json
+*_key.json
 *.pem
 
 # Python tooling
@@ -16,6 +19,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.cache/
+cache/
 
 # Terraform state
 .terraform/
