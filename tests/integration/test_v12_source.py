@@ -89,6 +89,24 @@ def test_v12_release_artifact_schemas_are_exact(repo_root: Path) -> None:
     assert csv_bytes.startswith(b"movie_id,chinese_title,english_title,")
 
 
+def test_v12_retrieved_at_is_fixed_naive_iso(repo_root: Path) -> None:
+    """Breaks if live provenance emits an Excel serial or inconsistent timestamp text."""
+    output_dir = repo_root / "data" / "release" / "v1.2"
+    build_release_data(Settings.load(repo_root), output_dir)
+    provenance = pq.read_table(
+        output_dir / "enrichment_provenance.parquet",
+        columns=["movie_id", "retrieved_at"],
+    ).to_pylist()
+
+    assert all(
+        re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}", row["retrieved_at"])
+        for row in provenance
+    )
+    assert next(
+        row["retrieved_at"] for row in provenance if row["movie_id"] == "1997_YB2DZ_001"
+    ) == "2026-07-17T02:30:35.000000"
+
+
 def _artifact_hashes(output_dir: Path) -> dict[str, str]:
     return {
         path.name: sha256_file(path)

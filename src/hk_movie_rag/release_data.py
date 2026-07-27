@@ -5,11 +5,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import pyarrow as pa
@@ -311,6 +313,26 @@ def _date_text(value: object) -> str:
         raise ReleaseDataError(f"invalid release date: {text!r}") from exc
 
 
+def _retrieved_at_text(value: object) -> str:
+    converted: object = value
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        converted = from_excel(value)
+    if isinstance(converted, datetime):
+        timestamp = converted
+    elif isinstance(converted, date):
+        timestamp = datetime.combine(converted, datetime.min.time())
+    elif isinstance(converted, str):
+        try:
+            timestamp = datetime.fromisoformat(converted)
+        except ValueError as exc:
+            raise ReleaseDataError(f"invalid retrieved_at: {converted!r}") from exc
+    else:
+        raise ReleaseDataError(f"invalid retrieved_at: {converted!r}")
+    if timestamp.tzinfo is not None:
+        raise ReleaseDataError("retrieved_at must be a naive timestamp")
+    return timestamp.isoformat(timespec="microseconds")
+
+
 def _resolve_output_dir(settings: Settings, output_dir: Path) -> Path:
     resolved_output = output_dir.resolve()
     if not resolved_output.is_relative_to(settings.repo_root):
@@ -469,17 +491,17 @@ def _build_provenance_rows(
         movie_id = _text(source["影片唯一ID"])
         if not movie_id or movie_id not in release_ids:
             raise ReleaseDataError("provenance row does not reference a Release movie ID")
-        rows.append(
-            {
-                "movie_id": movie_id,
-                "chinese_title": _text(source["中文片名"]),
-                "release_date": _date_text(source["上映日期"]),
-                **{
-                    column: _text(source[column])
-                    for column in _PROVENANCE_STORAGE_COLUMNS[3:]
-                },
-            }
-        )
+        row = {
+            "movie_id": movie_id,
+            "chinese_title": _text(source["中文片名"]),
+            "release_date": _date_text(source["上映日期"]),
+            **{
+                column: _text(source[column])
+                for column in _PROVENANCE_STORAGE_COLUMNS[3:]
+            },
+        }
+        row["retrieved_at"] = _retrieved_at_text(source["retrieved_at"])
+        rows.append(row)
     return sorted(
         rows,
         key=lambda row: (
@@ -504,8 +526,8 @@ def _write_outputs(
     writer = csv.DictWriter(csv_buffer, fieldnames=MOVIE_STORAGE_COLUMNS, lineterminator="\n")
     writer.writeheader()
     writer.writerows(movies)
-    (output_dir / "movies.csv").write_text(
-        csv_buffer.getvalue(), encoding="utf-8", newline=""
+    _atomic_replace_bytes(
+        output_dir / "movies.csv", csv_buffer.getvalue().encode("utf-8")
     )
 
     _write_parquet(
@@ -554,4 +576,27 @@ def _write_parquet(
         use_dictionary=False,
         write_statistics=True,
     )
-    path.write_bytes(sink.getvalue().to_pybytes())
+    _atomic_replace_bytes(path, sink.getvalue().to_pybytes())
+
+
+def _atomic_replace_bytes(path: Path, content: bytes) -> None:
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError as exc:
+        raise ReleaseDataError(f"cannot write release artifact: {path.name}") from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)

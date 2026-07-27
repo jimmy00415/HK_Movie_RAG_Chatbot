@@ -1,5 +1,10 @@
+import os
+from datetime import date, datetime
+from pathlib import Path
+
 import pytest
 
+from hk_movie_rag import release_data
 from hk_movie_rag.release_data import (
     MOVIE_COLUMNS,
     ReleaseDataError,
@@ -43,6 +48,53 @@ def test_tier_join_is_exact_id_only() -> None:
     assert result[0].tier == "B"
     assert result[1].movie_id == "1970_YCCS_001"
     assert result[1].tier == "A"
+
+
+@pytest.mark.parametrize(
+    ("source_value", "expected"),
+    [
+        (
+            "2026-07-17 02:10:25.955000",
+            "2026-07-17T02:10:25.955000",
+        ),
+        (
+            datetime(2026, 7, 17, 2, 10, 25, 955000),  # noqa: DTZ001
+            "2026-07-17T02:10:25.955000",
+        ),
+        (date(2026, 7, 17), "2026-07-17T00:00:00.000000"),
+        (46220.10457175926, "2026-07-17T02:30:35.000000"),
+    ],
+    ids=["text", "datetime", "date", "excel-serial"],
+)
+def test_retrieved_at_uses_one_fixed_naive_iso_format(
+    source_value: object, expected: str
+) -> None:
+    """Breaks if any workbook cell representation leaks into provenance storage."""
+    assert release_data._retrieved_at_text(source_value) == expected
+
+
+def test_artifact_write_replaces_hardlink_without_mutating_target(tmp_path: Path) -> None:
+    """Breaks if an existing output link is followed instead of atomically replaced."""
+    protected_target = tmp_path / "protected-source.csv"
+    protected_target.write_bytes(b"protected-source-bytes")
+    output_dir = tmp_path / "release"
+    output_dir.mkdir()
+    output_path = output_dir / "movies.csv"
+    os.link(protected_target, output_path)
+    assert os.path.samefile(output_path, protected_target)
+
+    release_data._write_outputs(
+        output_dir,
+        movies=[{column: "" for column in release_data.MOVIE_STORAGE_COLUMNS}],
+        tiers=[],
+        pilots=[],
+        provenance=[],
+    )
+
+    assert protected_target.read_bytes() == b"protected-source-bytes"
+    assert not os.path.samefile(output_path, protected_target)
+    assert output_path.read_bytes().startswith(b"movie_id,chinese_title,english_title,")
+    assert not list(output_dir.glob(".*.tmp"))
 
 
 def _movie_row(movie_id: str) -> dict[str, str]:
