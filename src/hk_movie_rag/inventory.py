@@ -130,6 +130,8 @@ def prove_mirrors(entries: Sequence[InventoryEntry]) -> MirrorProof:
     canonical = _entries_below(entries, _CANONICAL_POSTERS)
     _prove_pair(nested, outer, "nested_1-1500posters", "1-1500posters")
     _prove_subset(posters1, canonical, "posters1", "posters/posters")
+    _require_expected_count("nested_1-1500posters", len(nested))
+    _require_expected_count("posters1", len(posters1))
     if len(by_path) != len(entries):
         raise InventoryError("inventory contains duplicate relative paths")
     return MirrorProof(
@@ -158,6 +160,7 @@ def write_inventory(result: InventoryResult, output_dir: Path) -> None:
             output.write("\n")
     summary = {
         "classification_counts": dict(sorted(Counter(entry.classification for entry in result.entries).items())),
+        "duplicate_proof": result.duplicate_proof.model_dump(mode="json"),
         "file_count": len(result.entries),
         "inventory_sha256": sha256_file(inventory_path),
         "source_roots": list(result.source_roots),
@@ -226,6 +229,14 @@ def _prove_pair(
     if duplicate.keys() != canonical.keys():
         raise InventoryError(f"mirror mismatch: {duplicate_root} vs {canonical_root} relative paths")
     _prove_subset(duplicate, canonical, duplicate_root, canonical_root)
+
+
+def _require_expected_count(duplicate_root: str, actual_count: int) -> None:
+    expected_count = _EXPECTED_MIRROR_COUNTS[duplicate_root]
+    if actual_count != expected_count:
+        raise InventoryError(
+            f"mirror mismatch: {duplicate_root} files={actual_count} expected={expected_count}"
+        )
 
 
 def _prove_subset(
