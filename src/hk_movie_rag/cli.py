@@ -8,6 +8,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .config import ConfigError, Settings
+from .gcp_preflight import (
+    GcloudJsonRunner,
+    report_to_json,
+    run_preflight,
+    write_preflight_report,
+)
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
@@ -29,6 +35,8 @@ def main() -> None:
     staging_parser = subparsers.add_parser("validate-staging")
     staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
     staging_parser.add_argument("path", type=Path)
+    preflight_parser = subparsers.add_parser("gcp-preflight")
+    preflight_parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -58,6 +66,16 @@ def main() -> None:
     if args.command == "inventory":
         output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
         write_inventory(build_inventory(settings), output)
+    elif args.command == "gcp-preflight":
+        try:
+            output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
+            report = run_preflight(settings, GcloudJsonRunner())
+            write_preflight_report(report, output, repo_root=settings.repo_root)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(report_to_json(report))
+        if not report.ready_for_archive:
+            raise SystemExit(1)
     elif args.command == "build-release-data":
         build_release_data(
             settings,
