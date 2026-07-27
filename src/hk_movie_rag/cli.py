@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from .config import Settings
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
+from .staging import StagingError, validate_analysis_submission, validate_poster_submission
 
 
 def main() -> None:
@@ -19,6 +21,9 @@ def main() -> None:
     inventory_parser.add_argument("--output", required=True, type=Path)
     subparsers.add_parser("build-release-data")
     subparsers.add_parser("build-posters")
+    staging_parser = subparsers.add_parser("validate-staging")
+    staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
+    staging_parser.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -39,6 +44,41 @@ def main() -> None:
             load_release_ids(release_dir / "movies.parquet"),
             settings.repo_root,
         )
+    elif args.command == "validate-staging":
+        release_path = (
+            settings.repo_root
+            / "data"
+            / "release"
+            / settings.release_version
+            / "movies.parquet"
+        )
+        try:
+            staging_path = _resolve_staging_path(
+                settings.repo_root, args.path, settings.inventory_roots
+            )
+            release_ids = load_release_ids(release_path)
+            if args.kind == "poster":
+                submission = validate_poster_submission(staging_path, release_ids)
+                report = {
+                    "content_sha256": submission.content_sha256,
+                    "kind": "poster",
+                    "movie_id": submission.movie_id,
+                    "publishable": submission.publishable,
+                    "submission_id": submission.submission_id,
+                }
+            else:
+                document = validate_analysis_submission(staging_path, release_ids)
+                report = {
+                    "content_sha256": document.content_sha256,
+                    "document_id": document.document_id,
+                    "identity": document.identity,
+                    "kind": "analysis",
+                    "movie_id": document.movie_id,
+                    "publishable": document.publishable,
+                }
+        except (StagingError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
 
 
 def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Path]) -> Path:
@@ -51,3 +91,20 @@ def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Pat
     if any(resolved_output.is_relative_to(root.resolve(strict=True)) for root in inventory_roots):
         raise ValueError("output path is under a protected source root")
     return resolved_output
+
+
+def _resolve_staging_path(
+    repo_root: Path, path: Path, protected_roots: Sequence[Path]
+) -> Path:
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("staging path is outside workspace")
+    resolved_repo = repo_root.resolve(strict=True)
+    try:
+        resolved_path = (resolved_repo / path).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("staging path is missing") from exc
+    if not resolved_path.is_relative_to(resolved_repo):
+        raise ValueError("staging path is outside workspace")
+    if any(resolved_path.is_relative_to(root.resolve(strict=True)) for root in protected_roots):
+        raise ValueError("staging path is under a protected source root")
+    return resolved_path
