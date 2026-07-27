@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
+from hk_movie_rag.staging import _require_http_url
+
 SCHEMA_ROOT = Path(__file__).resolve().parents[1] / "schemas"
 
 
@@ -42,21 +44,50 @@ def test_media_asset_contract_rejects_additional_properties() -> None:
 
 
 @pytest.mark.parametrize(
-    "credential_url",
+    "source_url",
+    [
+        "https://example.com",
+        "https://sub-domain.example.com/source?id=1#section",
+        "http://example.com/archive/a:b",
+        "https://127.0.0.1/source",
+    ],
+)
+def test_url_schema_and_runtime_accept_the_same_safe_subset(source_url: str) -> None:
+    """Breaks if a legitimate contract URL is rejected by schema or runtime."""
+    _require_http_url(source_url)
+    sidecar = _valid_poster_sidecar()
+    sidecar["source_url"] = source_url
+    document = _valid_movie_document()
+    document["source_urls"] = [source_url]
+
+    _poster_submission_validator().validate(sidecar)
+    _movie_document_validator().validate(document)
+
+
+@pytest.mark.parametrize(
+    "source_url",
     [
         "https://user@example.com/source",
         "https://:secret@example.com/source",
+        "https://example.com:443/source",
+        "https://example.com:99999/x",
+        "https://[::1]/x",
+        "https://[::1/x",
+        "https://:/x",
+        "HTTPS://example.com/source",
+        "https://example.com\\source",
+        "https://example.com/a b",
     ],
 )
-def test_published_staging_schemas_reject_credential_urls(
-    credential_url: str,
-) -> None:
-    """Breaks if published schemas are weaker than runtime URL validation."""
+def test_url_schema_and_runtime_reject_the_same_unsafe_subset(source_url: str) -> None:
+    """Breaks if published schemas and runtime disagree on unsafe authorities."""
     sidecar = _valid_poster_sidecar()
-    sidecar["source_url"] = credential_url
+    sidecar["source_url"] = source_url
     document = _valid_movie_document()
-    document["source_urls"] = [credential_url]
+    document["source_urls"] = [source_url]
 
+    with pytest.raises(ValueError):
+        _require_http_url(source_url)
     with pytest.raises(ValidationError):
         _poster_submission_validator().validate(sidecar)
     with pytest.raises(ValidationError):
@@ -79,22 +110,52 @@ def test_published_staging_schemas_reject_credential_urls(
         "data/../movies.parquet",
         "data//movies.parquet",
         "data/release/",
+        "data/movie:stream.parquet",
+        "data/<movie>.parquet",
+        "data/\"movie\".parquet",
+        "data/movie|copy.parquet",
+        "data/movie?.parquet",
+        "data/movie*.parquet",
+        "CON",
+        "con.txt",
+        "data/AuX.json",
+        "data/NUL",
+        "data/com1.bin",
+        "data/LpT9.parquet",
+        "data/name.",
+        "data/name ",
+        "data./name",
+        "data /name",
     ],
 )
+@pytest.mark.parametrize("artifact_field", ["relative_path", "schema_path"])
 def test_release_manifest_schema_rejects_noncanonical_relative_paths(
-    relative_path: str,
+    relative_path: str, artifact_field: str
 ) -> None:
     """Breaks if manifest paths can use traversal or platform-specific aliases."""
     manifest = _valid_release_manifest()
-    manifest["artifacts"][0]["relative_path"] = relative_path
+    manifest["artifacts"][0][artifact_field] = relative_path
 
     with pytest.raises(ValidationError):
         _manifest_validator().validate(manifest)
 
 
-def test_release_manifest_schema_accepts_forward_slash_relative_paths() -> None:
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "data/release/v1.2/movies.parquet",
+        "schemas/media_asset.schema.json",
+        "artifacts_1/a-b_c.123",
+        "README.md",
+    ],
+)
+def test_release_manifest_schema_accepts_forward_slash_relative_paths(
+    relative_path: str,
+) -> None:
     """Breaks if a canonical repository-relative artifact path is rejected."""
-    _manifest_validator().validate(_valid_release_manifest())
+    manifest = _valid_release_manifest()
+    manifest["artifacts"][0]["relative_path"] = relative_path
+    _manifest_validator().validate(manifest)
 
 
 def _load_schema(filename: str) -> dict[str, object]:
@@ -174,13 +235,13 @@ def _valid_media_asset() -> dict[str, object]:
         "color_mode": "RGB",
         "byte_length": 12345,
         "quality_status": "machine_passed",
-        "identity_confidence": 1.0,
-        "source_url": "https://example.com/poster.jpg",
+        "identity_confidence": None,
+        "source_url": None,
         "rights_status": "cleared",
         "version": 1,
         "is_primary": True,
         "publishable": True,
-        "created_at": "2026-07-27T10:00:00Z",
+        "created_at": None,
         "reviewed_at": None,
     }
 

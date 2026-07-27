@@ -315,10 +315,14 @@ def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuil
                 "color_mode": row.mode,
                 "byte_length": row.byte_length,
                 "quality_status": row.quality_status,
+                "identity_confidence": None,
+                "source_url": None,
                 "rights_status": row.rights_status,
                 "version": 1,
                 "is_primary": row.is_primary,
                 "publishable": row.publishable,
+                "created_at": None,
+                "reviewed_at": None,
             }
         )
 
@@ -413,10 +417,14 @@ def _write_manifest(
             ("color_mode", pa.string()),
             ("byte_length", pa.int64()),
             ("quality_status", pa.string()),
+            ("identity_confidence", pa.float64()),
+            ("source_url", pa.string()),
             ("rights_status", pa.string()),
             ("version", pa.int32()),
             ("is_primary", pa.bool_()),
             ("publishable", pa.bool_()),
+            ("created_at", pa.string()),
+            ("reviewed_at", pa.string()),
         ]
     )
     table = pa.Table.from_pylist(list(rows), schema=schema)

@@ -181,7 +181,7 @@ def test_source_urls_reject_malformed_authorities(
         metadata=_poster_metadata(source_url=source_url),
     )
 
-    with pytest.raises(StagingError, match="valid authority and port"):
+    with pytest.raises(StagingError, match=r"safe HTTP\(S\) URL"):
         validate_poster_submission(path, {RELEASE_ID})
 
 

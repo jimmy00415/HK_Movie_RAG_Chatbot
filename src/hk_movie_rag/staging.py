@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
 import yaml
 from PIL import Image, UnidentifiedImageError
@@ -20,6 +20,12 @@ _MOVIE_ID_PATTERN = r"^[0-9]{4}_[A-Z0-9]+_[0-9]{3}$"
 _SAFE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 _LANGUAGE_PATTERN = r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$"
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_SAFE_HTTP_URL = re.compile(
+    r"^https?://"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+    r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*"
+    r"(?:[/?#][^\s\\]*)?$"
+)
 _PUBLISHABLE_QUALITY = frozenset({"machine_passed", "manual_approved"})
 _POSTER_EXTENSIONS = {
     "JPEG": ("image/jpeg", ".jpg"),
@@ -499,22 +505,10 @@ def _require_direct_ancestry(path: Path, label: str) -> None:
 
 
 def _require_http_url(value: str) -> None:
-    try:
-        parsed = urlsplit(value)
-        hostname = parsed.hostname
-        _port = parsed.port
-    except ValueError as exc:
-        raise ValueError("must have a valid authority and port") from exc
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or hostname is None
-        or "\\" in parsed.netloc
-        or any(character.isspace() for character in parsed.netloc)
-    ):
-        raise ValueError("must have a valid authority and port")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("must be an absolute HTTP(S) URL without credentials")
+    if _SAFE_HTTP_URL.fullmatch(value) is None:
+        raise ValueError(
+            "must be a safe HTTP(S) URL without credentials, ports, or IPv6 literals"
+        )
 
 
 def _require_timestamp(value: str) -> None:

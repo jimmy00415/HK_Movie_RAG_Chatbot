@@ -1,4 +1,5 @@
 import ctypes
+import json
 import os
 import struct
 from collections import Counter
@@ -8,6 +9,7 @@ from typing import Self
 
 import pyarrow.parquet as pq
 import pytest
+from jsonschema import Draft202012Validator, FormatChecker
 
 from hk_movie_rag import posters
 from hk_movie_rag.config import PosterRoot, Settings
@@ -148,6 +150,69 @@ def test_build_writes_one_row_per_movie_and_only_promotes_machine_passed(
     assert (output_root / "assets/posters/derived/1970_GSQ_001.webp").is_file()
     assert not (output_root / "assets/posters/originals/1970_YCCS_001.jpg").exists()
     assert sha256_file(source) == source_hash
+
+
+def test_poster_producer_emits_rows_matching_the_media_asset_contract(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    """Breaks if canonical poster rows omit or invent governed media evidence."""
+    source_root = tmp_path / "source"
+    empty_root = tmp_path / "empty"
+    output_root = tmp_path / "output"
+    source_root.mkdir()
+    empty_root.mkdir()
+    output_root.mkdir()
+    (source_root / "1970_GSQ_001.jpg").write_bytes(valid_jpeg_bytes())
+
+    result = build_posters(
+        _poster_settings(repo_root, source_root, empty_root),
+        {"1970_GSQ_001", "1970_YCCS_001"},
+        output_root,
+    )
+    table = pq.read_table(result.manifest_path)
+    schema = json.loads(
+        (repo_root / "schemas" / "media_asset.schema.json").read_text(encoding="utf-8")
+    )
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    assert table.schema.names == [
+        "asset_id",
+        "movie_id",
+        "asset_type",
+        "source_object_uri",
+        "original_object_uri",
+        "derived_object_uri",
+        "quarantine_object_uri",
+        "content_sha256",
+        "detected_format",
+        "detected_mime_type",
+        "detected_extension",
+        "width",
+        "height",
+        "color_mode",
+        "byte_length",
+        "quality_status",
+        "identity_confidence",
+        "source_url",
+        "rights_status",
+        "version",
+        "is_primary",
+        "publishable",
+        "created_at",
+        "reviewed_at",
+    ]
+    rows = table.to_pylist()
+    for row in rows:
+        validator.validate(row)
+    assert {
+        (
+            row["identity_confidence"],
+            row["source_url"],
+            row["created_at"],
+            row["reviewed_at"],
+        )
+        for row in rows
+    } == {(None, None, None, None)}
 
 
 def test_build_replaces_existing_hardlink_without_mutating_target(

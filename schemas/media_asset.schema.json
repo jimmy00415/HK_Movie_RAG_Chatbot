@@ -18,7 +18,7 @@
     "httpUrl": {
       "type": "string",
       "format": "uri",
-      "pattern": "^https?://(?![^/?#]*@)[^/?#\\s]+(?:[/?#]|$)"
+      "pattern": "^https?://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*(?:[/?#][^\\s\\\\]*)?$"
     },
     "qualityStatus": {
       "enum": [
@@ -108,14 +108,19 @@
         "source_url": {
           "anyOf": [
             {"$ref": "#/$defs/httpUrl"},
-            {"const": ""}
+            {"type": "null"}
           ]
         },
         "rights_status": {"$ref": "#/$defs/rightsStatus"},
         "version": {"type": "integer", "minimum": 1},
         "is_primary": {"type": "boolean"},
         "publishable": {"type": "boolean"},
-        "created_at": {"type": "string", "format": "date-time"},
+        "created_at": {
+          "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "null"}
+          ]
+        },
         "reviewed_at": {
           "anyOf": [
             {"type": "string", "format": "date-time"},
