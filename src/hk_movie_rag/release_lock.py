@@ -40,46 +40,88 @@ def release_guard(
     lock_path = lock_directory / f"{release_version}.lock"
 
     with _protected_lock_directory(root, lock_directory) as directory_descriptor:
-        lock_file = _open_lock_file(
-            lock_path, directory_descriptor=directory_descriptor
-        )
+        try:
+            lock_file = _open_lock_file(
+                lock_path, directory_descriptor=directory_descriptor
+            )
+        except ReleaseLockError:
+            raise
+        except OSError as exc:
+            raise ReleaseLockError(
+                f"cannot open Release publication lock: {exc}"
+            ) from exc
         locked = False
-        body_failed = False
         try:
             identity = _require_lock_name_identity(lock_file, lock_path)
             _lock_file(lock_file, exclusive=exclusive)
             locked = True
             _require_lock_name_identity(lock_file, lock_path, expected=identity)
-            try:
-                yield
-            except BaseException:
-                body_failed = True
-                raise
-            finally:
-                cleanup_error: ReleaseLockError | None = None
-                if locked:
-                    try:
-                        _require_lock_name_identity(
-                            lock_file, lock_path, expected=identity
-                        )
-                    except ReleaseLockError as exc:
-                        cleanup_error = exc
-                    try:
-                        _unlock_file(lock_file)
-                    except (OSError, ReleaseLockError) as exc:
-                        if cleanup_error is None:
-                            cleanup_error = ReleaseLockError(
-                                "cannot release Release publication lock"
-                            )
-                            cleanup_error.__cause__ = exc
-                if cleanup_error is not None and not body_failed:
-                    raise cleanup_error
         except ReleaseLockError:
+            _discard_lock_file(lock_file, locked=locked)
             raise
         except OSError as exc:
-            raise ReleaseLockError("cannot acquire Release publication lock") from exc
+            _discard_lock_file(lock_file, locked=locked)
+            raise ReleaseLockError(
+                f"cannot acquire Release publication lock: {exc}"
+            ) from exc
+
+        body_failed = False
+        try:
+            yield
+        except BaseException:
+            body_failed = True
+            raise
         finally:
-            lock_file.close()
+            cleanup_error: ReleaseLockError | None = None
+            try:
+                _require_lock_name_identity(lock_file, lock_path, expected=identity)
+            except ReleaseLockError as exc:
+                cleanup_error = exc
+            except OSError as exc:
+                cleanup_error = ReleaseLockError(
+                    f"Release lock name identity changed: {exc}"
+                )
+                cleanup_error.__cause__ = exc
+            try:
+                _unlock_file(lock_file)
+            except ReleaseLockError as exc:
+                if cleanup_error is None:
+                    cleanup_error = ReleaseLockError(
+                        f"cannot release Release publication lock: {exc}"
+                    )
+                    cleanup_error.__cause__ = exc
+            except OSError as exc:
+                if cleanup_error is None:
+                    cleanup_error = ReleaseLockError(
+                        f"cannot release Release publication lock: {exc}"
+                    )
+                    cleanup_error.__cause__ = exc
+            try:
+                lock_file.close()
+            except ReleaseLockError as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+            except OSError as exc:
+                if cleanup_error is None:
+                    cleanup_error = ReleaseLockError(
+                        f"cannot close Release publication lock: {exc}"
+                    )
+                    cleanup_error.__cause__ = exc
+            if cleanup_error is not None and not body_failed:
+                raise cleanup_error
+
+
+def _discard_lock_file(lock_file: BinaryIO, *, locked: bool) -> None:
+    """Best-effort cleanup without replacing an already-governed setup error."""
+    if locked:
+        try:
+            _unlock_file(lock_file)
+        except OSError:
+            pass
+    try:
+        lock_file.close()
+    except OSError:
+        pass
 
 
 @contextmanager
@@ -95,42 +137,157 @@ def _protected_lock_directory(root: Path, directory: Path) -> Iterator[int | Non
                 "cannot protect Release lock directory"
             ) from exc
         handles: list[int] = []
+        body_failed = False
         try:
-            for identity in identities:
-                handles.append(_open_windows_directory_handle(identity.path))
-            _require_windows_directory_identities(root, directory, identities)
-            yield None
-            _require_windows_directory_identities(root, directory, identities)
+            try:
+                for identity in identities:
+                    handles.append(_open_windows_directory_handle(identity.path))
+                _require_windows_directory_identities(root, directory, identities)
+            except ReleaseLockError:
+                raise
+            except OSError as exc:
+                raise ReleaseLockError(
+                    f"cannot protect Release lock directory: {exc}"
+                ) from exc
+            try:
+                yield None
+            except BaseException:
+                body_failed = True
+                raise
         finally:
+            cleanup_error: ReleaseLockError | None = None
+            if handles:
+                try:
+                    _require_windows_directory_identities(root, directory, identities)
+                except ReleaseLockError as exc:
+                    cleanup_error = exc
+                except OSError as exc:
+                    cleanup_error = ReleaseLockError(
+                        f"Release lock directory identity changed: {exc}"
+                    )
+                    cleanup_error.__cause__ = exc
             for handle in reversed(handles):
-                _close_windows_handle(handle)
+                try:
+                    _close_windows_handle(handle)
+                except ReleaseLockError as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+                except OSError as exc:
+                    if cleanup_error is None:
+                        cleanup_error = ReleaseLockError(
+                            f"cannot release Release lock directory: {exc}"
+                        )
+                        cleanup_error.__cause__ = exc
+            if cleanup_error is not None and not body_failed:
+                raise cleanup_error
         return
 
-    descriptor = _open_posix_lock_directory(root, directory)
-    locked = False
+    release_root = directory.parent
+    authority_descriptor = _open_posix_lock_directory(root, release_root)
+    authority_identity = _require_posix_directory_identity(
+        authority_descriptor, release_root, label="Release root directory"
+    )
+    authority_locked = False
+    descriptor: int | None = None
+    directory_identity: _DirectoryIdentity | None = None
+    directory_locked = False
+    body_failed = False
     try:
+        try:
+            _lock_posix_descriptor(authority_descriptor, exclusive=True)
+        except OSError as exc:
+            raise ReleaseLockError(
+                f"cannot acquire stable Release root authority: {exc}"
+            ) from exc
+        authority_locked = True
+        _require_posix_directory_identity(
+            authority_descriptor,
+            release_root,
+            label="Release root directory",
+            expected=authority_identity,
+        )
+        descriptor = _open_posix_child_directory(
+            authority_descriptor, directory, directory.name
+        )
+        directory_identity = _require_posix_directory_identity(
+            descriptor, directory, label="Release lock directory"
+        )
         try:
             _lock_posix_descriptor(descriptor, exclusive=True)
         except OSError as exc:
             raise ReleaseLockError(
-                "cannot acquire Release lock directory"
+                f"cannot acquire Release lock directory: {exc}"
             ) from exc
-        locked = True
-        yield descriptor
+        directory_locked = True
+        _require_posix_directory_identity(
+            descriptor,
+            directory,
+            label="Release lock directory",
+            expected=directory_identity,
+        )
+        try:
+            yield descriptor
+        except BaseException:
+            body_failed = True
+            raise
     finally:
         cleanup_error: ReleaseLockError | None = None
-        try:
-            if locked:
+        if descriptor is not None:
+            if directory_identity is not None:
+                try:
+                    _require_posix_directory_identity(
+                        descriptor,
+                        directory,
+                        label="Release lock directory",
+                        expected=directory_identity,
+                    )
+                except ReleaseLockError as exc:
+                    cleanup_error = exc
+            if directory_locked:
                 try:
                     _unlock_posix_descriptor(descriptor)
                 except OSError as exc:
+                    if cleanup_error is None:
+                        cleanup_error = ReleaseLockError(
+                            f"cannot release Release lock directory: {exc}"
+                        )
+                        cleanup_error.__cause__ = exc
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                if cleanup_error is None:
                     cleanup_error = ReleaseLockError(
-                        "cannot release Release lock directory"
+                        f"cannot close Release lock directory: {exc}"
                     )
                     cleanup_error.__cause__ = exc
-        finally:
-            os.close(descriptor)
-        if cleanup_error is not None:
+        try:
+            _require_posix_directory_identity(
+                authority_descriptor,
+                release_root,
+                label="Release root directory",
+                expected=authority_identity,
+            )
+        except ReleaseLockError as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        if authority_locked:
+            try:
+                _unlock_posix_descriptor(authority_descriptor)
+            except OSError as exc:
+                if cleanup_error is None:
+                    cleanup_error = ReleaseLockError(
+                        f"cannot release stable Release root authority: {exc}"
+                    )
+                    cleanup_error.__cause__ = exc
+        try:
+            os.close(authority_descriptor)
+        except OSError as exc:
+            if cleanup_error is None:
+                cleanup_error = ReleaseLockError(
+                    f"cannot close stable Release root authority: {exc}"
+                )
+                cleanup_error.__cause__ = exc
+        if cleanup_error is not None and not body_failed:
             raise cleanup_error
 
 
@@ -161,12 +318,80 @@ def _open_posix_lock_directory(root: Path, directory: Path) -> int:
         return descriptor
     except ReleaseLockError:
         if descriptor is not None:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         raise
     except OSError as exc:
         if descriptor is not None:
-            os.close(descriptor)
-        raise ReleaseLockError("cannot create Release lock directory") from exc
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise ReleaseLockError(
+            f"cannot create Release lock directory: {exc}"
+        ) from exc
+
+
+def _open_posix_child_directory(
+    parent_descriptor: int, directory: Path, name: str
+) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent_descriptor)
+        except FileExistsError:
+            pass
+        descriptor = os.open(name, flags, dir_fd=parent_descriptor)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(opened.st_mode) or _is_reparse(opened):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise ReleaseLockError(
+                "Release lock directory violates no-follow containment"
+            )
+        return descriptor
+    except ReleaseLockError:
+        raise
+    except OSError as exc:
+        raise ReleaseLockError(
+            f"cannot create Release lock directory {directory}: {exc}"
+        ) from exc
+
+
+def _require_posix_directory_identity(
+    descriptor: int,
+    path: Path,
+    *,
+    label: str,
+    expected: _DirectoryIdentity | None = None,
+) -> _DirectoryIdentity:
+    try:
+        opened = os.fstat(descriptor)
+        named = path.lstat()
+    except OSError as exc:
+        raise ReleaseLockError(f"{label} identity changed: {exc}") from exc
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or _is_reparse(opened)
+        or _is_reparse(named)
+    ):
+        raise ReleaseLockError(f"{label} violates no-follow containment")
+    identity = _DirectoryIdentity(path, opened.st_dev, opened.st_ino)
+    if (named.st_dev, named.st_ino) != (identity.device, identity.inode):
+        raise ReleaseLockError(f"{label} identity changed")
+    if expected is not None and identity != expected:
+        raise ReleaseLockError(f"{label} identity changed")
+    return identity
 
 
 def _open_lock_file(
@@ -189,8 +414,19 @@ def _open_lock_file(
             dir_fd=directory_descriptor,
         )
     except OSError as exc:
-        raise ReleaseLockError("cannot open no-follow Release lock file") from exc
-    return os.fdopen(descriptor, "r+b", buffering=0)
+        raise ReleaseLockError(
+            f"cannot open no-follow Release lock file: {exc}"
+        ) from exc
+    try:
+        return os.fdopen(descriptor, "r+b", buffering=0)
+    except OSError as exc:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise ReleaseLockError(
+            f"cannot wrap Release publication lock: {exc}"
+        ) from exc
 
 
 def _open_windows_lock_file(lock_path: Path) -> BinaryIO:
@@ -226,10 +462,24 @@ def _open_windows_lock_file(lock_path: Path) -> BinaryIO:
         )
     try:
         descriptor = msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDWR)
-    except OSError:
-        _close_windows_handle(int(handle))
-        raise
-    return os.fdopen(descriptor, "r+b", buffering=0)
+    except OSError as exc:
+        try:
+            _close_windows_handle(int(handle))
+        except ReleaseLockError:
+            pass
+        raise ReleaseLockError(
+            f"cannot wrap Release publication lock handle: {exc}"
+        ) from exc
+    try:
+        return os.fdopen(descriptor, "r+b", buffering=0)
+    except OSError as exc:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise ReleaseLockError(
+            f"cannot wrap Release publication lock: {exc}"
+        ) from exc
 
 
 def _require_lock_name_identity(

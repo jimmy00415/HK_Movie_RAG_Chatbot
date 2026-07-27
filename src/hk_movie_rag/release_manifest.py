@@ -42,6 +42,7 @@ from .release_data import (
     join_tiers,
     validate_movie_rows,
 )
+from .release_lock import ReleaseLockError
 from .release_lock import release_guard as _release_guard
 
 
@@ -107,6 +108,14 @@ class _FileBinding:
     modified_ns: int
     changed_ns: int
     sha256: str
+
+
+@dataclass
+class _ManifestPublicationState:
+    previous_manifest: bytes | None = None
+    candidate_binding: _FileBinding | None = None
+    candidate_content: bytes | None = None
+    installed: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,7 +252,10 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
     root = _require_repo_root(settings.repo_root)
     release_dir = _canonical_release_dir(root, settings.release_version)
     manifest_path = release_dir / "release_manifest.json"
-    with _release_guard(root, settings.release_version, exclusive=True):
+    publication = _ManifestPublicationState()
+    with _release_manifest_publication_guard(
+        root, settings.release_version, manifest_path, publication
+    ):
         _require_release_namespace(release_dir, allow_manifest=True)
         source = _load_source_evidence(settings, root)
         with _hold_release_artifacts(root, release_dir) as held_artifacts:
@@ -297,6 +309,7 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
                 + "\n"
             ).encode("utf-8")
             previous_manifest = _read_previous_manifest(root, manifest_path)
+            publication.previous_manifest = previous_manifest
             candidate_binding: _FileBinding | None = None
             candidate_content: bytes | None = None
 
@@ -310,6 +323,8 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
                 ) as held_candidate:
                     candidate_content = held_candidate.content
                     candidate_binding = held_candidate.binding
+                    publication.candidate_content = candidate_content
+                    publication.candidate_binding = candidate_binding
                     if held_candidate.content != content:
                         raise ManifestError(
                             "installed release manifest content changed"
@@ -331,6 +346,7 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
                     pre_install=lambda: _verify_held_files(held_artifacts),
                     post_install=verify_installed_candidate,
                 )
+                publication.installed = True
             except (ManifestError, PosterError, OSError) as exc:
                 try:
                     _rollback_release_manifest(
@@ -350,6 +366,35 @@ def build_release_manifest(settings: Settings) -> ReleaseManifest:
                     raise ManifestError("artifact changed after binding") from exc
                 raise ManifestError(f"cannot publish release manifest: {exc}") from exc
             return manifest
+
+
+@contextmanager
+def _release_manifest_publication_guard(
+    root: Path,
+    release_version: str,
+    manifest_path: Path,
+    publication: _ManifestPublicationState,
+) -> Iterator[None]:
+    """Rollback an installed candidate before a guard-exit failure escapes."""
+    try:
+        with _release_guard(root, release_version, exclusive=True):
+            yield
+    except ReleaseLockError:
+        if publication.installed:
+            try:
+                _rollback_release_manifest(
+                    root,
+                    manifest_path,
+                    publication.previous_manifest,
+                    failed_binding=publication.candidate_binding,
+                    failed_content=publication.candidate_content,
+                )
+            except (ManifestError, PosterError, OSError) as restore_exc:
+                raise ManifestError(
+                    "cannot restore prior release manifest after Release lock failure"
+                ) from restore_exc
+            publication.installed = False
+        raise
 
 
 def verify_release_manifest(path: Path) -> VerificationResult:

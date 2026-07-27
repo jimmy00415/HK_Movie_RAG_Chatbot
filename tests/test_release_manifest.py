@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 import pytest
 from openpyxl import Workbook
 
-from hk_movie_rag import posters, release_data, release_manifest
+from hk_movie_rag import posters, release_data, release_lock, release_manifest
 from hk_movie_rag.cli import main
 from hk_movie_rag.config import ExpectedCounts, GcpSettings, Settings
 from hk_movie_rag.release_lock import ReleaseLockError
@@ -1024,6 +1024,107 @@ def test_cli_converts_release_lock_failures_to_status_2(
     captured = capsys.readouterr()
     assert f"synthetic {phase} failure" in captured.err
     assert "Traceback" not in captured.err
+
+
+class _CloseFailingLockFile:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    def fileno(self) -> int:
+        return self._inner.fileno()  # type: ignore[attr-defined,no-any-return]
+
+    def seek(self, offset: int) -> int:
+        return self._inner.seek(offset)  # type: ignore[attr-defined,no-any-return]
+
+    def close(self) -> None:
+        self._inner.close()  # type: ignore[attr-defined]
+        raise OSError("synthetic raw close failure")
+
+
+@pytest.mark.parametrize("command", ["build-manifest", "verify-release"])
+@pytest.mark.parametrize("phase", ["open", "wrap", "close"])
+def test_cli_normalizes_raw_lock_os_errors_to_status_2(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    phase: str,
+) -> None:
+    """Breaks if a lower-level lock OSError escapes the governed CLI boundary."""
+    if command == "verify-release":
+        build_release_manifest(valid_release.settings)
+
+    if phase == "open":
+        def fail_open(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            raise OSError("synthetic raw open failure")
+
+        monkeypatch.setattr(release_lock, "_open_lock_file", fail_open)
+    else:
+        original_fdopen = release_lock.os.fdopen
+        injected = False
+
+        def fail_or_wrap_fdopen(*args: object, **kwargs: object) -> object:
+            nonlocal injected
+            if injected:
+                return original_fdopen(*args, **kwargs)
+            injected = True
+            if phase == "wrap":
+                raise OSError("synthetic raw wrap failure")
+            return _CloseFailingLockFile(original_fdopen(*args, **kwargs))
+
+        monkeypatch.setattr(release_lock.os, "fdopen", fail_or_wrap_fdopen)
+
+    argv = ["hk-movie-rag", command]
+    if command == "verify-release":
+        argv.append(str(valid_release.manifest_path))
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert f"synthetic raw {phase} failure" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("prior", [None, b"exact-prior-authority\n"])
+def test_build_cli_rolls_back_candidate_when_guard_exit_close_fails(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prior: bytes | None,
+) -> None:
+    """Breaks if guard-exit failure leaves its installed manifest authoritative."""
+    if prior is not None:
+        valid_release.manifest_path.write_bytes(prior)
+    original_fdopen = release_lock.os.fdopen
+    injected = False
+
+    def close_failing_fdopen(*args: object, **kwargs: object) -> object:
+        nonlocal injected
+        if injected:
+            return original_fdopen(*args, **kwargs)
+        injected = True
+        return _CloseFailingLockFile(original_fdopen(*args, **kwargs))
+
+    monkeypatch.setattr(release_lock.os, "fdopen", close_failing_fdopen)
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", ["hk-movie-rag", "build-manifest"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "synthetic raw close failure" in captured.err
+    assert "Traceback" not in captured.err
+    if prior is None:
+        assert not valid_release.manifest_path.exists()
+    else:
+        assert valid_release.manifest_path.read_bytes() == prior
 
 
 def _make_release(root: Path) -> ReleaseFixture:
