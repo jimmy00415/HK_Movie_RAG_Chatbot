@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import Settings
 from .inventory import build_inventory, write_inventory
+from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
 
 
@@ -17,6 +18,7 @@ def main() -> None:
     inventory_parser = subparsers.add_parser("inventory")
     inventory_parser.add_argument("--output", required=True, type=Path)
     subparsers.add_parser("build-release-data")
+    subparsers.add_parser("build-posters")
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -29,6 +31,13 @@ def main() -> None:
         build_release_data(
             settings,
             settings.repo_root / "data" / "release" / settings.release_version,
+        )
+    elif args.command == "build-posters":
+        release_dir = settings.repo_root / "data" / "release" / settings.release_version
+        build_posters(
+            settings,
+            load_release_ids(release_dir / "movies.parquet"),
+            settings.repo_root,
         )
 
 

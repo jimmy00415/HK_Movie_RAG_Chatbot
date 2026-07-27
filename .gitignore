@@ -35,7 +35,9 @@ posters1/
 
 # Generated outputs
 data/generated/
+data/quarantine/
 data/release/*/*
 !data/release/*/release_manifest.json
 assets/generated/
+assets/posters/
 artifacts/

@@ -5,6 +5,7 @@ import pyarrow.parquet as pq
 
 from hk_movie_rag.config import Settings
 from hk_movie_rag.hashing import sha256_file
+from hk_movie_rag.posters import build_posters, load_release_ids
 from hk_movie_rag.release_data import build_release_data
 
 
@@ -105,6 +106,24 @@ def test_v12_retrieved_at_is_fixed_naive_iso(repo_root: Path) -> None:
     assert next(
         row["retrieved_at"] for row in provenance if row["movie_id"] == "1997_YB2DZ_001"
     ) == "2026-07-17T02:30:35.000000"
+
+
+def test_v12_poster_population_reconciles(repo_root: Path) -> None:
+    """Breaks if exact poster keys, content groups, or detected formats drift."""
+    settings = Settings.load(repo_root)
+    movie_ids = load_release_ids(repo_root / "data/release/v1.2/movies.parquet")
+
+    result = build_posters(settings, movie_ids, repo_root)
+
+    assert result.state_counts == {
+        "machine_passed": 4545,
+        "content_conflict": 73,
+        "placeholder": 9,
+        "missing": 31,
+    }
+    assert result.present_keys == 4627
+    assert result.orphan_keys == set()
+    assert result.detected_formats == {"JPEG": 4571, "PNG": 14, "WEBP": 42}
 
 
 def _artifact_hashes(output_dir: Path) -> dict[str, str]:

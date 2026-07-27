@@ -1,0 +1,481 @@
+"""Exact-key poster reconciliation and deterministic media materialization."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import stat
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from .config import Settings
+
+_MIME_BY_FORMAT = {
+    "JPEG": ("image/jpeg", ".jpg"),
+    "PNG": ("image/png", ".png"),
+    "WEBP": ("image/webp", ".webp"),
+}
+_METADATA_FILENAMES = {".DS_Store"}
+
+
+class PosterError(ValueError):
+    """Raised when poster evidence violates the release contract."""
+
+
+@dataclass(frozen=True)
+class PosterRow:
+    movie_id: str
+    source_path: Path | None
+    detected_format: str
+    detected_mime_type: str
+    detected_extension: str
+    width: int | None
+    height: int | None
+    mode: str
+    byte_length: int | None
+    content_sha256: str
+    quality_status: str = "machine_passed"
+    rights_status: str = "unknown"
+    is_primary: bool = False
+    publishable: bool = False
+
+
+@dataclass(frozen=True)
+class PosterScanResult:
+    release_version: str
+    rows: tuple[PosterRow, ...]
+    present_keys: int
+    orphan_keys: frozenset[str]
+    detected_formats: dict[str, int]
+
+
+@dataclass(frozen=True)
+class PosterBuildResult:
+    manifest_path: Path
+    state_counts: dict[str, int]
+    present_keys: int
+    orphan_keys: frozenset[str]
+    detected_formats: dict[str, int]
+
+
+def inspect_image(path: Path, movie_id: str) -> PosterRow:
+    """Decode *path* twice and describe its content rather than its suffix."""
+    try:
+        source_stat = path.lstat()
+    except OSError as exc:
+        raise PosterError(f"poster is unreadable: {path.name}") from exc
+    if not stat.S_ISREG(source_stat.st_mode) or _is_reparse(source_stat):
+        raise PosterError(f"poster candidate is not a direct regular file: {path.name}")
+    try:
+        content = path.read_bytes()
+        with Image.open(io.BytesIO(content)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+            detected_format = image.format
+            width, height = image.size
+            mode = image.mode
+    except (OSError, UnidentifiedImageError, ValueError) as exc:
+        raise PosterError(f"poster image is invalid: {path.name}") from exc
+    if detected_format not in _MIME_BY_FORMAT:
+        raise PosterError(f"unsupported poster format: {detected_format}")
+    mime_type, extension = _MIME_BY_FORMAT[detected_format]
+    return PosterRow(
+        movie_id=movie_id,
+        source_path=path,
+        detected_format=detected_format,
+        detected_mime_type=mime_type,
+        detected_extension=extension,
+        width=width,
+        height=height,
+        mode=mode,
+        byte_length=len(content),
+        content_sha256=hashlib.sha256(content).hexdigest(),
+    )
+
+
+def scan_candidate(path: Path, release_ids: set[str]) -> PosterRow:
+    """Join one candidate filename stem to one exact Release identifier."""
+    movie_id = path.stem
+    if movie_id not in release_ids:
+        raise PosterError(f"orphan poster key: {movie_id}")
+    return inspect_image(path, movie_id)
+
+
+def classify_hash_groups(candidates: Iterable[PosterRow]) -> tuple[PosterRow, ...]:
+    """Quarantine cross-key repeats and recognize only the exact placeholder group."""
+    rows = tuple(candidates)
+    groups: dict[str, list[PosterRow]] = defaultdict(list)
+    for row in rows:
+        if row.source_path is None or not row.content_sha256:
+            raise PosterError("hash classification requires present poster candidates")
+        groups[row.content_sha256].append(row)
+
+    classified: list[PosterRow] = []
+    for content_hash in sorted(groups):
+        group = groups[content_hash]
+        keys = {row.movie_id for row in group}
+        dimensions = {(row.width, row.height) for row in group}
+        if len(keys) > 1 and dimensions == {(65, 91)}:
+            if len(keys) != 9:
+                raise PosterError("65x91 repeated hash group must contain exactly 9 keys")
+            quality_status = "placeholder"
+        elif len(keys) > 1:
+            quality_status = "content_conflict"
+        else:
+            quality_status = "machine_passed"
+        classified.extend(replace(row, quality_status=quality_status) for row in group)
+    return tuple(sorted(classified, key=lambda row: (row.movie_id, str(row.source_path))))
+
+
+def scan_posters(settings: Settings, movie_ids: set[str]) -> PosterScanResult:
+    """Inspect only configured direct files and return one state row per Release ID."""
+    if not movie_ids or "" in movie_ids:
+        raise PosterError("Release movie IDs must be non-empty")
+    candidates: list[PosterRow] = []
+    for configured_root in settings.canonical_poster_roots:
+        if configured_root.recursive:
+            raise PosterError("canonical poster roots must be non-recursive")
+        root = configured_root.path
+        try:
+            root_stat = root.lstat()
+        except OSError as exc:
+            raise PosterError(f"canonical poster root is unreadable: {root}") from exc
+        if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse(root_stat):
+            raise PosterError(f"canonical poster root is not a direct directory: {root}")
+        try:
+            with os.scandir(root) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise PosterError(f"canonical poster root is unreadable: {root}") from exc
+        for entry in entries:
+            if entry.name in _METADATA_FILENAMES:
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                entry_stat = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise PosterError(f"poster candidate is unreadable: {entry.name}") from exc
+            if _is_reparse(entry_stat):
+                raise PosterError(
+                    f"poster candidate is not a direct regular file: {entry.name}"
+                )
+            candidates.append(scan_candidate(Path(entry.path), movie_ids))
+
+    candidates_by_key: dict[str, list[PosterRow]] = defaultdict(list)
+    for candidate in candidates:
+        candidates_by_key[candidate.movie_id].append(candidate)
+    unique_candidates: list[PosterRow] = []
+    for movie_id in sorted(candidates_by_key):
+        same_key = candidates_by_key[movie_id]
+        hashes = {candidate.content_sha256 for candidate in same_key}
+        if len(hashes) != 1:
+            raise PosterError(f"same poster key has different content: {movie_id}")
+        unique_candidates.append(
+            min(same_key, key=lambda candidate: str(candidate.source_path))
+        )
+
+    classified = classify_hash_groups(unique_candidates)
+    present_ids = {row.movie_id for row in classified}
+    missing = tuple(
+        PosterRow(
+            movie_id=movie_id,
+            source_path=None,
+            detected_format="",
+            detected_mime_type="",
+            detected_extension="",
+            width=None,
+            height=None,
+            mode="",
+            byte_length=None,
+            content_sha256="",
+            quality_status="missing",
+        )
+        for movie_id in sorted(movie_ids - present_ids)
+    )
+    rows = tuple(sorted((*classified, *missing), key=lambda row: row.movie_id))
+    if len(rows) != len(movie_ids) or {row.movie_id for row in rows} != movie_ids:
+        raise PosterError("poster manifest must contain exactly one row per Release movie")
+    return PosterScanResult(
+        release_version=settings.release_version,
+        rows=rows,
+        present_keys=len(present_ids),
+        orphan_keys=frozenset(),
+        detected_formats=dict(
+            sorted(Counter(row.detected_format for row in classified).items())
+        ),
+    )
+
+
+def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuildResult:
+    """Atomically write governed poster outputs below *output_root*."""
+    root = _safe_output_root(output_root)
+    release_dir = _safe_directory(root, Path("data") / "release" / scan.release_version)
+    originals_dir = _safe_directory(root, Path("assets") / "posters" / "originals")
+    derived_dir = _safe_directory(root, Path("assets") / "posters" / "derived")
+    _safe_directory(
+        root, Path("data") / "quarantine" / "poster_conflicts"
+    )
+
+    manifest_rows: list[dict[str, object]] = []
+    for row in scan.rows:
+        original_uri = ""
+        derived_uri = ""
+        quarantine_uri = ""
+        if row.quality_status == "machine_passed":
+            assert row.source_path is not None
+            original_relative = (
+                Path("assets")
+                / "posters"
+                / "originals"
+                / f"{row.movie_id}{row.detected_extension}"
+            )
+            derived_relative = (
+                Path("assets") / "posters" / "derived" / f"{row.movie_id}.webp"
+            )
+            content = _verified_source_bytes(row)
+            _atomic_replace_bytes(
+                _safe_destination(root, originals_dir, original_relative.name), content
+            )
+            _atomic_replace_bytes(
+                _safe_destination(root, derived_dir, derived_relative.name),
+                _webp_derivative(content, row),
+            )
+            original_uri = original_relative.as_posix()
+            derived_uri = derived_relative.as_posix()
+        elif row.quality_status == "content_conflict":
+            assert row.source_path is not None
+            hash_relative = (
+                Path("data")
+                / "quarantine"
+                / "poster_conflicts"
+                / row.content_sha256
+            )
+            hash_dir = _safe_directory(root, hash_relative)
+            quarantine_relative = hash_relative / f"{row.movie_id}{row.detected_extension}"
+            _atomic_replace_bytes(
+                _safe_destination(
+                    root,
+                    hash_dir,
+                    f"{row.movie_id}{row.detected_extension}",
+                ),
+                _verified_source_bytes(row),
+            )
+            quarantine_uri = quarantine_relative.as_posix()
+        elif row.quality_status not in {"placeholder", "missing"}:
+            raise PosterError(f"unsupported poster quality state: {row.quality_status}")
+
+        manifest_rows.append(
+            {
+                "asset_id": f"poster:{row.movie_id}:v1",
+                "movie_id": row.movie_id,
+                "asset_type": "poster",
+                "source_object_uri": row.source_path.name if row.source_path else "",
+                "original_object_uri": original_uri,
+                "derived_object_uri": derived_uri,
+                "quarantine_object_uri": quarantine_uri,
+                "content_sha256": row.content_sha256,
+                "detected_format": row.detected_format,
+                "detected_mime_type": row.detected_mime_type,
+                "detected_extension": row.detected_extension,
+                "width": row.width,
+                "height": row.height,
+                "color_mode": row.mode,
+                "byte_length": row.byte_length,
+                "quality_status": row.quality_status,
+                "rights_status": row.rights_status,
+                "version": 1,
+                "is_primary": row.is_primary,
+                "publishable": row.publishable,
+            }
+        )
+
+    manifest_path = _safe_destination(root, release_dir, "poster_manifest.parquet")
+    _write_manifest(manifest_path, manifest_rows)
+    return PosterBuildResult(
+        manifest_path=manifest_path,
+        state_counts=dict(
+            Counter(row.quality_status for row in scan.rows)
+        ),
+        present_keys=scan.present_keys,
+        orphan_keys=scan.orphan_keys,
+        detected_formats=scan.detected_formats,
+    )
+
+
+def build_posters(
+    settings: Settings, movie_ids: set[str], output_root: Path
+) -> PosterBuildResult:
+    """Reconcile canonical poster roots and materialize governed local outputs."""
+    return materialize_posters(scan_posters(settings, movie_ids), output_root)
+
+
+def load_release_ids(path: Path) -> set[str]:
+    """Load and validate unique canonical IDs from a Release movies Parquet file."""
+    try:
+        table = pq.read_table(path, columns=["movie_id"])
+    except (OSError, pa.ArrowException) as exc:
+        raise PosterError("Release movie IDs are unreadable") from exc
+    values = table.column("movie_id").to_pylist()
+    if not all(isinstance(value, str) and value for value in values):
+        raise PosterError("Release movie IDs must be non-empty strings")
+    movie_ids = set(values)
+    if len(movie_ids) != len(values):
+        raise PosterError("Release movie IDs must be unique")
+    return movie_ids
+
+
+def _verified_source_bytes(row: PosterRow) -> bytes:
+    assert row.source_path is not None
+    try:
+        source_stat = row.source_path.lstat()
+        if not stat.S_ISREG(source_stat.st_mode) or _is_reparse(source_stat):
+            raise PosterError(f"poster source changed after scan: {row.movie_id}")
+        content = row.source_path.read_bytes()
+    except OSError as exc:
+        raise PosterError(f"poster source changed after scan: {row.movie_id}") from exc
+    if (
+        len(content) != row.byte_length
+        or hashlib.sha256(content).hexdigest() != row.content_sha256
+    ):
+        raise PosterError(f"poster source changed after scan: {row.movie_id}")
+    return content
+
+
+def _webp_derivative(content: bytes, row: PosterRow) -> bytes:
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+            normalized = ImageOps.exif_transpose(image).convert("RGB")
+            destination = io.BytesIO()
+            normalized.save(
+                destination,
+                format="WEBP",
+                quality=90,
+                method=6,
+                exif=b"",
+            )
+    except (OSError, UnidentifiedImageError, ValueError) as exc:
+        raise PosterError(f"cannot derive poster: {row.movie_id}") from exc
+    return destination.getvalue()
+
+
+def _write_manifest(path: Path, rows: Sequence[dict[str, object]]) -> None:
+    schema = pa.schema(
+        [
+            ("asset_id", pa.string()),
+            ("movie_id", pa.string()),
+            ("asset_type", pa.string()),
+            ("source_object_uri", pa.string()),
+            ("original_object_uri", pa.string()),
+            ("derived_object_uri", pa.string()),
+            ("quarantine_object_uri", pa.string()),
+            ("content_sha256", pa.string()),
+            ("detected_format", pa.string()),
+            ("detected_mime_type", pa.string()),
+            ("detected_extension", pa.string()),
+            ("width", pa.int32()),
+            ("height", pa.int32()),
+            ("color_mode", pa.string()),
+            ("byte_length", pa.int64()),
+            ("quality_status", pa.string()),
+            ("rights_status", pa.string()),
+            ("version", pa.int32()),
+            ("is_primary", pa.bool_()),
+            ("publishable", pa.bool_()),
+        ]
+    )
+    table = pa.Table.from_pylist(list(rows), schema=schema)
+    sink = pa.BufferOutputStream()
+    pq.write_table(
+        table,
+        sink,
+        compression="zstd",
+        version="2.6",
+        data_page_version="2.0",
+        use_dictionary=False,
+        write_statistics=True,
+    )
+    _atomic_replace_bytes(path, sink.getvalue().to_pybytes())
+
+
+def _safe_output_root(output_root: Path) -> Path:
+    try:
+        root_stat = output_root.lstat()
+        root = output_root.resolve(strict=True)
+    except OSError as exc:
+        raise PosterError("output root must be an existing directory") from exc
+    if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse(root_stat):
+        raise PosterError("output root must be a no-follow directory")
+    return root
+
+
+def _safe_directory(root: Path, relative: Path) -> Path:
+    if relative.is_absolute() or ".." in relative.parts:
+        raise PosterError("output path is outside output root")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.exists():
+            current_stat = current.lstat()
+            if not stat.S_ISDIR(current_stat.st_mode) or _is_reparse(current_stat):
+                raise PosterError("output path contains a followed link")
+        else:
+            try:
+                current.mkdir()
+            except OSError as exc:
+                raise PosterError(f"cannot create output directory: {relative}") from exc
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise PosterError("output path is outside output root")
+    return resolved
+
+
+def _safe_destination(root: Path, parent: Path, filename: str) -> Path:
+    if Path(filename).name != filename or filename in {"", ".", ".."}:
+        raise PosterError("output filename is unsafe")
+    parent_stat = parent.lstat()
+    if not stat.S_ISDIR(parent_stat.st_mode) or _is_reparse(parent_stat):
+        raise PosterError("output path contains a followed link")
+    destination = parent / filename
+    if not destination.parent.resolve(strict=True).is_relative_to(root):
+        raise PosterError("output path is outside output root")
+    return destination
+
+
+def _atomic_replace_bytes(path: Path, content: bytes) -> None:
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError as exc:
+        raise PosterError(f"cannot write poster artifact: {path.name}") from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _is_reparse(path_stat: os.stat_result) -> bool:
+    attributes = getattr(path_stat, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
