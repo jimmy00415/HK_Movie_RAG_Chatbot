@@ -22,6 +22,7 @@ from openpyxl import Workbook
 from hk_movie_rag import posters, release_data, release_manifest
 from hk_movie_rag.cli import main
 from hk_movie_rag.config import ExpectedCounts, GcpSettings, Settings
+from hk_movie_rag.release_lock import ReleaseLockError
 from hk_movie_rag.release_manifest import (
     ManifestError,
     build_release_manifest,
@@ -849,29 +850,32 @@ def test_rollback_never_clobbers_competing_manifest(
         valid_release.manifest_path.write_bytes(prior)
     competing = b"competing-successful-publisher\n"
     original_rebind = release_manifest._rebind_release_artifacts
+    post_install_gate_failed = False
+    candidate_was_installed = False
 
     def fail_current_post_install(*args: object, **kwargs: object) -> None:
+        nonlocal candidate_was_installed, post_install_gate_failed
         if kwargs.get("require_manifest") is True and kwargs.get("lock") is False:
+            candidate_was_installed = valid_release.manifest_path.is_file()
+            post_install_gate_failed = True
             raise ManifestError("installed candidate failed its final gate")
         original_rebind(*args, **kwargs)
 
     monkeypatch.setattr(
         release_manifest, "_rebind_release_artifacts", fail_current_post_install
     )
-    def fail_held_post_install(*args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise ManifestError("installed candidate failed its final gate")
-
-    monkeypatch.setattr(
-        release_manifest, "_verify_held_file", fail_held_post_install, raising=False
-    )
     original_rollback = release_manifest._rollback_release_manifest
+    candidate_owned_rollback_ran = False
 
     def install_competitor_then_rollback(*args: object, **kwargs: object) -> None:
+        nonlocal candidate_owned_rollback_ran
+        assert kwargs["failed_binding"] is not None
+        assert kwargs["failed_content"] is not None
         replacement = valid_release.manifest_path.with_name(".competing-manifest")
         replacement.write_bytes(competing)
         os.replace(replacement, valid_release.manifest_path)
         original_rollback(*args, **kwargs)
+        candidate_owned_rollback_ran = True
 
     monkeypatch.setattr(
         release_manifest,
@@ -881,6 +885,9 @@ def test_rollback_never_clobbers_competing_manifest(
 
     with pytest.raises(ManifestError):
         build_release_manifest(valid_release.settings)
+    assert candidate_was_installed
+    assert post_install_gate_failed
+    assert candidate_owned_rollback_ran
     assert valid_release.manifest_path.read_bytes() == competing
 
 
@@ -980,6 +987,42 @@ def test_cli_converts_malformed_yaml_to_status_2(
     assert exc_info.value.code == 2
     captured = capsys.readouterr()
     assert "configuration YAML is invalid" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("command", ["build-manifest", "verify-release"])
+@pytest.mark.parametrize("phase", ["acquire", "release"])
+def test_cli_converts_release_lock_failures_to_status_2(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    phase: str,
+) -> None:
+    if command == "verify-release":
+        build_release_manifest(valid_release.settings)
+
+    @contextmanager
+    def failing_guard(*args: object, **kwargs: object) -> Iterator[None]:
+        del args, kwargs
+        if phase == "acquire":
+            raise ReleaseLockError("synthetic acquire failure")
+        yield
+        raise ReleaseLockError("synthetic release failure")
+
+    monkeypatch.setattr(release_manifest, "_release_guard", failing_guard)
+    argv = ["hk-movie-rag", command]
+    if command == "verify-release":
+        argv.append(str(valid_release.manifest_path))
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert f"synthetic {phase} failure" in captured.err
     assert "Traceback" not in captured.err
 
 

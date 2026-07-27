@@ -11,6 +11,7 @@ from .config import ConfigError, Settings
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
+from .release_lock import ReleaseLockError
 from .release_manifest import ManifestError, build_release_manifest, verify_release_manifest
 from .staging import StagingError, validate_analysis_submission, validate_poster_submission
 
@@ -35,7 +36,7 @@ def main() -> None:
     if args.command == "verify-release":
         try:
             result = verify_release_manifest(args.path)
-        except (ConfigError, ManifestError) as exc:
+        except (ConfigError, ManifestError, ReleaseLockError) as exc:
             parser.error(str(exc))
         print(
             json.dumps(
@@ -72,7 +73,7 @@ def main() -> None:
     elif args.command == "build-manifest":
         try:
             manifest = build_release_manifest(settings)
-        except (ConfigError, ManifestError) as exc:
+        except (ConfigError, ManifestError, ReleaseLockError) as exc:
             parser.error(str(exc))
         print(
             json.dumps(
