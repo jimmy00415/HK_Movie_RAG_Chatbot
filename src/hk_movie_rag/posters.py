@@ -8,7 +8,7 @@ import os
 import secrets
 import stat
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -583,12 +583,23 @@ def _safe_destination(root: Path, parent: Path, filename: str) -> Path:
     return destination
 
 
-def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
+def _atomic_replace_bytes(
+    root: Path,
+    path: Path,
+    content: bytes,
+    *,
+    pre_install: Callable[[], None] | None = None,
+    post_install: Callable[[], None] | None = None,
+) -> None:
     temporary_path: Path | None = None
     committed = False
+    installed_identity: tuple[int, int] | None = None
     with _locked_output_ancestors(root, path.parent) as guard:
         try:
             _require_ancestor_identities(root, path.parent, guard.identities)
+            if pre_install is not None:
+                pre_install()
+                _require_ancestor_identities(root, path.parent, guard.identities)
             if os.name == "nt":
                 import msvcrt
 
@@ -625,6 +636,11 @@ def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
                             raise PosterError(
                                 f"installed poster artifact content changed: {path.name}"
                             )
+                        if post_install is not None:
+                            post_install()
+                            _require_ancestor_identities(
+                                root, path.parent, guard.identities
+                            )
                         committed = True
                     finally:
                         if not committed:
@@ -650,6 +666,10 @@ def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
                 installed_stat = path.lstat()
                 if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(installed_stat):
                     raise PosterError(f"cannot write poster artifact: {path.name}")
+                installed_identity = (installed_stat.st_dev, installed_stat.st_ino)
+                if post_install is not None:
+                    post_install()
+                    _require_ancestor_identities(root, path.parent, guard.identities)
                 committed = True
         except OSError as exc:
             raise PosterError(f"cannot write poster artifact: {path.name}") from exc
@@ -661,6 +681,14 @@ def _atomic_replace_bytes(root: Path, path: Path, content: bytes) -> None:
                     pass
                 else:
                     temporary_path.unlink(missing_ok=True)
+            if not committed and installed_identity is not None:
+                try:
+                    installed_stat = path.lstat()
+                except OSError:
+                    pass
+                else:
+                    if (installed_stat.st_dev, installed_stat.st_ino) == installed_identity:
+                        path.unlink(missing_ok=True)
 
 
 @contextmanager

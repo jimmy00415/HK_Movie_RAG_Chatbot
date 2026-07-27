@@ -1,0 +1,1093 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import shutil
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from openpyxl import Workbook
+
+from hk_movie_rag import release_manifest
+from hk_movie_rag.cli import main
+from hk_movie_rag.config import ExpectedCounts, GcpSettings, Settings
+from hk_movie_rag.release_manifest import (
+    ManifestError,
+    build_release_manifest,
+    verify_release_manifest,
+)
+
+
+@dataclass(frozen=True)
+class ReleaseFixture:
+    root: Path
+    settings: Settings
+    release_dir: Path
+    manifest_path: Path
+    source_manifest: Path
+    issue_ledger: Path
+    artifact_bytes: dict[str, bytes]
+
+
+@pytest.fixture
+def valid_release(tmp_path: Path) -> ReleaseFixture:
+    return _make_release(tmp_path)
+
+
+def test_manifest_verifier_rejects_tampered_artifact(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if verification trusts declared digests instead of current bytes."""
+    build_release_manifest(valid_release.settings)
+    (valid_release.release_dir / "movies.csv").write_bytes(b"tampered")
+
+    with pytest.raises(ManifestError, match="SHA-256 mismatch"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+def test_manifest_requires_one_poster_state_per_movie(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if an omitted poster state can still authorize the full movie set."""
+    poster_path = valid_release.release_dir / "poster_manifest.parquet"
+    rows = pq.read_table(poster_path).to_pylist()
+    _write_parquet(poster_path, rows[:-1], pq.read_schema(poster_path))
+
+    with pytest.raises(ManifestError, match="poster rows=1, release movies=2"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+def test_manifest_is_deterministic_and_uses_only_source_evidence(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if runtime time, host paths, secrets, or unsorted artifacts leak in."""
+    first = build_release_manifest(valid_release.settings)
+    first_bytes = valid_release.manifest_path.read_bytes()
+    second = build_release_manifest(valid_release.settings)
+    second_bytes = valid_release.manifest_path.read_bytes()
+    payload = json.loads(first_bytes)
+
+    assert second == first
+    assert second_bytes == first_bytes
+    assert payload["source_generated_at"] == "2026-07-17T04:08:41.762998+00:00"
+    assert payload["source_manifest_sha256"] == _sha256(valid_release.source_manifest)
+    assert [item["relative_path"] for item in payload["artifacts"]] == sorted(
+        item["relative_path"] for item in payload["artifacts"]
+    )
+    assert payload["expected_counts"] == {
+        "audit_rows": 1,
+        "pilot_movies": 1,
+        "quarantine_movies": 1,
+        "release_movies": 2,
+        "tier_counts": {"A": 1, "S": 1},
+    }
+    assert payload["poster_state_counts"] == {
+        "content_conflict": 0,
+        "machine_passed": 1,
+        "missing": 1,
+        "placeholder": 0,
+    }
+    manifest_text = first_bytes.decode("utf-8")
+    assert str(valid_release.root) not in manifest_text
+    assert "credential" not in manifest_text.casefold()
+    assert "access_token" not in manifest_text.casefold()
+    assert "\\" not in manifest_text
+    assert first.artifact_count == 6
+
+
+def test_manifest_verifier_enforces_fail_closed_order(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if later checks obscure the first governed blocking failure."""
+    build_release_manifest(valid_release.settings)
+    original = _load_manifest(valid_release.manifest_path)
+    movies_csv = valid_release.release_dir / "movies.csv"
+
+    payload = _deepcopy(original)
+    payload["unexpected"] = True
+    payload["source_manifest_sha256"] = "0" * 64
+    movies_csv.unlink()
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="schema validity"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    payload = _deepcopy(original)
+    payload["source_manifest_sha256"] = "0" * 64
+    movies_csv.unlink()
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="source-manifest identity"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    _write_manifest(valid_release.manifest_path, original)
+    movies_csv.unlink()
+    with pytest.raises(ManifestError, match="artifact does not exist"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    payload = _deepcopy(original)
+    entry = _artifact(payload, "movies.csv")
+    entry["size_bytes"] = int(entry["size_bytes"]) + 1
+    entry["row_count"] = 999
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="size mismatch"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    payload = _deepcopy(original)
+    _artifact(payload, "movies.csv")["row_count"] = 999
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="row-count mismatch"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    duplicate_rows = _movie_rows()
+    duplicate_rows[1]["movie_id"] = duplicate_rows[0]["movie_id"]
+    movie_parquet = valid_release.release_dir / "movies.parquet"
+    _write_parquet(movie_parquet, duplicate_rows, pq.read_schema(movie_parquet))
+    payload = _deepcopy(original)
+    _rebind_artifact(payload, valid_release.root, "movies.parquet")
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="unique IDs"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    pilot_path = valid_release.release_dir / "pilot_movies.parquet"
+    pilot_rows = pq.read_table(pilot_path).to_pylist()
+    pilot_rows[0]["movie_id"] = "1999_UNKNOWN_999"
+    _write_parquet(pilot_path, pilot_rows, pq.read_schema(pilot_path))
+    payload = _deepcopy(original)
+    _rebind_artifact(payload, valid_release.root, "pilot_movies.parquet")
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="foreign-key membership"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    poster_path = valid_release.release_dir / "poster_manifest.parquet"
+    poster_rows = pq.read_table(poster_path).to_pylist()
+    poster_rows[0]["quality_status"] = "missing"
+    _write_parquet(poster_path, poster_rows, pq.read_schema(poster_path))
+    payload = _deepcopy(original)
+    _rebind_artifact(payload, valid_release.root, "poster_manifest.parquet")
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="poster-state reconciliation"):
+        verify_release_manifest(valid_release.manifest_path)
+
+    _restore_release_artifacts(valid_release)
+    _write_issue_ledger(valid_release.issue_ledger, ["1970_GSQ_001"])
+    _rebind_source_manifest(valid_release)
+    payload = _deepcopy(original)
+    payload["source_manifest_sha256"] = _sha256(valid_release.source_manifest)
+    _write_manifest(valid_release.manifest_path, payload)
+    with pytest.raises(ManifestError, match="Quarantine disjointness"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+@pytest.mark.parametrize("missing_name", ["movies.csv", "poster_manifest.parquet"])
+def test_builder_rejects_missing_authoritative_artifact(
+    valid_release: ReleaseFixture, missing_name: str
+) -> None:
+    """Breaks if a partial canonical Release can publish an authority file."""
+    (valid_release.release_dir / missing_name).unlink()
+
+    with pytest.raises(ManifestError, match="authoritative artifact missing"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+def test_builder_rejects_stale_extra_release_artifact(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if unmanifested Release payloads can coexist with the authority."""
+    (valid_release.release_dir / "stale.parquet").write_bytes(b"stale")
+
+    with pytest.raises(ManifestError, match="unexpected authoritative artifact"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+def test_builder_replaces_manifest_hardlink_without_mutating_target(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if manifest publication follows an existing hard link."""
+    protected = valid_release.root / "protected.json"
+    protected.write_bytes(b"protected")
+    os.link(protected, valid_release.manifest_path)
+
+    build_release_manifest(valid_release.settings)
+
+    assert protected.read_bytes() == b"protected"
+    assert not os.path.samefile(protected, valid_release.manifest_path)
+    assert not list(valid_release.release_dir.glob(".*.tmp"))
+
+
+def test_verifier_rejects_linked_artifact_before_reading_outside(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if verification follows an artifact link outside the repository."""
+    build_release_manifest(valid_release.settings)
+    target = valid_release.root.parent / "outside.csv"
+    target.write_bytes((valid_release.release_dir / "movies.csv").read_bytes())
+    artifact = valid_release.release_dir / "movies.csv"
+    artifact.unlink()
+    try:
+        artifact.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symbolic links are unavailable: {exc}")
+
+    with pytest.raises(ManifestError, match="no-follow"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+def test_builder_rejects_canonical_movies_that_diverge_from_bound_source(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if self-consistent canonical files can replace formal source values."""
+    rows = _movie_rows()
+    rows[0]["english_title"] = "Fabricated title"
+    _write_csv(valid_release.release_dir / "movies.csv", rows)
+    movie_parquet = valid_release.release_dir / "movies.parquet"
+    _write_parquet(movie_parquet, rows, pq.read_schema(movie_parquet))
+
+    with pytest.raises(ManifestError, match="source reconciliation"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_builder_rejects_rights_unknown_publishable_primary_poster(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if rights-unknown media can be authorized for production serving."""
+    path = valid_release.release_dir / "poster_manifest.parquet"
+    rows = pq.read_table(path).to_pylist()
+    rows[0]["publishable"] = True
+    rows[0]["is_primary"] = True
+    _write_parquet(path, rows, pq.read_schema(path))
+
+    with pytest.raises(ManifestError, match="poster policy"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_builder_requires_bound_source_validation_22_of_22(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if a hash-bound but failed validation report can authorize Release."""
+    valid_release.settings.source_validation.write_text(
+        json.dumps(
+            {
+                "ok": False,
+                "checks_passed": 21,
+                "checks_total": 22,
+                "checks": [{"ok": True}] * 21 + [{"ok": False}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _rebind_source_file(valid_release, valid_release.settings.source_validation)
+
+    with pytest.raises(ManifestError, match="source validation.*22/22"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_builder_requires_pilot_ids_to_equal_tier_flags(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if a pilot can move to an unflagged Release movie without detection."""
+    path = valid_release.release_dir / "pilot_movies.parquet"
+    rows = pq.read_table(path).to_pylist()
+    rows[0]["movie_id"] = "1970_YCCS_001"
+    _write_parquet(path, rows, pq.read_schema(path))
+
+    with pytest.raises(ManifestError, match="pilot/tier reconciliation"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_builder_rejects_wrong_arrow_types(valid_release: ReleaseFixture) -> None:
+    """Breaks if matching column names conceal a changed canonical storage type."""
+    path = valid_release.release_dir / "movie_tiers.parquet"
+    rows = pq.read_table(path).to_pylist()
+    for row in rows:
+        row["pilot_movie"] = str(row["pilot_movie"]).lower()
+    schema = pa.schema(
+        [
+            ("movie_id", pa.string()),
+            ("tier", pa.string()),
+            ("tier_reason", pa.string()),
+            ("human_review", pa.string()),
+            ("pilot_movie", pa.string()),
+        ]
+    )
+    _write_parquet(path, rows, schema)
+
+    with pytest.raises(ManifestError, match="data schema invalid.*Arrow schema"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_verifier_rejects_unsorted_artifact_array(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if verifier sorting conceals noncanonical manifest bytes."""
+    build_release_manifest(valid_release.settings)
+    payload = _load_manifest(valid_release.manifest_path)
+    artifacts = payload["artifacts"]
+    assert isinstance(artifacts, list)
+    artifacts.reverse()
+    _write_manifest(valid_release.manifest_path, payload)
+
+    with pytest.raises(ManifestError, match="artifacts are not sorted"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+def test_corrupt_quarantine_workbook_is_governed_error(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if malformed Office ZIP bytes escape the CLI's ManifestError boundary."""
+    valid_release.issue_ledger.write_bytes(b"not-an-xlsx")
+    _rebind_source_file(valid_release, valid_release.issue_ledger)
+
+    with pytest.raises(ManifestError, match="ledger is unreadable"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_cli_converts_manifest_error_to_status_2(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if governed manifest failures escape as tracebacks or status 1."""
+    valid_release.issue_ledger.write_bytes(b"not-an-xlsx")
+    _rebind_source_file(valid_release, valid_release.issue_ledger)
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(sys, "argv", ["hk-movie-rag", "build-manifest"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "ledger is unreadable" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_builder_rejects_unbound_poster_identity_and_evidence(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if a row can authorize media not bound to its movie and state."""
+    path = valid_release.release_dir / "poster_manifest.parquet"
+    rows = pq.read_table(path).to_pylist()
+    rows[0].update(
+        {
+            "asset_id": "unbound-asset",
+            "source_object_uri": "",
+            "original_object_uri": "../outside.jpg",
+            "derived_object_uri": "NUL",
+            "content_sha256": "",
+            "detected_format": "",
+            "detected_mime_type": "",
+            "detected_extension": "",
+            "width": None,
+            "height": None,
+            "color_mode": "",
+            "byte_length": None,
+            "rights_status": "cleared",
+            "publishable": True,
+            "is_primary": True,
+        }
+    )
+    _write_parquet(path, rows, pq.read_schema(path))
+
+    with pytest.raises(ManifestError, match="poster policy"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_builder_verifies_every_declared_source_artifact(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if unconfigured source-manifest evidence can be missing or false."""
+    payload = json.loads(valid_release.source_manifest.read_text(encoding="utf-8"))
+    payload["artifacts"].append(
+        {
+            "filename": "contract.pdf",
+            "size_bytes": 99,
+            "sha256": "f" * 64,
+        }
+    )
+    payload["artifact_count"] = len(payload["artifacts"])
+    _write_manifest(valid_release.source_manifest, payload)
+
+    with pytest.raises(ManifestError, match="source-manifest identity.*contract.pdf"):
+        build_release_manifest(valid_release.settings)
+
+
+def test_late_release_file_blocks_manifest_publication(
+    valid_release: ReleaseFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if namespace drift after preflight can coexist with a new authority."""
+    original_writer = release_manifest._atomic_replace_bytes
+
+    def insert_late_file(
+        root: Path, path: Path, content: bytes, **kwargs: object
+    ) -> None:
+        (valid_release.release_dir / "late.parquet").write_bytes(b"late")
+        original_writer(root, path, content, **kwargs)
+
+    monkeypatch.setattr(release_manifest, "_atomic_replace_bytes", insert_late_file)
+
+    with pytest.raises(ManifestError, match="unexpected authoritative artifact"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+def test_builder_binds_exact_v12_placeholder_signature(
+    valid_release: ReleaseFixture,
+) -> None:
+    """Breaks if any fabricated repeated hash can replace the known placeholder."""
+    path = valid_release.release_dir / "poster_manifest.parquet"
+    rows = pq.read_table(path).to_pylist()
+    for row in rows:
+        movie_id = str(row["movie_id"])
+        row.update(
+            {
+                "source_object_uri": f"{movie_id}.jpg",
+                "original_object_uri": "",
+                "derived_object_uri": "",
+                "quarantine_object_uri": "",
+                "content_sha256": "e" * 64,
+                "detected_format": "PNG",
+                "detected_mime_type": "image/png",
+                "detected_extension": ".png",
+                "width": 65,
+                "height": 91,
+                "color_mode": "RGBA",
+                "byte_length": 955,
+                "quality_status": "placeholder",
+            }
+        )
+    _write_parquet(path, rows, pq.read_schema(path))
+    expected = replace(
+        valid_release.settings.expected,
+        poster_states={
+            "machine_passed": 0,
+            "content_conflict": 0,
+            "placeholder": 2,
+            "missing": 0,
+        },
+    )
+    settings = replace(valid_release.settings, expected=expected)
+
+    with pytest.raises(ManifestError, match="placeholder signature"):
+        build_release_manifest(settings)
+
+
+def test_post_install_namespace_failure_removes_new_manifest(
+    valid_release: ReleaseFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if a failed final namespace gate leaves a newly installed authority."""
+    original_scan = release_manifest._scan_release_namespace
+    calls = 0
+
+    def fail_post_install(release_dir: Path, *, allow_manifest: bool) -> None:
+        nonlocal calls
+        calls += 1
+        original_scan(release_dir, allow_manifest=allow_manifest)
+        if calls == 3:
+            raise ManifestError("unexpected authoritative artifact: late.parquet")
+
+    monkeypatch.setattr(
+        release_manifest, "_scan_release_namespace", fail_post_install
+    )
+
+    with pytest.raises(ManifestError, match="unexpected authoritative artifact"):
+        build_release_manifest(valid_release.settings)
+    assert not valid_release.manifest_path.exists()
+
+
+def test_v12_poster_authority_cannot_be_weakened_by_config() -> None:
+    """Breaks if mutable expected counts can disable the frozen v1.2 digest."""
+    with pytest.raises(ManifestError, match="frozen poster counts"):
+        release_manifest._verify_v12_poster_authority(
+            release_version="v1.2",
+            release_count=4658,
+            expected_counts={
+                "machine_passed": 4658,
+                "content_conflict": 0,
+                "placeholder": 0,
+                "missing": 0,
+            },
+            semantic_sha256="0" * 64,
+        )
+
+
+def _make_release(root: Path) -> ReleaseFixture:
+    release_dir = root / "data" / "release" / "v0.1"
+    schema_dir = root / "schemas"
+    source_dir = root / "FinalDelivery_2026-07-16"
+    config_dir = root / "config"
+    for path in (release_dir, schema_dir, source_dir, config_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    actual_schema_dir = Path(__file__).resolve().parents[1] / "schemas"
+    for name in (
+        "movie.schema.json",
+        "media_asset.schema.json",
+        "release_manifest.schema.json",
+    ):
+        shutil.copy2(actual_schema_dir / name, schema_dir / name)
+
+    _write_csv(release_dir / "movies.csv", _movie_rows())
+    _write_parquet(
+        release_dir / "movies.parquet",
+        _movie_rows(),
+        pa.schema([(name, pa.string()) for name in _movie_rows()[0]]),
+    )
+    _write_parquet(
+        release_dir / "movie_tiers.parquet",
+        [
+            {
+                "movie_id": "1970_GSQ_001",
+                "tier": "S",
+                "tier_reason": "reason",
+                "human_review": "required",
+                "pilot_movie": True,
+            },
+            {
+                "movie_id": "1970_YCCS_001",
+                "tier": "A",
+                "tier_reason": "reason",
+                "human_review": "not_required",
+                "pilot_movie": False,
+            },
+        ],
+        pa.schema(
+            [
+                ("movie_id", pa.string()),
+                ("tier", pa.string()),
+                ("tier_reason", pa.string()),
+                ("human_review", pa.string()),
+                ("pilot_movie", pa.bool_()),
+            ]
+        ),
+    )
+    _write_parquet(
+        release_dir / "pilot_movies.parquet",
+        [
+            {
+                "movie_id": "1970_GSQ_001",
+                "handbook_genre": "drama",
+                "evidence_note": "note",
+                "evidence_url": "https://example.com/evidence",
+                "source_record_id": "record-1",
+            }
+        ],
+        _strings_schema(
+            "movie_id",
+            "handbook_genre",
+            "evidence_note",
+            "evidence_url",
+            "source_record_id",
+        ),
+    )
+    _write_parquet(
+        release_dir / "enrichment_provenance.parquet",
+        [
+            {
+                "movie_id": "1970_YCCS_001",
+                "chinese_title": "玉女嬉春",
+                "release_date": "1970-01-02",
+                "field_name": "english_title",
+                "original_value": "",
+                "filled_value": "Spring",
+                "source_label": "source",
+                "source_url": "https://example.com/source",
+                "source_record_id": "record-2",
+                "match_method": "exact",
+                "confidence": "1",
+                "matched_imdb_id": "tt0000001",
+                "retrieved_at": "2026-07-17T00:00:00.000000",
+                "notes": "",
+            }
+        ],
+        _strings_schema(
+            "movie_id",
+            "chinese_title",
+            "release_date",
+            "field_name",
+            "original_value",
+            "filled_value",
+            "source_label",
+            "source_url",
+            "source_record_id",
+            "match_method",
+            "confidence",
+            "matched_imdb_id",
+            "retrieved_at",
+            "notes",
+        ),
+    )
+    _write_parquet(
+        release_dir / "poster_manifest.parquet",
+        _poster_rows(),
+        _poster_schema(),
+    )
+
+    issue_ledger = source_dir / "issue-ledger.xlsx"
+    _write_issue_ledger(issue_ledger, ["1980_QUARANTINE_001"])
+    placeholders = {
+        "movies.csv": source_dir / "source-movies.csv",
+        "movies.xlsx": source_dir / "source-movies.xlsx",
+        "tiers.xlsx": source_dir / "source-tiers.xlsx",
+        "validation.json": source_dir / "validation.json",
+    }
+    _write_source_movie_csv(placeholders["movies.csv"])
+    _write_source_movies_workbook(placeholders["movies.xlsx"])
+    _write_source_tiers_workbook(placeholders["tiers.xlsx"])
+    placeholders["validation.json"].write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "checks_passed": 22,
+                "checks_total": 22,
+                "checks": [{"ok": True} for _ in range(22)],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    source_manifest = source_dir / "manifest_v1.2.json"
+    _write_source_manifest(source_manifest, issue_ledger, placeholders)
+
+    (config_dir / "local.yaml").write_text(
+        """release_version: v0.1
+source_manifest: FinalDelivery_2026-07-16/manifest_v1.2.json
+source_validation: FinalDelivery_2026-07-16/validation.json
+movies_csv: FinalDelivery_2026-07-16/source-movies.csv
+movies_xlsx: FinalDelivery_2026-07-16/source-movies.xlsx
+tiers_xlsx: FinalDelivery_2026-07-16/source-tiers.xlsx
+issue_ledger_xlsx: FinalDelivery_2026-07-16/issue-ledger.xlsx
+inventory_roots: [FinalDelivery_2026-07-16]
+canonical_poster_roots:
+  - path: FinalDelivery_2026-07-16
+    recursive: false
+expected:
+  release_movies: 2
+  quarantine_movies: 1
+  tier_counts: {S: 1, A: 1}
+  pilot_movies: 1
+  audit_rows: 1
+  poster_states:
+    machine_passed: 1
+    content_conflict: 0
+    placeholder: 0
+    missing: 1
+""",
+        encoding="utf-8",
+    )
+    (config_dir / "gcp.yaml").write_text(
+        """project_id: test-project
+region: us-central1
+required_account: test@example.com
+archive_bucket_template: test-{project_id}
+archive_prefix: source/v0.1
+required_services: [storage.googleapis.com]
+""",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        repo_root=root.resolve(),
+        release_version="v0.1",
+        source_manifest=source_manifest.resolve(),
+        source_validation=placeholders["validation.json"].resolve(),
+        movies_csv=placeholders["movies.csv"].resolve(),
+        movies_xlsx=placeholders["movies.xlsx"].resolve(),
+        tiers_xlsx=placeholders["tiers.xlsx"].resolve(),
+        issue_ledger_xlsx=issue_ledger.resolve(),
+        inventory_roots=(source_dir.resolve(),),
+        canonical_poster_roots=(),
+        expected=ExpectedCounts(
+            release_movies=2,
+            quarantine_movies=1,
+            tier_counts={"S": 1, "A": 1},
+            pilot_movies=1,
+            audit_rows=1,
+            poster_states={
+                "machine_passed": 1,
+                "content_conflict": 0,
+                "placeholder": 0,
+                "missing": 1,
+            },
+        ),
+        gcp=GcpSettings(
+            project_id="test-project",
+            region="us-central1",
+            required_account="test@example.com",
+            archive_bucket_template="test-{project_id}",
+            archive_prefix="source/v0.1",
+            required_services=("storage.googleapis.com",),
+        ),
+    )
+    return ReleaseFixture(
+        root=root,
+        settings=settings,
+        release_dir=release_dir,
+        manifest_path=release_dir / "release_manifest.json",
+        source_manifest=source_manifest,
+        issue_ledger=issue_ledger,
+        artifact_bytes={
+            filename: (release_dir / filename).read_bytes()
+            for filename in (
+                "enrichment_provenance.parquet",
+                "movie_tiers.parquet",
+                "movies.csv",
+                "movies.parquet",
+                "pilot_movies.parquet",
+                "poster_manifest.parquet",
+            )
+        },
+    )
+
+
+def _restore_release_artifacts(fixture: ReleaseFixture) -> None:
+    for filename, content in fixture.artifact_bytes.items():
+        (fixture.release_dir / filename).write_bytes(content)
+
+
+def _movie_rows() -> list[dict[str, str]]:
+    return [
+        {
+            "movie_id": "1970_GSQ_001",
+            "chinese_title": "高山青",
+            "english_title": "The Evergreen Mountains",
+            "release_date": "1970-01-01",
+            "production_region": "Hong Kong",
+            "director": "Director A",
+            "screenwriter": "Writer A",
+            "cast": "Cast A",
+            "genre": "Drama",
+            "runtime_minutes": "90",
+            "production_company": "Company A",
+            "data_source": "HKFA",
+        },
+        {
+            "movie_id": "1970_YCCS_001",
+            "chinese_title": "玉女嬉春",
+            "english_title": "Spring",
+            "release_date": "1970-01-02",
+            "production_region": "Hong Kong",
+            "director": "Director B",
+            "screenwriter": "Writer B",
+            "cast": "Cast B",
+            "genre": "Comedy",
+            "runtime_minutes": "88",
+            "production_company": "Company B",
+            "data_source": "HKFA",
+        },
+    ]
+
+
+def _poster_rows() -> list[dict[str, object]]:
+    base: dict[str, object] = {
+        "asset_type": "poster",
+        "source_object_uri": "1970_GSQ_001.jpg",
+        "original_object_uri": "assets/posters/originals/1970_GSQ_001.jpg",
+        "derived_object_uri": "assets/posters/derived/1970_GSQ_001.webp",
+        "quarantine_object_uri": "",
+        "content_sha256": "a" * 64,
+        "detected_format": "JPEG",
+        "detected_mime_type": "image/jpeg",
+        "detected_extension": ".jpg",
+        "width": 600,
+        "height": 900,
+        "color_mode": "RGB",
+        "byte_length": 100,
+        "identity_confidence": None,
+        "source_url": None,
+        "rights_status": "unknown",
+        "version": 1,
+        "is_primary": False,
+        "publishable": False,
+        "created_at": None,
+        "reviewed_at": None,
+    }
+    passed = {
+        **base,
+        "asset_id": "poster:1970_GSQ_001:v1",
+        "movie_id": "1970_GSQ_001",
+        "quality_status": "machine_passed",
+    }
+    missing = {
+        **base,
+        "asset_id": "poster:1970_YCCS_001:v1",
+        "movie_id": "1970_YCCS_001",
+        "source_object_uri": "",
+        "original_object_uri": "",
+        "derived_object_uri": "",
+        "content_sha256": "",
+        "detected_format": "",
+        "detected_mime_type": "",
+        "detected_extension": "",
+        "width": None,
+        "height": None,
+        "color_mode": "",
+        "byte_length": None,
+        "quality_status": "missing",
+    }
+    return [passed, missing]
+
+
+def _poster_schema() -> pa.Schema:
+    return pa.schema(
+        [
+            ("asset_id", pa.string()),
+            ("movie_id", pa.string()),
+            ("asset_type", pa.string()),
+            ("source_object_uri", pa.string()),
+            ("original_object_uri", pa.string()),
+            ("derived_object_uri", pa.string()),
+            ("quarantine_object_uri", pa.string()),
+            ("content_sha256", pa.string()),
+            ("detected_format", pa.string()),
+            ("detected_mime_type", pa.string()),
+            ("detected_extension", pa.string()),
+            ("width", pa.int32()),
+            ("height", pa.int32()),
+            ("color_mode", pa.string()),
+            ("byte_length", pa.int64()),
+            ("quality_status", pa.string()),
+            ("identity_confidence", pa.float64()),
+            ("source_url", pa.string()),
+            ("rights_status", pa.string()),
+            ("version", pa.int32()),
+            ("is_primary", pa.bool_()),
+            ("publishable", pa.bool_()),
+            ("created_at", pa.string()),
+            ("reviewed_at", pa.string()),
+        ]
+    )
+
+
+def _strings_schema(*names: str) -> pa.Schema:
+    return pa.schema([(name, pa.string()) for name in names])
+
+
+def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _write_parquet(
+    path: Path, rows: list[dict[str, object]], schema: pa.Schema
+) -> None:
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+
+
+def _write_issue_ledger(path: Path, movie_ids: list[str]) -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "隔離記錄"
+    sheet.append(["影片唯一ID"])
+    for movie_id in movie_ids:
+        sheet.append([movie_id])
+    workbook.save(path)
+
+
+def _write_source_movie_csv(path: Path) -> None:
+    columns = [
+        "影片唯一ID",
+        "中文片名",
+        "英文片名",
+        "上映日期",
+        "出品地區",
+        "導演",
+        "編劇",
+        "主演",
+        "影片類型",
+        "片長",
+        "出品公司",
+        "數據來源",
+    ]
+    rows = [
+        dict(zip(columns, row.values(), strict=True))
+        for row in _movie_rows()
+    ]
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _write_source_movies_workbook(path: Path) -> None:
+    columns = [
+        "影片唯一ID",
+        "中文片名",
+        "上映日期",
+        "field_name",
+        "original_value",
+        "filled_value",
+        "source_label",
+        "source_url",
+        "source_record_id",
+        "match_method",
+        "confidence",
+        "matched_imdb_id",
+        "retrieved_at",
+        "notes",
+    ]
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "補全審計"
+    sheet.append(columns)
+    row = pq.read_table(
+        path.parents[1] / "data" / "release" / "v0.1" / "enrichment_provenance.parquet"
+    ).to_pylist()[0]
+    sheet.append(
+        [
+            row["movie_id"],
+            row["chinese_title"],
+            row["release_date"],
+            *[row[column] for column in columns[3:]],
+        ]
+    )
+    workbook.save(path)
+
+
+def _write_source_tiers_workbook(path: Path) -> None:
+    movie_columns = [
+        "影片唯一ID",
+        "中文片名",
+        "英文片名",
+        "上映日期",
+        "出品地區",
+        "導演",
+        "編劇",
+        "主演",
+        "影片類型",
+        "片長",
+        "出品公司",
+        "數據來源",
+    ]
+    tier_columns = [*movie_columns, "分級", "分級依據", "人工覆核", "試點影片"]
+    workbook = Workbook()
+    tier_sheet = workbook.active
+    tier_sheet.title = "分級片單"
+    tier_sheet.append(tier_columns)
+    movies = _movie_rows()
+    tiers = [("S", "reason", "required", True), ("A", "reason", "not_required", False)]
+    for movie, tier in zip(movies, tiers, strict=True):
+        tier_sheet.append([*movie.values(), *tier])
+    pilot_columns = [
+        *tier_columns,
+        "手冊類型",
+        "類型證據說明",
+        "類型證據網址",
+        "來源記錄ID",
+        "權威層級",
+    ]
+    pilot_sheet = workbook.create_sheet("首批試點")
+    pilot_sheet.append(pilot_columns)
+    pilot_sheet.append(
+        [
+            *movies[0].values(),
+            *tiers[0],
+            "drama",
+            "note",
+            "https://example.com/evidence",
+            "record-1",
+            "primary",
+        ]
+    )
+    workbook.save(path)
+
+
+def _write_source_manifest(
+    path: Path, issue_ledger: Path, placeholders: dict[str, Path]
+) -> None:
+    artifacts = [issue_ledger, *placeholders.values()]
+    payload = {
+        "version": "v0.1",
+        "generated_at": "2026-07-17T04:08:41.762998+00:00",
+        "validation_ok": True,
+        "validation_checks": "22/22",
+        "artifact_count": len(artifacts),
+        "artifacts": [
+            {
+                "filename": artifact.name,
+                "size_bytes": artifact.stat().st_size,
+                "sha256": _sha256(artifact),
+            }
+            for artifact in sorted(artifacts, key=lambda item: item.name)
+        ],
+        "delivery_contract": {
+            "release_rows": 2,
+            "quarantine_rows": 1,
+            "candidate_rows": 3,
+            "tier_counts": {"S": 1, "A": 1},
+            "pilot_count": 1,
+            "audited_change_rows": 1,
+        },
+    }
+    _write_manifest(path, payload)
+
+
+def _rebind_source_manifest(fixture: ReleaseFixture) -> None:
+    payload = json.loads(fixture.source_manifest.read_text(encoding="utf-8"))
+    for artifact in payload["artifacts"]:
+        if artifact["filename"] == fixture.issue_ledger.name:
+            artifact["size_bytes"] = fixture.issue_ledger.stat().st_size
+            artifact["sha256"] = _sha256(fixture.issue_ledger)
+    _write_manifest(fixture.source_manifest, payload)
+
+
+def _rebind_source_file(fixture: ReleaseFixture, path: Path) -> None:
+    payload = json.loads(fixture.source_manifest.read_text(encoding="utf-8"))
+    for artifact in payload["artifacts"]:
+        if artifact["filename"] == path.name:
+            artifact["size_bytes"] = path.stat().st_size
+            artifact["sha256"] = _sha256(path)
+            break
+    else:
+        raise AssertionError(f"source artifact is undeclared: {path.name}")
+    _write_manifest(fixture.source_manifest, payload)
+
+
+def _write_manifest(path: Path, payload: dict[str, object]) -> None:
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _load_manifest(path: Path) -> dict[str, object]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _deepcopy(payload: dict[str, object]) -> dict[str, object]:
+    return json.loads(json.dumps(payload))
+
+
+def _artifact(payload: dict[str, object], filename: str) -> dict[str, object]:
+    artifacts = payload["artifacts"]
+    assert isinstance(artifacts, list)
+    return next(
+        item
+        for item in artifacts
+        if isinstance(item, dict) and str(item["relative_path"]).endswith(f"/{filename}")
+    )
+
+
+def _rebind_artifact(payload: dict[str, object], root: Path, filename: str) -> None:
+    entry = _artifact(payload, filename)
+    path = root / str(entry["relative_path"])
+    entry["size_bytes"] = path.stat().st_size
+    entry["sha256"] = _sha256(path)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()

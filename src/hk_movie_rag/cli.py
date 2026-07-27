@@ -7,10 +7,11 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import Settings
+from .config import ConfigError, Settings
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
+from .release_manifest import ManifestError, build_release_manifest, verify_release_manifest
 from .staging import StagingError, validate_analysis_submission, validate_poster_submission
 
 
@@ -21,6 +22,9 @@ def main() -> None:
     inventory_parser.add_argument("--output", required=True, type=Path)
     subparsers.add_parser("build-release-data")
     subparsers.add_parser("build-posters")
+    subparsers.add_parser("build-manifest")
+    verify_parser = subparsers.add_parser("verify-release")
+    verify_parser.add_argument("path", type=Path)
     staging_parser = subparsers.add_parser("validate-staging")
     staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
     staging_parser.add_argument("path", type=Path)
@@ -28,7 +32,28 @@ def main() -> None:
     if args.command is None:
         parser.print_help()
         return
-    settings = Settings.load(Path.cwd())
+    if args.command == "verify-release":
+        try:
+            result = verify_release_manifest(args.path)
+        except (ConfigError, ManifestError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "artifact_count": result.artifact_count,
+                    "movie_count": result.movie_count,
+                    "release_version": result.release_version,
+                    "valid": result.valid,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    try:
+        settings = Settings.load(Path.cwd())
+    except ConfigError as exc:
+        parser.error(str(exc))
     if args.command == "inventory":
         output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
         write_inventory(build_inventory(settings), output)
@@ -43,6 +68,27 @@ def main() -> None:
             settings,
             load_release_ids(release_dir / "movies.parquet"),
             settings.repo_root,
+        )
+    elif args.command == "build-manifest":
+        try:
+            manifest = build_release_manifest(settings)
+        except (ConfigError, ManifestError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "artifact_count": manifest.artifact_count,
+                    "manifest": (
+                        Path("data")
+                        / "release"
+                        / manifest.release_version
+                        / "release_manifest.json"
+                    ).as_posix(),
+                    "release_version": manifest.release_version,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
         )
     elif args.command == "validate-staging":
         release_path = (
