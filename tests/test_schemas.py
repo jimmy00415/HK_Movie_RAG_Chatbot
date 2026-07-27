@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
-from hk_movie_rag.staging import _require_http_url
+from hk_movie_rag.staging import _SAFE_HTTP_URL, _require_http_url
 
 SCHEMA_ROOT = Path(__file__).resolve().parents[1] / "schemas"
 
@@ -43,6 +43,18 @@ def test_media_asset_contract_rejects_additional_properties() -> None:
         _media_validator().validate(record)
 
 
+def test_url_contracts_publish_the_runtime_safe_subset() -> None:
+    """Breaks if either published URL grammar drifts from runtime validation."""
+    media_pattern = _load_schema("media_asset.schema.json")["$defs"]["httpUrl"][
+        "pattern"
+    ]
+    document_pattern = _load_schema("movie_document.schema.json")["properties"][
+        "source_urls"
+    ]["items"]["pattern"]
+
+    assert media_pattern == document_pattern == _SAFE_HTTP_URL.pattern
+
+
 @pytest.mark.parametrize(
     "source_url",
     [
@@ -50,6 +62,7 @@ def test_media_asset_contract_rejects_additional_properties() -> None:
         "https://sub-domain.example.com/source?id=1#section",
         "http://example.com/archive/a:b",
         "https://127.0.0.1/source",
+        "https://example.com/a-z_A~9/!$&'()*+,;=:@/%20?q=one/two?three&x=%2F#frag/path?x=%7E",
     ],
 )
 def test_url_schema_and_runtime_accept_the_same_safe_subset(source_url: str) -> None:
@@ -77,10 +90,31 @@ def test_url_schema_and_runtime_accept_the_same_safe_subset(source_url: str) -> 
         "HTTPS://example.com/source",
         "https://example.com\\source",
         "https://example.com/a b",
+        "https://example.com/\x00",
+        "https://example.com/\x1f",
+        "https://example.com/\x7f",
+        "https://example.com/café",
+        'https://example.com/"',
+        "https://example.com/<",
+        "https://example.com/>",
+        "https://example.com/{",
+        "https://example.com/}",
+        "https://example.com/|",
+        "https://example.com/^",
+        "https://example.com/`",
+        "https://example.com/%",
+        "https://example.com/%z",
+        "https://example.com/%zz",
+        "https://example.com/?q=\x00",
+        "https://example.com/?q=café",
+        "https://example.com/?q=%",
+        "https://example.com/#frag|bad",
+        "https://example.com/#café",
+        "https://example.com/#%zz",
     ],
 )
 def test_url_schema_and_runtime_reject_the_same_unsafe_subset(source_url: str) -> None:
-    """Breaks if published schemas and runtime disagree on unsafe authorities."""
+    """Breaks if published schemas and runtime disagree on unsafe URLs."""
     sidecar = _valid_poster_sidecar()
     sidecar["source_url"] = source_url
     document = _valid_movie_document()
