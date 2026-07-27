@@ -1,2 +1,34 @@
 .worktrees/
 .superpowers/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+credentials/
+service-account*.json
+*.pem
+
+# Python tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Terraform state
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Read-only source mirrors
+FinalDelivery_2026-07-16/
+1-1500posters/
+posters/
+posters1/
+
+# Generated outputs
+data/generated/
+assets/generated/
+artifacts/
