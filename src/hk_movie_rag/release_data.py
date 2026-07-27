@@ -21,6 +21,7 @@ from openpyxl.utils.datetime import from_excel
 
 from .config import Settings
 from .hashing import sha256_file
+from .release_lock import release_guard
 
 MOVIE_COLUMNS = [
     "影片唯一ID",
@@ -514,6 +515,35 @@ def _build_provenance_rows(
 
 
 def _write_outputs(
+    output_dir: Path,
+    *,
+    movies: Sequence[Mapping[str, object]],
+    tiers: Sequence[Mapping[str, object]],
+    pilots: Sequence[Mapping[str, object]],
+    provenance: Sequence[Mapping[str, object]],
+) -> None:
+    canonical = Path(os.path.abspath(output_dir))
+    if canonical.parent.name == "release" and canonical.parent.parent.name == "data":
+        root = canonical.parents[2]
+        with release_guard(root, canonical.name, exclusive=True):
+            _write_outputs_unlocked(
+                canonical,
+                movies=movies,
+                tiers=tiers,
+                pilots=pilots,
+                provenance=provenance,
+            )
+        return
+    _write_outputs_unlocked(
+        output_dir,
+        movies=movies,
+        tiers=tiers,
+        pilots=pilots,
+        provenance=provenance,
+    )
+
+
+def _write_outputs_unlocked(
     output_dir: Path,
     *,
     movies: Sequence[Mapping[str, object]],

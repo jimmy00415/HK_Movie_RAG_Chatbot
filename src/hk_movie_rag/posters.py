@@ -20,6 +20,7 @@ import pyarrow.parquet as pq
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import Settings
+from .release_lock import release_guard
 
 _MIME_BY_FORMAT = {
     "JPEG": ("image/jpeg", ".jpg"),
@@ -236,6 +237,14 @@ def scan_posters(settings: Settings, movie_ids: set[str]) -> PosterScanResult:
 def materialize_posters(scan: PosterScanResult, output_root: Path) -> PosterBuildResult:
     """Atomically write governed poster outputs below *output_root*."""
     root = _safe_output_root(output_root)
+    with release_guard(root, scan.release_version, exclusive=True):
+        return _materialize_posters_locked(scan, root)
+
+
+def _materialize_posters_locked(
+    scan: PosterScanResult, root: Path
+) -> PosterBuildResult:
+    """Materialize while holding the Release version's publication lock."""
     expected_files, expected_directories = _expected_generated_paths(scan)
     _assert_generated_tree_compatible(root, expected_files, expected_directories)
     release_dir = _safe_directory(root, Path("data") / "release" / scan.release_version)

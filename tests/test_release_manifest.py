@@ -5,7 +5,12 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -14,7 +19,7 @@ import pyarrow.parquet as pq
 import pytest
 from openpyxl import Workbook
 
-from hk_movie_rag import release_manifest
+from hk_movie_rag import posters, release_data, release_manifest
 from hk_movie_rag.cli import main
 from hk_movie_rag.config import ExpectedCounts, GcpSettings, Settings
 from hk_movie_rag.release_manifest import (
@@ -656,6 +661,227 @@ def test_post_writer_gate_failure_rolls_back_exact_manifest(
         assert not valid_release.manifest_path.exists()
     else:
         assert valid_release.manifest_path.read_bytes() == prior
+
+
+@pytest.mark.parametrize("operation", ["build", "verify"])
+@pytest.mark.parametrize("mutation", ["in_place", "replace"])
+def test_authorization_snapshot_blocks_writer_after_first_final_item(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    mutation: str,
+) -> None:
+    """Breaks if an already-checked artifact can mutate before authorization."""
+    build_release_manifest(valid_release.settings)
+    artifact = valid_release.release_dir / "enrichment_provenance.parquet"
+    original_bytes = artifact.read_bytes()
+    changed_bytes = bytes([original_bytes[0] ^ 1]) + original_bytes[1:]
+    mutation_started = threading.Event()
+    mutation_done = threading.Event()
+    mutation_escaped = False
+
+    def fake_atomic_write(path: Path, content: bytes) -> None:
+        del content
+        if path.name == artifact.name:
+            if mutation == "in_place":
+                path.write_bytes(changed_bytes)
+            else:
+                replacement = path.with_name(f".{path.name}.replacement")
+                replacement.write_bytes(changed_bytes)
+                os.replace(replacement, path)
+
+    monkeypatch.setattr(release_data, "_atomic_replace_bytes", fake_atomic_write)
+
+    def mutate_from_governed_writer() -> None:
+        mutation_started.set()
+        release_data._write_outputs(
+            valid_release.release_dir,
+            movies=[],
+            tiers=[],
+            pilots=[],
+            provenance=[],
+        )
+        mutation_done.set()
+
+    writer = threading.Thread(target=mutate_from_governed_writer, daemon=True)
+    attempt_started = False
+
+    def begin_attempt() -> None:
+        nonlocal attempt_started, mutation_escaped
+        if attempt_started:
+            return
+        attempt_started = True
+        writer.start()
+        assert mutation_started.wait(timeout=2)
+        mutation_escaped = mutation_done.wait(timeout=0.25)
+
+    original_read = release_manifest._read_bound_file
+    artifact_reads = 0
+    trigger_read = 13 if operation == "build" else 7
+
+    def read_then_attempt(
+        root: Path, path: Path, label: str
+    ) -> tuple[bytes, object]:
+        nonlocal artifact_reads
+        result = original_read(root, path, label)
+        if label.startswith("artifact "):
+            artifact_reads += 1
+            if artifact_reads == trigger_read:
+                begin_attempt()
+        return result
+
+    monkeypatch.setattr(release_manifest, "_read_bound_file", read_then_attempt)
+    original_held_verify = getattr(release_manifest, "_verify_held_file", None)
+    held_verifications = 0
+    trigger_held_verification = 8 if operation == "build" else 1
+
+    def held_then_attempt(*args: object, **kwargs: object) -> None:
+        nonlocal held_verifications
+        assert original_held_verify is not None
+        original_held_verify(*args, **kwargs)
+        held_verifications += 1
+        if held_verifications == trigger_held_verification:
+            begin_attempt()
+
+    monkeypatch.setattr(
+        release_manifest, "_verify_held_file", held_then_attempt, raising=False
+    )
+
+    if operation == "build":
+        build_release_manifest(valid_release.settings)
+    else:
+        assert verify_release_manifest(valid_release.manifest_path).valid is True
+
+    assert attempt_started
+    assert mutation_escaped is False
+    writer.join(timeout=5)
+    assert mutation_done.is_set()
+    with pytest.raises(ManifestError, match="SHA-256 mismatch"):
+        verify_release_manifest(valid_release.manifest_path)
+
+
+def test_release_lock_is_cross_process(valid_release: ReleaseFixture) -> None:
+    """Breaks if the release guard coordinates only threads or one process."""
+    ready = valid_release.root / "child-ready"
+    completed = valid_release.root / "child-completed"
+    guard_factory = getattr(release_manifest, "_release_guard", None)
+    guard = (
+        guard_factory(valid_release.root, "v0.1", exclusive=True)
+        if guard_factory is not None
+        else nullcontext()
+    )
+    script = """
+import contextlib
+import sys
+from pathlib import Path
+
+try:
+    from hk_movie_rag.release_lock import release_guard
+except ImportError:
+    def release_guard(*args, **kwargs):
+        return contextlib.nullcontext()
+
+root = Path(sys.argv[1])
+ready = Path(sys.argv[2])
+completed = Path(sys.argv[3])
+ready.write_text("ready", encoding="utf-8")
+with release_guard(root, "v0.1", exclusive=True):
+    completed.write_text("completed", encoding="utf-8")
+"""
+    process: subprocess.Popen[str] | None = None
+    with guard:
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, str(valid_release.root), str(ready), str(completed)],
+            cwd=Path(__file__).resolve().parents[1],
+            text=True,
+        )
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        time.sleep(0.25)
+        child_was_blocked = not completed.exists()
+    assert process is not None
+    assert process.wait(timeout=5) == 0
+    assert child_was_blocked
+    assert completed.exists()
+
+
+def test_poster_manifest_writer_joins_release_publication_lock(
+    valid_release: ReleaseFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, str, bool]] = []
+
+    @contextmanager
+    def recording_guard(
+        root: Path, release_version: str, *, exclusive: bool
+    ) -> Iterator[None]:
+        calls.append((root, release_version, exclusive))
+        yield
+
+    expected = object()
+    monkeypatch.setattr(posters, "release_guard", recording_guard)
+    monkeypatch.setattr(
+        posters,
+        "_materialize_posters_locked",
+        lambda scan, root: expected,
+    )
+    scan = posters.PosterScanResult(
+        release_version="v0.1",
+        rows=(),
+        present_keys=0,
+        orphan_keys=frozenset(),
+        detected_formats={},
+    )
+
+    assert posters.materialize_posters(scan, valid_release.root) is expected
+    assert calls == [(valid_release.root.resolve(), "v0.1", True)]
+
+
+@pytest.mark.parametrize("prior", [None, b"exact-prior-authority\n"])
+def test_rollback_never_clobbers_competing_manifest(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    prior: bytes | None,
+) -> None:
+    """Breaks if rollback owns a pathname instead of its failed candidate inode."""
+    if prior is not None:
+        valid_release.manifest_path.write_bytes(prior)
+    competing = b"competing-successful-publisher\n"
+    original_rebind = release_manifest._rebind_release_artifacts
+
+    def fail_current_post_install(*args: object, **kwargs: object) -> None:
+        if kwargs.get("require_manifest") is True and kwargs.get("lock") is False:
+            raise ManifestError("installed candidate failed its final gate")
+        original_rebind(*args, **kwargs)
+
+    monkeypatch.setattr(
+        release_manifest, "_rebind_release_artifacts", fail_current_post_install
+    )
+    def fail_held_post_install(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise ManifestError("installed candidate failed its final gate")
+
+    monkeypatch.setattr(
+        release_manifest, "_verify_held_file", fail_held_post_install, raising=False
+    )
+    original_rollback = release_manifest._rollback_release_manifest
+
+    def install_competitor_then_rollback(*args: object, **kwargs: object) -> None:
+        replacement = valid_release.manifest_path.with_name(".competing-manifest")
+        replacement.write_bytes(competing)
+        os.replace(replacement, valid_release.manifest_path)
+        original_rollback(*args, **kwargs)
+
+    monkeypatch.setattr(
+        release_manifest,
+        "_rollback_release_manifest",
+        install_competitor_then_rollback,
+    )
+
+    with pytest.raises(ManifestError):
+        build_release_manifest(valid_release.settings)
+    assert valid_release.manifest_path.read_bytes() == competing
 
 
 def test_v12_rejects_coordinated_source_and_config_drift() -> None:
