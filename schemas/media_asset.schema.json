@@ -15,6 +15,11 @@
     "rightsStatus": {
       "enum": ["unknown", "cleared", "restricted", "denied"]
     },
+    "httpUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://(?![^/?#]*@)[^/?#\\s]+(?:[/?#]|$)"
+    },
     "qualityStatus": {
       "enum": [
         "machine_passed",
@@ -45,7 +50,7 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
         },
-        "source_url": {"type": "string", "format": "uri", "pattern": "^https?://"},
+        "source_url": {"$ref": "#/$defs/httpUrl"},
         "retrieved_at": {"type": "string", "format": "date-time"},
         "rights_status": {"$ref": "#/$defs/rightsStatus"},
         "expected_sha256": {"$ref": "#/$defs/sha256"},
@@ -73,10 +78,14 @@
         "color_mode",
         "byte_length",
         "quality_status",
+        "identity_confidence",
+        "source_url",
         "rights_status",
         "version",
         "is_primary",
-        "publishable"
+        "publishable",
+        "created_at",
+        "reviewed_at"
       ],
       "properties": {
         "asset_id": {"type": "string", "minLength": 1},
@@ -95,10 +104,24 @@
         "color_mode": {"type": "string"},
         "byte_length": {"type": ["integer", "null"], "minimum": 0},
         "quality_status": {"$ref": "#/$defs/qualityStatus"},
+        "identity_confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "source_url": {
+          "anyOf": [
+            {"$ref": "#/$defs/httpUrl"},
+            {"const": ""}
+          ]
+        },
         "rights_status": {"$ref": "#/$defs/rightsStatus"},
         "version": {"type": "integer", "minimum": 1},
         "is_primary": {"type": "boolean"},
-        "publishable": {"type": "boolean"}
+        "publishable": {"type": "boolean"},
+        "created_at": {"type": "string", "format": "date-time"},
+        "reviewed_at": {
+          "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "null"}
+          ]
+        }
       }
     }
   }

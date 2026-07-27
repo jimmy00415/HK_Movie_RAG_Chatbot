@@ -13,13 +13,20 @@ The UTF-8 Markdown file begins with YAML front matter. Schema version `1.0` requ
 properties and duplicate YAML keys are rejected. See
 `schemas/movie_document.schema.json` for the exact enums and shapes.
 
+The parent directory must equal front-matter `movie_id`, and the filename must be
+exactly `<document_id>.md`. Either mismatch is rejected before body hashing.
+
 `content_sha256` is the lowercase SHA-256 of every byte after the closing front-matter
 delimiter, including its line endings. It is never trusted: validation recomputes and
 compares it. The deterministic document identity is SHA-256 over UTF-8 `movie_id`, a
 NUL separator, UTF-8 `document_id`, a NUL separator, and the exact Markdown body
 bytes. Retrying unchanged bytes is idempotent; changed bytes have a different identity
 and must use a new `content_version`. Reusing one movie/document/version key for
-different bytes is not a valid revision workflow.
+different bytes is rejected by
+`validate_analysis_collection(paths, release_ids)`. That future-promotion registry
+returns one entry for repeated, identical submissions and raises `StagingError` on
+any content or governed-metadata conflict for the same
+`(movie_id, document_id, content_version)` key.
 
 The movie ID must exist in canonical
 `data/release/<release_version>/movies.parquet`. Analysis cannot update authoritative

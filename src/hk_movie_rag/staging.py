@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -181,6 +182,7 @@ def validate_poster_submission(path: Path, release_ids: set[str]) -> PosterSubmi
     raw_metadata = _load_unique_json(metadata_bytes)
     metadata = _validate_model(_PosterMetadata, raw_metadata, _POSTER_REQUIRED, "sidecar")
     assert isinstance(metadata, _PosterMetadata)
+    _require_poster_path_identity(submission_path, metadata)
     _require_release_movie(metadata.movie_id, release_ids)
 
     poster_bytes = _read_direct_file(poster_path, "poster submission entries")
@@ -234,6 +236,7 @@ def validate_analysis_submission(
         _AnalysisMetadata, raw_metadata, _ANALYSIS_REQUIRED, "front matter"
     )
     assert isinstance(metadata, _AnalysisMetadata)
+    _require_analysis_path_identity(resolved_path, metadata)
     _require_release_movie(metadata.movie_id, release_ids)
     if not content:
         raise StagingError("analysis content must not be empty")
@@ -260,7 +263,33 @@ def validate_analysis_submission(
     )
 
 
+def validate_analysis_collection(
+    paths: Iterable[Path], release_ids: set[str]
+) -> tuple[MovieDocumentSubmission, ...]:
+    """Validate and de-duplicate one deterministic future-promotion registry."""
+    revisions: dict[tuple[str, str, str], MovieDocumentSubmission] = {}
+    for path in sorted(paths, key=lambda item: item.as_posix()):
+        submission = validate_analysis_submission(path, release_ids)
+        key = (
+            submission.movie_id,
+            submission.document_id,
+            submission.content_version,
+        )
+        previous = revisions.get(key)
+        if previous is None:
+            revisions[key] = submission
+        elif _analysis_revision_payload(previous) != _analysis_revision_payload(
+            submission
+        ):
+            raise StagingError(
+                "analysis revision conflict for "
+                f"{submission.movie_id}/{submission.document_id}/{submission.content_version}"
+            )
+    return tuple(revisions[key] for key in sorted(revisions))
+
+
 def _poster_paths(path: Path) -> tuple[Path, Path, Path]:
+    _require_direct_ancestry(path, "poster submission path")
     try:
         path_stat = path.lstat()
     except OSError as exc:
@@ -292,6 +321,7 @@ def _poster_paths(path: Path) -> tuple[Path, Path, Path]:
 
 
 def _direct_file(path: Path, label: str) -> Path:
+    _require_direct_ancestry(path, label)
     try:
         path_stat = path.lstat()
     except OSError as exc:
@@ -419,14 +449,71 @@ def _require_release_movie(movie_id: str, release_ids: set[str]) -> None:
         raise StagingError(f"movie_id {movie_id!r} is not in formal Release")
 
 
+def _require_poster_path_identity(
+    submission_path: Path, metadata: _PosterMetadata
+) -> None:
+    if submission_path.parent.name != metadata.movie_id:
+        raise StagingError("poster path movie_id mismatch")
+    if submission_path.name != metadata.submission_id:
+        raise StagingError("poster path submission_id mismatch")
+
+
+def _require_analysis_path_identity(
+    path: Path, metadata: _AnalysisMetadata
+) -> None:
+    if path.parent.name != metadata.movie_id:
+        raise StagingError("analysis path movie_id mismatch")
+    if path.name != f"{metadata.document_id}.md":
+        raise StagingError("analysis path document_id mismatch")
+
+
+def _analysis_revision_payload(
+    submission: MovieDocumentSubmission,
+) -> tuple[object, ...]:
+    return (
+        submission.schema_version,
+        submission.movie_id,
+        submission.document_id,
+        submission.document_type,
+        submission.language,
+        submission.title,
+        submission.source_urls,
+        submission.rights_status,
+        submission.authorship_method,
+        submission.content_version,
+        submission.content_sha256,
+        submission.quality_status,
+        submission.identity,
+        submission.publishable,
+    )
+
+
+def _require_direct_ancestry(path: Path, label: str) -> None:
+    for candidate in (path, *path.parents):
+        try:
+            candidate_stat = candidate.lstat()
+        except OSError as exc:
+            raise StagingError(f"{label} is unreadable") from exc
+        if stat.S_ISLNK(candidate_stat.st_mode) or _is_reparse(candidate_stat):
+            raise StagingError(f"{label} contains a followed link")
+
+
 def _require_http_url(value: str) -> None:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _port = parsed.port
+    except ValueError as exc:
+        raise ValueError("must have a valid authority and port") from exc
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
+        or hostname is None
+        or "\\" in parsed.netloc
+        or any(character.isspace() for character in parsed.netloc)
     ):
+        raise ValueError("must have a valid authority and port")
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("must be an absolute HTTP(S) URL without credentials")
 
 

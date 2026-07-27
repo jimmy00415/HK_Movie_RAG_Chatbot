@@ -99,12 +99,13 @@ def _resolve_staging_path(
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("staging path is outside workspace")
     resolved_repo = repo_root.resolve(strict=True)
+    unresolved_path = resolved_repo / path
     try:
-        resolved_path = (resolved_repo / path).resolve(strict=True)
+        resolved_path = unresolved_path.resolve(strict=True)
     except OSError as exc:
         raise ValueError("staging path is missing") from exc
     if not resolved_path.is_relative_to(resolved_repo):
         raise ValueError("staging path is outside workspace")
     if any(resolved_path.is_relative_to(root.resolve(strict=True)) for root in protected_roots):
         raise ValueError("staging path is under a protected source root")
-    return resolved_path
+    return unresolved_path

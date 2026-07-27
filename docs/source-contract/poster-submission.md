@@ -13,6 +13,10 @@ data/staging/posters/<movie_id>/<submission_id>/metadata.json
 `quality_status`. No other properties are accepted. The complete JSON Schema is the
 `posterSubmission` definition in `schemas/media_asset.schema.json`.
 
+The two directory names are part of the contract: `<movie_id>` must equal the
+sidecar `movie_id`, and `<submission_id>` must equal sidecar `submission_id`.
+Validation rejects either mismatch before reading or decoding poster bytes.
+
 The movie ID must belong to canonical
 `data/release/<release_version>/movies.parquet`; source, Quarantine, and issue-ledger
 identifiers are not accepted. The validator recomputes SHA-256 from the poster bytes,
