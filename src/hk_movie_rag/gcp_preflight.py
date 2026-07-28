@@ -145,7 +145,7 @@ class GcloudJsonRunner:
                 raise GcloudCommandError("identity_config_unavailable") from None
             if completed.returncode != 0:
                 raise GcloudCommandError("identity_config_unavailable")
-            if completed.stdout.strip() not in {"", "(unset)", "None"}:
+            if not isinstance(completed.stdout, str) or completed.stdout.strip():
                 raise GcloudCommandError("identity_override_configured")
 
 

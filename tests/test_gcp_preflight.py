@@ -386,7 +386,7 @@ def test_gcloud_runner_is_bounded_shell_false_and_parses_json(
     }
 
 
-def test_identity_validation_uses_scalar_config_values_and_allows_unset(
+def test_identity_validation_uses_scalar_config_values_and_allows_empty_stdout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
@@ -395,7 +395,7 @@ def test_identity_validation_uses_scalar_config_values_and_allows_unset(
         calls.append(argv)
         assert "--format=value" not in argv
         assert argv[:3] == ["gcloud", "config", "get-value"]
-        return subprocess.CompletedProcess(argv, 0, "(unset)\n", "diagnostic-secret")
+        return subprocess.CompletedProcess(argv, 0, "\n", "(unset)\ndiagnostic-secret")
 
     monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
 
@@ -408,11 +408,13 @@ def test_identity_validation_uses_scalar_config_values_and_allows_unset(
     ]
 
 
-def test_identity_validation_rejects_configured_override_without_leaking_value(
+@pytest.mark.parametrize("configured_value", ["None\n", "(unset)\n", "C:/private/credential.json\n"])
+def test_identity_validation_rejects_any_configured_override_without_leaking_value(
     monkeypatch: pytest.MonkeyPatch,
+    configured_value: str,
 ) -> None:
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, "C:/private/credential.json\n", "diagnostic-secret")
+        return subprocess.CompletedProcess(argv, 0, configured_value, "diagnostic-secret")
 
     monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
 
@@ -420,7 +422,7 @@ def test_identity_validation_rejects_configured_override_without_leaking_value(
         GcloudJsonRunner(executable="gcloud").validate_identity()
 
     assert raised.value.reason == "identity_override_configured"
-    assert "credential.json" not in repr(raised.value)
+    assert configured_value.strip() not in repr(raised.value)
     assert "diagnostic-secret" not in repr(raised.value)
 
 
