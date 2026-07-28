@@ -24,6 +24,8 @@ cache/
 
 # Terraform state
 .terraform/
+.terraform.lock.hcl
+*.tfplan
 *.tfstate
 *.tfstate.*
 
