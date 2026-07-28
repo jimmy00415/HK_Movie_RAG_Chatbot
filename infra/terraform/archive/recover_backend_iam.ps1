@@ -377,7 +377,7 @@ function ConvertTo-CanonicalIamPolicy {
             }
             $conditionProperties = @($binding.condition.PSObject.Properties.Name)
             foreach ($propertyName in $conditionProperties) {
-                if ($propertyName -notin @('title', 'expression', 'description')) {
+                if ($propertyName -notin @('title', 'expression', 'description', 'location')) {
                     throw "$Context condition contains unexpected field '$propertyName'"
                 }
             }
@@ -393,6 +393,9 @@ function ConvertTo-CanonicalIamPolicy {
             }
             if ('description' -in $conditionProperties) {
                 $canonicalCondition.description = [string]$binding.condition.description
+            }
+            if ('location' -in $conditionProperties) {
+                $canonicalCondition.location = [string]$binding.condition.location
             }
             $canonicalBinding.condition = $canonicalCondition
         }

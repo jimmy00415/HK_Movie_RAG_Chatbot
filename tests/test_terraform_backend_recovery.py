@@ -836,6 +836,87 @@ def test_revoke_refreshes_project_after_bucket_verification(
     assert bucket_read_index < project_read_after_bucket < project_write_index
 
 
+def test_revoke_preserves_concurrent_condition_location_and_removes_temp(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    concurrent_binding = {
+        "role": "roles/browser",
+        "members": ["group:location-reviewers@motionexp.com"],
+        "condition": {
+            "location": "iam-policy.json:17",
+            "expression": "request.time < timestamp('2032-06-01T00:00:00Z')",
+            "title": "location-review",
+            "description": "Preserve the live condition object exactly",
+        },
+    }
+    state["project_drift_on_bucket_iam_read"] = concurrent_binding
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert len(_writes(calls)) == 1
+    assert completed.returncode != 0
+    assert json.loads(completed.stdout)["status"] == (
+        "temporary_removed_drift_requires_escalation"
+    )
+    written = final_state["project_policy_writes"][0]["policy"]
+    assert written["etag"] == "etag-after-bucket-verification"
+    written_binding = next(
+        binding
+        for binding in written["bindings"]
+        if binding["members"] == concurrent_binding["members"]
+    )
+    assert written_binding == concurrent_binding
+    assert list(written_binding["condition"]) == [
+        "location",
+        "expression",
+        "title",
+        "description",
+    ]
+    assert not any(
+        binding.get("condition", {}).get("title") == TEMP_TITLE
+        for binding in final_state["project_iam"]["bindings"]
+    )
+
+
+def test_revoke_rejects_unexpected_condition_fields_without_removing_temp(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["project_iam"]["bindings"].insert(
+        0,
+        {
+            "role": "roles/browser",
+            "members": ["group:unsupported-condition@motionexp.com"],
+            "condition": {
+                "title": "unsupported-condition",
+                "expression": "request.time < timestamp('2032-01-01T00:00:00Z')",
+                "debugContext": "not part of google.type.Expr",
+            },
+        },
+    )
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+    assert "unexpected field 'debugContext'" in completed.stderr
+    assert any(
+        binding.get("condition", {}).get("title") == TEMP_TITLE
+        for binding in final_state["project_iam"]["bindings"]
+    )
+
+
 def test_revoke_cleans_temp_despite_metadata_drift(tmp_path: Path) -> None:
     state = _valid_state()
     state["project_iam"] = _temporary_project_iam()
