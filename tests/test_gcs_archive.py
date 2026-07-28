@@ -820,6 +820,36 @@ def test_archive_authority_requires_current_preflight_and_terraform_output() -> 
     assert authority.bucket is client.bucket("project-a-123-archive")
 
 
+@pytest.mark.parametrize(
+    ("blocker", "actual_project"),
+    [
+        ("services_availability_lookup_timeout", "project-a"),
+        ("active_project_mismatch", "untrusted-project-secret"),
+    ],
+)
+def test_archive_authority_reports_only_normalized_preflight_blockers(
+    blocker: str, actual_project: str,
+) -> None:
+    settings, preflight, _client = _authority_fixture()
+    preflight.ready_for_archive = False
+    preflight.blockers = [blocker, "raw-token-secret"]
+    preflight.active_project = actual_project
+
+    with pytest.raises(ArchiveError) as raised:
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: pytest.fail("must not mint token")),
+            client_factory=lambda _token: pytest.fail("must not create Storage client"),
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+    assert blocker in str(raised.value)
+    assert "raw-token-secret" not in str(raised.value)
+    assert "untrusted-project-secret" not in str(raised.value)
+
+
 def _assert_exact_token_and_return_client(token: str, client: FakeStorageClient) -> FakeStorageClient:
     assert token == "short-lived-exact-token"
     return client

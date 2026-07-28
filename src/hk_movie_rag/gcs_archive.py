@@ -538,7 +538,9 @@ def establish_archive_authority(
         or report.required_services.get("storage.googleapis.com") != "ENABLED"
         or any(state != "ENABLED" for state in report.required_services.values())
     ):
-        raise ArchiveError("archive preflight is not ready")
+        raise ArchiveError(
+            f"archive preflight is not ready: {_normalized_preflight_blockers(report)}"
+        )
     try:
         derived_bucket = settings.gcp.archive_bucket_template.format(
             project_id=settings.gcp.project_id,
@@ -585,6 +587,21 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
     state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
     if _require_generation(state) != authority.state_generation:
         raise ArchiveError("Terraform authority state changed")
+
+
+def _normalized_preflight_blockers(report: GcpPreflightReport) -> str:
+    """Expose only deterministic normalized blocker codes, never provider diagnostics."""
+    blockers = getattr(report, "blockers", None)
+    if not isinstance(blockers, list):
+        return "preflight_contract_mismatch"
+    normalized = sorted(
+        {
+            blocker
+            for blocker in blockers
+            if isinstance(blocker, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", blocker)
+        }
+    )
+    return ",".join(normalized) if normalized else "preflight_contract_mismatch"
 
 
 def assert_archive_authority_current(authority: ArchiveAuthority) -> None:

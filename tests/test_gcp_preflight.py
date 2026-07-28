@@ -382,8 +382,36 @@ def test_gcloud_runner_is_bounded_shell_false_and_parses_json(
         "check": False,
         "shell": False,
         "text": True,
-        "timeout": 60,
+        "timeout": 120,
     }
+
+
+def test_gcloud_runner_uses_a_bounded_120_second_default_and_allows_short_injection() -> None:
+    assert GcloudJsonRunner(executable="gcloud")._timeout_seconds == 120
+    assert GcloudJsonRunner(executable="gcloud", timeout_seconds=1)._timeout_seconds == 1
+    assert GcloudJsonRunner(executable="gcloud", timeout_seconds=120)._timeout_seconds == 120
+    for invalid_timeout in (0, 121):
+        with pytest.raises(ValueError, match="between 1 and 120"):
+            GcloudJsonRunner(executable="gcloud", timeout_seconds=invalid_timeout)
+
+
+def test_gcloud_runner_short_injected_timeout_fails_closed_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: dict[str, Any] = {}
+
+    def fake_run(*_args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        observed.update(kwargs)
+        raise subprocess.TimeoutExpired(["gcloud"], 2)
+
+    monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
+
+    with pytest.raises(GcloudCommandError, match="timeout"):
+        GcloudJsonRunner(executable="gcloud", timeout_seconds=2).run(
+            ["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=json"]
+        )
+
+    assert observed["timeout"] == 2
 
 
 def test_identity_validation_uses_scalar_config_values_and_allows_empty_stdout(

@@ -41,9 +41,9 @@ class CommandRunner(Protocol):
 class GcloudJsonRunner:
     """Run bounded gcloud commands without a shell or retained diagnostics."""
 
-    def __init__(self, *, executable: str | None = None, timeout_seconds: int = 60) -> None:
-        if not 1 <= timeout_seconds <= 60:
-            raise ValueError("gcloud timeout must be between 1 and 60 seconds")
+    def __init__(self, *, executable: str | None = None, timeout_seconds: int = 120) -> None:
+        if not 1 <= timeout_seconds <= 120:
+            raise ValueError("gcloud timeout must be between 1 and 120 seconds")
         self._executable = _trusted_gcloud_executable(executable)
         self._timeout_seconds = timeout_seconds
 
