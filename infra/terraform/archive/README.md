@@ -9,11 +9,12 @@ The backend bucket cannot be created by the stack that depends on it. `bootstrap
 
 ## Bootstrap safety contract
 
-The script defaults to `-Mode Check`, which is read-only. Before it reports readiness it verifies both the checked-in preflight artifact and live GCP state:
+The script defaults to `-Mode Check`, which is read-only. Before it reports readiness it verifies the local, generated, git-ignored preflight artifact; the checked-in inherited-IAM acceptance contract; and live GCP state:
 
 - active/configured account is exactly `admin@motionexp.com`;
 - project ID and number are exactly `motionexpaiweb` and `880586285913`;
-- lifecycle is `ACTIVE`, billing is enabled, and the preflight has no blockers;
+- lifecycle is `ACTIVE`, billing is enabled, the project parent is exactly organization `797368190621`, and the preflight has no blockers;
+- the complete live project and organization IAM policies, after order-only canonicalization and removal of live `etag` values, exactly match the accepted snapshots and SHA-256 digests in `inherited_iam_acceptance.json`;
 - an existing backend bucket belongs to that project and has the exact location, access controls, recovery settings, and bootstrap labels;
 - the direct bucket IAM policy is exactly the target policy below, or the exact documented new-bucket convenience policy eligible for hardening;
 - no retention policy, outsider, public member, extra role, conditional binding, or extra direct-policy field exists.
@@ -33,13 +34,26 @@ purpose=terraform-state
 
 The create command contains no ACL or predefined ACL. The script never obtains an OAuth token, accepts no API endpoint override, and performs no raw HTTP request; `gcloud` owns authentication and transport. Temporary label and IAM JSON files contain no token or secret, are created with unpredictable names, remain open with read-only sharing while `gcloud` consumes them, and are closed and removed in `finally` even when `gcloud` fails.
 
-Cloud Storage gives a new uniform-access bucket four direct convenience bindings: viewer convenience members receive the legacy bucket-reader and object-reader roles, while editor and owner convenience members receive the legacy bucket-owner and object-owner roles. The script recognizes that exact four-binding policy for project `880586285913` only after all metadata and labels match. In Ensure mode it replaces that exact intermediate with the target policy using the observed IAM etag as an optimistic-concurrency precondition, then reads back and requires the exact target. Any wrong project number, missing or extra binding/member, different role, condition, or outsider fails closed without IAM mutation. See the [Cloud Storage IAM role behavior](https://cloud.google.com/storage/docs/access-control/iam-roles) and [`gcloud storage buckets set-iam-policy --etag`](https://cloud.google.com/sdk/gcloud/reference/storage/buckets/set-iam-policy).
+Cloud Storage gives a new uniform-access bucket four direct convenience bindings: viewer convenience members receive the legacy bucket-reader and object-reader roles, while editor and owner convenience members receive the legacy bucket-owner and object-owner roles. The script recognizes that exact four-binding policy only when each convenience principal uses the project ID `motionexpaiweb`; project-number forms are rejected. Recognition happens only after all metadata and labels match. In Ensure mode the script replaces that exact intermediate with the target policy using the observed IAM etag as an optimistic-concurrency precondition, then reads back and requires the exact target. Any wrong convenience principal, missing or extra binding/member, different role, condition, or outsider fails closed without IAM mutation. See the [Cloud Storage IAM role behavior](https://cloud.google.com/storage/docs/access-control/iam-roles) and [`gcloud storage buckets set-iam-policy --etag`](https://cloud.google.com/sdk/gcloud/reference/storage/buckets/set-iam-policy).
 
 Check mode reports `would_harden_iam`, `would_recover_versioning`, or `would_recover_versioning_and_harden_iam` without mutation. Ensure mode performs versioning recovery first when required, re-reads IAM to detect races, then hardens only the exact default policy. Missing, wrong, or extra labels block every recovery path.
 
+The inherited-IAM acceptance is a governed snapshot, not a wildcard allowance. Any binding, member, condition, version, or unexpected top-level policy field added or removed at either scope changes the canonical snapshot and blocks before any bucket read or mutation. A contract whose status is not `accepted`, whose digest is inconsistent, or whose principal inventory is not the exact union of both snapshots also blocks before the first `gcloud` call. `etag` is deliberately absent because it is volatile transport metadata, not accepted authority.
+
+To prepare a candidate contract from separately saved, read-only `gcloud --format=json` results, use the offline helper below. It invokes no cloud command, writes no file, emits the candidate JSON only to stdout, and emits validation failures only to stderr:
+
+```powershell
+uv run python infra/terraform/archive/build_inherited_iam_acceptance.py `
+  --project-description <project.json> `
+  --project-policy <project-iam.json> `
+  --organization-policy <org-iam.json>
+```
+
+Review the candidate and update the checked-in contract through the normal reviewed patch workflow. Do not accept a changed snapshot merely to make the bootstrap pass.
+
 ## Operator procedure
 
-From the repository root, refresh and review `artifacts/gcp/preflight.json`, then run the read-only check:
+From the repository root, refresh and review the local `artifacts/gcp/preflight.json`. This generated preflight is intentionally ignored by git and must not be committed. Then run the read-only check:
 
 ```powershell
 pwsh -NoProfile -File infra/terraform/archive/bootstrap_backend.ps1 -Mode Check
@@ -51,20 +65,45 @@ If it reports `would_create`, `would_harden_iam`, `would_recover_versioning`, or
 pwsh -NoProfile -File infra/terraform/archive/bootstrap_backend.ps1 -Mode Ensure
 ```
 
+If bucket creation succeeds but a later label, versioning, IAM, or post-verification step fails, stop automation. Do not delete, recreate, or automatically adopt the partially created bucket, and do not bypass the required provenance labels. Under separate recovery authorization, manually inspect the exact bucket metadata, versioning and recovery settings, direct bucket IAM, current inherited project and organization IAM, and Cloud Audit Logs for the failed attempt. Compare all evidence with this contract, resolve the discrepancy explicitly, and only then rerun Check. A partial bucket without the exact bootstrap labels is intentionally non-adoptable by this script.
+
 After the backend reports `ready_existing` or a verified mutation result, establish explicit short-lived Terraform authentication immediately before any separately approved remote initialization, plan, or apply. The preferred procedure is:
 
 ```powershell
-$env:GOOGLE_OAUTH_ACCESS_TOKEN = (& gcloud auth print-access-token --account=admin@motionexp.com).Trim()
+$hadPriorTerraformToken = Test-Path Env:GOOGLE_OAUTH_ACCESS_TOKEN
+$priorTerraformToken = if ($hadPriorTerraformToken) {
+    $env:GOOGLE_OAUTH_ACCESS_TOKEN
+} else {
+    $null
+}
+$candidateTerraformToken = $null
+$tokenOutput = $null
 try {
-    if ([string]::IsNullOrWhiteSpace($env:GOOGLE_OAUTH_ACCESS_TOKEN)) {
+    $tokenOutput = @(& gcloud auth print-access-token --account=admin@motionexp.com)
+    if ($LASTEXITCODE -ne 0) {
+        throw 'gcloud access-token acquisition failed'
+    }
+    $candidateTerraformToken = ($tokenOutput -join "`n").Trim()
+    $tokenOutput = $null
+    if ([string]::IsNullOrWhiteSpace($candidateTerraformToken)) {
         throw 'gcloud returned an empty access token'
     }
+    $env:GOOGLE_OAUTH_ACCESS_TOKEN = $candidateTerraformToken
+    $candidateTerraformToken = $null
     terraform -chdir=infra/terraform/archive init -reconfigure
     if ($LASTEXITCODE -ne 0) { throw 'terraform init failed' }
     # Run plan or apply here only when each operation has its own approval.
 }
 finally {
-    Remove-Item Env:GOOGLE_OAUTH_ACCESS_TOKEN -ErrorAction SilentlyContinue
+    $tokenOutput = $null
+    $candidateTerraformToken = $null
+    if ($hadPriorTerraformToken) {
+        $env:GOOGLE_OAUTH_ACCESS_TOKEN = $priorTerraformToken
+    }
+    else {
+        Remove-Item Env:GOOGLE_OAUTH_ACCESS_TOKEN -ErrorAction SilentlyContinue
+    }
+    $priorTerraformToken = $null
 }
 ```
 

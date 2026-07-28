@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -19,6 +20,10 @@ BACKEND_URI = f"gs://{BACKEND_BUCKET}"
 PROJECT_ID = "motionexpaiweb"
 PROJECT_NUMBER = "880586285913"
 ACCOUNT = "admin@motionexp.com"
+ORGANIZATION_ID = "797368190621"
+ACCEPTANCE_PATH = ARCHIVE_DIR / "inherited_iam_acceptance.json"
+ACCEPTANCE_BUILDER = ARCHIVE_DIR / "build_inherited_iam_acceptance.py"
+_DEFAULT_ACCEPTANCE = object()
 
 
 def _load_hcl(path: Path) -> dict[str, Any]:
@@ -58,15 +63,15 @@ def test_archive_bucket_cannot_be_destroyed_by_terraform() -> None:
 
 def test_provider_lock_is_tracked_and_pins_google_provider() -> None:
     lock_path = ARCHIVE_DIR / ".terraform.lock.hcl"
-    ignored = subprocess.run(
-        ["git", "check-ignore", str(lock_path)],
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", str(lock_path)],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
 
-    assert ignored.returncode == 1
+    assert tracked.returncode == 0, tracked.stderr
     lock = _load_hcl(lock_path)
     provider = lock["provider"][0]['"registry.terraform.io/hashicorp/google"']
     assert _unquote(provider["version"]) == "7.41.0"
@@ -84,6 +89,254 @@ def _valid_preflight() -> dict[str, Any]:
         "project_number": PROJECT_NUMBER,
         "ready_for_archive": True,
     }
+
+
+def _project_iam() -> dict[str, Any]:
+    return {
+        "bindings": [
+            {
+                "role": "roles/owner",
+                "members": [
+                    f"user:{ACCOUNT}",
+                    "serviceAccount:motion-app@motionexpaiweb.iam.gserviceaccount.com",
+                ],
+            },
+            {
+                "role": "roles/storage.admin",
+                "members": [
+                    "serviceAccount:archive-app@motionexpaiweb.iam.gserviceaccount.com"
+                ],
+            },
+            {
+                "role": "roles/storage.objectAdmin",
+                "members": [
+                    "serviceAccount:object-worker@motionexpaiweb.iam.gserviceaccount.com"
+                ],
+            },
+            {
+                "role": "roles/viewer",
+                "members": ["group:auditors@motionexp.com"],
+                "condition": {
+                    "title": "review-window",
+                    "description": "Test-only conditional binding",
+                    "expression": "request.time < timestamp('2030-01-01T00:00:00Z')",
+                },
+            },
+        ],
+        "etag": "live-project-etag",
+        "version": 3,
+    }
+
+
+def _organization_iam() -> dict[str, Any]:
+    return {
+        "bindings": [
+            {
+                "role": "roles/storage.objectAdmin",
+                "members": [f"user:{ACCOUNT}"],
+            },
+            {
+                "role": "roles/resourcemanager.organizationViewer",
+                "members": [f"user:{ACCOUNT}"],
+            },
+        ],
+        "etag": "live-organization-etag",
+        "version": 1,
+    }
+
+
+def _canonical_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    bindings = []
+    for binding in policy["bindings"]:
+        canonical_binding: dict[str, Any] = {
+            "role": binding["role"],
+            "members": sorted(binding["members"]),
+        }
+        if "condition" in binding:
+            condition = binding["condition"]
+            canonical_condition = {
+                "title": condition["title"],
+                "expression": condition["expression"],
+            }
+            if "description" in condition:
+                canonical_condition["description"] = condition["description"]
+            canonical_binding["condition"] = canonical_condition
+        bindings.append(canonical_binding)
+    bindings.sort(
+        key=lambda binding: json.dumps(
+            binding, ensure_ascii=False, separators=(",", ":")
+        )
+    )
+    return {"version": policy.get("version", 1), "bindings": bindings}
+
+
+def _policy_digest(policy: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        _canonical_policy(policy),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _accepted_inherited_iam() -> dict[str, Any]:
+    project_policy = _canonical_policy(_project_iam())
+    organization_policy = _canonical_policy(_organization_iam())
+    principals = sorted(
+        {
+            member
+            for policy in (project_policy, organization_policy)
+            for binding in policy["bindings"]
+            for member in binding["members"]
+        }
+    )
+    return {
+        "schema_version": 1,
+        "status": "accepted",
+        "project": {
+            "id": PROJECT_ID,
+            "number": PROJECT_NUMBER,
+            "parent": {"type": "organization", "id": ORGANIZATION_ID},
+        },
+        "accepted_principals": principals,
+        "rationale": [
+            "Existing application service accounts are accepted only through the exact reviewed snapshots.",
+            "Broad user instruction accepts the current security posture captured by these snapshots.",
+            "No IAM removal is authorized by this bootstrap.",
+        ],
+        "project_policy": {
+            "sha256": _policy_digest(project_policy),
+            "policy": project_policy,
+        },
+        "organization_policy": {
+            "sha256": _policy_digest(organization_policy),
+            "policy": organization_policy,
+        },
+    }
+
+
+def _pending_inherited_iam() -> dict[str, Any]:
+    contract = _accepted_inherited_iam()
+    contract["status"] = "pending_live_snapshot"
+    contract["accepted_principals"] = []
+    contract["project_policy"] = None
+    contract["organization_policy"] = None
+    return contract
+
+
+def _run_acceptance_builder(
+    tmp_path: Path,
+    *,
+    project_description: dict[str, Any] | None = None,
+    project_policy: dict[str, Any] | None = None,
+    organization_policy: dict[str, Any] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    inputs = {
+        "project-description.json": project_description
+        or {
+            "projectId": PROJECT_ID,
+            "projectNumber": PROJECT_NUMBER,
+            "lifecycleState": "ACTIVE",
+            "parent": {"type": "organization", "id": ORGANIZATION_ID},
+        },
+        "project-policy.json": project_policy or _project_iam(),
+        "organization-policy.json": organization_policy or _organization_iam(),
+    }
+    for name, value in inputs.items():
+        (tmp_path / name).write_text(json.dumps(value), encoding="utf-8")
+
+    return subprocess.run(
+        [
+            sys.executable,
+            str(ACCEPTANCE_BUILDER),
+            "--project-description",
+            str(tmp_path / "project-description.json"),
+            "--project-policy",
+            str(tmp_path / "project-policy.json"),
+            "--organization-policy",
+            str(tmp_path / "organization-policy.json"),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_acceptance_builder_emits_exact_contract_to_stdout_only(tmp_path: Path) -> None:
+    before = sorted(path.name for path in tmp_path.iterdir())
+    completed = _run_acceptance_builder(tmp_path)
+    after = sorted(path.name for path in tmp_path.iterdir())
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == _accepted_inherited_iam()
+    assert "etag" not in completed.stdout.lower()
+    assert completed.stderr == ""
+    assert after == sorted(
+        before
+        + [
+            "organization-policy.json",
+            "project-description.json",
+            "project-policy.json",
+        ]
+    )
+
+
+def test_acceptance_builder_canonicalizes_order_without_changing_output(
+    tmp_path: Path,
+) -> None:
+    project_policy = _project_iam()
+    project_policy["bindings"].reverse()
+    project_policy["bindings"][0]["members"].reverse()
+    condition = project_policy["bindings"][0]["condition"]
+    project_policy["bindings"][0]["condition"] = {
+        "expression": condition["expression"],
+        "description": condition["description"],
+        "title": condition["title"],
+    }
+    organization_policy = _organization_iam()
+    organization_policy["bindings"].reverse()
+
+    completed = _run_acceptance_builder(
+        tmp_path,
+        project_policy=project_policy,
+        organization_policy=organization_policy,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == _accepted_inherited_iam()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["wrong_parent", "unknown_policy_field", "malformed_condition"],
+)
+def test_acceptance_builder_fails_closed_without_stdout(
+    tmp_path: Path, mutation: str
+) -> None:
+    project_description = {
+        "projectId": PROJECT_ID,
+        "projectNumber": PROJECT_NUMBER,
+        "lifecycleState": "ACTIVE",
+        "parent": {"type": "organization", "id": ORGANIZATION_ID},
+    }
+    project_policy = _project_iam()
+    if mutation == "wrong_parent":
+        project_description["parent"] = {"type": "folder", "id": "123456789"}
+    elif mutation == "unknown_policy_field":
+        project_policy["auditConfigs"] = []
+    else:
+        project_policy["bindings"][3]["condition"].pop("expression")
+
+    completed = _run_acceptance_builder(
+        tmp_path,
+        project_description=project_description,
+        project_policy=project_policy,
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert completed.stderr.strip()
 
 
 def _valid_bucket() -> dict[str, Any]:
@@ -118,31 +371,31 @@ def _target_iam(*, etag: str = "target-etag") -> dict[str, Any]:
 
 
 def _default_iam(
-    *, project_number: str = PROJECT_NUMBER, etag: str = "default-etag"
+    *, project_id: str = PROJECT_ID, etag: str = "default-etag"
 ) -> dict[str, Any]:
     return {
         "bindings": [
             {
                 "role": "roles/storage.legacyBucketOwner",
                 "members": [
-                    f"projectEditor:{project_number}",
-                    f"projectOwner:{project_number}",
+                    f"projectEditor:{project_id}",
+                    f"projectOwner:{project_id}",
                 ],
             },
             {
                 "role": "roles/storage.legacyBucketReader",
-                "members": [f"projectViewer:{project_number}"],
+                "members": [f"projectViewer:{project_id}"],
             },
             {
                 "role": "roles/storage.legacyObjectOwner",
                 "members": [
-                    f"projectEditor:{project_number}",
-                    f"projectOwner:{project_number}",
+                    f"projectEditor:{project_id}",
+                    f"projectOwner:{project_id}",
                 ],
             },
             {
                 "role": "roles/storage.legacyObjectReader",
-                "members": [f"projectViewer:{project_number}"],
+                "members": [f"projectViewer:{project_id}"],
             },
         ],
         "etag": etag,
@@ -159,8 +412,11 @@ def _valid_state() -> dict[str, Any]:
             "projectId": PROJECT_ID,
             "projectNumber": PROJECT_NUMBER,
             "lifecycleState": "ACTIVE",
+            "parent": {"type": "organization", "id": ORGANIZATION_ID},
         },
         "billing": {"billingEnabled": True, "projectId": PROJECT_ID},
+        "project_iam": _project_iam(),
+        "organization_iam": _organization_iam(),
         "bucket_status": "exists",
         "bucket": _valid_bucket(),
         "iam": _target_iam(),
@@ -180,6 +436,12 @@ args = sys.argv[1:]
 with log_path.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
 
+forced_error_prefix = state.get("forced_error_prefix")
+if forced_error_prefix and args[:len(forced_error_prefix)] == forced_error_prefix:
+    print('{"must_not_leak":true}')
+    print("ERROR:\x01 simulated forced failure", file=sys.stderr)
+    raise SystemExit(1)
+
 if args[:2] == ["auth", "list"]:
     print(json.dumps([{"account": state["account"], "status": "ACTIVE"}]))
 elif args[:2] == ["config", "list"]:
@@ -189,6 +451,16 @@ elif args[:2] == ["config", "list"]:
     }}))
 elif args[:2] == ["projects", "describe"]:
     print(json.dumps(state["project"]))
+elif args[:2] == ["projects", "get-iam-policy"]:
+    if state.get("project_iam_status") == "error":
+        print("ERROR: simulated project IAM query failure", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(state["project_iam"]))
+elif args[:2] == ["organizations", "get-iam-policy"]:
+    if state.get("organization_iam_status") == "error":
+        print("ERROR: simulated organization IAM query failure", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(state["organization_iam"]))
 elif args[:3] == ["billing", "projects", "describe"]:
     print(json.dumps(state["billing"]))
 elif args[:3] == ["storage", "buckets", "describe"]:
@@ -225,24 +497,24 @@ elif args[:3] == ["storage", "buckets", "create"]:
             {
                 "role": "roles/storage.legacyBucketOwner",
                 "members": [
-                    "projectEditor:880586285913",
-                    "projectOwner:880586285913",
+                    "projectEditor:motionexpaiweb",
+                    "projectOwner:motionexpaiweb",
                 ],
             },
             {
                 "role": "roles/storage.legacyBucketReader",
-                "members": ["projectViewer:880586285913"],
+                "members": ["projectViewer:motionexpaiweb"],
             },
             {
                 "role": "roles/storage.legacyObjectOwner",
                 "members": [
-                    "projectEditor:880586285913",
-                    "projectOwner:880586285913",
+                    "projectEditor:motionexpaiweb",
+                    "projectOwner:motionexpaiweb",
                 ],
             },
             {
                 "role": "roles/storage.legacyObjectReader",
-                "members": ["projectViewer:880586285913"],
+                "members": ["projectViewer:motionexpaiweb"],
             },
         ],
         "etag": "default-etag",
@@ -329,6 +601,12 @@ elif args[:3] == ["storage", "buckets", "set-iam-policy"]:
 else:
     print(f"unexpected fake gcloud argv: {args!r}", file=sys.stderr)
     raise SystemExit(2)
+
+if any(
+    args[:len(prefix)] == prefix
+    for prefix in state.get("success_stderr_prefixes", [])
+):
+    print("simulated clean-success gcloud warning", file=sys.stderr)
 '''
 
 
@@ -338,6 +616,7 @@ def _run_bootstrap(
     mode: str = "Check",
     preflight: dict[str, Any] | None = None,
     state: dict[str, Any] | None = None,
+    acceptance: dict[str, Any] | None | object = _DEFAULT_ACCEPTANCE,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, Any]]:
     assert BOOTSTRAP_SCRIPT.exists(), "backend bootstrap script is missing"
     powershell = shutil.which("pwsh") or shutil.which("powershell")
@@ -346,22 +625,29 @@ def _run_bootstrap(
     preflight_path = tmp_path / "preflight.json"
     state_path = tmp_path / "state.json"
     log_path = tmp_path / "calls.jsonl"
-    fake_python = tmp_path / "fake_gcloud.py"
-    fake_command = tmp_path / "gcloud.cmd"
+    acceptance_path = tmp_path / "inherited_iam_acceptance.json"
+    fake_sdk = tmp_path / "fake-cloud-sdk"
+    fake_bin = fake_sdk / "bin"
+    fake_lib = fake_sdk / "lib"
+    fake_bin.mkdir(parents=True)
+    fake_lib.mkdir(parents=True)
+    fake_python = fake_lib / "gcloud.py"
+    fake_command = fake_bin / "gcloud.ps1"
     preflight_path.write_text(json.dumps(preflight or _valid_preflight()), encoding="utf-8")
     state_path.write_text(json.dumps(state or _valid_state()), encoding="utf-8")
+    if acceptance is _DEFAULT_ACCEPTANCE:
+        acceptance = _accepted_inherited_iam()
+    if acceptance is not None:
+        acceptance_path.write_text(json.dumps(acceptance), encoding="utf-8")
     fake_python.write_text(FAKE_GCLOUD, encoding="utf-8")
-    fake_command.write_text(
-        f'@echo off\r\n"{sys.executable}" "%~dp0fake_gcloud.py" %*\r\n',
-        encoding="utf-8",
-    )
+    fake_command.write_text("# fake gcloud launcher marker\n", encoding="utf-8")
 
     env = os.environ.copy()
     env["FAKE_GCLOUD_STATE"] = str(state_path)
     env["FAKE_GCLOUD_LOG"] = str(log_path)
+    env["CLOUDSDK_PYTHON"] = sys.executable
 
-    completed = subprocess.run(
-        [
+    command = [
             powershell,
             "-NoProfile",
             "-File",
@@ -372,7 +658,11 @@ def _run_bootstrap(
             str(preflight_path),
             "-GcloudExecutable",
             str(fake_command),
-        ],
+        ]
+    if acceptance is not None:
+        command.extend(["-InheritedIamAcceptancePath", str(acceptance_path)])
+    completed = subprocess.run(
+        command,
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -389,12 +679,209 @@ def _run_bootstrap(
     return completed, calls, final_state
 
 
+def _bucket_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [call for call in calls if call[:2] == ["storage", "buckets"]]
+
+
 def _mutating_calls(calls: list[list[str]]) -> list[list[str]]:
     return [call for call in calls if call[:3] in (
         ["storage", "buckets", "create"],
         ["storage", "buckets", "update"],
         ["storage", "buckets", "set-iam-policy"],
     )]
+
+
+def test_inherited_iam_acceptance_is_order_independent_and_precedes_bucket_access(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["project_iam"]["bindings"].reverse()
+    state["project_iam"]["bindings"][0]["members"].reverse()
+    state["organization_iam"]["bindings"].reverse()
+
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, state=state, acceptance=_accepted_inherited_iam()
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "ready_existing"
+    project_iam_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:2] == ["projects", "get-iam-policy"]
+    )
+    organization_iam_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:2] == ["organizations", "get-iam-policy"]
+    )
+    bucket_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:2] == ["storage", "buckets"]
+    )
+    assert project_iam_index < organization_iam_index < bucket_index
+
+
+def test_pending_inherited_iam_acceptance_fails_before_gcloud(tmp_path: Path) -> None:
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, acceptance=_pending_inherited_iam()
+    )
+
+    assert completed.returncode != 0
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "project_binding_added",
+        "project_binding_removed",
+        "project_member_added",
+        "project_condition_changed",
+        "organization_binding_removed",
+        "organization_member_added",
+        "project_unknown_field",
+        "organization_unknown_field",
+    ],
+)
+def test_inherited_iam_drift_fails_before_bucket_access(
+    tmp_path: Path, mutation: str
+) -> None:
+    state = _valid_state()
+    if mutation == "project_binding_added":
+        state["project_iam"]["bindings"].append(
+            {"role": "roles/browser", "members": [f"user:{ACCOUNT}"]}
+        )
+    elif mutation == "project_binding_removed":
+        state["project_iam"]["bindings"].pop()
+    elif mutation == "project_member_added":
+        state["project_iam"]["bindings"][0]["members"].append(
+            "user:outsider@example.com"
+        )
+    elif mutation == "project_condition_changed":
+        state["project_iam"]["bindings"][3]["condition"]["expression"] = "true"
+    elif mutation == "organization_binding_removed":
+        state["organization_iam"]["bindings"].pop()
+    elif mutation == "organization_member_added":
+        state["organization_iam"]["bindings"][0]["members"].append(
+            "serviceAccount:unexpected@motionexpaiweb.iam.gserviceaccount.com"
+        )
+    elif mutation == "project_unknown_field":
+        state["project_iam"]["auditConfigs"] = []
+    elif mutation == "organization_unknown_field":
+        state["organization_iam"]["unexpected"] = True
+
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, mode="Ensure", state=state, acceptance=_accepted_inherited_iam()
+    )
+
+    assert completed.returncode != 0
+    assert _bucket_calls(calls) == []
+    assert _mutating_calls(calls) == []
+
+
+def test_folder_parent_fails_before_inherited_iam_and_bucket_queries(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["project"]["parent"] = {"type": "folder", "id": "123456789"}
+
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, mode="Ensure", state=state, acceptance=_accepted_inherited_iam()
+    )
+
+    assert completed.returncode != 0
+    assert not any(call[:2] == ["projects", "get-iam-policy"] for call in calls)
+    assert not any(call[:2] == ["organizations", "get-iam-policy"] for call in calls)
+    assert _bucket_calls(calls) == []
+
+
+@pytest.mark.parametrize("scope", ["project", "organization"])
+def test_inherited_iam_query_failure_precedes_bucket_access(
+    tmp_path: Path, scope: str
+) -> None:
+    state = _valid_state()
+    state[f"{scope}_iam_status"] = "error"
+
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, mode="Ensure", state=state, acceptance=_accepted_inherited_iam()
+    )
+
+    assert completed.returncode != 0
+    assert _bucket_calls(calls) == []
+    assert _mutating_calls(calls) == []
+
+
+@pytest.mark.parametrize("mutation", ["digest", "unknown_field", "principal_list"])
+def test_invalid_inherited_acceptance_fails_before_gcloud(
+    tmp_path: Path, mutation: str
+) -> None:
+    acceptance = _accepted_inherited_iam()
+    if mutation == "digest":
+        acceptance["project_policy"]["sha256"] = "0" * 64
+    elif mutation == "unknown_field":
+        acceptance["unexpected"] = True
+    elif mutation == "principal_list":
+        acceptance["accepted_principals"].append("user:outsider@example.com")
+
+    completed, calls, _ = _run_bootstrap(tmp_path, acceptance=acceptance)
+
+    assert completed.returncode != 0
+    assert calls == []
+
+
+def test_checked_in_inherited_acceptance_is_tracked_accepted_and_has_no_etag() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", str(ACCEPTANCE_PATH)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert tracked.returncode == 0, tracked.stderr
+    contract = json.loads(ACCEPTANCE_PATH.read_text(encoding="utf-8"))
+    assert contract["status"] == "accepted"
+    assert contract["project"] == {
+        "id": PROJECT_ID,
+        "number": PROJECT_NUMBER,
+        "parent": {"type": "organization", "id": ORGANIZATION_ID},
+    }
+    assert len(contract["accepted_principals"]) == 24
+    assert contract["project_policy"]["sha256"] == (
+        "733f13f6f3d1e237dd0e70518eaab0af0780f70df3179c7a01527acfd384eaf5"
+    )
+    assert contract["organization_policy"]["sha256"] == (
+        "e194d4659e3da6f8600671d590a8b753768e5c0c5a86b433834f70715cabf572"
+    )
+    for scope in ("project_policy", "organization_policy"):
+        assert contract[scope]["sha256"] == _policy_digest(contract[scope]["policy"])
+    assert "etag" not in ACCEPTANCE_PATH.read_text(encoding="utf-8").lower()
+
+
+def test_checked_in_inherited_acceptance_loads_and_matches_live_shape(
+    tmp_path: Path,
+) -> None:
+    contract = json.loads(ACCEPTANCE_PATH.read_text(encoding="utf-8"))
+    state = _valid_state()
+    state["project_iam"] = {
+        **contract["project_policy"]["policy"],
+        "etag": "volatile-project-etag",
+    }
+    state["organization_iam"] = {
+        **contract["organization_policy"]["policy"],
+        "etag": "volatile-organization-etag",
+    }
+
+    completed, calls, _ = _run_bootstrap(
+        tmp_path, state=state, acceptance=contract
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "ready_existing"
+    assert any(call[:2] == ["projects", "get-iam-policy"] for call in calls)
+    assert any(call[:2] == ["organizations", "get-iam-policy"] for call in calls)
 
 
 def test_check_mode_reports_absent_bucket_without_mutating(tmp_path: Path) -> None:
@@ -527,12 +1014,86 @@ def test_bootstrap_contains_no_raw_token_or_http_transport_path() -> None:
         assert forbidden not in source
 
 
+def test_gcloud_runner_uses_exact_argument_list_without_shell_evaluation() -> None:
+    source = BOOTSTRAP_SCRIPT.read_text(encoding="utf-8")
+
+    assert "$startInfo.UseShellExecute = $false" in source
+    assert "$startInfo.ArgumentList.Add($argument)" in source
+    for forbidden in ("Invoke-Expression", "Start-Process", ".Arguments ="):
+        assert forbidden not in source
+
+
 def test_existing_compatible_bucket_is_idempotent(tmp_path: Path) -> None:
     completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure")
 
     assert completed.returncode == 0, completed.stderr
     assert json.loads(completed.stdout)["status"] == "ready_existing"
     assert _mutating_calls(calls) == []
+
+
+def test_read_commands_parse_stdout_when_success_also_emits_stderr(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["success_stderr_prefixes"] = [
+        ["auth", "list"],
+        ["config", "list"],
+        ["projects", "describe"],
+        ["projects", "get-iam-policy"],
+        ["organizations", "get-iam-policy"],
+        ["billing", "projects", "describe"],
+        ["storage", "buckets", "describe"],
+        ["storage", "buckets", "get-iam-policy"],
+    ]
+
+    completed, calls, _ = _run_bootstrap(tmp_path, state=state)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "ready_existing"
+    assert "simulated clean-success" not in completed.stdout
+    assert "simulated clean-success" not in completed.stderr
+    assert _mutating_calls(calls) == []
+
+
+def test_gcloud_failure_reports_sanitized_stderr_without_stdout(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["forced_error_prefix"] = ["config", "list"]
+
+    completed, calls, _ = _run_bootstrap(tmp_path, state=state)
+
+    assert completed.returncode != 0
+    assert [call[:2] for call in calls] == [["auth", "list"], ["config", "list"]]
+    assert "simulated forced failure" in completed.stderr
+    assert "ERROR:?" in completed.stderr
+    assert "must_not_leak" not in completed.stderr
+    assert "must_not_leak" not in completed.stdout
+
+
+def test_mutations_parse_stdout_when_success_also_emits_stderr(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["bucket_status"] = "absent"
+    state["success_stderr_prefixes"] = [
+        ["storage", "buckets", "create"],
+        ["storage", "buckets", "update"],
+        ["storage", "buckets", "set-iam-policy"],
+    ]
+
+    completed, calls, final_state = _run_bootstrap(
+        tmp_path, mode="Ensure", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "created"
+    assert [call[2] for call in _mutating_calls(calls)] == [
+        "create",
+        "update",
+        "set-iam-policy",
+    ]
+    assert "simulated clean-success" not in completed.stdout
+    assert "simulated clean-success" not in completed.stderr
+    assert final_state["iam"] == _target_iam(etag="target-etag-after-set")
 
 
 def test_check_mode_reports_exact_default_iam_without_mutating(tmp_path: Path) -> None:
@@ -679,7 +1240,8 @@ def _incompatible_iam_cases() -> list[dict[str, Any]]:
     missing_member["bindings"][0]["members"].pop()
     extra_member = _default_iam()
     extra_member["bindings"][1]["members"].append("user:outsider@example.com")
-    wrong_project = _default_iam(project_number="999999999999")
+    wrong_project = _default_iam(project_id="wrong-project")
+    numeric_project = _default_iam(project_id=PROJECT_NUMBER)
     conditional = _target_iam()
     conditional["bindings"][0]["condition"] = {
         "title": "unexpected",
@@ -695,6 +1257,7 @@ def _incompatible_iam_cases() -> list[dict[str, Any]]:
         missing_member,
         extra_member,
         wrong_project,
+        numeric_project,
         conditional,
         extra_envelope,
     ]
