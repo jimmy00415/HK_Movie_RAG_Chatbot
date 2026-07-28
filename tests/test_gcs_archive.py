@@ -14,10 +14,12 @@ import pytest
 
 from hk_movie_rag import cli, gcs_archive
 from hk_movie_rag.gcs_archive import (
+    ArchiveAuthority,
     ArchiveError,
     ArchiveObject,
     ArchiveVerificationReport,
-    authorize_archive,
+    assert_authority_state_current,
+    establish_archive_authority,
     upload_archive,
     upload_one,
     verify_archive,
@@ -106,6 +108,14 @@ class FakeBucket:
         blob.metadata = metadata
         blob.generation = 7
         return blob
+
+
+class FakeStorageClient:
+    def __init__(self) -> None:
+        self.buckets: dict[str, FakeBucket] = {}
+
+    def bucket(self, name: str) -> FakeBucket:
+        return self.buckets.setdefault(name, FakeBucket(name))
 
 
 class RaisingGetBucket(FakeBucket):
@@ -475,7 +485,7 @@ def test_existing_remote_object_does_not_hide_local_inventory_drift(
         )
 
 
-def test_create_bucket_uses_ephemeral_access_token_without_persisting_it(
+def test_create_bucket_uses_only_the_explicit_short_lived_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from google.cloud import storage
@@ -494,14 +504,14 @@ def test_create_bucket_uses_ephemeral_access_token_without_persisting_it(
         def bucket(self, name: str) -> FakeBucket:
             return FakeBucket(name)
 
-    monkeypatch.setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "ephemeral-test-token")
+    monkeypatch.setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "ambient-token-must-not-be-used")
     monkeypatch.setattr(credentials, "Credentials", FakeCredentials)
     monkeypatch.setattr(storage, "Client", FakeClient)
 
-    bucket = gcs_archive.create_bucket("archive-bucket")
+    bucket = gcs_archive.create_bucket("archive-bucket", "exact-account-token")
 
     assert bucket.name == "archive-bucket"
-    assert captured["token"] == "ephemeral-test-token"
+    assert captured["token"] == "exact-account-token"
 
 
 def test_verify_uses_a_non_buffering_hash_sink(fake_bucket: FakeBucket) -> None:
@@ -543,7 +553,9 @@ def test_local_verification_report_rejects_hard_link_destination(tmp_path: Path)
     assert original.read_text(encoding="utf-8") == "do not replace"
 
 
-@pytest.mark.parametrize("relative_path", ["a\\b", "C:/a", "a/CON", "a/file. ", "a/../b"])
+@pytest.mark.parametrize(
+    "relative_path", ["a\\b", "C:/a", "a/CON", "a/file. ", "a/../b", "a/LONGFI~1.XLS"]
+)
 def test_inventory_rejects_windows_alias_paths(
     tmp_path: Path, fake_bucket: FakeBucket, relative_path: str
 ) -> None:
@@ -584,10 +596,12 @@ def test_archive_cli_outputs_machine_readable_failure(
     storage_client_calls: list[str] = []
     monkeypatch.setattr(
         cli,
-        "authorize_archive",
+        "establish_archive_authority",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ArchiveError("authority test")),
     )
-    monkeypatch.setattr(cli, "create_bucket", lambda bucket: storage_client_calls.append(bucket))
+    monkeypatch.setattr(
+        cli, "create_storage_client", lambda _token: storage_client_calls.append("called")
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -727,22 +741,165 @@ def test_archive_authority_requires_current_preflight_and_terraform_output() -> 
         blockers=[],
     )
 
-    class TerraformRunner:
-        def run(self, _directory: Path) -> object:
-            return {
-                "archive_bucket_name": {"value": "project-a-123-archive"},
-                "archive_writer_service_account": {
-                    "value": "hk-rag-archive-writer@project-a.iam.gserviceaccount.com"
-                },
-            }
+    client = FakeStorageClient()
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
 
-    authorize_archive(
+    class TokenRunner:
+        def access_token(self, account: str) -> str:
+            assert account == "admin@example.com"
+            return "short-lived-exact-token"
+
+    authority = establish_archive_authority(
         settings,
         "project-a-123-archive",
         preflight_runner=object(),
-        terraform_runner=TerraformRunner(),
+        token_runner=TokenRunner(),
+        client_factory=lambda token: _assert_exact_token_and_return_client(token, client),
         preflight_reader=lambda _settings, _runner: preflight,
     )
+
+    assert isinstance(authority, ArchiveAuthority)
+    assert authority.bucket is client.bucket("project-a-123-archive")
+
+
+def _assert_exact_token_and_return_client(token: str, client: FakeStorageClient) -> FakeStorageClient:
+    assert token == "short-lived-exact-token"
+    return client
+
+
+def _terraform_state(bucket: str, project: str) -> bytes:
+    return json.dumps(
+        {
+            "version": 4,
+            "outputs": {
+                "archive_bucket_name": {"value": bucket},
+                "archive_writer_service_account": {
+                    "value": f"hk-rag-archive-writer@{project}.iam.gserviceaccount.com"
+                },
+            },
+            "resources": [
+                {
+                    "mode": "managed",
+                    "type": "google_storage_bucket",
+                    "name": "source_archive",
+                    "instances": [
+                        {
+                            "attributes": {
+                                "name": bucket,
+                                "project": project,
+                                "location": "US-CENTRAL1",
+                                "uniform_bucket_level_access": True,
+                                "public_access_prevention": "enforced",
+                                "force_destroy": False,
+                            }
+                        }
+                    ],
+                },
+                {
+                    "mode": "managed",
+                    "type": "google_service_account",
+                    "name": "archive_writer",
+                    "instances": [{"attributes": {"account_id": "hk-rag-archive-writer"}}],
+                },
+                {
+                    "mode": "managed",
+                    "type": "google_storage_bucket_iam_policy",
+                    "name": "archive_writer",
+                    "instances": [{"attributes": {"bucket": bucket}}],
+                },
+            ],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def _authority_fixture() -> tuple[SimpleNamespace, SimpleNamespace, FakeStorageClient]:
+    settings = SimpleNamespace(
+        repo_root=Path("workspace"),
+        gcp=SimpleNamespace(
+            project_id="project-a",
+            required_account="admin@example.com",
+            archive_bucket_template="{project_id}-{project_number}-archive",
+        ),
+    )
+    preflight = SimpleNamespace(
+        ready_for_archive=True,
+        active_account="admin@example.com",
+        active_project="project-a",
+        project_number="123",
+        project_lifecycle="ACTIVE",
+        billing_enabled=True,
+        caller_iam_visible=True,
+        required_services={"storage.googleapis.com": "ENABLED"},
+        blockers=[],
+    )
+    client = FakeStorageClient()
+    return settings, preflight, client
+
+
+def test_archive_authority_rejects_remote_state_generation_drift() -> None:
+    settings, preflight, client = _authority_fixture()
+    state = client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
+
+    authority = establish_archive_authority(
+        settings,
+        "project-a-123-archive",
+        preflight_runner=object(),
+        token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+        client_factory=lambda _token: client,
+        preflight_reader=lambda _settings, _runner: preflight,
+    )
+    state.generation = 8
+
+    with pytest.raises(ArchiveError, match="authority state changed"):
+        assert_authority_state_current(authority)
+
+
+def test_archive_authority_rejects_wrong_managed_resource_schema() -> None:
+    settings, preflight, client = _authority_fixture()
+    state = json.loads(_terraform_state("project-a-123-archive", "project-a"))
+    state["resources"][0]["instances"][0]["attributes"]["force_destroy"] = True
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        json.dumps(state).encode("utf-8"),
+        metadata={},
+    )
+
+    with pytest.raises(ArchiveError, match="archive bucket is invalid"):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+            client_factory=lambda _token: client,
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+
+def test_archive_authority_hides_exact_token_failure() -> None:
+    settings, preflight, _client = _authority_fixture()
+
+    with pytest.raises(ArchiveError, match="account token is unavailable") as raised:
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(
+                access_token=lambda _account: (_ for _ in ()).throw(RuntimeError("token-secret"))
+            ),
+            client_factory=lambda _token: pytest.fail("client must not be created"),
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+    assert "token-secret" not in str(raised.value)
 
 
 def test_archive_cli_reports_config_failure_as_json(
@@ -853,17 +1010,16 @@ def test_upload_rejects_source_parent_identity_swap(
         )
 
 
-def test_create_bucket_hides_adc_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_bucket_hides_explicit_client_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from google.cloud import storage
 
-    monkeypatch.delenv("GOOGLE_OAUTH_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(
         storage,
         "Client",
-        lambda: (_ for _ in ()).throw(RuntimeError("credential secret")),
+        lambda *, credentials: (_ for _ in ()).throw(RuntimeError("credential secret")),
     )
 
     with pytest.raises(ArchiveError, match="storage client is unavailable") as raised:
-        gcs_archive.create_bucket("archive-bucket")
+        gcs_archive.create_bucket("archive-bucket", "exact-account-token")
 
     assert "secret" not in str(raised.value)

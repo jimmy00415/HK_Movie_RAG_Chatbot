@@ -94,6 +94,35 @@ class GcloudJsonRunner:
         except (json.JSONDecodeError, TypeError):
             raise GcloudCommandError("malformed_json") from None
 
+    def access_token(self, account: str) -> str:
+        """Return a short-lived token for one exact account without logging or persisting it."""
+        if not _safe_account(account):
+            raise GcloudCommandError("invalid_account")
+        command = [
+            self._executable,
+            "auth",
+            "print-access-token",
+            f"--account={account}",
+            "--format=value(token)",
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                check=False,
+                shell=False,
+                text=True,
+                timeout=self._timeout_seconds,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise GcloudCommandError("token_unavailable") from None
+        if completed.returncode != 0:
+            raise GcloudCommandError("token_unavailable")
+        token = completed.stdout.strip()
+        if not token or any(character.isspace() for character in token):
+            raise GcloudCommandError("token_invalid")
+        return token
+
 
 @dataclass(frozen=True)
 class GcpPreflightReport:
@@ -433,13 +462,13 @@ def _report(
 def _active_account(value: Any) -> str | None:
     if not isinstance(value, list):
         raise TypeError
-    accounts = [
-        entry.get("account")
-        for entry in value
-        if isinstance(entry, dict)
-        and str(entry.get("status", "")).casefold() == "active"
-        and isinstance(entry.get("account"), str)
-    ]
+    accounts: list[str] = []
+    for entry in value:
+        if not isinstance(entry, dict) or str(entry.get("status", "")).casefold() != "active":
+            continue
+        account = entry.get("account")
+        if isinstance(account, str):
+            accounts.append(account)
     return min(accounts) if accounts else None
 
 
@@ -532,6 +561,15 @@ def _is_allowed_read_only_command(command: list[str], *, expect_json: bool) -> b
             and parts[5] == "--format=json"
         )
     return False
+
+
+def _safe_account(value: str) -> bool:
+    return (
+        bool(value)
+        and len(value) <= 320
+        and "@" in value
+        and not any(character.isspace() or character == "\0" for character in value)
+    )
 
 
 def _safe_project(project: str) -> bool:

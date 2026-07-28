@@ -17,9 +17,9 @@ from .gcp_preflight import (
 )
 from .gcs_archive import (
     ArchiveError,
-    TerraformJsonRunner,
-    authorize_archive,
-    create_bucket,
+    assert_authority_state_current,
+    create_storage_client,
+    establish_archive_authority,
     upload_archive,
     verify_archive,
     write_verification_report,
@@ -108,14 +108,17 @@ def main() -> None:
     elif args.command == "archive-upload":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
-            authorize_archive(
+            archive_runner = GcloudJsonRunner()
+            authority = establish_archive_authority(
                 settings,
                 args.bucket,
-                preflight_runner=GcloudJsonRunner(),
-                terraform_runner=TerraformJsonRunner(),
+                preflight_runner=archive_runner,
+                token_runner=archive_runner,
+                client_factory=create_storage_client,
             )
+            assert_authority_state_current(authority)
             upload_report = upload_archive(
-                create_bucket(args.bucket),
+                authority.bucket,
                 repo_root=settings.repo_root,
                 inventory_path=inventory,
                 release_version=settings.release_version,
@@ -128,17 +131,20 @@ def main() -> None:
     elif args.command == "archive-verify":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
-            authorize_archive(
+            archive_runner = GcloudJsonRunner()
+            authority = establish_archive_authority(
                 settings,
                 args.bucket,
-                preflight_runner=GcloudJsonRunner(),
-                terraform_runner=TerraformJsonRunner(),
+                preflight_runner=archive_runner,
+                token_runner=archive_runner,
+                client_factory=create_storage_client,
             )
+            assert_authority_state_current(authority)
             output = _resolve_preflight_output(
                 settings.repo_root, args.output, settings.inventory_roots
             )
             verification_report = verify_archive(
-                create_bucket(args.bucket),
+                authority.bucket,
                 repo_root=settings.repo_root,
                 inventory_path=inventory,
                 release_version=settings.release_version,

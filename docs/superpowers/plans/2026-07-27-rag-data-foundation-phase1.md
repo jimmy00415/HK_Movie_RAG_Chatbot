@@ -696,7 +696,7 @@ Expected: only one private bucket, one service account, and narrow IAM bindings 
 
 Run: `terraform -chdir=infra/terraform/archive apply archive.tfplan`
 
-Run: `gcloud storage buckets describe gs://$(terraform -chdir=infra/terraform/archive output -raw archive_bucket_name) --format=json`
+Run: `gcloud storage buckets describe gs://<configured-archive-bucket> --format=json`
 
 Expected: location `US-CENTRAL1`, uniform bucket-level access enabled, public access prevention enforced, versioning enabled, and seven-day soft delete active.
 
@@ -756,7 +756,7 @@ Run: `uv run hk-movie-rag archive-upload --inventory artifacts/inventory/v1.2/so
 
 Run: `uv run hk-movie-rag archive-verify --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket <configured-archive-bucket> --output artifacts/archive/v1.2/verification.json`
 
-At execution, both archive commands run the current read-only GCP preflight and the configured remote-backend Terraform `output -json` authority check themselves before constructing a Storage client. The supplied bucket must equal both the bucket derived from `archive_bucket_template` and Terraform's current `archive_bucket_name`; caller-provided evidence files and command substitutions do not authorize an archive.
+At execution, both archive commands run the current read-only GCP preflight, obtain a short-lived access token for the exact verified account, and construct one explicit-token Storage client. That same client reads the generation-pinned, size-bounded default state object from the fixed Terraform backend bucket/prefix and validates the strict archive bucket, writer, and resource contract before any archive request. The supplied bucket must equal the bucket derived from `archive_bucket_template` and the validated remote state; caller-provided evidence files, ambient ADC/tokens, local Terraform execution, and command substitutions do not authorize an archive.
 
 Expected: exact object count, exact total bytes, zero missing/extra objects, zero size mismatches, zero streamed SHA-256 mismatches, and `verified=true`. Any failure stops Task 10.
 

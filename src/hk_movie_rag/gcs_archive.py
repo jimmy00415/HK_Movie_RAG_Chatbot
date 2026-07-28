@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 from collections.abc import Buffer, Iterable, Iterator, Sequence
@@ -61,42 +62,20 @@ class Bucket(Protocol):
     def list_blobs(self, *, prefix: str, versions: bool = False) -> Iterable[Blob]: ...
 
 
-class TerraformOutputRunner(Protocol):
-    """Narrow, injectable boundary for the authoritative Terraform output read."""
+class StorageClient(Protocol):
+    """One explicitly authenticated Storage client for all archive authority and writes."""
 
-    def run(self, directory: Path) -> object:
-        """Return the parsed output from a bounded Terraform `output -json` command."""
+    def bucket(self, name: str) -> Bucket: ...
 
 
-class TerraformJsonRunner:
-    """Read current remote-backend Terraform outputs without a shell."""
+class AccessTokenRunner(Protocol):
+    def access_token(self, account: str) -> str:
+        """Return a short-lived token for exactly one previously verified account."""
 
-    def __init__(self, *, executable: str = "terraform", timeout_seconds: int = 60) -> None:
-        if not 1 <= timeout_seconds <= 60:
-            raise ValueError("terraform timeout must be between 1 and 60 seconds")
-        self._executable = executable
-        self._timeout_seconds = timeout_seconds
 
-    def run(self, directory: Path) -> object:
-        import subprocess
-
-        try:
-            completed = subprocess.run(
-                [self._executable, f"-chdir={directory}", "output", "-json"],
-                capture_output=True,
-                check=False,
-                shell=False,
-                text=True,
-                timeout=self._timeout_seconds,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise ArchiveError("Terraform archive output is unavailable") from None
-        if completed.returncode != 0:
-            raise ArchiveError("Terraform archive output is unavailable")
-        try:
-            return json.loads(completed.stdout)
-        except (TypeError, json.JSONDecodeError):
-            raise ArchiveError("Terraform archive output is invalid") from None
+_TERRAFORM_BACKEND_BUCKET = "motionexpaiweb-880586285913-hk-movie-rag-tfstate"
+_TERRAFORM_STATE_OBJECT = "hk-movie-rag/archive/default.tfstate"
+_MAX_TERRAFORM_STATE_BYTES = 4 * 1024 * 1024
 
 
 class _HashingSink(io.RawIOBase):
@@ -118,6 +97,28 @@ class _HashingSink(io.RawIOBase):
     @property
     def sha256(self) -> str:
         return self._digest.hexdigest()
+
+
+class _BoundedBuffer(io.RawIOBase):
+    """Small bounded authority-state receiver; never accepts an unbounded remote object."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._content = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, content: Buffer) -> int:
+        chunk = memoryview(content)
+        if len(self._content) + len(chunk) > self._limit:
+            raise ArchiveError("Terraform state exceeds authority size limit")
+        self._content.extend(chunk)
+        return len(chunk)
+
+    @property
+    def content(self) -> bytes:
+        return bytes(self._content)
 
 
 @dataclass(frozen=True)
@@ -393,8 +394,8 @@ def write_verification_report(
         raise ArchiveError("verification report could not be published") from exc
 
 
-def create_bucket(bucket_name: str) -> Bucket:
-    """Build the live GCS bucket using an ephemeral OAuth token when supplied."""
+def create_storage_client(token: str) -> StorageClient:
+    """Build a client from one explicit short-lived token; ambient ADC is never consulted."""
     try:
         from google.cloud import storage  # type: ignore[import-untyped]
     except ImportError as exc:  # pragma: no cover - exercised in deployed CLI environments.
@@ -402,27 +403,37 @@ def create_bucket(bucket_name: str) -> Bucket:
             "google-cloud-storage dependency is required for archive commands"
         ) from exc
     try:
-        token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
-        if token:
-            from google.oauth2.credentials import Credentials
+        from google.oauth2.credentials import Credentials
 
-            client = storage.Client(credentials=Credentials(token=token))
-        else:
-            client = storage.Client()
-        return client.bucket(bucket_name)
+        if not token or any(character.isspace() for character in token):
+            raise ValueError
+        return storage.Client(credentials=Credentials(token=token))
     except Exception:  # noqa: BLE001 - provider failures must be sanitized at this boundary.
         raise ArchiveError("storage client is unavailable") from None
 
 
-def authorize_archive(
+def create_bucket(bucket_name: str, token: str) -> Bucket:
+    """Compatibility helper for explicit-token callers; never uses ADC or environment tokens."""
+    return _client_bucket(create_storage_client(token), bucket_name)
+
+
+@dataclass(frozen=True)
+class ArchiveAuthority:
+    bucket: Bucket
+    backend_bucket: Bucket
+    state_generation: str | int
+
+
+def establish_archive_authority(
     settings: Settings,
     bucket: str,
     *,
     preflight_runner: CommandRunner,
-    terraform_runner: TerraformOutputRunner,
+    token_runner: AccessTokenRunner,
+    client_factory: Any,
     preflight_reader: Any = run_preflight,
-) -> None:
-    """Authorize only the currently verified configured archive bucket."""
+) -> ArchiveAuthority:
+    """Bind the verified account, remote Terraform state, and archive bucket to one client."""
     try:
         report: GcpPreflightReport = preflight_reader(settings, preflight_runner)
     except Exception as exc:
@@ -455,20 +466,107 @@ def authorize_archive(
     if not derived_bucket or bucket != derived_bucket:
         raise ArchiveError("archive bucket is not the configured authority")
     try:
-        outputs = terraform_runner.run(settings.repo_root / "infra" / "terraform" / "archive")
+        token = token_runner.access_token(settings.gcp.required_account)
+    except Exception as exc:
+        raise ArchiveError("archive account token is unavailable") from exc
+    if not isinstance(token, str) or not token or len(token) > 16384:
+        raise ArchiveError("archive account token is invalid")
+    try:
+        client: StorageClient = client_factory(token)
+    except Exception as exc:
+        raise ArchiveError("archive storage client is unavailable") from exc
+    backend = _client_bucket(client, _TERRAFORM_BACKEND_BUCKET)
+    state_blob = _get_required_blob(backend, _TERRAFORM_STATE_OBJECT)
+    state_generation = _require_generation(state_blob)
+    state = _read_terraform_state(state_blob, state_generation)
+    _validate_terraform_state(state, bucket, settings.gcp.project_id)
+    archive_bucket = _client_bucket(client, bucket)
+    return ArchiveAuthority(archive_bucket, backend, state_generation)
+
+
+def assert_authority_state_current(authority: ArchiveAuthority) -> None:
+    """Reject authority drift before an archive operation can create an object."""
+    state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
+    if _require_generation(state) != authority.state_generation:
+        raise ArchiveError("Terraform authority state changed")
+
+
+def _client_bucket(client: StorageClient, name: str) -> Bucket:
+    try:
+        return client.bucket(name)
+    except Exception as exc:
+        raise ArchiveError("archive storage client is unavailable") from exc
+
+
+def _read_terraform_state(blob: Blob, generation: str | int) -> dict[str, object]:
+    receiver = _BoundedBuffer(_MAX_TERRAFORM_STATE_BYTES)
+    try:
+        blob.download_to_file(cast(BinaryIO, receiver), if_generation_match=generation)
     except ArchiveError:
         raise
     except Exception as exc:
-        raise ArchiveError("Terraform archive output is unavailable") from exc
-    if not isinstance(outputs, dict) or _terraform_output(outputs, "archive_bucket_name") != bucket:
-        raise ArchiveError("Terraform archive output does not authorize this bucket")
-    expected_writer = f"hk-rag-archive-writer@{settings.gcp.project_id}.iam.gserviceaccount.com"
-    writer = _terraform_output(outputs, "archive_writer_service_account")
+        raise ArchiveError("Terraform authority state is unreadable") from exc
+    try:
+        state = json.loads(receiver.content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ArchiveError("Terraform authority state is invalid") from None
+    if not isinstance(state, dict):
+        raise ArchiveError("Terraform authority state is invalid")
+    return cast(dict[str, object], state)
+
+
+def _validate_terraform_state(state: dict[str, object], bucket: str, project: str) -> None:
+    if state.get("version") != 4:
+        raise ArchiveError("Terraform authority state schema is invalid")
+    outputs = state.get("outputs")
+    resources = state.get("resources")
+    if not isinstance(outputs, dict) or not isinstance(resources, list):
+        raise ArchiveError("Terraform authority state schema is invalid")
+    if _terraform_state_output(outputs, "archive_bucket_name") != bucket:
+        raise ArchiveError("Terraform authority state does not authorize this bucket")
+    expected_writer = f"hk-rag-archive-writer@{project}.iam.gserviceaccount.com"
+    writer = _terraform_state_output(outputs, "archive_writer_service_account")
     if writer != expected_writer:
-        raise ArchiveError("Terraform archive writer output is invalid")
+        raise ArchiveError("Terraform authority writer output is invalid")
+    addresses: dict[tuple[str, str], dict[str, object]] = {}
+    for resource in resources:
+        if not isinstance(resource, dict) or resource.get("mode") != "managed":
+            raise ArchiveError("Terraform authority state schema is invalid")
+        resource_type = resource.get("type")
+        name = resource.get("name")
+        instances = resource.get("instances")
+        if not isinstance(resource_type, str) or not isinstance(name, str) or not isinstance(instances, list):
+            raise ArchiveError("Terraform authority state schema is invalid")
+        if len(instances) != 1 or not isinstance(instances[0], dict):
+            raise ArchiveError("Terraform authority state schema is invalid")
+        attributes = instances[0].get("attributes")
+        if not isinstance(attributes, dict):
+            raise ArchiveError("Terraform authority state schema is invalid")
+        addresses[(resource_type, name)] = attributes
+    expected_addresses = {
+        ("google_storage_bucket", "source_archive"),
+        ("google_service_account", "archive_writer"),
+        ("google_storage_bucket_iam_policy", "archive_writer"),
+    }
+    if set(addresses) != expected_addresses:
+        raise ArchiveError("Terraform authority resources are invalid")
+    archive = addresses[("google_storage_bucket", "source_archive")]
+    if (
+        archive.get("name") != bucket
+        or archive.get("project") != project
+        or archive.get("location") != "US-CENTRAL1"
+        or archive.get("uniform_bucket_level_access") is not True
+        or archive.get("public_access_prevention") != "enforced"
+        or archive.get("force_destroy") is not False
+    ):
+        raise ArchiveError("Terraform authority archive bucket is invalid")
+    if addresses[("google_service_account", "archive_writer")].get("account_id") != "hk-rag-archive-writer":
+        raise ArchiveError("Terraform authority writer resource is invalid")
+    if addresses[("google_storage_bucket_iam_policy", "archive_writer")].get("bucket") != bucket:
+        raise ArchiveError("Terraform authority IAM resource is invalid")
 
 
-def _terraform_output(outputs: dict[object, object], name: str) -> object:
+def _terraform_state_output(outputs: dict[object, object], name: str) -> object:
     output = outputs.get(name)
     if isinstance(output, dict):
         return output.get("value")
@@ -566,6 +664,7 @@ def _hold_archive_file(root: Path, path: Path, label: str) -> Iterator[_HeldArch
         opened = os.fstat(descriptor)
         if not _same_archive_identity(before, opened):
             raise ArchiveError(f"{label} changed during protected open")
+        _require_windows_canonical_relative_path(root, path, descriptor, label)
         try:
             _require_ancestor_identities(root, path.parent, ancestors)
         except PosterError:
@@ -625,6 +724,59 @@ def _open_protected_archive_descriptor(path: Path) -> int:
     except OSError:
         kernel32.CloseHandle(ctypes.c_void_p(handle))
         raise
+
+
+def _require_windows_canonical_relative_path(
+    root: Path, path: Path, descriptor: int, label: str
+) -> None:
+    if os.name != "nt":
+        return
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    final_path = _windows_path_from_handle(kernel32, msvcrt.get_osfhandle(descriptor))
+    long_path = _windows_long_path(kernel32, path)
+    long_root = _windows_long_path(kernel32, root)
+    display_final = _strip_windows_extended_path(final_path)
+    display_long = _strip_windows_extended_path(long_path)
+    display_root = _strip_windows_extended_path(long_root)
+    normalized_final = _normalize_windows_path(display_final)
+    normalized_long = _normalize_windows_path(display_long)
+    normalized_root = _normalize_windows_path(display_root)
+    if normalized_final != normalized_long or not normalized_long.startswith(normalized_root + "\\"):
+        raise ArchiveError(f"{label} canonical path changed")
+    relative = display_long[len(display_root) + 1 :].replace("\\", "/")
+    if relative != path.relative_to(root).as_posix():
+        raise ArchiveError(f"{label} uses a Windows short-name alias")
+
+
+def _windows_path_from_handle(kernel32: Any, handle: int) -> str:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    result = kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    if result == 0 or result >= len(buffer):
+        raise ArchiveError("cannot resolve protected Windows path")
+    return buffer.value
+
+
+def _windows_long_path(kernel32: Any, path: Path) -> str:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    result = kernel32.GetLongPathNameW(str(path), buffer, len(buffer))
+    if result == 0 or result >= len(buffer):
+        raise ArchiveError("cannot resolve protected Windows path")
+    return buffer.value
+
+
+def _normalize_windows_path(path: str) -> str:
+    return os.path.normcase(_strip_windows_extended_path(path))
+
+
+def _strip_windows_extended_path(path: str) -> str:
+    return path.removeprefix("\\\\?\\").rstrip("\\")
 
 
 def _read_descriptor(descriptor: int) -> bytes:
@@ -739,6 +891,7 @@ def _valid_relative_path(relative_path: str) -> None:
         or path.is_absolute()
         or ".." in path.parts
         or any(part in {"", ".", ".."} or part.rstrip(". ") != part for part in path.parts)
+        or any(re.fullmatch(r"[^.]{1,6}~[1-9](?:\.[^.]{0,3})?", part, re.IGNORECASE) for part in path.parts)
         or any(part.split(".", 1)[0].upper() in windows_devices for part in path.parts)
         or path.as_posix() != relative_path
     ):
