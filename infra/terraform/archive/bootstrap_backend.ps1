@@ -7,10 +7,7 @@ param(
     [string]$PreflightPath = (Join-Path $PSScriptRoot '..\..\..\artifacts\gcp\preflight.json'),
 
     [ValidateNotNullOrEmpty()]
-    [string]$GcloudExecutable = 'gcloud',
-
-    [ValidateNotNullOrEmpty()]
-    [uri]$StorageApiBaseUri = 'https://storage.googleapis.com/storage/v1'
+    [string]$GcloudExecutable = 'gcloud'
 )
 
 Set-StrictMode -Version Latest
@@ -26,6 +23,21 @@ $ExpectedSoftDeleteSeconds = 604800
 $ExpectedLabels = [ordered]@{
     'managed-by' = 'hk-rag-backend-bootstrap'
     'purpose' = 'terraform-state'
+}
+$ExpectedTargetIamBindings = [ordered]@{
+    'roles/storage.objectAdmin' = @("user:$ExpectedAccount")
+}
+$ExpectedDefaultIamBindings = [ordered]@{
+    'roles/storage.legacyBucketOwner' = @(
+        "projectEditor:$ExpectedProjectNumber",
+        "projectOwner:$ExpectedProjectNumber"
+    )
+    'roles/storage.legacyBucketReader' = @("projectViewer:$ExpectedProjectNumber")
+    'roles/storage.legacyObjectOwner' = @(
+        "projectEditor:$ExpectedProjectNumber",
+        "projectOwner:$ExpectedProjectNumber"
+    )
+    'roles/storage.legacyObjectReader' = @("projectViewer:$ExpectedProjectNumber")
 }
 
 function Assert-ExactValue {
@@ -77,31 +89,51 @@ function Invoke-GcloudJson {
     }
 }
 
-function Invoke-GcloudText {
+function New-TemporaryJsonFile {
     param(
         [Parameter(Mandatory)]
-        [string[]]$Arguments
+        [object]$Value
     )
 
-    $outputLines = @(& $GcloudExecutable @Arguments 2>&1)
-    $exitCode = $LASTEXITCODE
-    $outputText = ($outputLines -join [Environment]::NewLine).Trim()
-    if ($exitCode -ne 0) {
-        throw "gcloud failed with exit code $exitCode for argv [$($Arguments -join ', ')]: $outputText"
+    $path = Join-Path `
+        ([System.IO.Path]::GetTempPath()) `
+        ("hk-rag-backend-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    $stream = [System.IO.FileStream]::new(
+        $path,
+        [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::Read
+    )
+    try {
+        $writer = [System.IO.StreamWriter]::new(
+            $stream,
+            [System.Text.UTF8Encoding]::new($false),
+            1024,
+            $true
+        )
+        try {
+            $writer.Write(($Value | ConvertTo-Json -Depth 10 -Compress))
+            $writer.Flush()
+        }
+        finally {
+            $writer.Dispose()
+        }
     }
-    if ([string]::IsNullOrWhiteSpace($outputText)) {
-        throw "gcloud returned empty output for argv [$($Arguments -join ', ')]"
+    catch {
+        $stream.Dispose()
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        throw
     }
-    return $outputText
+    return [pscustomobject]@{
+        Path = $path
+        Stream = $stream
+    }
 }
 
-function Assert-BucketBasePolicy {
+function Assert-BucketMetadata {
     param(
         [Parameter(Mandatory)]
-        [object]$Bucket,
-
-        [Parameter(Mandatory)]
-        [object]$IamPolicy
+        [object]$Bucket
     )
 
     Assert-ExactValue -Name 'bucket.name' -Actual $Bucket.name -Expected $ExpectedBucket
@@ -141,21 +173,80 @@ function Assert-BucketBasePolicy {
         throw 'bucket has a retention policy; the backend must not use retention lock'
     }
 
-    $bindingsProperty = $IamPolicy.PSObject.Properties['bindings']
-    if ($null -eq $bindingsProperty) {
-        return
+}
+
+function Test-IamBindingsExact {
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$Bindings,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]$Expected
+    )
+
+    if ($Bindings.Count -ne $Expected.Count) {
+        return $false
     }
-    foreach ($binding in @($bindingsProperty.Value)) {
-        $membersProperty = $binding.PSObject.Properties['members']
-        if ($null -eq $membersProperty) {
-            continue
+
+    $actualByRole = @{}
+    foreach ($binding in $Bindings) {
+        $propertyNames = @($binding.PSObject.Properties.Name | Sort-Object)
+        if (@(Compare-Object @('members', 'role') $propertyNames).Count -ne 0) {
+            return $false
         }
-        foreach ($member in @($membersProperty.Value)) {
-            if ([string]$member -in @('allUsers', 'allAuthenticatedUsers')) {
-                throw "bucket IAM contains prohibited public member '$member'"
-            }
+        $role = [string]$binding.role
+        if ([string]::IsNullOrWhiteSpace($role) -or $actualByRole.ContainsKey($role)) {
+            return $false
+        }
+        $actualByRole[$role] = @($binding.members | ForEach-Object { [string]$_ } | Sort-Object)
+    }
+
+    foreach ($role in $Expected.Keys) {
+        if (-not $actualByRole.ContainsKey($role)) {
+            return $false
+        }
+        $expectedMembers = @($Expected[$role] | Sort-Object)
+        $actualMembers = @($actualByRole[$role])
+        if ($actualMembers.Count -ne $expectedMembers.Count -or `
+                @(Compare-Object $expectedMembers $actualMembers).Count -ne 0) {
+            return $false
         }
     }
+    return $true
+}
+
+function Get-IamPolicyState {
+    param(
+        [Parameter(Mandatory)]
+        [object]$IamPolicy
+    )
+
+    $propertyNames = @($IamPolicy.PSObject.Properties.Name | Sort-Object)
+    foreach ($propertyName in $propertyNames) {
+        if ($propertyName -notin @('bindings', 'etag', 'version')) {
+            throw "bucket IAM contains unexpected top-level field '$propertyName'"
+        }
+    }
+    foreach ($requiredProperty in @('bindings', 'etag')) {
+        if ($requiredProperty -notin $propertyNames) {
+            throw "bucket IAM is missing required field '$requiredProperty'"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$IamPolicy.etag)) {
+        throw 'bucket IAM etag is empty'
+    }
+    if ('version' -in $propertyNames -and [int]$IamPolicy.version -ne 1) {
+        throw 'bucket IAM version must be 1 when present'
+    }
+
+    $bindings = @($IamPolicy.bindings)
+    if (Test-IamBindingsExact -Bindings $bindings -Expected $ExpectedTargetIamBindings) {
+        return 'target'
+    }
+    if (Test-IamBindingsExact -Bindings $bindings -Expected $ExpectedDefaultIamBindings) {
+        return 'default'
+    }
+    throw 'bucket direct IAM policy is neither the exact target nor the exact new-bucket default'
 }
 
 function Get-Bucket {
@@ -170,6 +261,39 @@ function Get-BucketIamPolicy {
         'storage', 'buckets', 'get-iam-policy', $ExpectedBucketUri,
         "--project=$ExpectedProjectId", '--format=json'
     )
+}
+
+function Set-TargetBucketIamPolicy {
+    param(
+        [Parameter(Mandatory)]
+        [object]$CurrentPolicy
+    )
+
+    $policyFile = New-TemporaryJsonFile -Value ([ordered]@{
+            bindings = @(
+                [ordered]@{
+                    role = 'roles/storage.objectAdmin'
+                    members = @("user:$ExpectedAccount")
+                }
+            )
+            version = 1
+        })
+    try {
+        $null = Invoke-GcloudJson -Arguments @(
+            'storage', 'buckets', 'set-iam-policy', $ExpectedBucketUri, $policyFile.Path,
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+            "--etag=$($CurrentPolicy.etag)", '--quiet', '--format=json'
+        )
+    }
+    finally {
+        $policyFile.Stream.Dispose()
+        Remove-Item -LiteralPath $policyFile.Path -Force -ErrorAction SilentlyContinue
+    }
+
+    $postPolicy = Get-BucketIamPolicy
+    if ((Get-IamPolicyState -IamPolicy $postPolicy) -cne 'target') {
+        throw 'bucket IAM hardening did not produce the exact target policy'
+    }
 }
 
 function Write-Report {
@@ -191,11 +315,6 @@ function Write-Report {
 
 if ($null -eq (Get-Command -Name $GcloudExecutable -ErrorAction SilentlyContinue)) {
     throw "gcloud executable not found: $GcloudExecutable"
-}
-$storageApiIsOfficial = $StorageApiBaseUri.Scheme -eq 'https' -and `
-    $StorageApiBaseUri.Host -ceq 'storage.googleapis.com'
-if (-not $storageApiIsOfficial -and -not [System.Net.IPAddress]::IsLoopback($StorageApiBaseUri.Host)) {
-    throw 'StorageApiBaseUri must use the official HTTPS endpoint or a loopback test endpoint'
 }
 
 $resolvedPreflight = (Resolve-Path -LiteralPath $PreflightPath -ErrorAction Stop).Path
@@ -244,30 +363,66 @@ if ($billing.billingEnabled -ne $true) {
 $bucket = Get-Bucket
 if ($null -ne $bucket) {
     $iamPolicy = Get-BucketIamPolicy
-    Assert-BucketBasePolicy -Bucket $bucket -IamPolicy $iamPolicy
-    if ($bucket.versioning.enabled -eq $true) {
+    Assert-BucketMetadata -Bucket $bucket
+    $iamState = Get-IamPolicyState -IamPolicy $iamPolicy
+    $needsVersioning = $bucket.versioning.enabled -ne $true
+    $needsIamHardening = $iamState -ceq 'default'
+
+    if (-not $needsVersioning -and -not $needsIamHardening) {
         Write-Report -Status 'ready_existing' -Mutated $false
         exit 0
     }
 
     if ($Mode -eq 'Check') {
-        Write-Report -Status 'would_recover_versioning' -Mutated $false
+        if ($needsVersioning -and $needsIamHardening) {
+            Write-Report -Status 'would_recover_versioning_and_harden_iam' -Mutated $false
+        }
+        elseif ($needsVersioning) {
+            Write-Report -Status 'would_recover_versioning' -Mutated $false
+        }
+        else {
+            Write-Report -Status 'would_harden_iam' -Mutated $false
+        }
         exit 0
     }
 
-    $null = Invoke-GcloudJson -Arguments @(
-        'storage', 'buckets', 'update', $ExpectedBucketUri,
-        "--project=$ExpectedProjectId", '--versioning', '--quiet', '--format=json'
-    )
-    $recoveredBucket = Get-Bucket
-    if ($null -eq $recoveredBucket) {
-        throw 'backend bucket was not visible after versioning recovery'
+    if ($needsVersioning) {
+        $null = Invoke-GcloudJson -Arguments @(
+            'storage', 'buckets', 'update', $ExpectedBucketUri,
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+            '--versioning', '--quiet', '--format=json'
+        )
+        $recoveredBucket = Get-Bucket
+        if ($null -eq $recoveredBucket) {
+            throw 'backend bucket was not visible after versioning recovery'
+        }
+        Assert-BucketMetadata -Bucket $recoveredBucket
+        if ($recoveredBucket.versioning.enabled -ne $true) {
+            throw 'backend bucket versioning recovery did not take effect'
+        }
+        $iamPolicy = Get-BucketIamPolicy
+        $iamState = Get-IamPolicyState -IamPolicy $iamPolicy
+        if ($needsIamHardening -and $iamState -cne 'default') {
+            throw 'bucket IAM changed before the approved hardening step'
+        }
+        if (-not $needsIamHardening -and $iamState -cne 'target') {
+            throw 'bucket IAM changed during versioning recovery'
+        }
     }
-    Assert-BucketBasePolicy -Bucket $recoveredBucket -IamPolicy (Get-BucketIamPolicy)
-    if ($recoveredBucket.versioning.enabled -ne $true) {
-        throw 'backend bucket versioning recovery did not take effect'
+
+    if ($needsIamHardening) {
+        Set-TargetBucketIamPolicy -CurrentPolicy $iamPolicy
     }
-    Write-Report -Status 'recovered_versioning' -Mutated $true
+
+    if ($needsVersioning -and $needsIamHardening) {
+        Write-Report -Status 'recovered_versioning_and_hardened_iam' -Mutated $true
+    }
+    elseif ($needsVersioning) {
+        Write-Report -Status 'recovered_versioning' -Mutated $true
+    }
+    else {
+        Write-Report -Status 'hardened_iam' -Mutated $true
+    }
     exit 0
 }
 
@@ -276,41 +431,38 @@ if ($Mode -eq 'Check') {
     exit 0
 }
 
-$accessToken = Invoke-GcloudText -Arguments @(
-    'auth', 'print-access-token', "--account=$ExpectedAccount"
+$null = Invoke-GcloudJson -Arguments @(
+    'storage', 'buckets', 'create', $ExpectedBucketUri,
+    "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+    "--location=$ExpectedLocation",
+    '--uniform-bucket-level-access', '--public-access-prevention',
+    '--soft-delete-duration=7d', '--quiet', '--format=json'
 )
-$createBody = [ordered]@{
-    name = $ExpectedBucket
-    location = $ExpectedLocation
-    iamConfiguration = [ordered]@{
-        uniformBucketLevelAccess = @{ enabled = $true }
-        publicAccessPrevention = 'enforced'
-    }
-    versioning = @{ enabled = $true }
-    softDeletePolicy = @{ retentionDurationSeconds = [string]$ExpectedSoftDeleteSeconds }
-    labels = $ExpectedLabels
-} | ConvertTo-Json -Depth 10 -Compress
-$createUri = '{0}/b?project={1}&projection=full' -f `
-    $StorageApiBaseUri.AbsoluteUri.TrimEnd('/'), `
-    [uri]::EscapeDataString($ExpectedProjectId)
+
+$labelsFile = New-TemporaryJsonFile -Value $ExpectedLabels
 try {
-    $null = Invoke-RestMethod `
-        -Method Post `
-        -Uri $createUri `
-        -Headers @{ Authorization = "Bearer $accessToken" } `
-        -ContentType 'application/json' `
-        -Body $createBody
+    $null = Invoke-GcloudJson -Arguments @(
+        'storage', 'buckets', 'update', $ExpectedBucketUri,
+        "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+        '--versioning', "--labels-file=$($labelsFile.Path)", '--quiet', '--format=json'
+    )
 }
 finally {
-    $accessToken = $null
+    $labelsFile.Stream.Dispose()
+    Remove-Item -LiteralPath $labelsFile.Path -Force -ErrorAction SilentlyContinue
 }
 
 $createdBucket = Get-Bucket
 if ($null -eq $createdBucket) {
     throw 'backend bucket was not visible after creation'
 }
-Assert-BucketBasePolicy -Bucket $createdBucket -IamPolicy (Get-BucketIamPolicy)
+Assert-BucketMetadata -Bucket $createdBucket
 if ($createdBucket.versioning.enabled -ne $true) {
     throw 'backend bucket versioning is not enabled after creation'
+}
+$createdIamPolicy = Get-BucketIamPolicy
+$createdIamState = Get-IamPolicyState -IamPolicy $createdIamPolicy
+if ($createdIamState -ceq 'default') {
+    Set-TargetBucketIamPolicy -CurrentPolicy $createdIamPolicy
 }
 Write-Report -Status 'created' -Mutated $true
