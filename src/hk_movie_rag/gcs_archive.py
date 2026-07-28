@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Protocol, cast
 
+from google.api_core.exceptions import PreconditionFailed
+
 from .hashing import sha256_file
 from .inventory import InventoryEntry
 from .posters import (
@@ -39,7 +41,7 @@ class Blob(Protocol):
 
     def upload_from_file(self, stream: BinaryIO, *, if_generation_match: int) -> None: ...
 
-    def download_to_file(self, stream: BinaryIO) -> None: ...
+    def download_to_file(self, stream: BinaryIO, *, if_generation_match: str | int) -> None: ...
 
 
 class Bucket(Protocol):
@@ -47,9 +49,14 @@ class Bucket(Protocol):
 
     def blob(self, name: str) -> Blob: ...
 
-    def get_blob(self, name: str) -> Blob | None: ...
+    def get_blob(
+        self,
+        name: str,
+        *,
+        generation: str | int | None = None,
+    ) -> Blob | None: ...
 
-    def list_blobs(self, *, prefix: str) -> Iterable[Blob]: ...
+    def list_blobs(self, *, prefix: str, versions: bool = False) -> Iterable[Blob]: ...
 
 
 class _HashingSink(io.RawIOBase):
@@ -87,6 +94,12 @@ class ArchiveObjectResult:
     sha256: str
     action: str
     hash_verified: bool
+
+
+@dataclass(frozen=True)
+class RemoteSnapshot:
+    object_name: str
+    generation: str | int
 
 
 @dataclass(frozen=True)
@@ -166,9 +179,11 @@ def verify_archive(
     inventory_digest, objects = _load_archive_objects(
         repo_root, inventory_path, prefix, source_roots
     )
-    _verify_exact_listing(bucket, objects, prefix)
+    snapshots = _verify_exact_listing(bucket, objects, prefix)
+    generations = {snapshot.object_name: snapshot.generation for snapshot in snapshots}
     inventory_blob = _get_required_blob(bucket, _inventory_object(prefix))
-    inventory_size, inventory_sha256 = _stream_blob(inventory_blob)
+    inventory_generation = _require_generation(inventory_blob)
+    inventory_size, inventory_sha256 = _stream_blob(inventory_blob, inventory_generation)
     if inventory_size != inventory_path.stat().st_size or inventory_sha256 != inventory_digest:
         raise ArchiveError("remote inventory mismatch")
     expected_inventory_metadata = _metadata(inventory_digest, release_version, inventory_digest)
@@ -180,6 +195,7 @@ def verify_archive(
             entry,
             release_version=release_version,
             inventory_digest=inventory_digest,
+            generation=generations[entry.object_name],
         )
         for entry in objects
     )
@@ -196,6 +212,11 @@ def verify_archive(
     )
     report_name = _verification_report_object(prefix, timestamp)
     payload = report_to_json(report).encode("utf-8")
+    if _verify_exact_listing(bucket, objects, prefix) != snapshots:
+        raise ArchiveError("remote archive changed during verification")
+    final_inventory = _get_required_blob(bucket, _inventory_object(prefix))
+    if _require_generation(final_inventory) != inventory_generation:
+        raise ArchiveError("remote inventory changed during verification")
     _upload_immutable_bytes(
         bucket,
         object_name=report_name,
@@ -248,10 +269,14 @@ def verify_one(
     *,
     release_version: str | None = None,
     inventory_digest: str | None = None,
+    generation: str | int | None = None,
 ) -> ArchiveObjectResult:
     """Prove one remote source object with a streamed SHA-256 calculation."""
-    blob = _get_required_blob(bucket, entry.object_name)
-    actual_size, actual_sha256 = _stream_blob(blob)
+    blob = _get_required_blob(bucket, entry.object_name, generation)
+    pinned_generation = _require_generation(blob)
+    if generation is not None and pinned_generation != generation:
+        raise ArchiveError(f"remote generation changed: {entry.object_name}")
+    actual_size, actual_sha256 = _stream_blob(blob, pinned_generation)
     if actual_size != entry.inventory.size_bytes:
         raise ArchiveError(f"remote size mismatch: {entry.object_name}")
     if actual_sha256 != entry.inventory.sha256:
@@ -262,7 +287,7 @@ def verify_one(
             raise ArchiveError(f"remote metadata mismatch: {entry.object_name}")
     return ArchiveObjectResult(
         object_name=entry.object_name,
-        generation=blob.generation,
+        generation=pinned_generation,
         sha256=actual_sha256,
         action="verified",
         hash_verified=True,
@@ -336,6 +361,63 @@ def create_bucket(bucket_name: str) -> Bucket:
     return client.bucket(bucket_name)
 
 
+def validate_archive_gate(
+    preflight_path: Path,
+    terraform_plan_path: Path,
+    *,
+    expected_project_id: str,
+    expected_bucket: str,
+) -> None:
+    """Fail closed unless local evidence binds archive authority to this bucket."""
+    try:
+        preflight = json.loads(_read_regular_file_bytes(preflight_path).decode("utf-8"))
+        plan = json.loads(_read_regular_file_bytes(terraform_plan_path).decode("utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArchiveError("archive gate evidence is unreadable") from exc
+    if not isinstance(preflight, dict) or not isinstance(plan, dict):
+        raise ArchiveError("archive gate evidence is invalid")
+    if (
+        preflight.get("ready_for_archive") is not True
+        or preflight.get("active_project") != expected_project_id
+        or preflight.get("project_lifecycle") != "ACTIVE"
+        or preflight.get("billing_enabled") is not True
+        or preflight.get("caller_iam_visible") is not True
+        or preflight.get("blockers") != []
+    ):
+        raise ArchiveError("archive preflight evidence is not ready")
+    services = preflight.get("required_services")
+    if not isinstance(services, dict) or services.get("storage.googleapis.com") != "ENABLED":
+        raise ArchiveError("archive preflight storage service is not enabled")
+    project_number = preflight.get("project_number")
+    if (
+        not isinstance(project_number, str)
+        or not project_number.isascii()
+        or not project_number.isdecimal()
+    ):
+        raise ArchiveError("archive preflight project number is invalid")
+    variables = plan.get("variables")
+    planned_values = plan.get("planned_values")
+    if not isinstance(variables, dict) or not isinstance(planned_values, dict):
+        raise ArchiveError("archive Terraform evidence is invalid")
+    if (
+        _nested_value(variables, "project_id") != expected_project_id
+        or _nested_value(variables, "project_number") != project_number
+        or _nested_value(planned_values, "outputs", "archive_bucket_name") != expected_bucket
+    ):
+        raise ArchiveError("archive bucket evidence does not match the configured authority")
+
+
+def _nested_value(value: object, *keys: str) -> object:
+    current = value
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    if isinstance(current, dict):
+        return current.get("value")
+    return current
+
+
 def _load_archive_objects(
     repo_root: Path,
     inventory_path: Path,
@@ -344,7 +426,8 @@ def _load_archive_objects(
 ) -> tuple[str, tuple[ArchiveObject, ...]]:
     resolved_root = repo_root.resolve(strict=True)
     inventory = _contained_regular_file(resolved_root, inventory_path)
-    entries = _read_inventory(inventory)
+    inventory_bytes = _read_regular_file_bytes(inventory)
+    entries = _read_inventory(inventory_bytes)
     roots = tuple(
         (root if root.is_absolute() else resolved_root / root) for root in (source_roots or ())
     )
@@ -356,29 +439,66 @@ def _load_archive_objects(
         )
         for entry in entries
     )
-    return sha256_file(inventory), objects
+    return hashlib.sha256(inventory_bytes).hexdigest(), objects
 
 
-def _read_inventory(path: Path) -> tuple[InventoryEntry, ...]:
+def _read_inventory(content: bytes) -> tuple[InventoryEntry, ...]:
     entries: list[InventoryEntry] = []
     seen: set[str] = set()
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise ArchiveError(f"cannot read inventory: {path}") from exc
+        lines = content.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ArchiveError("cannot read inventory") from exc
     for line_number, line in enumerate(lines, start=1):
         try:
             entry = InventoryEntry.model_validate_json(line)
         except ValueError as exc:
             raise ArchiveError(f"invalid inventory entry at line {line_number}") from exc
         _valid_relative_path(entry.relative_path)
-        if entry.relative_path in seen:
+        canonical_path = entry.relative_path.casefold()
+        if canonical_path in seen:
             raise ArchiveError(f"duplicate inventory path: {entry.relative_path}")
-        seen.add(entry.relative_path)
+        seen.add(canonical_path)
         entries.append(entry)
     if not entries:
         raise ArchiveError("inventory is empty")
     return tuple(entries)
+
+
+def _read_regular_file_bytes(path: Path) -> bytes:
+    """Read one non-reparse, non-hard-linked file while binding the opened handle."""
+    try:
+        before = path.lstat()
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _is_reparse(before)
+            or before.st_nlink != 1
+        ):
+            raise ArchiveError(f"unsafe file: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not _same_file_identity(before, opened):
+                raise ArchiveError(f"file changed while opening: {path}")
+            content = stream.read()
+        after = path.lstat()
+    except ArchiveError:
+        raise
+    except OSError as exc:
+        raise ArchiveError(f"cannot read file: {path}") from exc
+    if not _same_file_identity(before, after):
+        raise ArchiveError(f"file changed while reading: {path}")
+    return content
+
+
+def _same_file_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev == right.st_dev
+        and left.st_ino == right.st_ino
+        and left.st_nlink == right.st_nlink
+        and stat.S_IFMT(left.st_mode) == stat.S_IFMT(right.st_mode)
+    )
 
 
 def _inventory_source_path(repo_root: Path, relative_path: str, roots: Sequence[Path]) -> Path:
@@ -398,7 +518,7 @@ def _contained_regular_file(repo_root: Path, path: Path) -> Path:
         path_stat = lexical.stat()
     except OSError as exc:
         raise ArchiveError(f"source path is missing: {path}") from exc
-    if not stat.S_ISREG(path_stat.st_mode):
+    if not stat.S_ISREG(path_stat.st_mode) or path_stat.st_nlink != 1:
         raise ArchiveError(f"source path is not a regular file: {path}")
     return lexical
 
@@ -420,10 +540,22 @@ def _assert_no_reparse_path(repo_root: Path, target: Path) -> None:
 
 def _valid_relative_path(relative_path: str) -> None:
     path = PurePosixPath(relative_path)
+    windows_devices = {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{value}" for value in range(1, 10)),
+        *(f"LPT{value}" for value in range(1, 10)),
+    }
     if (
         not relative_path
+        or "\\" in relative_path
+        or ":" in relative_path
         or path.is_absolute()
         or ".." in path.parts
+        or any(part in {"", ".", ".."} or part.rstrip(". ") != part for part in path.parts)
+        or any(part.split(".", 1)[0].upper() in windows_devices for part in path.parts)
         or path.as_posix() != relative_path
     ):
         raise ArchiveError(f"invalid inventory relative path: {relative_path}")
@@ -488,13 +620,24 @@ def _upload_immutable_file(
             )
             staged.seek(0)
             blob.upload_from_file(cast(BinaryIO, staged), if_generation_match=0)
+    except PreconditionFailed:
+        _assert_local_matches(local_path, object_name, expected_size, expected_sha256)
+        winner = _get_required_blob(bucket, object_name)
+        _assert_existing_matches(winner, expected_size, expected_sha256, metadata)
+        return ArchiveObjectResult(
+            object_name=object_name,
+            generation=_require_generation(winner),
+            sha256=expected_sha256,
+            action="skipped_existing",
+            hash_verified=True,
+        )
     except Exception as exc:
         if isinstance(exc, ArchiveError):
             raise
         raise ArchiveError(f"create-only upload failed: {object_name}") from exc
     return ArchiveObjectResult(
         object_name=object_name,
-        generation=blob.generation,
+        generation=_require_generation(blob),
         sha256=expected_sha256,
         action="uploaded",
         hash_verified=True,
@@ -545,11 +688,22 @@ def _upload_immutable_bytes(
     blob.metadata = metadata
     try:
         blob.upload_from_file(io.BytesIO(content), if_generation_match=0)
+    except PreconditionFailed:
+        winner = _get_required_blob(bucket, object_name)
+        expected_sha256 = hashlib.sha256(content).hexdigest()
+        _assert_existing_matches(winner, len(content), expected_sha256, metadata)
+        return ArchiveObjectResult(
+            object_name=object_name,
+            generation=_require_generation(winner),
+            sha256=expected_sha256,
+            action="skipped_existing",
+            hash_verified=True,
+        )
     except Exception as exc:
         raise ArchiveError(f"create-only upload failed: {object_name}") from exc
     return ArchiveObjectResult(
         object_name=object_name,
-        generation=blob.generation,
+        generation=_require_generation(blob),
         sha256=hashlib.sha256(content).hexdigest(),
         action="uploaded",
         hash_verified=True,
@@ -569,28 +723,52 @@ def _assert_existing_matches(
         raise ArchiveError(f"existing object mismatch: {blob.name}")
 
 
-def _verify_exact_listing(bucket: Bucket, objects: Sequence[ArchiveObject], prefix: str) -> None:
+def _verify_exact_listing(
+    bucket: Bucket, objects: Sequence[ArchiveObject], prefix: str
+) -> tuple[RemoteSnapshot, ...]:
     expected = {entry.object_name for entry in objects}
-    actual = {blob.name for blob in bucket.list_blobs(prefix=f"{prefix}/files/")}
+    try:
+        listed = tuple(bucket.list_blobs(prefix=f"{prefix}/files/", versions=False))
+    except Exception as exc:
+        raise ArchiveError("cannot list remote archive objects") from exc
+    actual = {blob.name for blob in listed}
     missing = sorted(expected - actual)
     extra = sorted(actual - expected)
     if missing:
         raise ArchiveError(f"missing remote objects: {', '.join(missing)}")
     if extra:
         raise ArchiveError(f"unexpected remote objects: {', '.join(extra)}")
+    if len(actual) != len(listed):
+        raise ArchiveError("remote archive listing contains duplicate object names")
+    return tuple(
+        RemoteSnapshot(blob.name, _require_generation(blob))
+        for blob in sorted(listed, key=lambda item: item.name)
+    )
 
 
-def _get_required_blob(bucket: Bucket, object_name: str) -> Blob:
-    blob = bucket.get_blob(object_name)
+def _get_required_blob(
+    bucket: Bucket, object_name: str, generation: str | int | None = None
+) -> Blob:
+    try:
+        blob = bucket.get_blob(object_name, generation=generation)
+    except Exception as exc:
+        raise ArchiveError(f"cannot fetch remote object: {object_name}") from exc
     if blob is None:
         raise ArchiveError(f"missing remote object: {object_name}")
     return blob
 
 
-def _stream_blob(blob: Blob) -> tuple[int, str]:
+def _require_generation(blob: Blob) -> str | int:
+    if blob.generation is None:
+        raise ArchiveError(f"remote object has no generation: {blob.name}")
+    return blob.generation
+
+
+def _stream_blob(blob: Blob, generation: str | int | None = None) -> tuple[int, str]:
     stream = _HashingSink()
     try:
-        blob.download_to_file(cast(BinaryIO, stream))
+        pinned_generation = generation if generation is not None else _require_generation(blob)
+        blob.download_to_file(cast(BinaryIO, stream), if_generation_match=pinned_generation)
     except Exception as exc:
         raise ArchiveError(f"cannot stream remote object: {blob.name}") from exc
     return stream.byte_count, stream.sha256

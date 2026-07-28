@@ -19,6 +19,7 @@ from .gcs_archive import (
     ArchiveError,
     create_bucket,
     upload_archive,
+    validate_archive_gate,
     verify_archive,
     write_verification_report,
 )
@@ -51,10 +52,14 @@ def main() -> None:
     archive_upload_parser = subparsers.add_parser("archive-upload")
     archive_upload_parser.add_argument("--inventory", required=True, type=Path)
     archive_upload_parser.add_argument("--bucket", required=True)
+    archive_upload_parser.add_argument("--preflight", required=True, type=Path)
+    archive_upload_parser.add_argument("--terraform-plan", required=True, type=Path)
     archive_verify_parser = subparsers.add_parser("archive-verify")
     archive_verify_parser.add_argument("--inventory", required=True, type=Path)
     archive_verify_parser.add_argument("--bucket", required=True)
     archive_verify_parser.add_argument("--output", required=True, type=Path)
+    archive_verify_parser.add_argument("--preflight", required=True, type=Path)
+    archive_verify_parser.add_argument("--terraform-plan", required=True, type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -104,6 +109,12 @@ def main() -> None:
     elif args.command == "archive-upload":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
+            validate_archive_gate(
+                _resolve_inventory_path(settings.repo_root, args.preflight),
+                _resolve_inventory_path(settings.repo_root, args.terraform_plan),
+                expected_project_id=settings.gcp.project_id,
+                expected_bucket=args.bucket,
+            )
             upload_report = upload_archive(
                 create_bucket(args.bucket),
                 repo_root=settings.repo_root,
@@ -113,11 +124,17 @@ def main() -> None:
                 source_roots=settings.inventory_roots,
             )
         except (ArchiveError, OSError, ValueError) as exc:
-            parser.error(str(exc))
+            _archive_error(str(exc))
         print(archive_report_to_json(upload_report), end="")
     elif args.command == "archive-verify":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
+            validate_archive_gate(
+                _resolve_inventory_path(settings.repo_root, args.preflight),
+                _resolve_inventory_path(settings.repo_root, args.terraform_plan),
+                expected_project_id=settings.gcp.project_id,
+                expected_bucket=args.bucket,
+            )
             output = _resolve_preflight_output(
                 settings.repo_root, args.output, settings.inventory_roots
             )
@@ -136,7 +153,7 @@ def main() -> None:
                 protected_roots=settings.inventory_roots,
             )
         except (ArchiveError, OSError, ValueError) as exc:
-            parser.error(str(exc))
+            _archive_error(str(exc))
         print(archive_report_to_json(verification_report), end="")
     elif args.command == "build-release-data":
         build_release_data(
@@ -258,3 +275,12 @@ def _resolve_inventory_path(repo_root: Path, inventory: Path) -> Path:
     if not resolved.is_relative_to(resolved_root):
         raise ValueError("inventory path is outside workspace")
     return candidate
+
+
+def _archive_error(reason: str) -> None:
+    print(
+        json.dumps(
+            {"ok": False, "error": "archive_operation_failed", "reason": reason}, sort_keys=True
+        )
+    )
+    raise SystemExit(1)
