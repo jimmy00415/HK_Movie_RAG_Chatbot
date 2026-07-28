@@ -832,7 +832,7 @@ def test_archive_authority_reports_only_normalized_preflight_blockers(
 ) -> None:
     settings, preflight, _client = _authority_fixture()
     preflight.ready_for_archive = False
-    preflight.blockers = [blocker, "raw-token-secret"]
+    preflight.blockers = [blocker, blocker, "raw_token_secret", "admin_motionexp_com"]
     preflight.active_project = actual_project
 
     with pytest.raises(ArchiveError) as raised:
@@ -846,7 +846,8 @@ def test_archive_authority_reports_only_normalized_preflight_blockers(
         )
 
     assert blocker in str(raised.value)
-    assert "raw-token-secret" not in str(raised.value)
+    assert "raw_token_secret" not in str(raised.value)
+    assert "admin_motionexp_com" not in str(raised.value)
     assert "untrusted-project-secret" not in str(raised.value)
 
 

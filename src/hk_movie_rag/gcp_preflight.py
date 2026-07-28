@@ -22,6 +22,52 @@ from .posters import (
     _safe_output_root,
 )
 
+_PREFLIGHT_FIXED_BLOCKER_CODES = frozenset(
+    {
+        "oauth_refresh_failed",
+        "active_account_missing",
+        "active_account_mismatch",
+        "account_lookup_invalid",
+        "active_project_missing",
+        "active_project_mismatch",
+        "project_id_mismatch",
+        "project_not_active",
+        "project_number_missing",
+        "project_lookup_invalid",
+        "billing_disabled",
+        "billing_lookup_invalid",
+        "iam_visibility_failed",
+        "iam_visibility_invalid",
+        "services_lookup_invalid",
+        "services_availability_lookup_invalid",
+        "required_services_unavailable",
+        "bucket_inventory_unavailable",
+        "sql_inventory_unavailable",
+    }
+)
+_PREFLIGHT_FAILURE_OPERATIONS = frozenset(
+    {
+        "oauth_probe",
+        "account_lookup",
+        "project_config_lookup",
+        "project_lookup",
+        "billing_lookup",
+        "services_lookup",
+        "services_availability_lookup",
+    }
+)
+_PREFLIGHT_FAILURE_REASONS = frozenset({"timeout", "malformed_json", "gcloud_unavailable"})
+PREFLIGHT_BLOCKER_CODES = frozenset(
+    _PREFLIGHT_FIXED_BLOCKER_CODES
+    | {f"{operation}_failed" for operation in _PREFLIGHT_FAILURE_OPERATIONS}
+    | {
+        f"{operation}_{reason}"
+        for operation in _PREFLIGHT_FAILURE_OPERATIONS
+        for reason in _PREFLIGHT_FAILURE_REASONS
+    }
+)
+_PREFLIGHT_CONTRACT_MISMATCH = "preflight_contract_mismatch"
+
 
 class GcloudCommandError(RuntimeError):
     """A safe gcloud failure category with all command output discarded."""
@@ -469,6 +515,7 @@ def _report(
     cloud_sql_instances: list[str],
     blockers: list[str],
 ) -> GcpPreflightReport:
+    normalized_blockers = normalize_preflight_blockers(blockers)
     return GcpPreflightReport(
         active_account=active_account,
         active_project=active_project,
@@ -479,8 +526,8 @@ def _report(
         required_services=dict(sorted(required_services.items())),
         existing_buckets=sorted(existing_buckets),
         cloud_sql_instances=sorted(cloud_sql_instances),
-        ready_for_archive=not blockers,
-        blockers=blockers.copy(),
+        ready_for_archive=not normalized_blockers,
+        blockers=list(normalized_blockers),
     )
 
 
@@ -642,9 +689,26 @@ def _inventory_names(value: Any) -> list[str]:
 
 
 def _failure_blocker(operation: str, reason: str) -> str:
-    if reason in {"timeout", "malformed_json", "gcloud_unavailable"}:
-        return f"{operation}_{reason}"
-    return f"{operation}_failed"
+    candidate = (
+        f"{operation}_{reason}"
+        if reason in _PREFLIGHT_FAILURE_REASONS
+        else f"{operation}_failed"
+    )
+    return candidate if candidate in PREFLIGHT_BLOCKER_CODES else _PREFLIGHT_CONTRACT_MISMATCH
+
+
+def normalize_preflight_blockers(blockers: object) -> tuple[str, ...]:
+    """Return only registered public blockers, replacing unknown values fail-closed."""
+    if not isinstance(blockers, list):
+        return (_PREFLIGHT_CONTRACT_MISMATCH,)
+    normalized = {
+        blocker
+        for blocker in blockers
+        if isinstance(blocker, str) and blocker in PREFLIGHT_BLOCKER_CODES
+    }
+    if any(not isinstance(blocker, str) or blocker not in PREFLIGHT_BLOCKER_CODES for blocker in blockers):
+        normalized.add(_PREFLIGHT_CONTRACT_MISMATCH)
+    return tuple(sorted(normalized))
 
 
 def _protected_root(root: Path, protected: Path) -> Path:

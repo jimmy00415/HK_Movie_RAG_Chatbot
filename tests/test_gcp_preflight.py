@@ -165,6 +165,59 @@ def test_preflight_reports_timeout_and_malformed_json_without_diagnostics(
     assert "stderr" not in report_to_json(malformed_report)
 
 
+def test_preflight_blocker_contract_is_finite_and_covers_every_failure_family() -> None:
+    fixed = {
+        "oauth_refresh_failed",
+        "active_account_missing",
+        "active_account_mismatch",
+        "account_lookup_invalid",
+        "active_project_missing",
+        "active_project_mismatch",
+        "project_id_mismatch",
+        "project_not_active",
+        "project_number_missing",
+        "project_lookup_invalid",
+        "billing_disabled",
+        "billing_lookup_invalid",
+        "iam_visibility_failed",
+        "iam_visibility_invalid",
+        "services_lookup_invalid",
+        "services_availability_lookup_invalid",
+        "required_services_unavailable",
+        "bucket_inventory_unavailable",
+        "sql_inventory_unavailable",
+    }
+    operations = {
+        "oauth_probe",
+        "account_lookup",
+        "project_config_lookup",
+        "project_lookup",
+        "billing_lookup",
+        "services_lookup",
+        "services_availability_lookup",
+    }
+    reasons = {"timeout", "malformed_json", "gcloud_unavailable"}
+    expected = fixed | {f"{operation}_failed" for operation in operations}
+    expected |= {f"{operation}_{reason}" for operation in operations for reason in reasons}
+
+    assert gcp_preflight.PREFLIGHT_BLOCKER_CODES == frozenset(expected)
+    for operation in operations:
+        assert gcp_preflight._failure_blocker(operation, "command_failed") in expected
+        for reason in reasons:
+            assert gcp_preflight._failure_blocker(operation, reason) in expected
+
+
+def test_preflight_blocker_normalizer_deduplicates_known_codes_and_replaces_unknowns() -> None:
+    assert gcp_preflight.normalize_preflight_blockers(
+        [
+            "services_availability_lookup_timeout",
+            "services_availability_lookup_timeout",
+            "raw_token_secret",
+            "admin_motionexp_com",
+        ]
+    ) == ("preflight_contract_mismatch", "services_availability_lookup_timeout")
+
+
 def test_preflight_fails_closed_on_malformed_account_payload(
     settings: Settings, fake_gcloud: FakeRunner
 ) -> None:

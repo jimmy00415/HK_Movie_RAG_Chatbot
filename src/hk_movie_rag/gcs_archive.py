@@ -21,7 +21,12 @@ from google.auth.credentials import Credentials
 from google.auth.exceptions import RefreshError
 
 from .config import Settings
-from .gcp_preflight import CommandRunner, GcpPreflightReport, run_preflight
+from .gcp_preflight import (
+    CommandRunner,
+    GcpPreflightReport,
+    normalize_preflight_blockers,
+    run_preflight,
+)
 from .inventory import InventoryEntry
 from .posters import (
     PosterError,
@@ -591,17 +596,8 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
 
 def _normalized_preflight_blockers(report: GcpPreflightReport) -> str:
     """Expose only deterministic normalized blocker codes, never provider diagnostics."""
-    blockers = getattr(report, "blockers", None)
-    if not isinstance(blockers, list):
-        return "preflight_contract_mismatch"
-    normalized = sorted(
-        {
-            blocker
-            for blocker in blockers
-            if isinstance(blocker, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", blocker)
-        }
-    )
-    return ",".join(normalized) if normalized else "preflight_contract_mismatch"
+    normalized = normalize_preflight_blockers(getattr(report, "blockers", None))
+    return ",".join(normalized)
 
 
 def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
