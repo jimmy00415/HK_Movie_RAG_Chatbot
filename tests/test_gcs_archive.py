@@ -75,7 +75,7 @@ class FakeBlob:
 class FakeBucket:
     def __init__(self, name: str = "archive-bucket") -> None:
         self.name = name
-        self.project = "project-a" if name != "archive-bucket" else None
+        self.project_number = 123
         self.location = "US-CENTRAL1"
         self.iam_configuration = SimpleNamespace(
             uniform_bucket_level_access_enabled=True, public_access_prevention="enforced"
@@ -84,6 +84,11 @@ class FakeBucket:
         self.soft_delete_policy = SimpleNamespace(retention_duration_seconds=604800)
         self.lifecycle_rules: list[object] = []
         self.metageneration = 1
+        writer = "serviceAccount:hk-rag-archive-writer@project-a.iam.gserviceaccount.com"
+        self.iam_bindings: list[dict[str, object]] = [
+            {"role": "roles/storage.objectCreator", "members": [writer]},
+            {"role": "roles/storage.objectViewer", "members": [writer]},
+        ]
         self._blobs: dict[str, FakeBlob] = {}
         self.list_call_count = 0
         self.before_second_list: Callable[[], None] | None = None
@@ -124,14 +129,10 @@ class FakeBucket:
 
     def get_iam_policy(self, *, requested_policy_version: int) -> object:
         assert requested_policy_version == 3
-        writer = f"serviceAccount:hk-rag-archive-writer@{self.project}.iam.gserviceaccount.com"
         return SimpleNamespace(
             version=3,
             etag="policy-etag",
-            bindings=[
-                {"role": "roles/storage.objectCreator", "members": [writer]},
-                {"role": "roles/storage.objectViewer", "members": [writer]},
-            ],
+            bindings=self.iam_bindings,
         )
 
     def test_iam_permissions(self, permissions: list[str]) -> list[str]:
@@ -140,6 +141,7 @@ class FakeBucket:
 
 class FakeStorageClient:
     def __init__(self) -> None:
+        self.project = "project-a"
         self.buckets: dict[str, FakeBucket] = {}
 
     def bucket(self, name: str) -> FakeBucket:
@@ -513,31 +515,12 @@ def test_existing_remote_object_does_not_hide_local_inventory_drift(
         )
 
 
-def test_create_bucket_uses_only_the_explicit_short_lived_token(
+def test_real_storage_sdk_uses_an_explicit_https_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from google.api_core import client_options
+    from importlib.metadata import version
+
     from google.cloud import storage
-    from google.oauth2 import credentials
-
-    captured: dict[str, object] = {}
-
-    class FakeCredentials:
-        def __init__(self, *, token: str) -> None:
-            captured["token"] = token
-
-    class FakeClientOptions:
-        def __init__(self, *, api_endpoint: str) -> None:
-            captured["api_endpoint"] = api_endpoint
-
-    class FakeClient:
-        def __init__(self, *, credentials: object, project: str, client_options: object) -> None:
-            captured["credentials"] = credentials
-            captured["project"] = project
-            captured["client_options"] = client_options
-
-        def bucket(self, name: str) -> FakeBucket:
-            return FakeBucket(name)
 
     for name in (
         "STORAGE_EMULATOR_HOST",
@@ -551,15 +534,13 @@ def test_create_bucket_uses_only_the_explicit_short_lived_token(
         "GOOGLE_CLOUD_STORAGE_ENDPOINT",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(credentials, "Credentials", FakeCredentials)
-    monkeypatch.setattr(client_options, "ClientOptions", FakeClientOptions)
-    monkeypatch.setattr(storage, "Client", FakeClient)
+    client = gcs_archive.create_storage_client("exact-account-token", "project-a")
+    request_url = client._connection.build_api_url(path="/b", query_params={})  # type: ignore[attr-defined]
 
-    bucket = gcs_archive.create_bucket("archive-bucket", "exact-account-token")
-
-    assert bucket.name == "archive-bucket"
-    assert captured["token"] == "exact-account-token"
-    assert captured["api_endpoint"] == "storage.googleapis.com"
+    assert isinstance(client, storage.Client)
+    assert version("google-cloud-storage") == "3.13.0"
+    assert client.project == "project-a"
+    assert request_url == "https://storage.googleapis.com/storage/v1/b?prettyPrint=false"
 
 
 def test_storage_client_rejects_ambient_endpoint_or_identity_overrides(
@@ -996,20 +977,90 @@ def test_archive_authority_boundary_rejects_live_bucket_drift() -> None:
         assert_archive_authority_current(authority)
 
 
-def test_policy_binding_mapping_is_normalized() -> None:
-    assert gcs_archive._normalize_policy_bindings(
-        {
-            "roles/storage.objectViewer": {"serviceAccount:writer@example.com"},
-            "roles/storage.objectCreator": {"serviceAccount:writer@example.com"},
-        }
-    ) == [
-        {"role": "roles/storage.objectCreator", "members": ["serviceAccount:writer@example.com"]},
-        {"role": "roles/storage.objectViewer", "members": ["serviceAccount:writer@example.com"]},
-    ]
+def test_archive_authority_rejects_client_project_or_bucket_project_number_mismatch() -> None:
+    settings, preflight, client = _authority_fixture()
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
+    client.project = "other-project"
 
+    with pytest.raises(ArchiveError, match="client project is invalid"):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+            client_factory=lambda _token: client,
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+    client.project = "project-a"
+    client.bucket("project-a-123-archive").project_number = 999
+    with pytest.raises(ArchiveError, match="bucket authority is invalid"):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+            client_factory=lambda _token: client,
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+
+def test_policy_binding_list_is_normalized_and_mapping_is_rejected() -> None:
     assert gcs_archive._normalize_policy_bindings(
         [{"role": "roles/storage.objectViewer", "members": {"serviceAccount:writer@example.com"}}]
     ) == [{"role": "roles/storage.objectViewer", "members": ["serviceAccount:writer@example.com"]}]
+    assert gcs_archive._normalize_policy_bindings(
+        {"roles/storage.objectViewer": {"serviceAccount:writer@example.com"}}
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "unexpected_binding",
+    [
+        {"role": "roles/storage.legacyBucketReader", "members": ["projectViewer:project-a"]},
+        {
+            "role": "roles/storage.objectCreator",
+            "members": [
+                "serviceAccount:hk-rag-archive-writer@project-a.iam.gserviceaccount.com",
+                "user:unexpected@example.com",
+            ],
+        },
+        {
+            "role": "roles/storage.objectViewer",
+            "members": ["serviceAccount:hk-rag-archive-writer@project-a.iam.gserviceaccount.com"],
+        },
+        {
+            "role": "roles/storage.objectViewer",
+            "members": ["serviceAccount:hk-rag-archive-writer@project-a.iam.gserviceaccount.com"],
+            "condition": {"title": "unexpected", "expression": "true"},
+        },
+    ],
+)
+def test_archive_authority_rejects_any_extra_live_iam_binding(
+    unexpected_binding: dict[str, object],
+) -> None:
+    settings, preflight, client = _authority_fixture()
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
+    archive_bucket = client.bucket("project-a-123-archive")
+    archive_bucket.iam_bindings.append(unexpected_binding)
+
+    with pytest.raises(ArchiveError, match="IAM authority is invalid"):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+            client_factory=lambda _token: client,
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
 
 
 def test_archive_authority_rejects_wrong_managed_resource_schema() -> None:

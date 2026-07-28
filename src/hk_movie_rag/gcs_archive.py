@@ -51,7 +51,7 @@ class Blob(Protocol):
 
 class Bucket(Protocol):
     name: str
-    project: str | None
+    project_number: int | None
     location: str | None
     iam_configuration: object
     versioning_enabled: bool | None
@@ -79,6 +79,8 @@ class Bucket(Protocol):
 
 class StorageClient(Protocol):
     """One explicitly authenticated Storage client for all archive authority and writes."""
+
+    project: str | None
 
     def bucket(self, name: str) -> Bucket: ...
 
@@ -451,7 +453,7 @@ def create_storage_client(
         return storage.Client(
             project=project_id,
             credentials=credentials,
-            client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
+            client_options=ClientOptions(api_endpoint="https://storage.googleapis.com"),
         )
     except Exception:  # noqa: BLE001 - provider failures must be sanitized at this boundary.
         raise ArchiveError("storage client is unavailable") from None
@@ -491,8 +493,10 @@ def create_bucket(bucket_name: str, token: str) -> Bucket:
 class ArchiveAuthority:
     bucket: Bucket
     backend_bucket: Bucket
+    client: StorageClient
     state_generation: str | int
     project_id: str
+    project_number: str
     bucket_metageneration: str | int
     policy_etag: str
 
@@ -554,18 +558,23 @@ def establish_archive_authority(
         client: StorageClient = client_factory(token)
     except Exception as exc:
         raise ArchiveError("archive storage client is unavailable") from exc
+    _validate_client_project(client, settings.gcp.project_id)
     backend = _client_bucket(client, _TERRAFORM_BACKEND_BUCKET)
     state_blob = _get_required_blob(backend, _TERRAFORM_STATE_OBJECT)
     state_generation = _require_generation(state_blob)
     state = _read_terraform_state(state_blob, state_generation)
     _validate_terraform_state(state, bucket, settings.gcp.project_id)
     archive_bucket = _client_bucket(client, bucket)
-    bucket_metageneration, policy_etag = _validate_live_bucket(archive_bucket, bucket, settings.gcp.project_id)
+    bucket_metageneration, policy_etag = _validate_live_bucket(
+        archive_bucket, bucket, settings.gcp.project_id, project_number
+    )
     return ArchiveAuthority(
         archive_bucket,
         backend,
+        client,
         state_generation,
         settings.gcp.project_id,
+        project_number,
         bucket_metageneration,
         policy_etag,
     )
@@ -580,6 +589,7 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
 
 def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
     """Re-read every authority surface at an archive-operation boundary."""
+    _validate_client_project(authority.client, authority.project_id)
     state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
     generation = _require_generation(state)
     if generation != authority.state_generation:
@@ -588,7 +598,10 @@ def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
         _read_terraform_state(state, generation), authority.bucket.name, authority.project_id
     )
     metageneration, policy_etag = _validate_live_bucket(
-        authority.bucket, authority.bucket.name, authority.project_id
+        authority.bucket,
+        authority.bucket.name,
+        authority.project_id,
+        authority.project_number,
     )
     if (
         metageneration != authority.bucket_metageneration
@@ -597,63 +610,70 @@ def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
         raise ArchiveError("archive bucket authority changed")
 
 
-def _validate_live_bucket(bucket: Bucket, expected_bucket: str, expected_project: str) -> tuple[str | int, str]:
+def _validate_client_project(client: StorageClient, expected_project: str) -> None:
+    try:
+        if client.project != expected_project:
+            raise ArchiveError("archive storage client project is invalid")
+    except ArchiveError:
+        raise
+    except Exception:  # noqa: BLE001 - provider property access must not escape this boundary.
+        raise ArchiveError("archive storage client is unavailable") from None
+
+
+def _validate_live_bucket(
+    bucket: Bucket,
+    expected_bucket: str,
+    expected_project: str,
+    expected_project_number: str,
+) -> tuple[str | int, str]:
     try:
         bucket.reload()
         policy = bucket.get_iam_policy(requested_policy_version=3)
         permissions = bucket.test_iam_permissions(
             ["storage.objects.create", "storage.objects.get", "storage.objects.list"]
         )
-    except Exception as exc:
-        raise ArchiveError("archive bucket authority is unavailable") from exc
-    iam = getattr(bucket, "iam_configuration", None)
-    soft_delete = getattr(bucket, "soft_delete_policy", None)
-    retention = getattr(soft_delete, "retention_duration_seconds", None)
-    if (
-        bucket.name != expected_bucket
-        or bucket.project != expected_project
-        or bucket.location != "US-CENTRAL1"
-        or getattr(iam, "uniform_bucket_level_access_enabled", None) is not True
-        or getattr(iam, "public_access_prevention", None) != "enforced"
-        or bucket.versioning_enabled is not True
-        or retention != 604800
-        or tuple(cast(Iterable[object], bucket.lifecycle_rules)) != ()
-        or bucket.metageneration is None
-    ):
-        raise ArchiveError("archive bucket authority is invalid")
-    bindings = _normalize_policy_bindings(getattr(policy, "bindings", None))
-    etag = getattr(policy, "etag", None)
-    expected_writer = f"serviceAccount:hk-rag-archive-writer@{expected_project}.iam.gserviceaccount.com"
-    expected_bindings = [
-        {"role": "roles/storage.objectCreator", "members": [expected_writer]},
-        {"role": "roles/storage.objectViewer", "members": [expected_writer]},
-    ]
-    if (
-        getattr(policy, "version", None) not in {1, 3}
-        or bindings is None
-        or any(binding not in bindings for binding in expected_bindings)
-        or not isinstance(etag, str)
-        or not etag
-    ):
-        raise ArchiveError("archive bucket IAM authority is invalid")
-    required = {"storage.objects.create", "storage.objects.get", "storage.objects.list"}
-    if not isinstance(permissions, list) or set(permissions) != required:
-        raise ArchiveError("archive caller permissions are insufficient")
-    return bucket.metageneration, etag
+        iam = getattr(bucket, "iam_configuration", None)
+        soft_delete = getattr(bucket, "soft_delete_policy", None)
+        retention = getattr(soft_delete, "retention_duration_seconds", None)
+        if (
+            bucket.name != expected_bucket
+            or str(bucket.project_number) != expected_project_number
+            or bucket.location != "US-CENTRAL1"
+            or getattr(iam, "uniform_bucket_level_access_enabled", None) is not True
+            or getattr(iam, "public_access_prevention", None) != "enforced"
+            or bucket.versioning_enabled is not True
+            or retention != 604800
+            or tuple(cast(Iterable[object], bucket.lifecycle_rules)) != ()
+            or bucket.metageneration is None
+        ):
+            raise ArchiveError("archive bucket authority is invalid")
+        bindings = _normalize_policy_bindings(getattr(policy, "bindings", None))
+        etag = getattr(policy, "etag", None)
+        expected_writer = (
+            f"serviceAccount:hk-rag-archive-writer@{expected_project}.iam.gserviceaccount.com"
+        )
+        expected_bindings = [
+            {"role": "roles/storage.objectCreator", "members": [expected_writer]},
+            {"role": "roles/storage.objectViewer", "members": [expected_writer]},
+        ]
+        if (
+            getattr(policy, "version", None) not in {1, 3}
+            or bindings != expected_bindings
+            or not isinstance(etag, str)
+            or not etag
+        ):
+            raise ArchiveError("archive bucket IAM authority is invalid")
+        required = {"storage.objects.create", "storage.objects.get", "storage.objects.list"}
+        if not isinstance(permissions, list) or set(permissions) != required:
+            raise ArchiveError("archive caller permissions are insufficient")
+        return bucket.metageneration, etag
+    except ArchiveError:
+        raise
+    except Exception:  # noqa: BLE001 - provider property access must not escape this boundary.
+        raise ArchiveError("archive bucket authority is unavailable") from None
 
 
 def _normalize_policy_bindings(value: object) -> list[dict[str, object]] | None:
-    if isinstance(value, dict):
-        mapping_bindings: list[dict[str, object]] = []
-        for role, members in value.items():
-            if (
-                not isinstance(role, str)
-                or not isinstance(members, (set, list, tuple))
-                or not all(isinstance(member, str) for member in members)
-            ):
-                return None
-            mapping_bindings.append({"role": role, "members": sorted(members)})
-        value = mapping_bindings
     if not isinstance(value, list):
         return None
     normalized: list[dict[str, object]] = []
