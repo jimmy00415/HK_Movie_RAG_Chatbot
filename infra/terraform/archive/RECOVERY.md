@@ -31,6 +31,34 @@ Project IAM changes use the current full policy, version 3 and live etag. Bucket
 
 Temporary policy files use unpredictable names, remain open with read-only sharing while `gcloud` reads them, and contain no token or credential. Cleanup is attempted in `finally`; if deletion fails, the tool emits a sanitized, bounded warning to stderr so the operator can remove the named residual file. The tool performs no raw HTTP request and never acquires or prints an OAuth token.
 
+## Source-archive operator recovery
+
+The same tool has two separate modes for the reviewed partial source-archive apply. They do not change backend bucket IAM and do not run Terraform. The accepted project snapshot must contain exactly this persistent binding:
+
+```text
+role: roles/storage.admin
+member: user:admin@motionexp.com
+title: hk-rag-archive-operator
+description: Persistent bucket-scoped management access for the HK Movie RAG source archive.
+expression: resource.type == "storage.googleapis.com/Bucket" && resource.name == "projects/_/buckets/motionexpaiweb-880586285913-hk-movie-rag-source-archive"
+```
+
+The pre-grant state is derived only by removing that exact binding from the accepted target; all remaining bindings, members and conditions must match. The organization policy must still equal its accepted snapshot. Start with the read-only mode:
+
+```powershell
+pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode CheckArchiveOperator
+```
+
+`requires_archive_operator_grant` is reported only when the project policy is the exact pre-grant state and an exact fresh `storage.buckets.get` denial is observed for the source-archive bucket. `archive_operator_ready` is reported only when the exact target project policy, archive metadata and authoritative writer-only direct IAM are all read back successfully. Any other project policy, condition, bucket metadata or direct IAM fails closed.
+
+After independent authorization, the only mutating archive-operator mode is:
+
+```powershell
+pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode GrantArchiveOperator
+```
+
+Immediately before its one full-project-policy write, the mode repeats the project read and requires the exact pre-grant state with its latest etag. It writes the exact accepted version-3 target, polls only with read-only calls, then requires exact source-archive metadata and exactly two direct writer bindings: `roles/storage.objectCreator` and `roles/storage.objectViewer`, both containing only `hk-rag-archive-writer@motionexpaiweb.iam.gserviceaccount.com`. A successful write and full readback reports `archive_operator_granted`; an already-correct and fully verified state is idempotent and reports `archive_operator_ready` without mutation. On any failure, stop without retrying the IAM write or Terraform apply; preserve Audit Logs and inspect current state.
+
 ## Phased procedure
 
 Run every command from the repository root. Review the JSON report and audit evidence after each phase before continuing. The default is read-only:

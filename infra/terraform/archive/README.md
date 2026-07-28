@@ -76,6 +76,8 @@ If the direct policy is the specifically observed object-admin-only lockout poli
 
 The source archive uses a separate authoritative `google_storage_bucket_iam_policy`. Its complete direct policy contains exactly `roles/storage.objectCreator` and `roles/storage.objectViewer`, each with only the `hk-rag-archive-writer` service account. Do not replace it with additive `google_storage_bucket_iam_member` or `google_storage_bucket_iam_binding` resources: those would preserve the four default convenience bindings described above and would violate the archive's IAM-isolation contract. Project- or organization-inherited IAM remains outside this bucket-policy resource and is governed separately.
 
+The accepted project snapshot includes one persistent `roles/storage.admin` binding for `user:admin@motionexp.com`, conditional on both the Cloud Storage `Bucket` resource type and the exact source-archive bucket resource name. This supplies bucket metadata and bucket-IAM maintenance permissions required by Terraform, including destructive bucket-level operations such as bucket deletion. Because the condition accepts only the `Bucket` resource type, the role's object permissions do not apply to archive objects. The binding must not be broadened, copied to another principal, or added to direct bucket IAM. If a partial archive apply created the bucket and policy but Terraform could not read them back, follow the source-archive operator procedure in [RECOVERY.md](RECOVERY.md); do not retry apply first.
+
 After the backend reports `ready_existing` or a verified mutation result, establish explicit short-lived Terraform authentication immediately before any separately approved remote initialization, plan, or apply. The preferred procedure is:
 
 ```powershell

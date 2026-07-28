@@ -18,7 +18,9 @@ from test_terraform_backend_bootstrap import (
     ORGANIZATION_ID,
     PROJECT_ID,
     _accepted_inherited_iam,
+    _canonical_policy,
     _organization_iam,
+    _policy_digest,
     _project_iam,
     _target_iam,
     _valid_bucket,
@@ -31,6 +33,19 @@ TEMP_DESCRIPTION = "Temporary bucket-scoped access for approved backend IAM reco
 TEMP_EXPRESSION = (
     'resource.type == "storage.googleapis.com/Bucket" && '
     f'resource.name == "projects/_/buckets/{BACKEND_BUCKET}"'
+)
+ARCHIVE_BUCKET = "motionexpaiweb-880586285913-hk-movie-rag-source-archive"
+ARCHIVE_URI = f"gs://{ARCHIVE_BUCKET}"
+ARCHIVE_WRITER = (
+    "serviceAccount:hk-rag-archive-writer@motionexpaiweb.iam.gserviceaccount.com"
+)
+ARCHIVE_OPERATOR_TITLE = "hk-rag-archive-operator"
+ARCHIVE_OPERATOR_DESCRIPTION = (
+    "Persistent bucket-scoped management access for the HK Movie RAG source archive."
+)
+ARCHIVE_OPERATOR_EXPRESSION = (
+    'resource.type == "storage.googleapis.com/Bucket" && '
+    f'resource.name == "projects/_/buckets/{ARCHIVE_BUCKET}"'
 )
 
 
@@ -67,6 +82,58 @@ def _temporary_project_iam(*, etag: str = "temporary-etag") -> dict[str, Any]:
     return policy
 
 
+def _archive_operator_binding() -> dict[str, Any]:
+    return {
+        "role": "roles/storage.admin",
+        "members": [f"user:{ACCOUNT}"],
+        "condition": {
+            "title": ARCHIVE_OPERATOR_TITLE,
+            "description": ARCHIVE_OPERATOR_DESCRIPTION,
+            "expression": ARCHIVE_OPERATOR_EXPRESSION,
+        },
+    }
+
+
+def _accepted_with_archive_operator() -> dict[str, Any]:
+    acceptance = deepcopy(_accepted_inherited_iam())
+    project_policy = deepcopy(_project_iam())
+    project_policy["bindings"].append(_archive_operator_binding())
+    project_policy["version"] = 3
+    canonical = _canonical_policy(project_policy)
+    acceptance["project_policy"] = {
+        "sha256": _policy_digest(project_policy),
+        "policy": canonical,
+    }
+    return acceptance
+
+
+def _archive_bucket() -> dict[str, Any]:
+    return {
+        "name": ARCHIVE_BUCKET,
+        "projectNumber": "880586285913",
+        "location": "US-CENTRAL1",
+        "storageClass": "STANDARD",
+        "iamConfiguration": {
+            "uniformBucketLevelAccess": {"enabled": True},
+            "publicAccessPrevention": "enforced",
+        },
+        "softDeletePolicy": {"retentionDurationSeconds": "604800"},
+        "versioning": {"enabled": True},
+        "labels": {"goog-terraform-provisioned": "true"},
+    }
+
+
+def _archive_iam() -> dict[str, Any]:
+    return {
+        "bindings": [
+            {"role": "roles/storage.objectCreator", "members": [ARCHIVE_WRITER]},
+            {"role": "roles/storage.objectViewer", "members": [ARCHIVE_WRITER]},
+        ],
+        "etag": "archive-etag",
+        "version": 1,
+    }
+
+
 def _valid_state() -> dict[str, Any]:
     return {
         "gcloud_version": "531.0.0",
@@ -85,6 +152,9 @@ def _valid_state() -> dict[str, Any]:
         "bucket_status": "forbidden",
         "bucket": _valid_bucket(),
         "iam": _lockout_iam(),
+        "archive_bucket_status": "forbidden",
+        "archive_bucket": _archive_bucket(),
+        "archive_iam": _archive_iam(),
         "project_policy_writes": [],
         "bucket_policy_writes": [],
         "file_probes": [],
@@ -124,6 +194,8 @@ state_path = Path(os.environ["FAKE_GCLOUD_STATE"])
 log_path = Path(os.environ["FAKE_GCLOUD_LOG"])
 state = json.loads(state_path.read_text(encoding="utf-8"))
 args = sys.argv[1:]
+backend_bucket = "motionexpaiweb-880586285913-hk-movie-rag-tfstate"
+archive_bucket = "motionexpaiweb-880586285913-hk-movie-rag-source-archive"
 with log_path.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
 
@@ -149,15 +221,15 @@ def probe_file(path, kind):
         "delete_blocked": delete_blocked,
     })
 
-def permission_denied(command, permission):
+def permission_denied(command, permission, bucket=backend_bucket):
     return (
         f"ERROR: (gcloud.storage.buckets.{command}) [admin@motionexp.com] does not "
         "have permission to access b instance "
-        "[motionexpaiweb-880586285913-hk-movie-rag-tfstate] (or it may not exist): "
+        f"[{bucket}] (or it may not exist): "
         f"admin@motionexp.com does not have {permission} access to the Google Cloud "
         f"Storage bucket. Permission '{permission}' denied on resource "
         "'//storage.googleapis.com/projects/_/buckets/"
-        "motionexpaiweb-880586285913-hk-movie-rag-tfstate' (or it may not exist). "
+        f"{bucket}' (or it may not exist). "
         "Remediate access with this Troubleshooter URL or share it with your "
         "administrator - https://console.cloud.google.com/iam-admin/troubleshooter/"
         "summary;errorId=opaque-test-id . This command is authenticated as "
@@ -200,6 +272,14 @@ elif args[:2] == ["projects", "describe"]:
 elif args[:3] == ["billing", "projects", "describe"]:
     print(json.dumps(state["billing"]))
 elif args[:2] == ["projects", "get-iam-policy"]:
+    state["project_get_count"] = state.get("project_get_count", 0) + 1
+    persist()
+    if state.get("project_drift_on_get_count") == state["project_get_count"]:
+        state["project_iam"]["bindings"].append({
+            "role": "roles/viewer", "members": ["user:concurrent@example.com"]
+        })
+        state["project_iam"]["etag"] = "concurrent-project-etag"
+        persist()
     pending = state.get("pending_project_iam")
     remaining = state.get("project_visibility_delay", 0)
     if pending is not None and remaining > 0:
@@ -253,6 +333,13 @@ elif args[:2] == ["projects", "set-iam-policy"]:
             state["bucket_access_delay"] = delay
         else:
             state["bucket_status"] = "exists"
+    if any(binding.get("condition", {}).get("title") == "hk-rag-archive-operator"
+           for binding in result["bindings"]):
+        delay = state.get("next_archive_access_delay", 0)
+        if delay:
+            state["archive_access_delay"] = delay
+        else:
+            state["archive_bucket_status"] = "exists"
     persist()
     print(json.dumps(result))
 elif args[:2] == ["organizations", "get-iam-policy"]:
@@ -261,7 +348,28 @@ elif args[:2] == ["organizations", "get-iam-policy"]:
         state["bucket_status"] = "exists"
         persist()
 elif args[:3] == ["storage", "buckets", "describe"]:
-    if state["bucket_status"] == "forbidden":
+    requested_bucket = args[3].removeprefix("gs://")
+    if requested_bucket == archive_bucket:
+        if state["archive_bucket_status"] == "forbidden":
+            if "archive_access_delay" in state and state["archive_access_delay"] == 0:
+                state["archive_bucket_status"] = "exists"
+                persist()
+            else:
+                if "archive_access_delay" in state:
+                    state["archive_access_delay"] -= 1
+                    persist()
+                print(
+                    state.get(
+                        "archive_bucket_permission_error",
+                        permission_denied(
+                            "describe", "storage.buckets.get", archive_bucket
+                        ),
+                    ),
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+        print(json.dumps(state["archive_bucket"]))
+    elif state["bucket_status"] == "forbidden":
         if "bucket_access_delay" in state and state["bucket_access_delay"] == 0:
             state["bucket_status"] = "exists"
             persist()
@@ -277,40 +385,73 @@ elif args[:3] == ["storage", "buckets", "describe"]:
                 file=sys.stderr,
             )
             raise SystemExit(1)
-    print(json.dumps(state["bucket"]))
+        print(json.dumps(state["bucket"]))
+    else:
+        print(json.dumps(state["bucket"]))
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
-    if (
-        state.get("project_drift_on_bucket_iam_read")
-        and not state.get("project_drift_on_bucket_iam_read_applied")
-    ):
-        state["project_iam"]["bindings"].append(
-            state["project_drift_on_bucket_iam_read"]
-        )
-        state["project_iam"]["etag"] = "etag-after-bucket-verification"
-        state["project_drift_on_bucket_iam_read_applied"] = True
-        persist()
-    remaining_permission = state.get("bucket_iam_access_delay", 0)
-    if remaining_permission > 0:
-        state["bucket_iam_access_delay"] = remaining_permission - 1
-        persist()
-        print(
-            state.get(
-                "bucket_iam_permission_error",
-                permission_denied("get-iam-policy", "storage.buckets.getIamPolicy"),
-            ),
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    pending = state.get("pending_bucket_iam")
-    remaining = state.get("bucket_visibility_delay", 0)
-    if pending is not None and remaining > 0:
-        state["bucket_visibility_delay"] = remaining - 1
-        persist()
-    elif pending is not None:
-        state["iam"] = pending
-        state["pending_bucket_iam"] = None
-        persist()
-    print(json.dumps(state["iam"]))
+    requested_bucket = args[3].removeprefix("gs://")
+    if requested_bucket == archive_bucket:
+        if state["archive_bucket_status"] == "forbidden":
+            print(
+                state.get(
+                    "archive_iam_permission_error",
+                    permission_denied(
+                        "get-iam-policy",
+                        "storage.buckets.getIamPolicy",
+                        archive_bucket,
+                    ),
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if state.get("project_drift_on_archive_iam_read"):
+            state["project_iam"]["bindings"].append(
+                state["project_drift_on_archive_iam_read"]
+            )
+            state["project_iam"]["etag"] = "project-etag-after-archive-read"
+            state["project_drift_on_archive_iam_read"] = None
+            persist()
+        if state.get("organization_drift_on_archive_iam_read"):
+            state["organization_iam"]["bindings"].append(
+                state["organization_drift_on_archive_iam_read"]
+            )
+            state["organization_iam"]["etag"] = "organization-etag-after-archive-read"
+            state["organization_drift_on_archive_iam_read"] = None
+            persist()
+        print(json.dumps(state["archive_iam"]))
+    else:
+        if (
+            state.get("project_drift_on_bucket_iam_read")
+            and not state.get("project_drift_on_bucket_iam_read_applied")
+        ):
+            state["project_iam"]["bindings"].append(
+                state["project_drift_on_bucket_iam_read"]
+            )
+            state["project_iam"]["etag"] = "etag-after-bucket-verification"
+            state["project_drift_on_bucket_iam_read_applied"] = True
+            persist()
+        remaining_permission = state.get("bucket_iam_access_delay", 0)
+        if remaining_permission > 0:
+            state["bucket_iam_access_delay"] = remaining_permission - 1
+            persist()
+            print(
+                state.get(
+                    "bucket_iam_permission_error",
+                    permission_denied("get-iam-policy", "storage.buckets.getIamPolicy"),
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        pending = state.get("pending_bucket_iam")
+        remaining = state.get("bucket_visibility_delay", 0)
+        if pending is not None and remaining > 0:
+            state["bucket_visibility_delay"] = remaining - 1
+            persist()
+        elif pending is not None:
+            state["iam"] = pending
+            state["pending_bucket_iam"] = None
+            persist()
+        print(json.dumps(state["iam"]))
 elif args[:3] == ["storage", "buckets", "set-iam-policy"]:
     policy_path = Path(args[4])
     policy = json.loads(policy_path.read_text(encoding="utf-8-sig"))
@@ -421,6 +562,263 @@ def _writes(calls: list[list[str]]) -> list[list[str]]:
         if call[:2] == ["projects", "set-iam-policy"]
         or call[:3] == ["storage", "buckets", "set-iam-policy"]
     ]
+
+
+def test_archive_operator_check_reports_exact_missing_binding_without_mutation(
+    tmp_path: Path,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    completed, calls, _ = _run_recovery(
+        tmp_path,
+        mode="CheckArchiveOperator",
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {
+        "bucket": ARCHIVE_BUCKET,
+        "mode": "CheckArchiveOperator",
+        "mutated": False,
+        "status": "requires_archive_operator_grant",
+    }
+    assert _writes(calls) == []
+    assert [call for call in calls if call[:3] == ["storage", "buckets", "describe"]] == [
+        [
+            "storage",
+            "buckets",
+            "describe",
+            ARCHIVE_URI,
+            f"--project={PROJECT_ID}",
+            f"--account={ACCOUNT}",
+            "--raw",
+            "--format=json",
+        ]
+    ]
+
+
+def test_archive_operator_grant_writes_exact_target_once_and_verifies_archive(
+    tmp_path: Path,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    completed, calls, final_state = _run_recovery(
+        tmp_path,
+        mode="GrantArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {
+        "bucket": ARCHIVE_BUCKET,
+        "mode": "GrantArchiveOperator",
+        "mutated": True,
+        "status": "archive_operator_granted",
+    }
+    writes = _writes(calls)
+    assert len(writes) == 1
+    assert writes[0][:3] == ["projects", "set-iam-policy", PROJECT_ID]
+    assert writes[0][4:] == [
+        f"--account={ACCOUNT}",
+        "--quiet",
+        "--format=json",
+    ]
+    record = final_state["project_policy_writes"][0]
+    assert record["policy"] == {
+        "bindings": acceptance["project_policy"]["policy"]["bindings"],
+        "etag": "live-project-etag",
+        "version": 3,
+    }
+    assert not Path(record["path"]).exists()
+    assert final_state["archive_bucket_status"] == "exists"
+    assert any(
+        call[:4] == ["storage", "buckets", "get-iam-policy", ARCHIVE_URI]
+        for call in calls
+    )
+
+
+def test_archive_operator_grant_is_idempotent_only_after_full_archive_verification(
+    tmp_path: Path,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    state["project_iam"] = {
+        **deepcopy(acceptance["project_policy"]["policy"]),
+        "etag": "archive-operator-etag",
+    }
+    state["archive_bucket_status"] = "exists"
+    completed, calls, _ = _run_recovery(
+        tmp_path,
+        mode="GrantArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "archive_operator_ready"
+    assert json.loads(completed.stdout)["mutated"] is False
+    assert _writes(calls) == []
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "condition",
+        "member",
+        "extra_binding",
+        "archive_iam",
+        "archive_metadata",
+        "archive_lifecycle",
+    ],
+)
+def test_archive_operator_drift_fails_closed_without_mutation(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    state["project_iam"] = {
+        **deepcopy(acceptance["project_policy"]["policy"]),
+        "etag": "archive-operator-etag",
+    }
+    state["archive_bucket_status"] = "exists"
+    operator_binding = next(
+        binding
+        for binding in state["project_iam"]["bindings"]
+        if binding.get("condition", {}).get("title") == ARCHIVE_OPERATOR_TITLE
+    )
+    if mutation == "condition":
+        operator_binding["condition"]["expression"] = "true"
+    elif mutation == "member":
+        operator_binding["members"] = ["user:outsider@example.com"]
+    elif mutation == "extra_binding":
+        state["project_iam"]["bindings"].append(
+            {"role": "roles/viewer", "members": ["user:outsider@example.com"]}
+        )
+    elif mutation == "archive_iam":
+        state["archive_iam"]["bindings"].append(
+            {"role": "roles/storage.objectViewer", "members": ["allUsers"]}
+        )
+    elif mutation == "archive_metadata":
+        state["archive_bucket"]["iamConfiguration"]["publicAccessPrevention"] = (
+            "inherited"
+        )
+    elif mutation == "archive_lifecycle":
+        state["archive_bucket"]["lifecycle"] = {
+            "rule": [{"action": {"type": "Delete"}, "condition": {"age": 30}}]
+        }
+
+    completed, calls, _ = _run_recovery(
+        tmp_path,
+        mode="CheckArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode != 0
+    assert "Cannot validate argument on parameter 'Mode'" not in completed.stderr
+    assert _writes(calls) == []
+
+
+@pytest.mark.parametrize("scope", ["project", "organization"])
+def test_archive_operator_final_verification_rejects_inherited_iam_race(
+    tmp_path: Path,
+    scope: str,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    state["project_iam"] = {
+        **deepcopy(acceptance["project_policy"]["policy"]),
+        "etag": "archive-operator-etag",
+    }
+    state["archive_bucket_status"] = "exists"
+    state[f"{scope}_drift_on_archive_iam_read"] = {
+        "role": "roles/viewer",
+        "members": [f"user:concurrent-{scope}@example.com"],
+    }
+
+    completed, calls, _ = _run_recovery(
+        tmp_path,
+        mode="CheckArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+    archive_iam_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["storage", "buckets", "get-iam-policy", ARCHIVE_URI]
+    )
+    assert any(
+        call[:2] == [f"{scope}s", "get-iam-policy"]
+        for call in calls[archive_iam_index + 1 :]
+    )
+
+
+def test_archive_operator_grant_does_not_report_success_after_final_iam_race(
+    tmp_path: Path,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    state["project_drift_on_archive_iam_read"] = {
+        "role": "roles/viewer",
+        "members": ["user:concurrent-project@example.com"],
+    }
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path,
+        mode="GrantArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode != 0
+    assert len(_writes(calls)) == 1
+    assert final_state["project_iam"]["etag"] == "project-etag-after-archive-read"
+    archive_iam_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["storage", "buckets", "get-iam-policy", ARCHIVE_URI]
+    )
+    assert any(
+        call[:2] == ["projects", "get-iam-policy"]
+        for call in calls[archive_iam_index + 1 :]
+    )
+
+
+def test_archive_operator_rechecks_latest_project_etag_before_write(
+    tmp_path: Path,
+) -> None:
+    acceptance = _accepted_with_archive_operator()
+    state = _valid_state()
+    state["project_drift_on_get_count"] = 2
+    completed, calls, final_state = _run_recovery(
+        tmp_path,
+        mode="GrantArchiveOperator",
+        state=state,
+        acceptance=acceptance,
+    )
+
+    assert completed.returncode != 0
+    assert "Cannot validate argument on parameter 'Mode'" not in completed.stderr
+    assert _writes(calls) == []
+    assert final_state["project_iam"]["etag"] == "concurrent-project-etag"
+
+
+def test_archive_operator_mode_requires_target_acceptance_before_gcloud_identity(
+    tmp_path: Path,
+) -> None:
+    completed, calls, _ = _run_recovery(
+        tmp_path,
+        mode="CheckArchiveOperator",
+        acceptance=_accepted_inherited_iam(),
+    )
+
+    assert completed.returncode != 0
+    assert "Cannot validate argument on parameter 'Mode'" not in completed.stderr
+    assert calls == [["version", "--format=json"]]
 
 
 def test_check_reports_lockout_without_mutation(tmp_path: Path) -> None:
@@ -737,7 +1135,7 @@ def test_revoke_temporary_restores_exact_baseline_and_final_verifies(tmp_path: P
     assert final_state["project_iam"] == {
         "bindings": accepted_bindings,
         "etag": "project-etag-after-set",
-        "version": 1,
+        "version": 3,
     }
     assert final_state["iam"] == _target_iam()
     assert not Path(record["path"]).exists()

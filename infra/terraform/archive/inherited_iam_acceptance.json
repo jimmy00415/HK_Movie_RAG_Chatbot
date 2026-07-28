@@ -41,9 +41,9 @@
     "No IAM removal is authorized by this bootstrap."
   ],
   "project_policy": {
-    "sha256": "733f13f6f3d1e237dd0e70518eaab0af0780f70df3179c7a01527acfd384eaf5",
+    "sha256": "bbd7ea0bbbebdec16bb6988330f013bf7f3bf1d5c7c298e407f0270116fe3d93",
     "policy": {
-      "version": 1,
+      "version": 3,
       "bindings": [
         {
           "role": "roles/aiplatform.admin",
@@ -254,6 +254,17 @@
           "members": [
             "serviceAccount:moviescriptwriter12jun@motionexpaiweb.iam.gserviceaccount.com"
           ]
+        },
+        {
+          "role": "roles/storage.admin",
+          "members": [
+            "user:admin@motionexp.com"
+          ],
+          "condition": {
+            "title": "hk-rag-archive-operator",
+            "expression": "resource.type == \"storage.googleapis.com/Bucket\" && resource.name == \"projects/_/buckets/motionexpaiweb-880586285913-hk-movie-rag-source-archive\"",
+            "description": "Persistent bucket-scoped management access for the HK Movie RAG source archive."
+          }
         },
         {
           "role": "roles/storage.objectAdmin",

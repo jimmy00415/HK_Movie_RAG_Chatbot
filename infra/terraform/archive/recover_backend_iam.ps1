@@ -1,6 +1,9 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Check', 'GrantTemporary', 'RepairBucket', 'RevokeTemporary')]
+    [ValidateSet(
+        'Check', 'GrantTemporary', 'RepairBucket', 'RevokeTemporary',
+        'CheckArchiveOperator', 'GrantArchiveOperator'
+    )]
     [string]$Mode = 'Check',
 
     [ValidateNotNullOrEmpty()]
@@ -48,6 +51,24 @@ $TemporaryBindingDescription = 'Temporary bucket-scoped access for approved back
 $TemporaryBindingExpression = `
     'resource.type == "storage.googleapis.com/Bucket" && ' + `
     "resource.name == `"$ExpectedBucketResourceName`""
+$ExpectedArchiveBucket = 'motionexpaiweb-880586285913-hk-movie-rag-source-archive'
+$ExpectedArchiveBucketUri = "gs://$ExpectedArchiveBucket"
+$ExpectedArchiveBucketResourceName = "projects/_/buckets/$ExpectedArchiveBucket"
+$ExpectedArchiveWriter = `
+    'serviceAccount:hk-rag-archive-writer@motionexpaiweb.iam.gserviceaccount.com'
+$ExpectedArchiveLabels = [ordered]@{
+    'goog-terraform-provisioned' = 'true'
+}
+$ExpectedArchiveIamBindings = [ordered]@{
+    'roles/storage.objectCreator' = @($ExpectedArchiveWriter)
+    'roles/storage.objectViewer' = @($ExpectedArchiveWriter)
+}
+$ArchiveOperatorBindingTitle = 'hk-rag-archive-operator'
+$ArchiveOperatorBindingDescription = `
+    'Persistent bucket-scoped management access for the HK Movie RAG source archive.'
+$ArchiveOperatorBindingExpression = `
+    'resource.type == "storage.googleapis.com/Bucket" && ' + `
+    "resource.name == `"$ExpectedArchiveBucketResourceName`""
 $ExpectedAcceptanceRationale = @(
     'Existing application service accounts are accepted only through the exact reviewed snapshots.',
     'Broad user instruction accepts the current security posture captured by these snapshots.',
@@ -126,9 +147,24 @@ function Test-ExactBucketPermissionDenied {
         return $false
     }
 
+    if ($Arguments.Count -lt 4) {
+        return $false
+    }
+    $requestedBucketUri = [string]$Arguments[3]
+    $requestedBucket = if ($requestedBucketUri.StartsWith('gs://')) {
+        $requestedBucketUri.Substring(5)
+    }
+    else {
+        return $false
+    }
+    if ($requestedBucket -notin @($ExpectedBucket, $ExpectedArchiveBucket)) {
+        return $false
+    }
+
     $account = [regex]::Escape($ExpectedAccount)
-    $bucket = [regex]::Escape($ExpectedBucket)
-    $resource = [regex]::Escape("//storage.googleapis.com/$ExpectedBucketResourceName")
+    $bucket = [regex]::Escape($requestedBucket)
+    $resourceName = "projects/_/buckets/$requestedBucket"
+    $resource = [regex]::Escape("//storage.googleapis.com/$resourceName")
     $permissionPattern = [regex]::Escape($permission)
     $commandPattern = [regex]::Escape($commandName)
     $pattern = "(?s)\AERROR: \(gcloud\.storage\.buckets\.$commandPattern\) " +
@@ -604,6 +640,142 @@ function Test-ExactTemporaryBinding {
         [string]$Binding.condition.expression -ceq $TemporaryBindingExpression
 }
 
+function New-ArchiveOperatorBinding {
+    return [pscustomobject]([ordered]@{
+            role = 'roles/storage.admin'
+            members = @("user:$ExpectedAccount")
+            condition = [pscustomobject]([ordered]@{
+                    title = $ArchiveOperatorBindingTitle
+                    description = $ArchiveOperatorBindingDescription
+                    expression = $ArchiveOperatorBindingExpression
+                })
+        })
+}
+
+function Test-ExactArchiveOperatorBinding {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Binding
+    )
+
+    $properties = @($Binding.PSObject.Properties.Name | Sort-Object)
+    if (@(Compare-Object @('condition', 'members', 'role') $properties).Count -ne 0) {
+        return $false
+    }
+    if ([string]$Binding.role -cne 'roles/storage.admin') {
+        return $false
+    }
+    $members = @($Binding.members | ForEach-Object { [string]$_ })
+    if ($members.Count -ne 1 -or $members[0] -cne "user:$ExpectedAccount") {
+        return $false
+    }
+    if ($null -eq $Binding.condition) {
+        return $false
+    }
+    $conditionProperties = @($Binding.condition.PSObject.Properties.Name | Sort-Object)
+    if (@(Compare-Object @('description', 'expression', 'title') $conditionProperties).Count -ne 0) {
+        return $false
+    }
+    return [string]$Binding.condition.title -ceq $ArchiveOperatorBindingTitle -and `
+        [string]$Binding.condition.description -ceq $ArchiveOperatorBindingDescription -and `
+        [string]$Binding.condition.expression -ceq $ArchiveOperatorBindingExpression
+}
+
+function Get-ArchiveOperatorAcceptedPolicies {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Acceptance
+    )
+
+    if ([int]$Acceptance.project_policy.policy.version -ne 3) {
+        throw 'archive operator acceptance requires project IAM policy version 3'
+    }
+    $operatorBindings = @(
+        @($Acceptance.project_policy.policy.bindings) |
+        Where-Object { Test-ExactArchiveOperatorBinding -Binding $_ }
+    )
+    if ($operatorBindings.Count -ne 1) {
+        throw "archive operator acceptance requires exactly one exact approved binding; found $($operatorBindings.Count)"
+    }
+    $sameTitleBindings = @(
+        @($Acceptance.project_policy.policy.bindings) |
+        Where-Object {
+            'condition' -in @($_.PSObject.Properties.Name) -and `
+                [string]$_.condition.title -ceq $ArchiveOperatorBindingTitle
+        }
+    )
+    if ($sameTitleBindings.Count -ne 1) {
+        throw 'archive operator acceptance contains a conflicting condition title'
+    }
+
+    $baselineBindings = @(
+        @($Acceptance.project_policy.policy.bindings) |
+        Where-Object { -not (Test-ExactArchiveOperatorBinding -Binding $_) }
+    )
+    $baselineHasConditions = @(
+        $baselineBindings |
+        Where-Object { 'condition' -in @($_.PSObject.Properties.Name) }
+    ).Count -gt 0
+    $baselineVersion = if ($baselineHasConditions) { 3 } else { 1 }
+    $baselinePolicy = [pscustomobject]([ordered]@{
+            version = $baselineVersion
+            bindings = $baselineBindings
+        })
+    $baselineEvidence = Get-IamPolicyEvidence `
+        -Policy $baselinePolicy `
+        -Context 'archive operator accepted pre-grant project IAM policy'
+    return [pscustomobject]@{
+        Baseline = $baselineEvidence
+        Target = [pscustomobject]@{
+            CanonicalJson = [string]$Acceptance.project_policy.CanonicalJson
+            Policy = $Acceptance.project_policy.policy
+        }
+    }
+}
+
+function Get-ArchiveOperatorProjectPolicyState {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Policy,
+
+        [Parameter(Mandatory)]
+        [object]$AcceptedPolicies
+    )
+
+    Assert-NoWithcondPlaceholder -Policy $Policy
+    $properties = @($Policy.PSObject.Properties.Name)
+    if ('etag' -notin $properties -or [string]::IsNullOrWhiteSpace([string]$Policy.etag)) {
+        throw 'live project IAM policy is missing a non-empty etag'
+    }
+    $evidence = Get-IamPolicyEvidence `
+        -Policy $Policy `
+        -Context 'live archive operator project IAM policy' `
+        -AllowEtag
+    if ($evidence.Json -ceq $AcceptedPolicies.Target.CanonicalJson) {
+        return 'target'
+    }
+    if ($evidence.Json -ceq $AcceptedPolicies.Baseline.Json) {
+        return 'baseline'
+    }
+    throw 'live project IAM is neither the exact approved pre-grant baseline nor the exact archive operator target'
+}
+
+function New-ArchiveOperatorProjectPolicy {
+    param(
+        [Parameter(Mandatory)]
+        [object]$AcceptedPolicies,
+
+        [Parameter(Mandatory)]
+        [string]$Etag
+    )
+
+    return [pscustomobject]([ordered]@{
+            bindings = @($AcceptedPolicies.Target.Policy.bindings)
+            etag = $Etag
+            version = 3
+        })
+}
+
 function Assert-NoWithcondPlaceholder {
     param(
         [Parameter(Mandatory)]
@@ -926,6 +1098,64 @@ function Test-BucketMetadataMatches {
     }
 }
 
+function Assert-ArchiveBucketMetadata {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Bucket
+    )
+
+    Assert-ExactValue -Name 'archive bucket.name' -Actual $Bucket.name -Expected $ExpectedArchiveBucket
+    Assert-ExactValue `
+        -Name 'archive bucket.projectNumber' `
+        -Actual $Bucket.projectNumber `
+        -Expected $ExpectedProjectNumber
+    Assert-ExactValue `
+        -Name 'archive bucket.location' `
+        -Actual $Bucket.location `
+        -Expected $ExpectedLocation
+    Assert-ExactValue `
+        -Name 'archive bucket.storageClass' `
+        -Actual $Bucket.storageClass `
+        -Expected 'STANDARD'
+    if ($Bucket.iamConfiguration.uniformBucketLevelAccess.enabled -ne $true) {
+        throw 'archive bucket uniform bucket-level access is not enabled'
+    }
+    Assert-ExactValue `
+        -Name 'archive bucket public access prevention' `
+        -Actual $Bucket.iamConfiguration.publicAccessPrevention `
+        -Expected 'enforced'
+    Assert-ExactValue `
+        -Name 'archive bucket soft delete seconds' `
+        -Actual $Bucket.softDeletePolicy.retentionDurationSeconds `
+        -Expected $ExpectedSoftDeleteSeconds
+    if ($Bucket.versioning.enabled -ne $true) {
+        throw 'archive bucket versioning is not enabled'
+    }
+    $labelsProperty = $Bucket.PSObject.Properties['labels']
+    if ($null -eq $labelsProperty -or $null -eq $labelsProperty.Value) {
+        throw 'archive bucket does not contain the Terraform provenance label'
+    }
+    $actualLabelNames = @($labelsProperty.Value.PSObject.Properties.Name | Sort-Object)
+    $expectedLabelNames = @($ExpectedArchiveLabels.Keys | Sort-Object)
+    if (@(Compare-Object $expectedLabelNames $actualLabelNames).Count -ne 0) {
+        throw 'archive bucket Terraform provenance label set does not match'
+    }
+    foreach ($labelName in $ExpectedArchiveLabels.Keys) {
+        Assert-ExactValue `
+            -Name "archive bucket label $labelName" `
+            -Actual $labelsProperty.Value.$labelName `
+            -Expected $ExpectedArchiveLabels[$labelName]
+    }
+    $retentionPolicy = $Bucket.PSObject.Properties['retentionPolicy']
+    if ($null -ne $retentionPolicy -and $null -ne $retentionPolicy.Value) {
+        throw 'archive bucket has an unapproved retention policy'
+    }
+    $lifecycle = $Bucket.PSObject.Properties['lifecycle']
+    if ($null -ne $lifecycle -and $null -ne $lifecycle.Value) {
+        throw 'archive bucket has an unapproved lifecycle configuration'
+    }
+}
+
 function Test-IamBindingsExact {
     param(
         [Parameter(Mandatory)]
@@ -997,6 +1227,36 @@ function Get-BucketPolicyState {
     throw 'bucket direct IAM is neither the exact observed lockout policy nor the approved durable target'
 }
 
+function Assert-ArchiveBucketIam {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Policy
+    )
+
+    $properties = @($Policy.PSObject.Properties.Name | Sort-Object)
+    foreach ($propertyName in $properties) {
+        if ($propertyName -notin @('bindings', 'etag', 'version')) {
+            throw "archive bucket IAM contains unexpected top-level field '$propertyName'"
+        }
+    }
+    foreach ($required in @('bindings', 'etag')) {
+        if ($required -notin $properties) {
+            throw "archive bucket IAM is missing required field '$required'"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$Policy.etag)) {
+        throw 'archive bucket IAM etag is empty'
+    }
+    if ('version' -in $properties -and [int]$Policy.version -ne 1) {
+        throw 'archive bucket IAM version must be 1 when present'
+    }
+    if (-not (Test-IamBindingsExact `
+            -Bindings @($Policy.bindings) `
+            -Expected $ExpectedArchiveIamBindings)) {
+        throw 'archive bucket direct IAM is not the exact Terraform-managed writer-only policy'
+    }
+}
+
 function Get-LiveProjectIam {
     $policy = Invoke-GcloudJson -Arguments @(
         'projects', 'get-iam-policy', $ExpectedProjectId,
@@ -1032,6 +1292,27 @@ function Get-LiveBucketIam {
         -AllowExactBucketPermissionDenied:$AllowExactBucketPermissionDenied `
         -Arguments @(
             'storage', 'buckets', 'get-iam-policy', $ExpectedBucketUri,
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount", '--format=json'
+        )
+}
+
+function Get-LiveArchiveBucket {
+    param([switch]$AllowExactBucketPermissionDenied)
+    return Invoke-GcloudJson `
+        -AllowExactBucketPermissionDenied:$AllowExactBucketPermissionDenied `
+        -Arguments @(
+            'storage', 'buckets', 'describe', $ExpectedArchiveBucketUri,
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+            '--raw', '--format=json'
+        )
+}
+
+function Get-LiveArchiveBucketIam {
+    param([switch]$AllowExactBucketPermissionDenied)
+    return Invoke-GcloudJson `
+        -AllowExactBucketPermissionDenied:$AllowExactBucketPermissionDenied `
+        -Arguments @(
+            'storage', 'buckets', 'get-iam-policy', $ExpectedArchiveBucketUri,
             "--project=$ExpectedProjectId", "--account=$ExpectedAccount", '--format=json'
         )
 }
@@ -1098,6 +1379,71 @@ function Wait-ProjectPolicyState {
         }
     }
     throw "project IAM did not reach '$TargetState' after $MaxProbeAttempts read-only probes"
+}
+
+function Wait-ArchiveOperatorProjectPolicyState {
+    param(
+        [Parameter(Mandatory)]
+        [object]$AcceptedPolicies
+    )
+
+    for ($attempt = 1; $attempt -le $MaxProbeAttempts; $attempt++) {
+        $policy = Get-LiveProjectIam
+        $state = Get-ArchiveOperatorProjectPolicyState `
+            -Policy $policy `
+            -AcceptedPolicies $AcceptedPolicies
+        if ($state -ceq 'target') {
+            return $policy
+        }
+        if ($state -cne 'baseline') {
+            throw "project IAM entered unexpected state '$state' while waiting for the archive operator target"
+        }
+        if ($attempt -lt $MaxProbeAttempts -and $ProbeIntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $ProbeIntervalSeconds
+        }
+    }
+    throw "project IAM did not reach the archive operator target after $MaxProbeAttempts read-only probes"
+}
+
+function Wait-ArchiveAccess {
+    for ($attempt = 1; $attempt -le $MaxProbeAttempts; $attempt++) {
+        $bucket = Get-LiveArchiveBucket -AllowExactBucketPermissionDenied
+        if ($null -ne $bucket) {
+            Assert-ArchiveBucketMetadata -Bucket $bucket
+            $policy = Get-LiveArchiveBucketIam -AllowExactBucketPermissionDenied
+            if ($null -ne $policy) {
+                Assert-ArchiveBucketIam -Policy $policy
+                return [pscustomobject]@{ Bucket = $bucket; Policy = $policy }
+            }
+        }
+        if ($attempt -lt $MaxProbeAttempts -and $ProbeIntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $ProbeIntervalSeconds
+        }
+    }
+    throw "archive bucket access was not restored after $MaxProbeAttempts read-only probes"
+}
+
+function Assert-ArchiveOperatorFinalPolicies {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Acceptance,
+
+        [Parameter(Mandatory)]
+        [object]$AcceptedPolicies
+    )
+
+    $finalOrganizationPolicy = Get-LiveOrganizationIam
+    Assert-InheritedIamPolicyMatches `
+        -Scope 'organization' `
+        -LivePolicy $finalOrganizationPolicy `
+        -AcceptedRecord $Acceptance.organization_policy
+    $finalProjectPolicy = Get-LiveProjectIam
+    $finalProjectState = Get-ArchiveOperatorProjectPolicyState `
+        -Policy $finalProjectPolicy `
+        -AcceptedPolicies $AcceptedPolicies
+    if ($finalProjectState -cne 'target') {
+        throw 'final project IAM is not the exact archive operator target'
+    }
 }
 
 function Wait-BucketAccess {
@@ -1219,8 +1565,14 @@ function Write-Report {
         [bool]$Mutated
     )
 
+    $reportBucket = if ($Mode -in @('CheckArchiveOperator', 'GrantArchiveOperator')) {
+        $ExpectedArchiveBucket
+    }
+    else {
+        $ExpectedBucket
+    }
     [pscustomobject]@{
-        bucket = $ExpectedBucket
+        bucket = $reportBucket
         mode = $Mode
         mutated = $Mutated
         status = $Status
@@ -1244,6 +1596,10 @@ if ($preflight.billing_enabled -ne $true -or $preflight.ready_for_archive -ne $t
     throw 'preflight is not ready for recovery'
 }
 $acceptance = Get-InheritedIamAcceptance
+$archiveAcceptedPolicies = $null
+if ($Mode -in @('CheckArchiveOperator', 'GrantArchiveOperator')) {
+    $archiveAcceptedPolicies = Get-ArchiveOperatorAcceptedPolicies -Acceptance $acceptance
+}
 
 $activeAccounts = @(Invoke-GcloudJson -Arguments @(
         'auth', 'list', '--filter=status:ACTIVE', '--format=json'
@@ -1271,6 +1627,57 @@ $billing = Invoke-GcloudJson -Arguments @(
 Assert-ExactValue -Name 'billing project ID' -Actual $billing.projectId -Expected $ExpectedProjectId
 if ($billing.billingEnabled -ne $true) {
     throw 'live project billing is not enabled'
+}
+
+if ($Mode -in @('CheckArchiveOperator', 'GrantArchiveOperator')) {
+    $organizationPolicy = Get-LiveOrganizationIam
+    Assert-InheritedIamPolicyMatches `
+        -Scope 'organization' `
+        -LivePolicy $organizationPolicy `
+        -AcceptedRecord $acceptance.organization_policy
+
+    $projectPolicy = Get-LiveProjectIam
+    $projectPolicyState = Get-ArchiveOperatorProjectPolicyState `
+        -Policy $projectPolicy `
+        -AcceptedPolicies $archiveAcceptedPolicies
+
+    if ($projectPolicyState -ceq 'target') {
+        $null = Wait-ArchiveAccess
+        Assert-ArchiveOperatorFinalPolicies `
+            -Acceptance $acceptance `
+            -AcceptedPolicies $archiveAcceptedPolicies
+        Write-Report -Status 'archive_operator_ready' -Mutated $false
+        exit 0
+    }
+
+    $authorizationProbe = Get-LiveArchiveBucket -AllowExactBucketPermissionDenied
+    if ($null -ne $authorizationProbe) {
+        throw 'archive operator grant requires a fresh exact storage.buckets.get denial while the project IAM is the approved pre-grant baseline'
+    }
+    if ($Mode -ceq 'CheckArchiveOperator') {
+        Write-Report -Status 'requires_archive_operator_grant' -Mutated $false
+        exit 0
+    }
+
+    $latestProjectPolicy = Get-LiveProjectIam
+    $latestProjectPolicyState = Get-ArchiveOperatorProjectPolicyState `
+        -Policy $latestProjectPolicy `
+        -AcceptedPolicies $archiveAcceptedPolicies
+    if ($latestProjectPolicyState -cne 'baseline') {
+        throw 'project IAM changed before the archive operator write; refusing mutation'
+    }
+    $targetProjectPolicy = New-ArchiveOperatorProjectPolicy `
+        -AcceptedPolicies $archiveAcceptedPolicies `
+        -Etag ([string]$latestProjectPolicy.etag)
+    Set-ProjectPolicyOnce -Policy $targetProjectPolicy
+    $null = Wait-ArchiveOperatorProjectPolicyState `
+        -AcceptedPolicies $archiveAcceptedPolicies
+    $null = Wait-ArchiveAccess
+    Assert-ArchiveOperatorFinalPolicies `
+        -Acceptance $acceptance `
+        -AcceptedPolicies $archiveAcceptedPolicies
+    Write-Report -Status 'archive_operator_granted' -Mutated $true
+    exit 0
 }
 
 if ($Mode -ceq 'RevokeTemporary') {

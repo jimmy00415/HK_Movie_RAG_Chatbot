@@ -924,13 +924,36 @@ def test_checked_in_inherited_acceptance_is_tracked_accepted_and_has_no_etag() -
     }
     assert len(contract["accepted_principals"]) == 24
     assert contract["project_policy"]["sha256"] == (
-        "733f13f6f3d1e237dd0e70518eaab0af0780f70df3179c7a01527acfd384eaf5"
+        "bbd7ea0bbbebdec16bb6988330f013bf7f3bf1d5c7c298e407f0270116fe3d93"
     )
     assert contract["organization_policy"]["sha256"] == (
         "e194d4659e3da6f8600671d590a8b753768e5c0c5a86b433834f70715cabf572"
     )
     for scope in ("project_policy", "organization_policy"):
         assert contract[scope]["sha256"] == _policy_digest(contract[scope]["policy"])
+    assert contract["project_policy"]["policy"]["version"] == 3
+    assert [
+        binding
+        for binding in contract["project_policy"]["policy"]["bindings"]
+        if binding.get("condition", {}).get("title") == "hk-rag-archive-operator"
+    ] == [
+        {
+            "role": "roles/storage.admin",
+            "members": [f"user:{ACCOUNT}"],
+            "condition": {
+                "title": "hk-rag-archive-operator",
+                "expression": (
+                    'resource.type == "storage.googleapis.com/Bucket" && '
+                    'resource.name == "projects/_/buckets/'
+                    'motionexpaiweb-880586285913-hk-movie-rag-source-archive"'
+                ),
+                "description": (
+                    "Persistent bucket-scoped management access for the HK Movie "
+                    "RAG source archive."
+                ),
+            },
+        }
+    ]
     assert "etag" not in ACCEPTANCE_PATH.read_text(encoding="utf-8").lower()
 
 
