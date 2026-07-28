@@ -968,7 +968,12 @@ def _terraform_state(bucket: str, project: str) -> bytes:
                                 "public_access_prevention": "enforced",
                                 "force_destroy": False,
                                 "versioning": [{"enabled": True}],
-                                "soft_delete_policy": [{"retention_duration_seconds": 604800}],
+                                "soft_delete_policy": [
+                                    {
+                                        "effective_time": "2026-07-28T10:37:14.679Z",
+                                        "retention_duration_seconds": 604800,
+                                    }
+                                ],
                                 "lifecycle_rule": [],
                             }
                         }
@@ -1056,6 +1061,69 @@ def test_terraform_state_rejects_noncanonical_bucket_output(
     state["outputs"]["archive_bucket_name"] = bucket_output
 
     with pytest.raises(ArchiveError, match="does not authorize this bucket"):
+        gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
+@pytest.mark.parametrize(
+    ("output_name", "raw_output", "error"),
+    [
+        ("archive_bucket_name", "project-a-123-archive", "does not authorize this bucket"),
+        (
+            "archive_writer_service_account",
+            "hk-rag-archive-writer@project-a.iam.gserviceaccount.com",
+            "writer output is invalid",
+        ),
+    ],
+)
+def test_terraform_state_rejects_raw_scalar_outputs(
+    output_name: str, raw_output: str, error: str
+) -> None:
+    """Fails if an unwrapped scalar can satisfy a protected Terraform output check."""
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+    state["outputs"][output_name] = raw_output
+    state["resources"][0]["instances"][0]["attributes"]["soft_delete_policy"] = [
+        {"retention_duration_seconds": 604800}
+    ]
+
+    with pytest.raises(ArchiveError, match=error):
+        gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
+def test_terraform_state_accepts_canonical_provider_soft_delete_policy() -> None:
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+
+    gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        [{"retention_duration_seconds": 604800}],
+        [{"effective_time": "", "retention_duration_seconds": 604800}],
+        [{"effective_time": "2026-07-28 10:37:14.679Z", "retention_duration_seconds": 604800}],
+        [{"effective_time": "2026-07-28T10:37:14.679+00:00", "retention_duration_seconds": 604800}],
+        [
+            {
+                "effective_time": "2026-07-28T10:37:14.679Z",
+                "retention_duration_seconds": 604800,
+                "unexpected": False,
+            }
+        ],
+        [{"effective_time": "2026-07-28T10:37:14.679Z", "retention_duration_seconds": True}],
+        {"effective_time": "2026-07-28T10:37:14.679Z", "retention_duration_seconds": 604800},
+    ],
+)
+def test_terraform_state_rejects_noncanonical_provider_soft_delete_policy(
+    policy: object,
+) -> None:
+    """Fails if a missing, non-UTC, malformed, or extended provider policy is trusted."""
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+    state["resources"][0]["instances"][0]["attributes"]["soft_delete_policy"] = policy
+
+    with pytest.raises(ArchiveError, match="archive bucket is invalid"):
         gcs_archive._validate_terraform_state(state, bucket, "project-a")
 
 

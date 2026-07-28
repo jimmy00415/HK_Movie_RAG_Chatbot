@@ -99,6 +99,8 @@ class AccessTokenRunner(Protocol):
 _TERRAFORM_BACKEND_BUCKET = "motionexpaiweb-880586285913-hk-movie-rag-tfstate"
 _TERRAFORM_STATE_OBJECT = "hk-movie-rag/archive/default.tfstate"
 _MAX_TERRAFORM_STATE_BYTES = 4 * 1024 * 1024
+_INVALID_TERRAFORM_STATE_OUTPUT = object()
+_CANONICAL_PROVIDER_UTC_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
 
 
 class _HashingSink(io.RawIOBase):
@@ -780,7 +782,7 @@ def _validate_terraform_state(state: dict[str, object], bucket: str, project: st
         or archive.get("public_access_prevention") != "enforced"
         or archive.get("force_destroy") is not False
         or archive.get("versioning") != [{"enabled": True}]
-        or archive.get("soft_delete_policy") != [{"retention_duration_seconds": 604800}]
+        or not _valid_terraform_soft_delete_policy(archive.get("soft_delete_policy"))
         or archive.get("lifecycle_rule") not in ([], None)
     ):
         raise ArchiveError("Terraform authority archive bucket is invalid")
@@ -807,7 +809,29 @@ def _terraform_state_output(outputs: dict[object, object], name: str) -> object:
         and output.get("type") == "string"
     ):
         return output.get("value")
-    return output
+    return _INVALID_TERRAFORM_STATE_OUTPUT
+
+
+def _valid_terraform_soft_delete_policy(value: object) -> bool:
+    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
+        return False
+    policy = value[0]
+    if set(policy) != {"effective_time", "retention_duration_seconds"}:
+        return False
+    effective_time = policy.get("effective_time")
+    retention = policy.get("retention_duration_seconds")
+    if (
+        not isinstance(effective_time, str)
+        or _CANONICAL_PROVIDER_UTC_TIMESTAMP.fullmatch(effective_time) is None
+        or type(retention) is not int
+        or retention != 604800
+    ):
+        return False
+    try:
+        datetime.fromisoformat(f"{effective_time[:-1]}+00:00")
+    except ValueError:
+        return False
+    return True
 
 
 def _valid_iam_policy_data(value: object, writer: str) -> bool:
