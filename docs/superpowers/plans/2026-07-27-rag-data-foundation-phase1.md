@@ -752,9 +752,11 @@ The successful report must include bucket, prefix, object count, total bytes, in
 
 Run: `uv run pytest tests/test_gcs_archive.py -v`
 
-Run: `uv run hk-movie-rag archive-upload --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket $(terraform -chdir=infra/terraform/archive output -raw archive_bucket_name)`
+Run: `uv run hk-movie-rag archive-upload --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket <configured-archive-bucket>`
 
-Run: `uv run hk-movie-rag archive-verify --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket $(terraform -chdir=infra/terraform/archive output -raw archive_bucket_name) --output artifacts/archive/v1.2/verification.json`
+Run: `uv run hk-movie-rag archive-verify --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket <configured-archive-bucket> --output artifacts/archive/v1.2/verification.json`
+
+At execution, both archive commands run the current read-only GCP preflight and the configured remote-backend Terraform `output -json` authority check themselves before constructing a Storage client. The supplied bucket must equal both the bucket derived from `archive_bucket_template` and Terraform's current `archive_bucket_name`; caller-provided evidence files and command substitutions do not authorize an archive.
 
 Expected: exact object count, exact total bytes, zero missing/extra objects, zero size mismatches, zero streamed SHA-256 mismatches, and `verified=true`. Any failure stops Task 10.
 
@@ -840,7 +842,7 @@ Run: `uv run pytest -q`
 
 Run: `uv run hk-movie-rag verify-release data/release/v1.2/release_manifest.json`
 
-Run: `uv run hk-movie-rag archive-verify --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket $(terraform -chdir=infra/terraform/archive output -raw archive_bucket_name) --output artifacts/archive/v1.2/post-cleanup-verification.json`
+Run: `uv run hk-movie-rag archive-verify --inventory artifacts/inventory/v1.2/source_inventory.jsonl --bucket <configured-archive-bucket> --output artifacts/archive/v1.2/post-cleanup-verification.json`
 
 Run: `Get-ChildItem -LiteralPath . -Force | Select-Object Name`
 

@@ -8,15 +8,17 @@ import json
 import os
 import stat
 import tempfile
-from collections.abc import Buffer, Iterable, Sequence
+from collections.abc import Buffer, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Protocol, cast
+from typing import Any, BinaryIO, Protocol, cast
 
 from google.api_core.exceptions import PreconditionFailed
 
-from .hashing import sha256_file
+from .config import Settings
+from .gcp_preflight import CommandRunner, GcpPreflightReport, run_preflight
 from .inventory import InventoryEntry
 from .posters import (
     PosterError,
@@ -59,6 +61,44 @@ class Bucket(Protocol):
     def list_blobs(self, *, prefix: str, versions: bool = False) -> Iterable[Blob]: ...
 
 
+class TerraformOutputRunner(Protocol):
+    """Narrow, injectable boundary for the authoritative Terraform output read."""
+
+    def run(self, directory: Path) -> object:
+        """Return the parsed output from a bounded Terraform `output -json` command."""
+
+
+class TerraformJsonRunner:
+    """Read current remote-backend Terraform outputs without a shell."""
+
+    def __init__(self, *, executable: str = "terraform", timeout_seconds: int = 60) -> None:
+        if not 1 <= timeout_seconds <= 60:
+            raise ValueError("terraform timeout must be between 1 and 60 seconds")
+        self._executable = executable
+        self._timeout_seconds = timeout_seconds
+
+    def run(self, directory: Path) -> object:
+        import subprocess
+
+        try:
+            completed = subprocess.run(
+                [self._executable, f"-chdir={directory}", "output", "-json"],
+                capture_output=True,
+                check=False,
+                shell=False,
+                text=True,
+                timeout=self._timeout_seconds,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ArchiveError("Terraform archive output is unavailable") from None
+        if completed.returncode != 0:
+            raise ArchiveError("Terraform archive output is unavailable")
+        try:
+            return json.loads(completed.stdout)
+        except (TypeError, json.JSONDecodeError):
+            raise ArchiveError("Terraform archive output is invalid") from None
+
+
 class _HashingSink(io.RawIOBase):
     """Write-only download target that computes a SHA-256 without retaining bytes."""
 
@@ -85,6 +125,8 @@ class ArchiveObject:
     inventory: InventoryEntry
     local_path: Path
     object_name: str
+    repo_root: Path | None = None
+    source_identity: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +176,7 @@ def upload_archive(
     source_roots: Sequence[Path] | None = None,
 ) -> ArchiveUploadReport:
     """Create immutable source and inventory objects, rejecting every mismatch."""
-    inventory_digest, objects = _load_archive_objects(
+    inventory_digest, local_inventory_size, objects = _load_archive_objects(
         repo_root, inventory_path, prefix, source_roots
     )
     results = tuple(
@@ -143,15 +185,17 @@ def upload_archive(
             entry,
             release_version=release_version,
             inventory_digest=inventory_digest,
+            repo_root=repo_root,
         )
         for entry in objects
     )
     inventory_object = _inventory_object(prefix)
     _upload_immutable_file(
         bucket,
+        repo_root=repo_root,
         local_path=inventory_path,
         object_name=inventory_object,
-        expected_size=inventory_path.stat().st_size,
+        expected_size=local_inventory_size,
         expected_sha256=inventory_digest,
         metadata=_metadata(inventory_digest, release_version, inventory_digest),
     )
@@ -176,15 +220,15 @@ def verify_archive(
     now: datetime | None = None,
 ) -> ArchiveVerificationReport:
     """Stream-hash every archived source object and create an immutable report."""
-    inventory_digest, objects = _load_archive_objects(
+    inventory_digest, local_inventory_size, objects = _load_archive_objects(
         repo_root, inventory_path, prefix, source_roots
     )
     snapshots = _verify_exact_listing(bucket, objects, prefix)
     generations = {snapshot.object_name: snapshot.generation for snapshot in snapshots}
     inventory_blob = _get_required_blob(bucket, _inventory_object(prefix))
     inventory_generation = _require_generation(inventory_blob)
-    inventory_size, inventory_sha256 = _stream_blob(inventory_blob, inventory_generation)
-    if inventory_size != inventory_path.stat().st_size or inventory_sha256 != inventory_digest:
+    remote_inventory_size, inventory_sha256 = _stream_blob(inventory_blob, inventory_generation)
+    if remote_inventory_size != local_inventory_size or inventory_sha256 != inventory_digest:
         raise ArchiveError("remote inventory mismatch")
     expected_inventory_metadata = _metadata(inventory_digest, release_version, inventory_digest)
     if not _metadata_matches(inventory_blob.metadata, expected_inventory_metadata):
@@ -232,19 +276,23 @@ def upload_one(
     *,
     release_version: str,
     inventory_digest: str,
+    repo_root: Path | None = None,
 ) -> ArchiveObjectResult:
     """Upload one local object once, or prove that its existing bytes are identical."""
     metadata = _metadata(entry.inventory.sha256, release_version, inventory_digest)
-    existing = bucket.get_blob(entry.object_name)
+    root = repo_root or entry.repo_root or entry.local_path.parent
+    existing = _get_optional_blob(bucket, entry.object_name)
     if existing is not None:
         _assert_existing_matches(
             existing, entry.inventory.size_bytes, entry.inventory.sha256, metadata
         )
         _assert_local_matches(
+            root,
             entry.local_path,
             entry.object_name,
             entry.inventory.size_bytes,
             entry.inventory.sha256,
+            expected_identity=entry.source_identity,
         )
         return ArchiveObjectResult(
             object_name=entry.object_name,
@@ -255,11 +303,13 @@ def upload_one(
         )
     return _upload_immutable_file(
         bucket,
+        repo_root=root,
         local_path=entry.local_path,
         object_name=entry.object_name,
         expected_size=entry.inventory.size_bytes,
         expected_sha256=entry.inventory.sha256,
         metadata=metadata,
+        expected_identity=entry.source_identity,
     )
 
 
@@ -351,71 +401,78 @@ def create_bucket(bucket_name: str) -> Bucket:
         raise ArchiveError(
             "google-cloud-storage dependency is required for archive commands"
         ) from exc
-    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
-    if token:
-        from google.oauth2.credentials import Credentials
-
-        client = storage.Client(credentials=Credentials(token=token))
-    else:
-        client = storage.Client()
-    return client.bucket(bucket_name)
-
-
-def validate_archive_gate(
-    preflight_path: Path,
-    terraform_plan_path: Path,
-    *,
-    expected_project_id: str,
-    expected_bucket: str,
-) -> None:
-    """Fail closed unless local evidence binds archive authority to this bucket."""
     try:
-        preflight = json.loads(_read_regular_file_bytes(preflight_path).decode("utf-8"))
-        plan = json.loads(_read_regular_file_bytes(terraform_plan_path).decode("utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ArchiveError("archive gate evidence is unreadable") from exc
-    if not isinstance(preflight, dict) or not isinstance(plan, dict):
-        raise ArchiveError("archive gate evidence is invalid")
+        token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
+        if token:
+            from google.oauth2.credentials import Credentials
+
+            client = storage.Client(credentials=Credentials(token=token))
+        else:
+            client = storage.Client()
+        return client.bucket(bucket_name)
+    except Exception:  # noqa: BLE001 - provider failures must be sanitized at this boundary.
+        raise ArchiveError("storage client is unavailable") from None
+
+
+def authorize_archive(
+    settings: Settings,
+    bucket: str,
+    *,
+    preflight_runner: CommandRunner,
+    terraform_runner: TerraformOutputRunner,
+    preflight_reader: Any = run_preflight,
+) -> None:
+    """Authorize only the currently verified configured archive bucket."""
+    try:
+        report: GcpPreflightReport = preflight_reader(settings, preflight_runner)
+    except Exception as exc:
+        if isinstance(exc, ArchiveError):
+            raise
+        raise ArchiveError("archive preflight is unavailable") from exc
+    project_number = report.project_number
     if (
-        preflight.get("ready_for_archive") is not True
-        or preflight.get("active_project") != expected_project_id
-        or preflight.get("project_lifecycle") != "ACTIVE"
-        or preflight.get("billing_enabled") is not True
-        or preflight.get("caller_iam_visible") is not True
-        or preflight.get("blockers") != []
-    ):
-        raise ArchiveError("archive preflight evidence is not ready")
-    services = preflight.get("required_services")
-    if not isinstance(services, dict) or services.get("storage.googleapis.com") != "ENABLED":
-        raise ArchiveError("archive preflight storage service is not enabled")
-    project_number = preflight.get("project_number")
-    if (
-        not isinstance(project_number, str)
+        not report.ready_for_archive
+        or report.active_account != settings.gcp.required_account
+        or report.active_project != settings.gcp.project_id
+        or report.project_lifecycle != "ACTIVE"
+        or report.billing_enabled is not True
+        or report.caller_iam_visible is not True
+        or report.blockers != []
+        or not isinstance(project_number, str)
         or not project_number.isascii()
         or not project_number.isdecimal()
+        or report.required_services.get("storage.googleapis.com") != "ENABLED"
+        or any(state != "ENABLED" for state in report.required_services.values())
     ):
-        raise ArchiveError("archive preflight project number is invalid")
-    variables = plan.get("variables")
-    planned_values = plan.get("planned_values")
-    if not isinstance(variables, dict) or not isinstance(planned_values, dict):
-        raise ArchiveError("archive Terraform evidence is invalid")
-    if (
-        _nested_value(variables, "project_id") != expected_project_id
-        or _nested_value(variables, "project_number") != project_number
-        or _nested_value(planned_values, "outputs", "archive_bucket_name") != expected_bucket
-    ):
-        raise ArchiveError("archive bucket evidence does not match the configured authority")
+        raise ArchiveError("archive preflight is not ready")
+    try:
+        derived_bucket = settings.gcp.archive_bucket_template.format(
+            project_id=settings.gcp.project_id,
+            project_number=project_number,
+        )
+    except (KeyError, ValueError):
+        raise ArchiveError("archive bucket template is invalid") from None
+    if not derived_bucket or bucket != derived_bucket:
+        raise ArchiveError("archive bucket is not the configured authority")
+    try:
+        outputs = terraform_runner.run(settings.repo_root / "infra" / "terraform" / "archive")
+    except ArchiveError:
+        raise
+    except Exception as exc:
+        raise ArchiveError("Terraform archive output is unavailable") from exc
+    if not isinstance(outputs, dict) or _terraform_output(outputs, "archive_bucket_name") != bucket:
+        raise ArchiveError("Terraform archive output does not authorize this bucket")
+    expected_writer = f"hk-rag-archive-writer@{settings.gcp.project_id}.iam.gserviceaccount.com"
+    writer = _terraform_output(outputs, "archive_writer_service_account")
+    if writer != expected_writer:
+        raise ArchiveError("Terraform archive writer output is invalid")
 
 
-def _nested_value(value: object, *keys: str) -> object:
-    current = value
-    for key in keys:
-        if not isinstance(current, dict):
-            return None
-        current = current.get(key)
-    if isinstance(current, dict):
-        return current.get("value")
-    return current
+def _terraform_output(outputs: dict[object, object], name: str) -> object:
+    output = outputs.get(name)
+    if isinstance(output, dict):
+        return output.get("value")
+    return output
 
 
 def _load_archive_objects(
@@ -423,23 +480,36 @@ def _load_archive_objects(
     inventory_path: Path,
     prefix: str,
     source_roots: Sequence[Path] | None,
-) -> tuple[str, tuple[ArchiveObject, ...]]:
+) -> tuple[str, int, tuple[ArchiveObject, ...]]:
     resolved_root = repo_root.resolve(strict=True)
     inventory = _contained_regular_file(resolved_root, inventory_path)
-    inventory_bytes = _read_regular_file_bytes(inventory)
+    with _hold_archive_file(resolved_root, inventory, "inventory") as held_inventory:
+        inventory_bytes = _read_descriptor(held_inventory.descriptor)
+        _verify_held_archive_file(held_inventory)
     entries = _read_inventory(inventory_bytes)
     roots = tuple(
         (root if root.is_absolute() else resolved_root / root) for root in (source_roots or ())
     )
-    objects = tuple(
-        ArchiveObject(
-            inventory=entry,
-            local_path=_inventory_source_path(resolved_root, entry.relative_path, roots),
-            object_name=_source_object_name(prefix, entry.relative_path),
+    objects: list[ArchiveObject] = []
+    physical_sources: set[tuple[int, int]] = set()
+    for entry in entries:
+        source = _inventory_source_path(resolved_root, entry.relative_path, roots)
+        with _hold_archive_file(resolved_root, source, f"source {entry.relative_path}") as held:
+            identity = (held.binding.device, held.binding.inode)
+            _verify_held_archive_file(held)
+        if identity in physical_sources:
+            raise ArchiveError(f"duplicate physical inventory source: {entry.relative_path}")
+        physical_sources.add(identity)
+        objects.append(
+            ArchiveObject(
+                inventory=entry,
+                local_path=source,
+                object_name=_source_object_name(prefix, entry.relative_path),
+                repo_root=resolved_root,
+                source_identity=identity,
+            )
         )
-        for entry in entries
-    )
-    return hashlib.sha256(inventory_bytes).hexdigest(), objects
+    return hashlib.sha256(inventory_bytes).hexdigest(), len(inventory_bytes), tuple(objects)
 
 
 def _read_inventory(content: bytes) -> tuple[InventoryEntry, ...]:
@@ -465,40 +535,137 @@ def _read_inventory(content: bytes) -> tuple[InventoryEntry, ...]:
     return tuple(entries)
 
 
-def _read_regular_file_bytes(path: Path) -> bytes:
-    """Read one non-reparse, non-hard-linked file while binding the opened handle."""
+@dataclass(frozen=True)
+class _ArchiveFileBinding:
+    device: int
+    inode: int
+    size_bytes: int
+    modified_ns: int
+
+
+@dataclass(frozen=True)
+class _HeldArchiveFile:
+    root: Path
+    path: Path
+    label: str
+    descriptor: int
+    binding: _ArchiveFileBinding
+    ancestors: tuple[Any, ...]
+
+
+@contextmanager
+def _hold_archive_file(root: Path, path: Path, label: str) -> Iterator[_HeldArchiveFile]:
+    before = _require_safe_regular_file(root, path, label)
     try:
-        before = path.lstat()
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or _is_reparse(before)
-            or before.st_nlink != 1
-        ):
-            raise ArchiveError(f"unsafe file: {path}")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
-        with os.fdopen(descriptor, "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if not _same_file_identity(before, opened):
-                raise ArchiveError(f"file changed while opening: {path}")
-            content = stream.read()
-        after = path.lstat()
+        ancestors = _capture_ancestor_identities(root, path.parent)
+    except PosterError:
+        raise ArchiveError(f"{label} ancestor is unsafe") from None
+    descriptor: int | None = None
+    try:
+        descriptor = _open_protected_archive_descriptor(path)
+        opened = os.fstat(descriptor)
+        if not _same_archive_identity(before, opened):
+            raise ArchiveError(f"{label} changed during protected open")
+        try:
+            _require_ancestor_identities(root, path.parent, ancestors)
+        except PosterError:
+            raise ArchiveError(f"{label} ancestor identity changed") from None
+        held = _HeldArchiveFile(
+            root=root,
+            path=path,
+            label=label,
+            descriptor=descriptor,
+            binding=_archive_binding(opened),
+            ancestors=ancestors,
+        )
+        descriptor = None
+        try:
+            yield held
+            _verify_held_archive_file(held)
+        finally:
+            os.close(held.descriptor)
     except ArchiveError:
         raise
-    except OSError as exc:
-        raise ArchiveError(f"cannot read file: {path}") from exc
-    if not _same_file_identity(before, after):
-        raise ArchiveError(f"file changed while reading: {path}")
-    return content
+    except OSError:
+        raise ArchiveError(f"{label} is unreadable") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
-def _same_file_identity(left: os.stat_result, right: os.stat_result) -> bool:
-    return (
-        left.st_dev == right.st_dev
-        and left.st_ino == right.st_ino
-        and left.st_nlink == right.st_nlink
-        and stat.S_IFMT(left.st_mode) == stat.S_IFMT(right.st_mode)
+def _open_protected_archive_descriptor(path: Path) -> int:
+    if os.name != "nt":
+        return os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    handle = create_file(
+        str(path), 0x80000000 | 0x80, 0x1, None, 3, 0x00200000, None
     )
+    invalid_handle = ctypes.c_void_p(-1).value
+    if handle == invalid_handle:
+        raise OSError(ctypes.get_last_error(), "cannot open protected archive file")
+    try:
+        return msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+
+
+def _read_descriptor(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while chunk := os.read(descriptor, 1024 * 1024):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _archive_binding(path_stat: os.stat_result) -> _ArchiveFileBinding:
+    return _ArchiveFileBinding(
+        path_stat.st_dev, path_stat.st_ino, path_stat.st_size, path_stat.st_mtime_ns
+    )
+
+
+def _same_archive_identity(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(left.st_mode)
+        and stat.S_ISREG(right.st_mode)
+        and not _is_reparse(left)
+        and not _is_reparse(right)
+        and left.st_nlink == 1
+        and right.st_nlink == 1
+        and (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+    )
+
+
+def _verify_held_archive_file(held: _HeldArchiveFile) -> None:
+    try:
+        current = os.fstat(held.descriptor)
+        if _archive_binding(current) != held.binding:
+            raise ArchiveError(f"{held.label} changed after binding")
+        _require_ancestor_identities(held.root, held.path.parent, held.ancestors)
+        named = _require_safe_regular_file(held.root, held.path, held.label)
+    except PosterError:
+        raise ArchiveError(f"{held.label} ancestor identity changed") from None
+    except OSError:
+        raise ArchiveError(f"{held.label} changed after binding") from None
+    if _archive_binding(named) != held.binding:
+        raise ArchiveError(f"{held.label} changed after binding")
 
 
 def _inventory_source_path(repo_root: Path, relative_path: str, roots: Sequence[Path]) -> Path:
@@ -513,14 +680,23 @@ def _contained_regular_file(repo_root: Path, path: Path) -> Path:
     lexical = Path(os.path.abspath(candidate))
     if not lexical.is_relative_to(repo_root):
         raise ArchiveError(f"path is outside workspace: {path}")
-    _assert_no_reparse_path(repo_root, lexical)
-    try:
-        path_stat = lexical.stat()
-    except OSError as exc:
-        raise ArchiveError(f"source path is missing: {path}") from exc
-    if not stat.S_ISREG(path_stat.st_mode) or path_stat.st_nlink != 1:
-        raise ArchiveError(f"source path is not a regular file: {path}")
+    _require_safe_regular_file(repo_root, lexical, "source path")
     return lexical
+
+
+def _require_safe_regular_file(repo_root: Path, path: Path, label: str) -> os.stat_result:
+    _assert_no_reparse_path(repo_root, path)
+    try:
+        path_stat = path.lstat()
+    except OSError as exc:
+        raise ArchiveError(f"{label} is missing") from exc
+    if (
+        not stat.S_ISREG(path_stat.st_mode)
+        or _is_reparse(path_stat)
+        or path_stat.st_nlink != 1
+    ):
+        raise ArchiveError(f"{label} is not a regular file")
+    return path_stat
 
 
 def _assert_no_reparse_path(repo_root: Path, target: Path) -> None:
@@ -545,8 +721,16 @@ def _valid_relative_path(relative_path: str) -> None:
         "PRN",
         "AUX",
         "NUL",
+        "CONIN$",
+        "CONOUT$",
         *(f"COM{value}" for value in range(1, 10)),
         *(f"LPT{value}" for value in range(1, 10)),
+        "COM¹",
+        "COM²",
+        "COM³",
+        "LPT¹",
+        "LPT²",
+        "LPT³",
     }
     if (
         not relative_path
@@ -590,15 +774,24 @@ def _metadata_matches(actual: dict[str, str] | None, expected: dict[str, str]) -
 def _upload_immutable_file(
     bucket: Bucket,
     *,
+    repo_root: Path,
     local_path: Path,
     object_name: str,
     expected_size: int,
     expected_sha256: str,
     metadata: dict[str, str],
+    expected_identity: tuple[int, int] | None = None,
 ) -> ArchiveObjectResult:
-    existing = bucket.get_blob(object_name)
+    existing = _get_optional_blob(bucket, object_name)
     if existing is not None:
-        _assert_local_matches(local_path, object_name, expected_size, expected_sha256)
+        _assert_local_matches(
+            repo_root,
+            local_path,
+            object_name,
+            expected_size,
+            expected_sha256,
+            expected_identity=expected_identity,
+        )
         _assert_existing_matches(existing, expected_size, expected_sha256, metadata)
         return ArchiveObjectResult(
             object_name=object_name,
@@ -607,21 +800,30 @@ def _upload_immutable_file(
             action="skipped_existing",
             hash_verified=True,
         )
-    blob = bucket.blob(object_name)
+    blob = _new_blob(bucket, object_name)
     blob.metadata = metadata
     try:
         with tempfile.TemporaryFile(mode="w+b") as staged:
             _stage_verified_source(
+                repo_root,
                 local_path,
                 object_name,
                 expected_size,
                 expected_sha256,
                 cast(BinaryIO, staged),
+                expected_identity=expected_identity,
             )
             staged.seek(0)
             blob.upload_from_file(cast(BinaryIO, staged), if_generation_match=0)
     except PreconditionFailed:
-        _assert_local_matches(local_path, object_name, expected_size, expected_sha256)
+        _assert_local_matches(
+            repo_root,
+            local_path,
+            object_name,
+            expected_size,
+            expected_sha256,
+            expected_identity=expected_identity,
+        )
         winner = _get_required_blob(bucket, object_name)
         _assert_existing_matches(winner, expected_size, expected_sha256, metadata)
         return ArchiveObjectResult(
@@ -645,34 +847,58 @@ def _upload_immutable_file(
 
 
 def _assert_local_matches(
-    local_path: Path, object_name: str, expected_size: int, expected_sha256: str
+    repo_root: Path,
+    local_path: Path,
+    object_name: str,
+    expected_size: int,
+    expected_sha256: str,
+    *,
+    expected_identity: tuple[int, int] | None,
 ) -> None:
     try:
-        actual_size = local_path.stat().st_size
-        actual_sha256 = sha256_file(local_path)
-    except OSError as exc:
-        raise ArchiveError(f"local source mismatch: {object_name}") from exc
+        with _hold_archive_file(repo_root, local_path, f"source {object_name}") as held:
+            if expected_identity is not None and (
+                held.binding.device,
+                held.binding.inode,
+            ) != expected_identity:
+                raise ArchiveError("source identity changed")
+            content = _read_descriptor(held.descriptor)
+            _verify_held_archive_file(held)
+        actual_size = len(content)
+        actual_sha256 = hashlib.sha256(content).hexdigest()
+    except ArchiveError:
+        raise ArchiveError(f"local source mismatch: {object_name}") from None
     if actual_size != expected_size or actual_sha256 != expected_sha256:
         raise ArchiveError(f"local source mismatch: {object_name}")
 
 
 def _stage_verified_source(
+    repo_root: Path,
     local_path: Path,
     object_name: str,
     expected_size: int,
     expected_sha256: str,
     staged: BinaryIO,
+    *,
+    expected_identity: tuple[int, int] | None,
 ) -> None:
     digest = hashlib.sha256()
     byte_count = 0
     try:
-        with local_path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        with _hold_archive_file(repo_root, local_path, f"source {object_name}") as held:
+            if expected_identity is not None and (
+                held.binding.device,
+                held.binding.inode,
+            ) != expected_identity:
+                raise ArchiveError("source identity changed")
+            os.lseek(held.descriptor, 0, os.SEEK_SET)
+            while chunk := os.read(held.descriptor, 1024 * 1024):
                 staged.write(chunk)
                 digest.update(chunk)
                 byte_count += len(chunk)
-    except OSError as exc:
-        raise ArchiveError(f"local source mismatch: {object_name}") from exc
+            _verify_held_archive_file(held)
+    except ArchiveError:
+        raise ArchiveError(f"local source mismatch: {object_name}") from None
     if byte_count != expected_size or digest.hexdigest() != expected_sha256:
         raise ArchiveError(f"local source mismatch: {object_name}")
 
@@ -684,7 +910,7 @@ def _upload_immutable_bytes(
     content: bytes,
     metadata: dict[str, str],
 ) -> ArchiveObjectResult:
-    blob = bucket.blob(object_name)
+    blob = _new_blob(bucket, object_name)
     blob.metadata = metadata
     try:
         blob.upload_from_file(io.BytesIO(content), if_generation_match=0)
@@ -756,6 +982,20 @@ def _get_required_blob(
     if blob is None:
         raise ArchiveError(f"missing remote object: {object_name}")
     return blob
+
+
+def _get_optional_blob(bucket: Bucket, object_name: str) -> Blob | None:
+    try:
+        return bucket.get_blob(object_name)
+    except Exception as exc:
+        raise ArchiveError(f"cannot fetch remote object: {object_name}") from exc
+
+
+def _new_blob(bucket: Bucket, object_name: str) -> Blob:
+    try:
+        return bucket.blob(object_name)
+    except Exception as exc:
+        raise ArchiveError(f"cannot prepare remote object: {object_name}") from exc
 
 
 def _require_generation(blob: Blob) -> str | int:

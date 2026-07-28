@@ -17,9 +17,10 @@ from .gcp_preflight import (
 )
 from .gcs_archive import (
     ArchiveError,
+    TerraformJsonRunner,
+    authorize_archive,
     create_bucket,
     upload_archive,
-    validate_archive_gate,
     verify_archive,
     write_verification_report,
 )
@@ -52,14 +53,10 @@ def main() -> None:
     archive_upload_parser = subparsers.add_parser("archive-upload")
     archive_upload_parser.add_argument("--inventory", required=True, type=Path)
     archive_upload_parser.add_argument("--bucket", required=True)
-    archive_upload_parser.add_argument("--preflight", required=True, type=Path)
-    archive_upload_parser.add_argument("--terraform-plan", required=True, type=Path)
     archive_verify_parser = subparsers.add_parser("archive-verify")
     archive_verify_parser.add_argument("--inventory", required=True, type=Path)
     archive_verify_parser.add_argument("--bucket", required=True)
     archive_verify_parser.add_argument("--output", required=True, type=Path)
-    archive_verify_parser.add_argument("--preflight", required=True, type=Path)
-    archive_verify_parser.add_argument("--terraform-plan", required=True, type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -85,6 +82,8 @@ def main() -> None:
     try:
         settings = Settings.load(Path.cwd())
     except ConfigError as exc:
+        if args.command in {"archive-upload", "archive-verify"}:
+            _archive_error("archive configuration is invalid")
         parser.error(str(exc))
     if args.command == "inventory":
         output = _resolve_output(settings.repo_root, args.output, settings.inventory_roots)
@@ -109,11 +108,11 @@ def main() -> None:
     elif args.command == "archive-upload":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
-            validate_archive_gate(
-                _resolve_inventory_path(settings.repo_root, args.preflight),
-                _resolve_inventory_path(settings.repo_root, args.terraform_plan),
-                expected_project_id=settings.gcp.project_id,
-                expected_bucket=args.bucket,
+            authorize_archive(
+                settings,
+                args.bucket,
+                preflight_runner=GcloudJsonRunner(),
+                terraform_runner=TerraformJsonRunner(),
             )
             upload_report = upload_archive(
                 create_bucket(args.bucket),
@@ -129,11 +128,11 @@ def main() -> None:
     elif args.command == "archive-verify":
         try:
             inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
-            validate_archive_gate(
-                _resolve_inventory_path(settings.repo_root, args.preflight),
-                _resolve_inventory_path(settings.repo_root, args.terraform_plan),
-                expected_project_id=settings.gcp.project_id,
-                expected_bucket=args.bucket,
+            authorize_archive(
+                settings,
+                args.bucket,
+                preflight_runner=GcloudJsonRunner(),
+                terraform_runner=TerraformJsonRunner(),
             )
             output = _resolve_preflight_output(
                 settings.repo_root, args.output, settings.inventory_roots

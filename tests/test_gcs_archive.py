@@ -17,9 +17,9 @@ from hk_movie_rag.gcs_archive import (
     ArchiveError,
     ArchiveObject,
     ArchiveVerificationReport,
+    authorize_archive,
     upload_archive,
     upload_one,
-    validate_archive_gate,
     verify_archive,
     verify_one,
     write_verification_report,
@@ -106,6 +106,20 @@ class FakeBucket:
         blob.metadata = metadata
         blob.generation = 7
         return blob
+
+
+class RaisingGetBucket(FakeBucket):
+    def get_blob(self, name: str, *, generation: int | None = None) -> FakeBlob | None:
+        raise RuntimeError("credential secret must not escape")
+
+
+class RaisingListBucket(FakeBucket):
+    def list_blobs(self, *, prefix: str, versions: bool = False) -> list[FakeBlob]:
+        def fail() -> object:
+            yield from ()
+            raise RuntimeError("credential secret must not escape")
+
+        return fail()  # type: ignore[return-value]
 
 
 @pytest.fixture
@@ -529,57 +543,6 @@ def test_local_verification_report_rejects_hard_link_destination(tmp_path: Path)
     assert original.read_text(encoding="utf-8") == "do not replace"
 
 
-def test_archive_gate_requires_ready_preflight_and_matching_terraform_bucket(
-    tmp_path: Path,
-) -> None:
-    preflight = tmp_path / "preflight.json"
-    plan = tmp_path / "plan.json"
-    preflight.write_text(
-        json.dumps(
-            {
-                "active_project": "project-a",
-                "billing_enabled": True,
-                "blockers": [],
-                "caller_iam_visible": True,
-                "project_lifecycle": "ACTIVE",
-                "project_number": "123",
-                "ready_for_archive": True,
-                "required_services": {"storage.googleapis.com": "ENABLED"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    plan.write_text(
-        json.dumps(
-            {
-                "planned_values": {
-                    "outputs": {"archive_bucket_name": {"value": "project-a-123-archive"}}
-                },
-                "variables": {
-                    "project_id": {"value": "project-a"},
-                    "project_number": {"value": "123"},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    validate_archive_gate(
-        preflight,
-        plan,
-        expected_project_id="project-a",
-        expected_bucket="project-a-123-archive",
-    )
-
-    with pytest.raises(ArchiveError, match="archive bucket"):
-        validate_archive_gate(
-            preflight,
-            plan,
-            expected_project_id="project-a",
-            expected_bucket="other-bucket",
-        )
-
-
 @pytest.mark.parametrize("relative_path", ["a\\b", "C:/a", "a/CON", "a/file. ", "a/../b"])
 def test_inventory_rejects_windows_alias_paths(
     tmp_path: Path, fake_bucket: FakeBucket, relative_path: str
@@ -617,9 +580,14 @@ def test_archive_cli_outputs_machine_readable_failure(
         release_version="v1.2",
     )
     (tmp_path / "inventory.jsonl").write_text("", encoding="utf-8")
-    (tmp_path / "missing-preflight.json").write_text("", encoding="utf-8")
-    (tmp_path / "missing-plan.json").write_text("", encoding="utf-8")
     monkeypatch.setattr(cli.Settings, "load", lambda _: settings)
+    storage_client_calls: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "authorize_archive",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ArchiveError("authority test")),
+    )
+    monkeypatch.setattr(cli, "create_bucket", lambda bucket: storage_client_calls.append(bucket))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -630,10 +598,6 @@ def test_archive_cli_outputs_machine_readable_failure(
             "inventory.jsonl",
             "--bucket",
             "archive-bucket",
-            "--preflight",
-            "missing-preflight.json",
-            "--terraform-plan",
-            "missing-plan.json",
         ],
     )
     monkeypatch.chdir(tmp_path)
@@ -645,5 +609,261 @@ def test_archive_cli_outputs_machine_readable_failure(
     assert json.loads(capsys.readouterr().out) == {
         "error": "archive_operation_failed",
         "ok": False,
-        "reason": "archive gate evidence is unreadable",
+        "reason": "authority test",
     }
+    assert storage_client_calls == []
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "a/CONIN$",
+        "a/CONOUT$",
+        "a/COM¹.txt",
+        "a/LPT³",
+        "a/NUL:stream",
+        "a/file.txt:stream",
+    ],
+)
+def test_inventory_rejects_all_windows_reserved_or_ads_names(
+    tmp_path: Path, fake_bucket: FakeBucket, relative_path: str
+) -> None:
+    inventory = tmp_path / "inventory.jsonl"
+    inventory.write_text(
+        json.dumps(
+            {
+                "relative_path": relative_path,
+                "size_bytes": 1,
+                "sha256": "0" * 64,
+                "classification": "formal_release_source",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ArchiveError, match="invalid inventory relative path"):
+        upload_archive(
+            fake_bucket,
+            repo_root=tmp_path,
+            inventory_path=inventory,
+            release_version="v1.2",
+            prefix="source/v1.2",
+        )
+
+
+def test_upload_wraps_get_failure_without_credential_text(tmp_path: Path) -> None:
+    local = tmp_path / "source.txt"
+    local.write_bytes(b"expected")
+    entry = ArchiveObject(
+        inventory=InventoryEntry(
+            relative_path="source.txt",
+            size_bytes=8,
+            sha256=hashlib.sha256(b"expected").hexdigest(),
+            classification="formal_release_source",
+        ),
+        local_path=local,
+        object_name="source/v1.2/files/source.txt",
+    )
+
+    with pytest.raises(ArchiveError, match="cannot fetch remote object") as raised:
+        upload_one(RaisingGetBucket(), entry, release_version="v1.2", inventory_digest="digest")
+
+    assert "secret" not in str(raised.value)
+
+
+def test_verify_wraps_list_iterator_failure_without_credential_text(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "sources"
+    source_root.mkdir()
+    content = b"expected"
+    (source_root / "a").write_bytes(content)
+    inventory = tmp_path / "inventory.jsonl"
+    inventory.write_text(
+        json.dumps(
+            {
+                "relative_path": "sources/a",
+                "size_bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "classification": "formal_release_source",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ArchiveError, match="cannot list remote archive objects") as raised:
+        verify_archive(
+            RaisingListBucket(),
+            repo_root=tmp_path,
+            inventory_path=inventory,
+            release_version="v1.2",
+            prefix="source/v1.2",
+        )
+
+    assert "secret" not in str(raised.value)
+
+
+def test_archive_authority_requires_current_preflight_and_terraform_output() -> None:
+    settings = SimpleNamespace(
+        repo_root=Path("workspace"),
+        gcp=SimpleNamespace(
+            project_id="project-a",
+            project_number=None,
+            required_account="admin@example.com",
+            archive_bucket_template="{project_id}-{project_number}-archive",
+        ),
+    )
+    preflight = SimpleNamespace(
+        ready_for_archive=True,
+        active_account="admin@example.com",
+        active_project="project-a",
+        project_number="123",
+        project_lifecycle="ACTIVE",
+        billing_enabled=True,
+        caller_iam_visible=True,
+        required_services={"storage.googleapis.com": "ENABLED"},
+        blockers=[],
+    )
+
+    class TerraformRunner:
+        def run(self, _directory: Path) -> object:
+            return {
+                "archive_bucket_name": {"value": "project-a-123-archive"},
+                "archive_writer_service_account": {
+                    "value": "hk-rag-archive-writer@project-a.iam.gserviceaccount.com"
+                },
+            }
+
+    authorize_archive(
+        settings,
+        "project-a-123-archive",
+        preflight_runner=object(),
+        terraform_runner=TerraformRunner(),
+        preflight_reader=lambda _settings, _runner: preflight,
+    )
+
+
+def test_archive_cli_reports_config_failure_as_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hk_movie_rag.config import ConfigError
+
+    monkeypatch.setattr(cli.Settings, "load", lambda _root: (_ for _ in ()).throw(ConfigError("x")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["hk-movie-rag", "archive-upload", "--inventory", "inventory.jsonl", "--bucket", "x"],
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+
+    assert raised.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "archive_operation_failed",
+        "ok": False,
+        "reason": "archive configuration is invalid",
+    }
+
+
+def test_upload_rejects_inventory_parent_identity_swap(
+    tmp_path: Path, fake_bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    parent = root / "input"
+    parent.mkdir(parents=True)
+    source = root / "source.txt"
+    source.write_bytes(b"expected")
+    inventory = parent / "inventory.jsonl"
+    inventory.write_text(
+        json.dumps(
+            {
+                "relative_path": "source.txt",
+                "size_bytes": 8,
+                "sha256": hashlib.sha256(b"expected").hexdigest(),
+                "classification": "formal_release_source",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    inventory_content = inventory.read_bytes()
+    real_open = gcs_archive._open_protected_archive_descriptor
+
+    def swap_inventory_parent(path: Path) -> int:
+        if path == inventory:
+            parent.rename(root / "input-original")
+            parent.mkdir()
+            (parent / "inventory.jsonl").write_bytes(inventory_content)
+        return real_open(path)
+
+    monkeypatch.setattr(gcs_archive, "_open_protected_archive_descriptor", swap_inventory_parent)
+
+    with pytest.raises(ArchiveError, match="inventory changed during protected open"):
+        upload_archive(
+            fake_bucket,
+            repo_root=root,
+            inventory_path=Path("input/inventory.jsonl"),
+            release_version="v1.2",
+            prefix="source/v1.2",
+        )
+
+
+def test_upload_rejects_source_parent_identity_swap(
+    tmp_path: Path, fake_bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    sources = root / "sources"
+    sources.mkdir(parents=True)
+    source = sources / "a"
+    source.write_bytes(b"expected")
+    inventory = root / "inventory.jsonl"
+    inventory.write_text(
+        json.dumps(
+            {
+                "relative_path": "sources/a",
+                "size_bytes": 8,
+                "sha256": hashlib.sha256(b"expected").hexdigest(),
+                "classification": "formal_release_source",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    real_open = gcs_archive._open_protected_archive_descriptor
+
+    def swap_source_parent(path: Path) -> int:
+        if path == source:
+            sources.rename(root / "sources-original")
+            sources.mkdir()
+            (sources / "a").write_bytes(b"expected")
+        return real_open(path)
+
+    monkeypatch.setattr(gcs_archive, "_open_protected_archive_descriptor", swap_source_parent)
+
+    with pytest.raises(ArchiveError, match="source sources/a changed during protected open"):
+        upload_archive(
+            fake_bucket,
+            repo_root=root,
+            inventory_path=Path("inventory.jsonl"),
+            release_version="v1.2",
+            prefix="source/v1.2",
+        )
+
+
+def test_create_bucket_hides_adc_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google.cloud import storage
+
+    monkeypatch.delenv("GOOGLE_OAUTH_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(
+        storage,
+        "Client",
+        lambda: (_ for _ in ()).throw(RuntimeError("credential secret")),
+    )
+
+    with pytest.raises(ArchiveError, match="storage client is unavailable") as raised:
+        gcs_archive.create_bucket("archive-bucket")
+
+    assert "secret" not in str(raised.value)
