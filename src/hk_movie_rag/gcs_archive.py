@@ -802,8 +802,8 @@ def _terraform_state_output(outputs: dict[object, object], name: str) -> object:
     output = outputs.get(name)
     if (
         isinstance(output, dict)
-        and set(output) == {"sensitive", "type", "value"}
-        and output.get("sensitive") is False
+        and set(output) in ({"type", "value"}, {"sensitive", "type", "value"})
+        and output.get("sensitive", False) is False
         and output.get("type") == "string"
     ):
         return output.get("value")

@@ -1024,6 +1024,41 @@ def _terraform_state(bucket: str, project: str) -> bytes:
     ).encode("utf-8")
 
 
+@pytest.mark.parametrize("include_sensitive", [False, True])
+def test_terraform_state_accepts_canonical_non_sensitive_output_variants(
+    include_sensitive: bool,
+) -> None:
+    """Fails if canonical Terraform output without `sensitive` is not unwrapped."""
+    bucket = "project-a-123-archive"
+    project = "project-a"
+    state = json.loads(_terraform_state(bucket, project))
+    if not include_sensitive:
+        for output in state["outputs"].values():
+            output.pop("sensitive")
+
+    gcs_archive._validate_terraform_state(state, bucket, project)
+
+
+@pytest.mark.parametrize(
+    "bucket_output",
+    [
+        {"sensitive": True, "type": "string", "value": "project-a-123-archive"},
+        {"type": "list", "value": "project-a-123-archive"},
+        {"type": "string", "value": "project-a-123-archive", "unexpected": False},
+    ],
+)
+def test_terraform_state_rejects_noncanonical_bucket_output(
+    bucket_output: dict[str, object],
+) -> None:
+    """Fails if sensitive, malformed, or extended Terraform output wrappers are trusted."""
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+    state["outputs"]["archive_bucket_name"] = bucket_output
+
+    with pytest.raises(ArchiveError, match="does not authorize this bucket"):
+        gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
 def _authority_fixture() -> tuple[SimpleNamespace, SimpleNamespace, FakeStorageClient]:
     settings = SimpleNamespace(
         repo_root=Path("workspace"),
