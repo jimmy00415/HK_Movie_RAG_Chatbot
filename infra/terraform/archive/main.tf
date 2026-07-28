@@ -13,6 +13,10 @@ resource "google_storage_bucket" "source_archive" {
   soft_delete_policy {
     retention_duration_seconds = 604800
   }
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "google_service_account" "archive_writer" {

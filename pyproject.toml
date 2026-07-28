@@ -22,6 +22,7 @@ hk-movie-rag = "hk_movie_rag.cli:main"
 [dependency-groups]
 dev = [
   "pytest>=8.3",
+  "python-hcl2==8.1.2",
   "ruff>=0.6",
 ]
 
