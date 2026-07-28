@@ -465,13 +465,35 @@ elif args[:3] == ["billing", "projects", "describe"]:
     print(json.dumps(state["billing"]))
 elif args[:3] == ["storage", "buckets", "describe"]:
     if state["bucket_status"] == "absent":
-        print("ERROR: HTTPError 404: The specified bucket does not exist.", file=sys.stderr)
+        print(
+            "ERROR: (gcloud.storage.buckets.describe) "
+            "gs://motionexpaiweb-880586285913-hk-movie-rag-tfstate "
+            "not found: 404.",
+            file=sys.stderr,
+        )
         raise SystemExit(1)
     if state["bucket_status"] == "forbidden":
         print(
             "ERROR: HTTPError 403: The bucket does not exist or you do not have access.",
             file=sys.stderr,
         )
+        raise SystemExit(1)
+    if state["bucket_status"] == "not_found_without_404":
+        print("ERROR: requested bucket was not found.", file=sys.stderr)
+        raise SystemExit(1)
+    if state["bucket_status"] == "not_found_404_with_permission_error":
+        print(
+            "ERROR: requested bucket was not found: 404. Permission denied: 403.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if state["bucket_status"] == "stdout_404":
+        print(
+            "ERROR: (gcloud.storage.buckets.describe) "
+            "gs://motionexpaiweb-880586285913-hk-movie-rag-tfstate "
+            "not found: 404."
+        )
+        print("ERROR: unrelated storage failure", file=sys.stderr)
         raise SystemExit(1)
     print(json.dumps(state["bucket"]))
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
@@ -606,7 +628,10 @@ if any(
     args[:len(prefix)] == prefix
     for prefix in state.get("success_stderr_prefixes", [])
 ):
-    print("simulated clean-success gcloud warning", file=sys.stderr)
+    print(
+        state.get("success_stderr_text", "simulated clean-success gcloud warning"),
+        file=sys.stderr,
+    )
 '''
 
 
@@ -1387,6 +1412,43 @@ def test_inaccessible_existing_bucket_is_not_treated_as_absent(tmp_path: Path) -
     completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
 
     assert completed.returncode != 0
+    assert _mutating_calls(calls) == []
+
+
+@pytest.mark.parametrize(
+    "bucket_status",
+    [
+        "not_found_without_404",
+        "not_found_404_with_permission_error",
+        "stdout_404",
+    ],
+)
+def test_noncanonical_not_found_evidence_is_not_treated_as_absent(
+    tmp_path: Path, bucket_status: str
+) -> None:
+    state = _valid_state()
+    state["bucket_status"] = bucket_status
+
+    completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
+
+    assert completed.returncode != 0
+    assert _mutating_calls(calls) == []
+
+
+def test_success_stderr_with_not_found_404_is_not_treated_as_absent(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["success_stderr_prefixes"] = [["storage", "buckets", "describe"]]
+    state["success_stderr_text"] = (
+        "ERROR: (gcloud.storage.buckets.describe) "
+        f"{BACKEND_URI} not found: 404."
+    )
+
+    completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "ready_existing"
     assert _mutating_calls(calls) == []
 
 

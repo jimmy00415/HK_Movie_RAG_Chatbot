@@ -139,7 +139,8 @@ function Invoke-GcloudJson {
     }
 
     if ($exitCode -ne 0) {
-        $notFoundPattern = '(?i)(HTTPError\s+404|status(?:\s+code)?[=: ]+404|NotFoundException)'
+        $notFoundPattern = `
+            '(?i)(HTTPError\s+404|status(?:\s+code)?[=: ]+404|NotFoundException|not found:\s*404\.?\s*\z)'
         if ($AllowNotFound -and $errorText -match $notFoundPattern) {
             return $null
         }
