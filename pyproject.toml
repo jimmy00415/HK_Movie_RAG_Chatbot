@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "Governed Hong Kong movie RAG data foundation"
 requires-python = ">=3.11"
 dependencies = [
+  "google-auth>=2.26,<3",
+  "google-cloud-storage==3.13.0",
   "openpyxl==3.1.5",
   "Pillow==11.3.0",
   "pydantic>=2.9",

@@ -15,6 +15,16 @@ from .gcp_preflight import (
     run_preflight,
     write_preflight_report,
 )
+from .gcs_archive import (
+    ArchiveError,
+    create_bucket,
+    upload_archive,
+    verify_archive,
+    write_verification_report,
+)
+from .gcs_archive import (
+    report_to_json as archive_report_to_json,
+)
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .release_data import build_release_data
@@ -38,6 +48,13 @@ def main() -> None:
     staging_parser.add_argument("path", type=Path)
     preflight_parser = subparsers.add_parser("gcp-preflight")
     preflight_parser.add_argument("--output", required=True, type=Path)
+    archive_upload_parser = subparsers.add_parser("archive-upload")
+    archive_upload_parser.add_argument("--inventory", required=True, type=Path)
+    archive_upload_parser.add_argument("--bucket", required=True)
+    archive_verify_parser = subparsers.add_parser("archive-verify")
+    archive_verify_parser.add_argument("--inventory", required=True, type=Path)
+    archive_verify_parser.add_argument("--bucket", required=True)
+    archive_verify_parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -72,18 +89,55 @@ def main() -> None:
             output = _resolve_preflight_output(
                 settings.repo_root, args.output, settings.inventory_roots
             )
-            report = run_preflight(settings, GcloudJsonRunner())
+            preflight_report = run_preflight(settings, GcloudJsonRunner())
             write_preflight_report(
-                report,
+                preflight_report,
                 output,
                 repo_root=settings.repo_root,
                 protected_roots=settings.inventory_roots,
             )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        print(report_to_json(report))
-        if not report.ready_for_archive:
+        print(report_to_json(preflight_report))
+        if not preflight_report.ready_for_archive:
             raise SystemExit(1)
+    elif args.command == "archive-upload":
+        try:
+            inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
+            upload_report = upload_archive(
+                create_bucket(args.bucket),
+                repo_root=settings.repo_root,
+                inventory_path=inventory,
+                release_version=settings.release_version,
+                prefix=settings.gcp.archive_prefix,
+                source_roots=settings.inventory_roots,
+            )
+        except (ArchiveError, OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(archive_report_to_json(upload_report), end="")
+    elif args.command == "archive-verify":
+        try:
+            inventory = _resolve_inventory_path(settings.repo_root, args.inventory)
+            output = _resolve_preflight_output(
+                settings.repo_root, args.output, settings.inventory_roots
+            )
+            verification_report = verify_archive(
+                create_bucket(args.bucket),
+                repo_root=settings.repo_root,
+                inventory_path=inventory,
+                release_version=settings.release_version,
+                prefix=settings.gcp.archive_prefix,
+                source_roots=settings.inventory_roots,
+            )
+            write_verification_report(
+                verification_report,
+                output.relative_to(settings.repo_root),
+                repo_root=settings.repo_root,
+                protected_roots=settings.inventory_roots,
+            )
+        except (ArchiveError, OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(archive_report_to_json(verification_report), end="")
     elif args.command == "build-release-data":
         build_release_data(
             settings,
@@ -119,11 +173,7 @@ def main() -> None:
         )
     elif args.command == "validate-staging":
         release_path = (
-            settings.repo_root
-            / "data"
-            / "release"
-            / settings.release_version
-            / "movies.parquet"
+            settings.repo_root / "data" / "release" / settings.release_version / "movies.parquet"
         )
         try:
             staging_path = _resolve_staging_path(
@@ -132,7 +182,7 @@ def main() -> None:
             release_ids = load_release_ids(release_path)
             if args.kind == "poster":
                 submission = validate_poster_submission(staging_path, release_ids)
-                report = {
+                staging_report = {
                     "content_sha256": submission.content_sha256,
                     "kind": "poster",
                     "movie_id": submission.movie_id,
@@ -141,7 +191,7 @@ def main() -> None:
                 }
             else:
                 document = validate_analysis_submission(staging_path, release_ids)
-                report = {
+                staging_report = {
                     "content_sha256": document.content_sha256,
                     "document_id": document.document_id,
                     "identity": document.identity,
@@ -151,7 +201,7 @@ def main() -> None:
                 }
         except (StagingError, ValueError) as exc:
             parser.error(str(exc))
-        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+        print(json.dumps(staging_report, sort_keys=True, separators=(",", ":")))
 
 
 def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Path]) -> Path:
@@ -180,9 +230,7 @@ def _resolve_preflight_output(
     return lexical_output
 
 
-def _resolve_staging_path(
-    repo_root: Path, path: Path, protected_roots: Sequence[Path]
-) -> Path:
+def _resolve_staging_path(repo_root: Path, path: Path, protected_roots: Sequence[Path]) -> Path:
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("staging path is outside workspace")
     resolved_repo = repo_root.resolve(strict=True)
@@ -196,3 +244,17 @@ def _resolve_staging_path(
     if any(resolved_path.is_relative_to(root.resolve(strict=True)) for root in protected_roots):
         raise ValueError("staging path is under a protected source root")
     return unresolved_path
+
+
+def _resolve_inventory_path(repo_root: Path, inventory: Path) -> Path:
+    if inventory.is_absolute() or ".." in inventory.parts:
+        raise ValueError("inventory path is outside workspace")
+    resolved_root = repo_root.resolve(strict=True)
+    candidate = resolved_root / inventory
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("inventory path is missing") from exc
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError("inventory path is outside workspace")
+    return candidate
