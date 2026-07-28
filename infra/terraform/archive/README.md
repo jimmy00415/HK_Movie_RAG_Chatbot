@@ -74,6 +74,8 @@ If bucket creation succeeds but a later label, versioning, IAM, or post-verifica
 
 If the direct policy is the specifically observed object-admin-only lockout policy, do not weaken this bootstrap's inherited-IAM gate and do not retry `Ensure`. Use the separately reviewed, fail-closed [backend IAM recovery runbook](RECOVERY.md). Its temporary `roles/storage.admin` grant is a conditional project binding restricted to the exact backend bucket, and its final durable policy is the two-binding target above.
 
+The source archive uses a separate authoritative `google_storage_bucket_iam_policy`. Its complete direct policy contains exactly `roles/storage.objectCreator` and `roles/storage.objectViewer`, each with only the `hk-rag-archive-writer` service account. Do not replace it with additive `google_storage_bucket_iam_member` or `google_storage_bucket_iam_binding` resources: those would preserve the four default convenience bindings described above and would violate the archive's IAM-isolation contract. Project- or organization-inherited IAM remains outside this bucket-policy resource and is governed separately.
+
 After the backend reports `ready_existing` or a verified mutation result, establish explicit short-lived Terraform authentication immediately before any separately approved remote initialization, plan, or apply. The preferred procedure is:
 
 ```powershell

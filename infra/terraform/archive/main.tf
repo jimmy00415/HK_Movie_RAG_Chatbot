@@ -25,14 +25,18 @@ resource "google_service_account" "archive_writer" {
   project      = var.project_id
 }
 
-resource "google_storage_bucket_iam_member" "archive_object_creator" {
+resource "google_storage_bucket_iam_policy" "archive_writer" {
   bucket = google_storage_bucket.source_archive.name
-  role   = "roles/storage.objectCreator"
-  member = "serviceAccount:${google_service_account.archive_writer.email}"
-}
-
-resource "google_storage_bucket_iam_member" "archive_object_viewer" {
-  bucket = google_storage_bucket.source_archive.name
-  role   = "roles/storage.objectViewer"
-  member = "serviceAccount:${google_service_account.archive_writer.email}"
+  policy_data = jsonencode({
+    bindings = [
+      {
+        role    = "roles/storage.objectCreator"
+        members = ["serviceAccount:${google_service_account.archive_writer.email}"]
+      },
+      {
+        role    = "roles/storage.objectViewer"
+        members = ["serviceAccount:${google_service_account.archive_writer.email}"]
+      }
+    ]
+  })
 }

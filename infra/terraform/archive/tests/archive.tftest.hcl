@@ -59,13 +59,24 @@ run "archive_policy" {
   }
 
   assert {
-    condition     = google_storage_bucket_iam_member.archive_object_creator.bucket == google_storage_bucket.source_archive.name && google_storage_bucket_iam_member.archive_object_creator.role == "roles/storage.objectCreator" && google_storage_bucket_iam_member.archive_object_creator.member == "serviceAccount:${google_service_account.archive_writer.email}"
-    error_message = "The writer must receive only bucket-scoped object creation through the writer identity."
+    condition     = google_storage_bucket_iam_policy.archive_writer.bucket == google_storage_bucket.source_archive.name
+    error_message = "The archive bucket IAM must be managed by one authoritative bucket policy."
   }
 
   assert {
-    condition     = google_storage_bucket_iam_member.archive_object_viewer.bucket == google_storage_bucket.source_archive.name && google_storage_bucket_iam_member.archive_object_viewer.role == "roles/storage.objectViewer" && google_storage_bucket_iam_member.archive_object_viewer.member == "serviceAccount:${google_service_account.archive_writer.email}"
-    error_message = "The writer must receive only bucket-scoped object viewing through the writer identity."
+    condition = (
+      length(keys(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data))) == 1 &&
+      length(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings) == 2 &&
+      length(keys(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[0])) == 2 &&
+      jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[0].role == "roles/storage.objectCreator" &&
+      length(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[0].members) == 1 &&
+      jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[0].members[0] == "serviceAccount:${google_service_account.archive_writer.email}" &&
+      length(keys(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[1])) == 2 &&
+      jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[1].role == "roles/storage.objectViewer" &&
+      length(jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[1].members) == 1 &&
+      jsondecode(google_storage_bucket_iam_policy.archive_writer.policy_data).bindings[1].members[0] == "serviceAccount:${google_service_account.archive_writer.email}"
+    )
+    error_message = "The authoritative bucket policy must contain exactly objectCreator and objectViewer for the writer, with no convenience, public, owner, or editor grant."
   }
 
   assert {
