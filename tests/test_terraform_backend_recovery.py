@@ -91,6 +91,29 @@ def _valid_state() -> dict[str, Any]:
     }
 
 
+def _unconditional_recovery_state() -> tuple[dict[str, Any], dict[str, Any]]:
+    acceptance = json.loads(
+        (ARCHIVE_DIR / "inherited_iam_acceptance.json").read_text(encoding="utf-8")
+    )
+    accepted_bindings = deepcopy(acceptance["project_policy"]["policy"]["bindings"])
+    state = _valid_state()
+    state["project_iam"] = {
+        "bindings": accepted_bindings + [_temporary_binding()],
+        "etag": "temporary-etag",
+        "version": 3,
+    }
+    state["organization_iam"] = {
+        "bindings": deepcopy(
+            acceptance["organization_policy"]["policy"]["bindings"]
+        ),
+        "etag": "live-organization-etag",
+        "version": acceptance["organization_policy"]["policy"]["version"],
+    }
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+    return state, acceptance
+
+
 FAKE_GCLOUD = r'''
 import json
 import os
@@ -196,10 +219,8 @@ elif args[:2] == ["projects", "set-iam-policy"]:
         persist()
         print("ERROR: project IAM etag precondition failed", file=sys.stderr)
         raise SystemExit(1)
-    result = deepcopy = json.loads(json.dumps(policy))
+    result = json.loads(json.dumps(policy))
     result["etag"] = "project-etag-after-set"
-    if not any("condition" in binding for binding in result["bindings"]):
-        result["version"] = 1
     if state.get("unexpected_project_after_write"):
         result["bindings"].append({
             "role": "roles/viewer", "members": ["user:outsider@example.com"]
@@ -213,12 +234,18 @@ elif args[:2] == ["projects", "set-iam-policy"]:
         )
         temporary["role"] = "roles/storage.admin_withcond_deadbeef"
         temporary.pop("condition")
+    stored_result = json.loads(json.dumps(result))
+    if (
+        not state.get("preserve_unconditional_project_version_after_write")
+        and not any("condition" in binding for binding in stored_result["bindings"])
+    ):
+        stored_result["version"] = 1
     delay = state.get("next_project_visibility_delay", 0)
     if delay:
-        state["pending_project_iam"] = result
+        state["pending_project_iam"] = stored_result
         state["project_visibility_delay"] = delay
     else:
-        state["project_iam"] = result
+        state["project_iam"] = stored_result
     if any(binding.get("condition", {}).get("title") == "hk-rag-backend-iam-recovery"
            for binding in result["bindings"]):
         delay = state.get("next_bucket_access_delay", 0)
@@ -690,13 +717,11 @@ def test_repair_bucket_requires_exact_lockout_policy_and_uses_etag(tmp_path: Pat
 
 
 def test_revoke_temporary_restores_exact_baseline_and_final_verifies(tmp_path: Path) -> None:
-    state = _valid_state()
-    state["project_iam"] = _temporary_project_iam()
-    state["bucket_status"] = "exists"
-    state["iam"] = _target_iam()
+    state, acceptance = _unconditional_recovery_state()
+    accepted_bindings = deepcopy(acceptance["project_policy"]["policy"]["bindings"])
     state["next_project_visibility_delay"] = 2
     completed, calls, final_state = _run_recovery(
-        tmp_path, mode="RevokeTemporary", state=state
+        tmp_path, mode="RevokeTemporary", state=state, acceptance=acceptance
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -705,19 +730,95 @@ def test_revoke_temporary_restores_exact_baseline_and_final_verifies(tmp_path: P
     assert len(writes) == 1
     record = final_state["project_policy_writes"][0]
     assert record["policy"] == {
-        "bindings": _temporary_project_iam()["bindings"][:-1],
+        "bindings": accepted_bindings,
         "etag": "temporary-etag",
         "version": 3,
     }
     assert final_state["project_iam"] == {
-        "bindings": _temporary_project_iam()["bindings"][:-1],
+        "bindings": accepted_bindings,
         "etag": "project-etag-after-set",
-        "version": 3,
+        "version": 1,
     }
     assert final_state["iam"] == _target_iam()
     assert not Path(record["path"]).exists()
     assert len([call for call in calls if call[:2] == ["projects", "set-iam-policy"]]) == 1
     assert calls[-1][:3] == ["storage", "buckets", "get-iam-policy"]
+
+
+def test_revoke_accepts_safe_unconditional_version3_post_read(tmp_path: Path) -> None:
+    state, acceptance = _unconditional_recovery_state()
+    state["preserve_unconditional_project_version_after_write"] = True
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state, acceptance=acceptance
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "recovery_complete"
+    assert len(_writes(calls)) == 1
+    assert final_state["project_policy_writes"][0]["policy"]["version"] == 3
+    assert final_state["project_iam"]["version"] == 3
+
+
+def test_revoke_rejects_condition_policy_version1_before_write(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["project_iam"]["version"] = 1
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert "condition-capable policy version 3" in completed.stderr
+    assert _writes(calls) == []
+    assert any(
+        binding.get("condition", {}).get("title") == TEMP_TITLE
+        for binding in final_state["project_iam"]["bindings"]
+    )
+
+
+def test_revoke_rejects_withcond_placeholder_before_write(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["project_iam"]["bindings"][0]["role"] = (
+        "roles/owner_withcond_deadbeef"
+    )
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert "_withcond_ placeholder" in completed.stderr
+    assert _writes(calls) == []
+    assert any(
+        binding.get("condition", {}).get("title") == TEMP_TITLE
+        for binding in final_state["project_iam"]["bindings"]
+    )
+
+
+def test_revoke_rejects_unconditional_version3_post_read_with_drift(
+    tmp_path: Path,
+) -> None:
+    state, acceptance = _unconditional_recovery_state()
+    state["preserve_unconditional_project_version_after_write"] = True
+    state["unexpected_project_after_write"] = True
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state, acceptance=acceptance
+    )
+
+    assert completed.returncode != 0
+    assert len(_writes(calls)) == 1
+    assert any(
+        binding["members"] == ["user:outsider@example.com"]
+        for binding in final_state["project_iam"]["bindings"]
+    )
 
 
 def test_revoke_removes_only_exact_temp_and_preserves_project_drift(
@@ -851,6 +952,18 @@ def test_revoke_preserves_concurrent_condition_location_and_removes_temp(
             "description": "Preserve the live condition object exactly",
         },
     }
+    audit_configs = [
+        {
+            "service": "storage.googleapis.com",
+            "auditLogConfigs": [
+                {
+                    "logType": "DATA_WRITE",
+                    "exemptedMembers": ["group:location-reviewers@motionexp.com"],
+                }
+            ],
+        }
+    ]
+    state["project_iam"]["auditConfigs"] = audit_configs
     state["project_drift_on_bucket_iam_read"] = concurrent_binding
     state["bucket_status"] = "exists"
     state["iam"] = _target_iam()
@@ -866,6 +979,10 @@ def test_revoke_preserves_concurrent_condition_location_and_removes_temp(
     )
     written = final_state["project_policy_writes"][0]["policy"]
     assert written["etag"] == "etag-after-bucket-verification"
+    assert written["version"] == 3
+    assert written["auditConfigs"] == audit_configs
+    assert final_state["project_iam"]["auditConfigs"] == audit_configs
+    assert final_state["project_iam"]["version"] == 3
     written_binding = next(
         binding
         for binding in written["bindings"]

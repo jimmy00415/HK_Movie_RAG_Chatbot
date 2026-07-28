@@ -709,18 +709,29 @@ function Get-CleanupProjectPolicyEvidence {
     if ([string]::IsNullOrWhiteSpace([string]$Policy.etag)) {
         throw "$Context etag is empty"
     }
-    if ([int]$Policy.version -ne 3) {
+    Assert-NoWithcondPlaceholder -Policy $Policy
+    $version = [int]$Policy.version
+    $hasConditions = @(
+        @($Policy.bindings) | Where-Object {
+            'condition' -in @($_.PSObject.Properties.Name)
+        }
+    ).Count -gt 0
+    if ($hasConditions -and $version -ne 3) {
         throw "$Context must be condition-capable policy version 3"
     }
+    if (-not $hasConditions -and $version -notin @(1, 3)) {
+        throw "$Context has unsupported IAM policy version '$version'"
+    }
+    $semanticVersion = if ($hasConditions) { 3 } else { 1 }
     $bindingPolicy = [pscustomobject]@{
         bindings = @($Policy.bindings)
-        version = [int]$Policy.version
+        version = $semanticVersion
     }
     $bindingEvidence = Get-IamPolicyEvidence `
         -Policy $bindingPolicy `
         -Context $Context
     $canonical = [ordered]@{
-        version = [int]$Policy.version
+        version = $semanticVersion
         bindings = $bindingEvidence.Canonical.bindings
     }
     if ('auditConfigs' -in $properties) {
@@ -732,6 +743,34 @@ function Get-CleanupProjectPolicyEvidence {
     return [pscustomobject]@{
         Canonical = $canonicalObject
         Json = ($canonicalObject | ConvertTo-Json -Depth 100 -Compress)
+    }
+}
+
+function Test-CleanupProjectPolicyMatchesAccepted {
+    param(
+        [Parameter(Mandatory)]
+        [object]$LivePolicy,
+
+        [Parameter(Mandatory)]
+        [object]$AcceptedRecord
+    )
+
+    try {
+        $acceptedPolicy = [pscustomobject]([ordered]@{
+                bindings = @($AcceptedRecord.policy.bindings)
+                etag = 'accepted-contract'
+                version = [int]$AcceptedRecord.policy.version
+            })
+        $liveEvidence = Get-CleanupProjectPolicyEvidence `
+            -Policy $LivePolicy `
+            -Context 'live project IAM after temporary cleanup'
+        $acceptedEvidence = Get-CleanupProjectPolicyEvidence `
+            -Policy $acceptedPolicy `
+            -Context 'accepted project IAM after temporary cleanup'
+        return $liveEvidence.Json -ceq $acceptedEvidence.Json
+    }
+    catch {
+        return $false
     }
 }
 
@@ -1260,7 +1299,7 @@ if ($Mode -ceq 'RevokeTemporary') {
         throw 'final bucket IAM is not the approved durable target'
     }
 
-    $projectAccepted = Test-InheritedIamPolicyMatches `
+    $projectAccepted = Test-CleanupProjectPolicyMatchesAccepted `
         -LivePolicy $projectPolicy `
         -AcceptedRecord $acceptance.project_policy
     $organizationAccepted = Test-InheritedIamPolicyMatches `
