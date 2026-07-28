@@ -607,9 +607,128 @@ function Assert-NoWithcondPlaceholder {
         [object]$Policy
     )
 
-    $serialized = $Policy | ConvertTo-Json -Depth 100 -Compress
-    if ($serialized -cmatch '_withcond_') {
-        throw 'IAM policy contains a lossy _withcond_ placeholder; conditional bindings are not safe to mutate'
+    $placeholderPattern = `
+        '^(?:roles/[A-Za-z0-9_.-]+|(?:projects|organizations)/' + `
+        '[A-Za-z0-9_.-]+/roles/[A-Za-z0-9_.-]+)_withcond_[A-Fa-f0-9]+$'
+    foreach ($binding in @($Policy.bindings)) {
+        if ([string]$binding.role -cmatch $placeholderPattern) {
+            throw "IAM policy contains a lossy _withcond_ placeholder role '$($binding.role)'; conditional bindings are not safe to mutate"
+        }
+    }
+}
+
+function ConvertTo-CanonicalAuditConfigs {
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$AuditConfigs,
+
+        [Parameter(Mandatory)]
+        [string]$Context
+    )
+
+    $configEntries = @()
+    foreach ($auditConfig in $AuditConfigs) {
+        Assert-ExactPropertyNames `
+            -Context "$Context audit config" `
+            -Value $auditConfig `
+            -Expected @('auditLogConfigs', 'service')
+        if ([string]::IsNullOrWhiteSpace([string]$auditConfig.service)) {
+            throw "$Context audit config service is empty"
+        }
+        $logEntries = @()
+        foreach ($logConfig in @($auditConfig.auditLogConfigs)) {
+            $properties = @($logConfig.PSObject.Properties.Name | Sort-Object)
+            if (@(Compare-Object @('logType') $properties).Count -ne 0 -and `
+                    @(Compare-Object @('exemptedMembers', 'logType') $properties).Count -ne 0) {
+                throw "$Context audit log config property set is not supported"
+            }
+            if ([string]::IsNullOrWhiteSpace([string]$logConfig.logType)) {
+                throw "$Context audit log config type is empty"
+            }
+            $canonicalLog = [ordered]@{ logType = [string]$logConfig.logType }
+            if ('exemptedMembers' -in $properties) {
+                $members = @(
+                    $logConfig.exemptedMembers |
+                    ForEach-Object { [string]$_ } |
+                    Sort-Object
+                )
+                if (@($members | Select-Object -Unique).Count -ne $members.Count) {
+                    throw "$Context audit log config contains duplicate exempted members"
+                }
+                $canonicalLog.exemptedMembers = $members
+            }
+            $canonicalLogObject = [pscustomobject]$canonicalLog
+            $logEntries += [pscustomobject]@{
+                Json = ($canonicalLogObject | ConvertTo-Json -Depth 20 -Compress)
+                Value = $canonicalLogObject
+            }
+        }
+        $canonicalLogs = @(
+            $logEntries | Sort-Object Json | ForEach-Object { $_.Value }
+        )
+        $canonicalConfig = [pscustomobject]([ordered]@{
+                service = [string]$auditConfig.service
+                auditLogConfigs = $canonicalLogs
+            })
+        $configEntries += [pscustomobject]@{
+            Json = ($canonicalConfig | ConvertTo-Json -Depth 20 -Compress)
+            Value = $canonicalConfig
+        }
+    }
+    $configJson = @($configEntries.Json)
+    if (@($configJson | Select-Object -Unique).Count -ne $configJson.Count) {
+        throw "$Context contains duplicate audit configs"
+    }
+    return @($configEntries | Sort-Object Json | ForEach-Object { $_.Value })
+}
+
+function Get-CleanupProjectPolicyEvidence {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Policy,
+
+        [Parameter(Mandatory)]
+        [string]$Context
+    )
+
+    $properties = @($Policy.PSObject.Properties.Name | Sort-Object)
+    $allowedProperties = @('auditConfigs', 'bindings', 'etag', 'version')
+    foreach ($propertyName in $properties) {
+        if ($propertyName -notin $allowedProperties) {
+            throw "$Context contains unsupported top-level field '$propertyName'"
+        }
+    }
+    foreach ($requiredProperty in @('bindings', 'etag', 'version')) {
+        if ($requiredProperty -notin $properties) {
+            throw "$Context is missing '$requiredProperty'"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$Policy.etag)) {
+        throw "$Context etag is empty"
+    }
+    if ([int]$Policy.version -ne 3) {
+        throw "$Context must be condition-capable policy version 3"
+    }
+    $bindingPolicy = [pscustomobject]@{
+        bindings = @($Policy.bindings)
+        version = [int]$Policy.version
+    }
+    $bindingEvidence = Get-IamPolicyEvidence `
+        -Policy $bindingPolicy `
+        -Context $Context
+    $canonical = [ordered]@{
+        version = [int]$Policy.version
+        bindings = $bindingEvidence.Canonical.bindings
+    }
+    if ('auditConfigs' -in $properties) {
+        $canonical.auditConfigs = ConvertTo-CanonicalAuditConfigs `
+            -AuditConfigs @($Policy.auditConfigs) `
+            -Context $Context
+    }
+    $canonicalObject = [pscustomobject]$canonical
+    return [pscustomobject]@{
+        Canonical = $canonicalObject
+        Json = ($canonicalObject | ConvertTo-Json -Depth 100 -Compress)
     }
 }
 
@@ -683,16 +802,9 @@ function New-ProjectPolicyWithoutTemporaryBinding {
     )
 
     Assert-NoWithcondPlaceholder -Policy $CurrentPolicy
-    $properties = @($CurrentPolicy.PSObject.Properties.Name | Sort-Object)
-    if (@(Compare-Object @('bindings', 'etag', 'version') $properties).Count -ne 0) {
-        throw 'temporary cleanup requires an exact full project IAM policy envelope'
-    }
-    if ([string]::IsNullOrWhiteSpace([string]$CurrentPolicy.etag)) {
-        throw 'temporary cleanup requires a non-empty live project IAM etag'
-    }
-    if ([int]$CurrentPolicy.version -ne 3) {
-        throw 'temporary cleanup requires condition-capable project IAM policy version 3'
-    }
+    $null = Get-CleanupProjectPolicyEvidence `
+        -Policy $CurrentPolicy `
+        -Context 'live project IAM before temporary cleanup'
     $temporaryCount = Get-ExactTemporaryBindingCount -Policy $CurrentPolicy
     if ($temporaryCount -ne 1) {
         throw "temporary cleanup requires exactly one exact approved binding; found $temporaryCount"
@@ -701,11 +813,16 @@ function New-ProjectPolicyWithoutTemporaryBinding {
         @($CurrentPolicy.bindings) |
         Where-Object { -not (Test-ExactTemporaryBinding -Binding $_) }
     )
-    return [pscustomobject]([ordered]@{
-            bindings = $preservedBindings
-            etag = [string]$CurrentPolicy.etag
-            version = [int]$CurrentPolicy.version
-        })
+    $cleanedPolicy = [ordered]@{}
+    foreach ($property in $CurrentPolicy.PSObject.Properties) {
+        if ($property.Name -ceq 'bindings') {
+            $cleanedPolicy.bindings = $preservedBindings
+        }
+        else {
+            $cleanedPolicy[$property.Name] = $property.Value
+        }
+    }
+    return [pscustomobject]$cleanedPolicy
 }
 
 function Assert-BucketMetadata {
@@ -749,6 +866,21 @@ function Assert-BucketMetadata {
     $retentionPolicy = $Bucket.PSObject.Properties['retentionPolicy']
     if ($null -ne $retentionPolicy -and $null -ne $retentionPolicy.Value) {
         throw 'bucket has a retention policy; the backend must not use retention lock'
+    }
+}
+
+function Test-BucketMetadataMatches {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Bucket
+    )
+
+    try {
+        Assert-BucketMetadata -Bucket $Bucket
+        return $true
+    }
+    catch {
+        return $false
     }
 }
 
@@ -871,20 +1003,17 @@ function Wait-TemporaryBindingRemoved {
         [object]$ExpectedPolicy
     )
 
-    $beforeEvidence = Get-IamPolicyEvidence `
+    $beforeEvidence = Get-CleanupProjectPolicyEvidence `
         -Policy $BeforePolicy `
-        -Context 'project IAM before temporary cleanup' `
-        -AllowEtag
-    $expectedEvidence = Get-IamPolicyEvidence `
+        -Context 'project IAM before temporary cleanup'
+    $expectedEvidence = Get-CleanupProjectPolicyEvidence `
         -Policy $ExpectedPolicy `
-        -Context 'expected project IAM after temporary cleanup' `
-        -AllowEtag
+        -Context 'expected project IAM after temporary cleanup'
     for ($attempt = 1; $attempt -le $MaxProbeAttempts; $attempt++) {
         $policy = Get-LiveProjectIam
-        $evidence = Get-IamPolicyEvidence `
+        $evidence = Get-CleanupProjectPolicyEvidence `
             -Policy $policy `
-            -Context 'live project IAM after temporary cleanup' `
-            -AllowEtag
+            -Context 'live project IAM after temporary cleanup'
         if ($evidence.Json -ceq $expectedEvidence.Json) {
             if ((Get-ExactTemporaryBindingCount -Policy $policy) -ne 0) {
                 throw 'temporary binding remained in the verified cleanup target'
@@ -944,6 +1073,22 @@ function Wait-BucketAccess {
         }
     }
     throw "bucket access was not restored after $MaxProbeAttempts read-only probes"
+}
+
+function Wait-CleanupBucketDurableIam {
+    for ($attempt = 1; $attempt -le $MaxProbeAttempts; $attempt++) {
+        $policy = Get-LiveBucketIam -AllowExactBucketPermissionDenied
+        if ($null -ne $policy) {
+            if ((Get-BucketPolicyState -Policy $policy) -cne 'durable') {
+                throw 'temporary project binding cannot be revoked before durable bucket IAM is verified'
+            }
+            return $policy
+        }
+        if ($attempt -lt $MaxProbeAttempts -and $ProbeIntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $ProbeIntervalSeconds
+        }
+    }
+    throw "durable bucket IAM was not visible after $MaxProbeAttempts read-only probes"
 }
 
 function Wait-BucketPolicyState {
@@ -1086,17 +1231,12 @@ if ($billing.billingEnabled -ne $true) {
     throw 'live project billing is not enabled'
 }
 
-$projectPolicy = Get-LiveProjectIam
-
 if ($Mode -ceq 'RevokeTemporary') {
+    $null = Wait-CleanupBucketDurableIam
+    $projectPolicy = Get-LiveProjectIam
     $temporaryCount = Get-ExactTemporaryBindingCount -Policy $projectPolicy
     if ($temporaryCount -gt 1) {
         throw "temporary cleanup requires at most one exact approved binding; found $temporaryCount"
-    }
-
-    $bucketAccess = Wait-BucketAccess
-    if ((Get-BucketPolicyState -Policy $bucketAccess.Policy) -cne 'durable') {
-        throw 'temporary project binding cannot be revoked before durable bucket IAM is verified'
     }
 
     $mutated = $false
@@ -1111,7 +1251,7 @@ if ($Mode -ceq 'RevokeTemporary') {
 
     $finalOrganizationPolicy = Get-LiveOrganizationIam
     $finalBucket = Get-LiveBucket
-    Assert-BucketMetadata -Bucket $finalBucket
+    $metadataAccepted = Test-BucketMetadataMatches -Bucket $finalBucket
     $finalBucketPolicy = Get-LiveBucketIam
     if ((Get-BucketPolicyState -Policy $finalBucketPolicy) -cne 'durable') {
         throw 'final bucket IAM is not the approved durable target'
@@ -1123,7 +1263,7 @@ if ($Mode -ceq 'RevokeTemporary') {
     $organizationAccepted = Test-InheritedIamPolicyMatches `
         -LivePolicy $finalOrganizationPolicy `
         -AcceptedRecord $acceptance.organization_policy
-    if ($projectAccepted -and $organizationAccepted) {
+    if ($projectAccepted -and $organizationAccepted -and $metadataAccepted) {
         Write-Report -Status 'recovery_complete' -Mutated $mutated
         exit 0
     }
@@ -1133,6 +1273,7 @@ if ($Mode -ceq 'RevokeTemporary') {
     exit 2
 }
 
+$projectPolicy = Get-LiveProjectIam
 $projectPolicyState = Get-ProjectPolicyState -Policy $projectPolicy -Acceptance $acceptance
 $organizationPolicy = Get-LiveOrganizationIam
 Assert-InheritedIamPolicyMatches `
@@ -1149,11 +1290,7 @@ switch ($Mode) {
                 exit 0
             }
             Assert-BucketMetadata -Bucket $bucket
-            $bucketPolicy = Get-LiveBucketIam -AllowExactBucketPermissionDenied
-            if ($null -eq $bucketPolicy) {
-                Write-Report -Status 'requires_temporary_grant' -Mutated $false
-                exit 0
-            }
+            $bucketPolicy = Get-LiveBucketIam
             if ((Get-BucketPolicyState -Policy $bucketPolicy) -cne 'durable') {
                 throw 'baseline project IAM can access a backend whose direct IAM is not durable'
             }
@@ -1172,6 +1309,10 @@ switch ($Mode) {
     }
     'GrantTemporary' {
         if ($projectPolicyState -ceq 'baseline') {
+            $authorizationProbe = Get-LiveBucket -AllowExactBucketPermissionDenied
+            if ($null -ne $authorizationProbe) {
+                throw 'GrantTemporary requires a fresh exact storage.buckets.get denial immediately before mutation'
+            }
             $temporaryPolicy = New-TemporaryProjectPolicy `
                 -AcceptedProjectPolicy $acceptance.project_policy.policy `
                 -Etag ([string]$projectPolicy.etag)

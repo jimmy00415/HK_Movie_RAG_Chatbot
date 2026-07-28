@@ -25,7 +25,7 @@ expression: resource.type == "storage.googleapis.com/Bucket" && resource.name ==
 
 The resource-type guard is required before the resource-name comparison. The temporary role is never placed in bucket IAM, and `roles/storage.legacyBucketOwner` is never granted at project scope.
 
-Before any authenticated read or mutation, the tool requires an exactly parsed Google Cloud SDK version of at least `263.0.0`, which is the minimum condition-capable version. Every authenticated read pins `--account=admin@motionexp.com`; a concurrent shared-configuration change therefore cannot redirect it. Any `_withcond_` placeholder proves a lossy conditional-policy read and blocks all mutation.
+Before any authenticated read or mutation, the tool requires an exactly parsed Google Cloud SDK version of at least `263.0.0`, which is the minimum condition-capable version. Every authenticated read pins `--account=admin@motionexp.com`; a concurrent shared-configuration change therefore cannot redirect it. A role name in the actual `_withcond_<hex>` placeholder form proves a lossy conditional-policy read and blocks all mutation. Benign `_withcond_` text in members, condition titles or descriptions is not treated as a placeholder.
 
 Project IAM changes use the current full policy, version 3 and live etag. Bucket IAM repair uses the current bucket IAM etag. Each mutating phase performs at most one write. Propagation is handled only by bounded, read-only probes; a write is never repeated automatically. Only the exact observed permission-denied messages for `storage.buckets.get` and `storage.buckets.getIamPolicy` are treated as propagation. Generic 403, mixed errors, unknown policies and probe exhaustion fail closed.
 
@@ -39,13 +39,13 @@ Run every command from the repository root. Review the JSON report and audit evi
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode Check
 ```
 
-For the accepted baseline, `Check` probes the bucket. The exact reviewed permission denial reports `requires_temporary_grant`; an accessible durable policy reports `recovery_complete`; an accessible lockout or unrecognized policy fails closed. Grant the exact temporary conditional binding only for the first result:
+For the accepted baseline, `Check` probes the bucket. It reports `requires_temporary_grant` only when the first bucket-describe probe returns the exact reviewed `storage.buckets.get` denial. If describe succeeds, any denial from the subsequent bucket-IAM read fails closed; an accessible durable policy reports `recovery_complete`, while an accessible lockout or unrecognized policy also fails closed. Grant the exact temporary conditional binding only for the first result:
 
 ```powershell
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode GrantTemporary
 ```
 
-The phase waits for the exact temporary project policy and bucket access using read-only probes, then requires either the exact object-admin-only lockout policy or the already repaired durable policy. A successful unrepaired result is `temporary_granted`.
+Immediately before its single project-policy write, this phase repeats the bucket-describe authorization probe. Only a fresh exact `storage.buckets.get` denial authorizes the write; a newly accessible bucket, a generic 403, a mixed error or any other state change blocks mutation. The phase then waits for the exact temporary project policy and bucket access using read-only probes, and requires either the exact object-admin-only lockout policy or the already repaired durable policy. A successful unrepaired result is `temporary_granted`.
 
 Repair the direct bucket policy:
 
@@ -66,9 +66,9 @@ Revoke the temporary project binding only after the durable bucket target is ver
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode RevokeTemporary
 ```
 
-This cleanup phase deliberately remains reachable if unrelated project or organization drift appears after bucket repair. It first verifies the durable bucket policy, then requires exactly one copy of the exact temporary binding in a fresh condition-capable project policy. Its single write removes only that binding while preserving every other binding, member, condition, policy version and the live etag; it never writes the stale accepted snapshot over concurrent changes. It then freshly verifies removal, project acceptance, organization acceptance, bucket metadata and durable bucket policy.
+This cleanup phase deliberately remains reachable if unrelated project, organization or bucket-metadata drift appears after bucket repair. Its initial cleanup probe verifies the exact durable direct bucket IAM policy without using bucket metadata as a gate, so metadata drift cannot strand the temporary grant. Immediately after that durable-IAM probe, it freshly reads the complete condition-capable project policy and requires at most one copy of the exact temporary binding. Its single write uses that latest etag and removes only that binding while preserving every other binding, member, condition, policy version, optional `auditConfigs` and any concurrent supported policy content; it never writes the stale accepted snapshot over concurrent changes. It then freshly verifies removal, project acceptance, organization acceptance, bucket metadata and durable bucket policy.
 
-If both inherited policies are again accepted, the terminal status is `recovery_complete`. If the exact temporary binding was removed but unrelated project or organization drift remains, the tool emits `temporary_removed_drift_requires_escalation` and exits nonzero. This is a successful privilege cleanup but not recovery completion: stop, preserve the audit evidence, and escalate the remaining drift for separate review. Organization drift never justifies leaving the exact temporary grant in place. Rerunning `RevokeTemporary` after full completion is read-only and verifies the same terminal state.
+If both inherited policies and bucket metadata are again accepted, the terminal status is `recovery_complete`. If the exact temporary binding was removed but unrelated project, organization or bucket-metadata drift remains, the tool emits `temporary_removed_drift_requires_escalation` and exits nonzero. This is a successful privilege cleanup but not recovery completion: stop, preserve the audit evidence, and escalate the remaining drift for separate review. Organization or metadata drift never justifies leaving the exact temporary grant in place. Rerunning `RevokeTemporary` after full completion is read-only and verifies the same terminal state.
 
 After recovery, run the normal bootstrap check:
 

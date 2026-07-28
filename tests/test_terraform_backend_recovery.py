@@ -230,6 +230,9 @@ elif args[:2] == ["projects", "set-iam-policy"]:
     print(json.dumps(result))
 elif args[:2] == ["organizations", "get-iam-policy"]:
     print(json.dumps(state["organization_iam"]))
+    if state.get("make_bucket_accessible_after_organization_read"):
+        state["bucket_status"] = "exists"
+        persist()
 elif args[:3] == ["storage", "buckets", "describe"]:
     if state["bucket_status"] == "forbidden":
         if "bucket_access_delay" in state and state["bucket_access_delay"] == 0:
@@ -249,6 +252,16 @@ elif args[:3] == ["storage", "buckets", "describe"]:
             raise SystemExit(1)
     print(json.dumps(state["bucket"]))
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
+    if (
+        state.get("project_drift_on_bucket_iam_read")
+        and not state.get("project_drift_on_bucket_iam_read_applied")
+    ):
+        state["project_iam"]["bindings"].append(
+            state["project_drift_on_bucket_iam_read"]
+        )
+        state["project_iam"]["etag"] = "etag-after-bucket-verification"
+        state["project_drift_on_bucket_iam_read_applied"] = True
+        persist()
     remaining_permission = state.get("bucket_iam_access_delay", 0)
     if remaining_permission > 0:
         state["bucket_iam_access_delay"] = remaining_permission - 1
@@ -425,6 +438,21 @@ def test_check_rejects_generic_permission_error_without_mutation(tmp_path: Path)
     assert _writes(calls) == []
 
 
+def test_check_rejects_exact_get_iam_denial_after_describe_success(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["bucket_status"] = "exists"
+    state["bucket_iam_access_delay"] = 1
+    completed, calls, _ = _run_recovery(tmp_path, state=state)
+
+    assert completed.returncode != 0
+    assert len(
+        [call for call in calls if call[:3] == ["storage", "buckets", "describe"]]
+    ) == 1
+    assert _writes(calls) == []
+
+
 def test_grant_temporary_writes_exact_conditional_full_policy_once(tmp_path: Path) -> None:
     state = _valid_state()
     state["next_project_visibility_delay"] = 2
@@ -459,6 +487,23 @@ def test_grant_temporary_writes_exact_conditional_full_policy_once(tmp_path: Pat
     assert len([call for call in calls if call[:2] == ["projects", "get-iam-policy"]]) >= 3
 
 
+def test_grant_reprobes_denial_and_blocks_state_change_before_write(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["make_bucket_accessible_after_organization_read"] = True
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="GrantTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    describe_calls = [
+        call for call in calls if call[:3] == ["storage", "buckets", "describe"]
+    ]
+    assert len(describe_calls) == 1
+    assert _writes(calls) == []
+
+
 def test_old_gcloud_is_blocked_before_any_authenticated_command_or_write(
     tmp_path: Path,
 ) -> None:
@@ -484,7 +529,9 @@ def test_lossy_withcond_read_after_grant_blocks_before_bucket_access(
     assert completed.returncode != 0
     assert len(_writes(calls)) == 1
     assert "_withcond_ placeholder" in completed.stderr
-    assert not any(call[:2] == ["storage", "buckets"] for call in calls)
+    assert not any(
+        call[:3] == ["storage", "buckets", "get-iam-policy"] for call in calls
+    )
 
 
 def test_initial_withcond_placeholder_blocks_before_bucket_access_or_write(
@@ -563,7 +610,7 @@ def test_grant_waits_on_exact_live_bucket_permission_errors_without_rewriting(
     assert len(_writes(calls)) == 1
     assert len(
         [call for call in calls if call[:3] == ["storage", "buckets", "describe"]]
-    ) == 4
+    ) == 5
     assert len(
         [
             call
@@ -583,7 +630,7 @@ def test_grant_waits_on_exact_live_bucket_permission_errors_without_rewriting(
         ),
     ],
 )
-def test_grant_rejects_nonexact_permission_errors_without_rewriting(
+def test_grant_rejects_nonexact_permission_errors_before_writing(
     tmp_path: Path, error_text: str
 ) -> None:
     state = _valid_state()
@@ -594,7 +641,7 @@ def test_grant_rejects_nonexact_permission_errors_without_rewriting(
     )
 
     assert completed.returncode != 0
-    assert len(_writes(calls)) == 1
+    assert _writes(calls) == []
 
 
 def test_check_rejects_nonexact_get_iam_permission_error(tmp_path: Path) -> None:
@@ -737,6 +784,138 @@ def test_revoke_removes_temp_even_when_organization_has_drift(tmp_path: Path) ->
         binding.get("condition", {}).get("title") == TEMP_TITLE
         for binding in final_state["project_iam"]["bindings"]
     )
+
+
+def test_revoke_refreshes_project_after_bucket_verification(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    concurrent_binding = {
+        "role": "roles/browser",
+        "members": ["group:concurrent-reviewers@motionexp.com"],
+        "condition": {
+            "title": "concurrent-review",
+            "description": "Appeared while bucket IAM was being verified",
+            "expression": "request.time < timestamp('2032-01-01T00:00:00Z')",
+        },
+    }
+    state["project_drift_on_bucket_iam_read"] = concurrent_binding
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert json.loads(completed.stdout)["status"] == (
+        "temporary_removed_drift_requires_escalation"
+    )
+    assert len(_writes(calls)) == 1
+    written = final_state["project_policy_writes"][0]["policy"]
+    assert written["etag"] == "etag-after-bucket-verification"
+    assert concurrent_binding in written["bindings"]
+    assert concurrent_binding in final_state["project_iam"]["bindings"]
+    bucket_read_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:3] == ["storage", "buckets", "get-iam-policy"]
+    )
+    project_read_after_bucket = next(
+        index
+        for index, call in enumerate(calls)
+        if index > bucket_read_index
+        and call[:2] == ["projects", "get-iam-policy"]
+    )
+    project_write_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:2] == ["projects", "set-iam-policy"]
+    )
+    assert bucket_read_index < project_read_after_bucket < project_write_index
+
+
+def test_revoke_cleans_temp_despite_metadata_drift(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    state["bucket"]["labels"]["purpose"] = "unexpected-drift"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert json.loads(completed.stdout)["status"] == (
+        "temporary_removed_drift_requires_escalation"
+    )
+    assert len(_writes(calls)) == 1
+    assert not any(
+        binding.get("condition", {}).get("title") == TEMP_TITLE
+        for binding in final_state["project_iam"]["bindings"]
+    )
+
+
+def test_revoke_preserves_audit_configs_while_removing_temp(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    audit_configs = [
+        {
+            "service": "storage.googleapis.com",
+            "auditLogConfigs": [
+                {
+                    "logType": "DATA_READ",
+                    "exemptedMembers": ["user:auditor@motionexp.com"],
+                }
+            ],
+        }
+    ]
+    state["project_iam"]["auditConfigs"] = audit_configs
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert json.loads(completed.stdout)["status"] == (
+        "temporary_removed_drift_requires_escalation"
+    )
+    assert len(_writes(calls)) == 1
+    written = final_state["project_policy_writes"][0]["policy"]
+    assert written["auditConfigs"] == audit_configs
+    assert final_state["project_iam"]["auditConfigs"] == audit_configs
+
+
+def test_revoke_allows_benign_withcond_text_outside_role_names(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    benign_binding = {
+        "role": "roles/browser",
+        "members": ["group:benign_withcond_text@motionexp.com"],
+        "condition": {
+            "title": "benign_withcond_title",
+            "description": "A benign _withcond_ description is not a role placeholder",
+            "expression": "request.time < timestamp('2033-01-01T00:00:00Z')",
+        },
+    }
+    state["project_iam"]["bindings"].insert(0, benign_binding)
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert json.loads(completed.stdout)["status"] == (
+        "temporary_removed_drift_requires_escalation"
+    )
+    assert len(_writes(calls)) == 1
+    assert benign_binding in final_state["project_iam"]["bindings"]
 
 
 @pytest.mark.parametrize("scope", ["project", "organization"])
