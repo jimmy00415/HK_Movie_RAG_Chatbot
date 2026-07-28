@@ -19,6 +19,8 @@ The script defaults to `-Mode Check`, which is read-only. Before it reports read
 - the direct bucket IAM policy is exactly the target policy below, or the exact documented new-bucket convenience policy eligible for hardening;
 - no retention policy, outsider, public member, extra role, conditional binding, or extra direct-policy field exists.
 
+Bucket metadata is read with exact `gcloud storage buckets describe ... --raw --format=json` arguments. The fail-closed validator therefore consumes the raw Storage API camelCase schema, including `projectNumber`; the standardized snake_case output returned without `--raw` is not accepted as ownership or security evidence.
+
 The exact target direct policy is one binding and no other binding:
 
 ```text

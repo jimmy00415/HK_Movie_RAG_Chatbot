@@ -357,6 +357,23 @@ def _valid_bucket() -> dict[str, Any]:
     }
 
 
+def _standardized_bucket() -> dict[str, Any]:
+    return {
+        "name": BACKEND_BUCKET,
+        "location": "US-CENTRAL1",
+        "iam_configuration": {
+            "uniform_bucket_level_access": {"enabled": True},
+            "public_access_prevention": "enforced",
+        },
+        "versioning": {"enabled": True},
+        "soft_delete_policy": {"retention_duration_seconds": "604800"},
+        "labels": {
+            "managed-by": "hk-rag-backend-bootstrap",
+            "purpose": "terraform-state",
+        },
+    }
+
+
 def _target_iam(*, etag: str = "target-etag") -> dict[str, Any]:
     return {
         "bindings": [
@@ -419,6 +436,7 @@ def _valid_state() -> dict[str, Any]:
         "organization_iam": _organization_iam(),
         "bucket_status": "exists",
         "bucket": _valid_bucket(),
+        "standardized_bucket": _standardized_bucket(),
         "iam": _target_iam(),
     }
 
@@ -495,7 +513,30 @@ elif args[:3] == ["storage", "buckets", "describe"]:
         )
         print("ERROR: unrelated storage failure", file=sys.stderr)
         raise SystemExit(1)
-    print(json.dumps(state["bucket"]))
+    raw_argv = [
+        "storage",
+        "buckets",
+        "describe",
+        "gs://motionexpaiweb-880586285913-hk-movie-rag-tfstate",
+        "--project=motionexpaiweb",
+        "--raw",
+        "--format=json",
+    ]
+    standardized_argv = [
+        "storage",
+        "buckets",
+        "describe",
+        "gs://motionexpaiweb-880586285913-hk-movie-rag-tfstate",
+        "--project=motionexpaiweb",
+        "--format=json",
+    ]
+    if args == raw_argv:
+        print(json.dumps(state["bucket"]))
+    elif args == standardized_argv:
+        print(json.dumps(state["standardized_bucket"]))
+    else:
+        print(f"unexpected bucket describe argv: {args!r}", file=sys.stderr)
+        raise SystemExit(2)
 elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
     print(json.dumps(state["iam"]))
 elif args[:3] == ["storage", "buckets", "create"]:
@@ -706,6 +747,10 @@ def _run_bootstrap(
 
 def _bucket_calls(calls: list[list[str]]) -> list[list[str]]:
     return [call for call in calls if call[:2] == ["storage", "buckets"]]
+
+
+def _bucket_describe_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [call for call in calls if call[:3] == ["storage", "buckets", "describe"]]
 
 
 def _mutating_calls(calls: list[list[str]]) -> list[list[str]]:
@@ -1056,6 +1101,25 @@ def test_existing_compatible_bucket_is_idempotent(tmp_path: Path) -> None:
     assert _mutating_calls(calls) == []
 
 
+def test_bucket_describe_requests_exact_raw_storage_api_schema(tmp_path: Path) -> None:
+    completed, calls, _ = _run_bootstrap(tmp_path)
+
+    assert _bucket_describe_calls(calls) == [
+        [
+            "storage",
+            "buckets",
+            "describe",
+            BACKEND_URI,
+            f"--project={PROJECT_ID}",
+            "--raw",
+            "--format=json",
+        ]
+    ]
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "ready_existing"
+    assert _mutating_calls(calls) == []
+
+
 def test_read_commands_parse_stdout_when_success_also_emits_stderr(
     tmp_path: Path,
 ) -> None:
@@ -1389,6 +1453,58 @@ def test_existing_incompatible_bucket_fails_closed(
 
     completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
 
+    assert completed.returncode != 0
+    assert _mutating_calls(calls) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("projectNumber",),
+        ("iamConfiguration",),
+        ("iamConfiguration", "uniformBucketLevelAccess"),
+        ("iamConfiguration", "uniformBucketLevelAccess", "enabled"),
+        ("iamConfiguration", "publicAccessPrevention"),
+        ("softDeletePolicy",),
+        ("softDeletePolicy", "retentionDurationSeconds"),
+        ("versioning",),
+        ("versioning", "enabled"),
+    ],
+)
+def test_existing_bucket_missing_raw_ownership_or_security_field_fails_closed(
+    tmp_path: Path, path: tuple[str, ...]
+) -> None:
+    state = _valid_state()
+    target = state["bucket"]
+    for key in path[:-1]:
+        target = target[key]
+    del target[path[-1]]
+
+    completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
+
+    assert completed.returncode != 0
+    assert _mutating_calls(calls) == []
+
+
+def test_standardized_bucket_payload_cannot_satisfy_raw_contract(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["bucket"] = state["standardized_bucket"]
+
+    completed, calls, _ = _run_bootstrap(tmp_path, mode="Ensure", state=state)
+
+    assert _bucket_describe_calls(calls) == [
+        [
+            "storage",
+            "buckets",
+            "describe",
+            BACKEND_URI,
+            f"--project={PROJECT_ID}",
+            "--raw",
+            "--format=json",
+        ]
+    ]
     assert completed.returncode != 0
     assert _mutating_calls(calls) == []
 

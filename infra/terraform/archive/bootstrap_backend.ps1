@@ -588,7 +588,7 @@ function Get-IamPolicyState {
 function Get-Bucket {
     return Invoke-GcloudJson -AllowNotFound -Arguments @(
         'storage', 'buckets', 'describe', $ExpectedBucketUri,
-        "--project=$ExpectedProjectId", '--format=json'
+        "--project=$ExpectedProjectId", '--raw', '--format=json'
     )
 }
 
