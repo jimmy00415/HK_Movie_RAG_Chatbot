@@ -124,6 +124,7 @@ def main() -> None:
                 release_version=settings.release_version,
                 prefix=settings.gcp.archive_prefix,
                 source_roots=settings.inventory_roots,
+                authority_guard=lambda: assert_authority_state_current(authority),
             )
         except (ArchiveError, OSError, ValueError) as exc:
             _archive_error(str(exc))
@@ -150,6 +151,7 @@ def main() -> None:
                 release_version=settings.release_version,
                 prefix=settings.gcp.archive_prefix,
                 source_roots=settings.inventory_roots,
+                authority_guard=lambda: assert_authority_state_current(authority),
             )
             write_verification_report(
                 verification_report,

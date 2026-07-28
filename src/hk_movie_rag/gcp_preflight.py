@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -44,9 +45,7 @@ class GcloudJsonRunner:
     def __init__(self, *, executable: str | None = None, timeout_seconds: int = 60) -> None:
         if not 1 <= timeout_seconds <= 60:
             raise ValueError("gcloud timeout must be between 1 and 60 seconds")
-        self._executable = (
-            executable or shutil.which("gcloud") or shutil.which("gcloud.cmd") or "gcloud"
-        )
+        self._executable = _trusted_gcloud_executable(executable)
         self._timeout_seconds = timeout_seconds
 
     def run(self, argv: Sequence[str], *, expect_json: bool = True) -> Any:
@@ -69,6 +68,7 @@ class GcloudJsonRunner:
                 shell=False,
                 text=True,
                 timeout=self._timeout_seconds,
+                env=_sanitized_gcloud_environment(self._executable),
             )
         except subprocess.TimeoutExpired:
             raise GcloudCommandError("timeout") from None
@@ -113,6 +113,7 @@ class GcloudJsonRunner:
                 shell=False,
                 text=True,
                 timeout=self._timeout_seconds,
+                env=_sanitized_gcloud_environment(self._executable),
             )
         except (OSError, subprocess.TimeoutExpired):
             raise GcloudCommandError("token_unavailable") from None
@@ -122,6 +123,30 @@ class GcloudJsonRunner:
         if not token or any(character.isspace() for character in token):
             raise GcloudCommandError("token_invalid")
         return token
+
+    def validate_identity(self) -> None:
+        """Reject Cloud SDK auth override properties before any preflight/token call."""
+        for property_name in (
+            "auth/access_token_file",
+            "auth/credential_file_override",
+            "auth/impersonate_service_account",
+        ):
+            try:
+                completed = subprocess.run(
+                    [self._executable, "config", "get-value", property_name, "--format=value"],
+                    capture_output=True,
+                    check=False,
+                    shell=False,
+                    text=True,
+                    timeout=self._timeout_seconds,
+                    env=_sanitized_gcloud_environment(self._executable),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise GcloudCommandError("identity_config_unavailable") from None
+            if completed.returncode != 0:
+                raise GcloudCommandError("identity_config_unavailable")
+            if completed.stdout.strip() not in {"", "(unset)", "None"}:
+                raise GcloudCommandError("identity_override_configured")
 
 
 @dataclass(frozen=True)
@@ -570,6 +595,34 @@ def _safe_account(value: str) -> bool:
         and "@" in value
         and not any(character.isspace() or character == "\0" for character in value)
     )
+
+
+def _trusted_gcloud_executable(executable: str | None) -> str:
+    if executable is not None:
+        return executable
+    candidate = shutil.which("gcloud") or shutil.which("gcloud.cmd")
+    if candidate is None:
+        raise GcloudCommandError("gcloud_unavailable")
+    path = Path(candidate)
+    try:
+        lexical = Path(os.path.abspath(path))
+        path_stat = lexical.lstat()
+        if not lexical.is_absolute() or os.path.islink(lexical) or not lexical.is_file():
+            raise OSError
+        attributes = getattr(path_stat, "st_file_attributes", 0)
+        if attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            raise OSError
+    except OSError:
+        raise GcloudCommandError("gcloud_unavailable") from None
+    return str(lexical)
+
+
+def _sanitized_gcloud_environment(executable: str) -> dict[str, str]:
+    """Pass only OS/config discovery essentials; never inherited credential overrides or secrets."""
+    allowed = ("SYSTEMROOT", "WINDIR", "COMSPEC", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME")
+    environment = {key: os.environ[key] for key in allowed if key in os.environ}
+    environment["PATH"] = str(Path(executable).parent) if Path(executable).is_absolute() else ""
+    return environment
 
 
 def _safe_project(project: str) -> bool:

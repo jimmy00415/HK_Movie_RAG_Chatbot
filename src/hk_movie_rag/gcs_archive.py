@@ -9,7 +9,7 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Buffer, Iterable, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -49,6 +49,14 @@ class Blob(Protocol):
 
 class Bucket(Protocol):
     name: str
+    project: str | None
+    location: str | None
+    uniform_bucket_level_access: bool | None
+    public_access_prevention: str | None
+    versioning_enabled: bool | None
+    soft_delete_policy: object
+    lifecycle_rules: object
+    metageneration: str | int | None
 
     def blob(self, name: str) -> Blob: ...
 
@@ -60,6 +68,12 @@ class Bucket(Protocol):
     ) -> Blob | None: ...
 
     def list_blobs(self, *, prefix: str, versions: bool = False) -> Iterable[Blob]: ...
+
+    def reload(self) -> None: ...
+
+    def get_iam_policy(self, *, requested_policy_version: int) -> object: ...
+
+    def test_iam_permissions(self, permissions: list[str]) -> list[str]: ...
 
 
 class StorageClient(Protocol):
@@ -175,6 +189,7 @@ def upload_archive(
     release_version: str,
     prefix: str,
     source_roots: Sequence[Path] | None = None,
+    authority_guard: Callable[[], None] | None = None,
 ) -> ArchiveUploadReport:
     """Create immutable source and inventory objects, rejecting every mismatch."""
     inventory_digest, local_inventory_size, objects = _load_archive_objects(
@@ -187,6 +202,7 @@ def upload_archive(
             release_version=release_version,
             inventory_digest=inventory_digest,
             repo_root=repo_root,
+            authority_guard=authority_guard,
         )
         for entry in objects
     )
@@ -199,6 +215,7 @@ def upload_archive(
         expected_size=local_inventory_size,
         expected_sha256=inventory_digest,
         metadata=_metadata(inventory_digest, release_version, inventory_digest),
+        authority_guard=authority_guard,
     )
     return ArchiveUploadReport(
         bucket=bucket.name,
@@ -219,6 +236,7 @@ def verify_archive(
     prefix: str,
     source_roots: Sequence[Path] | None = None,
     now: datetime | None = None,
+    authority_guard: Callable[[], None] | None = None,
 ) -> ArchiveVerificationReport:
     """Stream-hash every archived source object and create an immutable report."""
     inventory_digest, local_inventory_size, objects = _load_archive_objects(
@@ -267,6 +285,7 @@ def verify_archive(
         object_name=report_name,
         content=payload,
         metadata=_metadata(hashlib.sha256(payload).hexdigest(), release_version, inventory_digest),
+        authority_guard=authority_guard,
     )
     return report
 
@@ -278,6 +297,7 @@ def upload_one(
     release_version: str,
     inventory_digest: str,
     repo_root: Path | None = None,
+    authority_guard: Callable[[], None] | None = None,
 ) -> ArchiveObjectResult:
     """Upload one local object once, or prove that its existing bytes are identical."""
     metadata = _metadata(entry.inventory.sha256, release_version, inventory_digest)
@@ -311,6 +331,7 @@ def upload_one(
         expected_sha256=entry.inventory.sha256,
         metadata=metadata,
         expected_identity=entry.source_identity,
+        authority_guard=authority_guard,
     )
 
 
@@ -422,6 +443,9 @@ class ArchiveAuthority:
     bucket: Bucket
     backend_bucket: Bucket
     state_generation: str | int
+    project_id: str
+    bucket_metageneration: str | int
+    policy_etag: str
 
 
 def establish_archive_authority(
@@ -434,6 +458,12 @@ def establish_archive_authority(
     preflight_reader: Any = run_preflight,
 ) -> ArchiveAuthority:
     """Bind the verified account, remote Terraform state, and archive bucket to one client."""
+    identity_validator = getattr(preflight_runner, "validate_identity", None)
+    if callable(identity_validator):
+        try:
+            identity_validator()
+        except Exception as exc:
+            raise ArchiveError("archive Cloud SDK identity is unavailable") from exc
     try:
         report: GcpPreflightReport = preflight_reader(settings, preflight_runner)
     except Exception as exc:
@@ -481,7 +511,15 @@ def establish_archive_authority(
     state = _read_terraform_state(state_blob, state_generation)
     _validate_terraform_state(state, bucket, settings.gcp.project_id)
     archive_bucket = _client_bucket(client, bucket)
-    return ArchiveAuthority(archive_bucket, backend, state_generation)
+    bucket_metageneration, policy_etag = _validate_live_bucket(archive_bucket, bucket, settings.gcp.project_id)
+    return ArchiveAuthority(
+        archive_bucket,
+        backend,
+        state_generation,
+        settings.gcp.project_id,
+        bucket_metageneration,
+        policy_etag,
+    )
 
 
 def assert_authority_state_current(authority: ArchiveAuthority) -> None:
@@ -489,6 +527,49 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
     state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
     if _require_generation(state) != authority.state_generation:
         raise ArchiveError("Terraform authority state changed")
+    metageneration, policy_etag = _validate_live_bucket(
+        authority.bucket, authority.bucket.name, authority.project_id
+    )
+    if metageneration != authority.bucket_metageneration or policy_etag != authority.policy_etag:
+        raise ArchiveError("archive bucket authority changed")
+
+
+def _validate_live_bucket(bucket: Bucket, expected_bucket: str, expected_project: str) -> tuple[str | int, str]:
+    try:
+        bucket.reload()
+        policy = bucket.get_iam_policy(requested_policy_version=3)
+        permissions = bucket.test_iam_permissions(
+            ["storage.objects.create", "storage.objects.get", "storage.objects.list"]
+        )
+    except Exception as exc:
+        raise ArchiveError("archive bucket authority is unavailable") from exc
+    soft_delete = getattr(bucket, "soft_delete_policy", None)
+    retention = soft_delete.get("retention_duration_seconds") if isinstance(soft_delete, dict) else None
+    if (
+        bucket.name != expected_bucket
+        or bucket.project != expected_project
+        or bucket.location != "US-CENTRAL1"
+        or bucket.uniform_bucket_level_access is not True
+        or bucket.public_access_prevention != "enforced"
+        or bucket.versioning_enabled is not True
+        or retention != 604800
+        or bucket.lifecycle_rules not in ([], None)
+        or bucket.metageneration is None
+    ):
+        raise ArchiveError("archive bucket authority is invalid")
+    bindings = getattr(policy, "bindings", None)
+    etag = getattr(policy, "etag", None)
+    expected_writer = f"serviceAccount:hk-rag-archive-writer@{expected_project}.iam.gserviceaccount.com"
+    expected_bindings = {
+        "roles/storage.objectCreator": {expected_writer},
+        "roles/storage.objectViewer": {expected_writer},
+    }
+    if getattr(policy, "version", None) != 3 or bindings != expected_bindings or not isinstance(etag, str) or not etag:
+        raise ArchiveError("archive bucket IAM authority is invalid")
+    required = {"storage.objects.create", "storage.objects.get", "storage.objects.list"}
+    if not isinstance(permissions, list) or set(permissions) != required:
+        raise ArchiveError("archive caller permissions are insufficient")
+    return bucket.metageneration, etag
 
 
 def _client_bucket(client: StorageClient, name: str) -> Bucket:
@@ -516,7 +597,12 @@ def _read_terraform_state(blob: Blob, generation: str | int) -> dict[str, object
 
 
 def _validate_terraform_state(state: dict[str, object], bucket: str, project: str) -> None:
-    if state.get("version") != 4:
+    if (
+        state.get("version") != 4
+        or not isinstance(state.get("serial"), int)
+        or not isinstance(state.get("lineage"), str)
+        or not state["lineage"]
+    ):
         raise ArchiveError("Terraform authority state schema is invalid")
     outputs = state.get("outputs")
     resources = state.get("resources")
@@ -558,19 +644,51 @@ def _validate_terraform_state(state: dict[str, object], bucket: str, project: st
         or archive.get("uniform_bucket_level_access") is not True
         or archive.get("public_access_prevention") != "enforced"
         or archive.get("force_destroy") is not False
+        or archive.get("versioning") != [{"enabled": True}]
+        or archive.get("soft_delete_policy") != [{"retention_duration_seconds": 604800}]
+        or archive.get("lifecycle_rule") not in ([], None)
     ):
         raise ArchiveError("Terraform authority archive bucket is invalid")
-    if addresses[("google_service_account", "archive_writer")].get("account_id") != "hk-rag-archive-writer":
+    writer_resource = addresses[("google_service_account", "archive_writer")]
+    if (
+        writer_resource.get("account_id") != "hk-rag-archive-writer"
+        or writer_resource.get("email") != expected_writer
+        or writer_resource.get("project") != project
+    ):
         raise ArchiveError("Terraform authority writer resource is invalid")
-    if addresses[("google_storage_bucket_iam_policy", "archive_writer")].get("bucket") != bucket:
+    iam_resource = addresses[("google_storage_bucket_iam_policy", "archive_writer")]
+    if iam_resource.get("bucket") != bucket or not _valid_iam_policy_data(
+        iam_resource.get("policy_data"), expected_writer
+    ):
         raise ArchiveError("Terraform authority IAM resource is invalid")
 
 
 def _terraform_state_output(outputs: dict[object, object], name: str) -> object:
     output = outputs.get(name)
-    if isinstance(output, dict):
+    if (
+        isinstance(output, dict)
+        and set(output) == {"sensitive", "type", "value"}
+        and output.get("sensitive") is False
+        and output.get("type") == "string"
+    ):
         return output.get("value")
     return output
+
+
+def _valid_iam_policy_data(value: object, writer: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        policy = json.loads(value)
+    except json.JSONDecodeError:
+        return False
+    expected = {
+        "bindings": [
+            {"role": "roles/storage.objectCreator", "members": [f"serviceAccount:{writer}"]},
+            {"role": "roles/storage.objectViewer", "members": [f"serviceAccount:{writer}"]},
+        ]
+    }
+    return policy == expected
 
 
 def _load_archive_objects(
@@ -934,6 +1052,7 @@ def _upload_immutable_file(
     expected_sha256: str,
     metadata: dict[str, str],
     expected_identity: tuple[int, int] | None = None,
+    authority_guard: Callable[[], None] | None = None,
 ) -> ArchiveObjectResult:
     existing = _get_optional_blob(bucket, object_name)
     if existing is not None:
@@ -967,7 +1086,9 @@ def _upload_immutable_file(
                 expected_identity=expected_identity,
             )
             staged.seek(0)
+            _run_authority_guard(authority_guard)
             blob.upload_from_file(cast(BinaryIO, staged), if_generation_match=0)
+            _run_authority_guard(authority_guard)
     except PreconditionFailed:
         _assert_local_matches(
             repo_root,
@@ -1062,11 +1183,14 @@ def _upload_immutable_bytes(
     object_name: str,
     content: bytes,
     metadata: dict[str, str],
+    authority_guard: Callable[[], None] | None = None,
 ) -> ArchiveObjectResult:
     blob = _new_blob(bucket, object_name)
     blob.metadata = metadata
     try:
+        _run_authority_guard(authority_guard)
         blob.upload_from_file(io.BytesIO(content), if_generation_match=0)
+        _run_authority_guard(authority_guard)
     except PreconditionFailed:
         winner = _get_required_blob(bucket, object_name)
         expected_sha256 = hashlib.sha256(content).hexdigest()
@@ -1087,6 +1211,17 @@ def _upload_immutable_bytes(
         action="uploaded",
         hash_verified=True,
     )
+
+
+def _run_authority_guard(authority_guard: Callable[[], None] | None) -> None:
+    if authority_guard is None:
+        return
+    try:
+        authority_guard()
+    except ArchiveError:
+        raise
+    except Exception as exc:
+        raise ArchiveError("archive authority guard failed") from exc
 
 
 def _assert_existing_matches(

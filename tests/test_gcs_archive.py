@@ -74,6 +74,14 @@ class FakeBlob:
 class FakeBucket:
     def __init__(self, name: str = "archive-bucket") -> None:
         self.name = name
+        self.project = "project-a" if name != "archive-bucket" else None
+        self.location = "US-CENTRAL1"
+        self.uniform_bucket_level_access = True
+        self.public_access_prevention = "enforced"
+        self.versioning_enabled = True
+        self.soft_delete_policy = {"retention_duration_seconds": 604800}
+        self.lifecycle_rules: list[object] = []
+        self.metageneration = 1
         self._blobs: dict[str, FakeBlob] = {}
         self.list_call_count = 0
         self.before_second_list: Callable[[], None] | None = None
@@ -108,6 +116,24 @@ class FakeBucket:
         blob.metadata = metadata
         blob.generation = 7
         return blob
+
+    def reload(self) -> None:
+        return None
+
+    def get_iam_policy(self, *, requested_policy_version: int) -> object:
+        assert requested_policy_version == 3
+        writer = f"serviceAccount:hk-rag-archive-writer@{self.project}.iam.gserviceaccount.com"
+        return SimpleNamespace(
+            version=3,
+            etag="policy-etag",
+            bindings={
+                "roles/storage.objectCreator": {writer},
+                "roles/storage.objectViewer": {writer},
+            },
+        )
+
+    def test_iam_permissions(self, permissions: list[str]) -> list[str]:
+        return permissions
 
 
 class FakeStorageClient:
@@ -775,10 +801,14 @@ def _terraform_state(bucket: str, project: str) -> bytes:
     return json.dumps(
         {
             "version": 4,
+            "serial": 1,
+            "lineage": "governed-archive-state",
             "outputs": {
-                "archive_bucket_name": {"value": bucket},
+                "archive_bucket_name": {"sensitive": False, "type": "string", "value": bucket},
                 "archive_writer_service_account": {
-                    "value": f"hk-rag-archive-writer@{project}.iam.gserviceaccount.com"
+                    "sensitive": False,
+                    "type": "string",
+                    "value": f"hk-rag-archive-writer@{project}.iam.gserviceaccount.com",
                 },
             },
             "resources": [
@@ -795,6 +825,9 @@ def _terraform_state(bucket: str, project: str) -> bytes:
                                 "uniform_bucket_level_access": True,
                                 "public_access_prevention": "enforced",
                                 "force_destroy": False,
+                                "versioning": [{"enabled": True}],
+                                "soft_delete_policy": [{"retention_duration_seconds": 604800}],
+                                "lifecycle_rule": [],
                             }
                         }
                     ],
@@ -803,13 +836,45 @@ def _terraform_state(bucket: str, project: str) -> bytes:
                     "mode": "managed",
                     "type": "google_service_account",
                     "name": "archive_writer",
-                    "instances": [{"attributes": {"account_id": "hk-rag-archive-writer"}}],
+                    "instances": [
+                        {
+                            "attributes": {
+                                "account_id": "hk-rag-archive-writer",
+                                "email": f"hk-rag-archive-writer@{project}.iam.gserviceaccount.com",
+                                "project": project,
+                            }
+                        }
+                    ],
                 },
                 {
                     "mode": "managed",
                     "type": "google_storage_bucket_iam_policy",
                     "name": "archive_writer",
-                    "instances": [{"attributes": {"bucket": bucket}}],
+                    "instances": [
+                        {
+                            "attributes": {
+                                "bucket": bucket,
+                                "policy_data": json.dumps(
+                                    {
+                                        "bindings": [
+                                            {
+                                                "role": "roles/storage.objectCreator",
+                                                "members": [
+                                                    f"serviceAccount:hk-rag-archive-writer@{project}.iam.gserviceaccount.com"
+                                                ],
+                                            },
+                                            {
+                                                "role": "roles/storage.objectViewer",
+                                                "members": [
+                                                    f"serviceAccount:hk-rag-archive-writer@{project}.iam.gserviceaccount.com"
+                                                ],
+                                            },
+                                        ]
+                                    }
+                                ),
+                            }
+                        }
+                    ],
                 },
             ],
         },
@@ -1008,6 +1073,58 @@ def test_upload_rejects_source_parent_identity_swap(
             release_version="v1.2",
             prefix="source/v1.2",
         )
+
+
+def test_authority_guard_stops_later_creates_after_state_drift(
+    tmp_path: Path, fake_bucket: FakeBucket
+) -> None:
+    first = b"first"
+    second = b"second"
+    (tmp_path / "first.txt").write_bytes(first)
+    (tmp_path / "second.txt").write_bytes(second)
+    inventory = tmp_path / "inventory.jsonl"
+    inventory.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "relative_path": name,
+                    "size_bytes": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "classification": "formal_release_source",
+                }
+            )
+            for name, content in (("first.txt", first), ("second.txt", second))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    drifted = False
+
+    def guard() -> None:
+        if drifted:
+            raise ArchiveError("Terraform authority state changed")
+
+    first_blob = fake_bucket.blob("source/v1.2/files/first.txt")
+
+    def drift_after_first_create() -> None:
+        nonlocal drifted
+        drifted = True
+
+    first_blob.before_upload_read = drift_after_first_create
+
+    with pytest.raises(ArchiveError, match="authority state changed"):
+        upload_archive(
+            fake_bucket,
+            repo_root=tmp_path,
+            inventory_path=inventory,
+            release_version="v1.2",
+            prefix="source/v1.2",
+            authority_guard=guard,
+        )
+
+    assert fake_bucket.get_blob("source/v1.2/files/first.txt") is not None
+    assert fake_bucket.get_blob("source/v1.2/files/second.txt") is None
+    assert fake_bucket.get_blob("source/v1.2/manifests/source_inventory.jsonl") is None
 
 
 def test_create_bucket_hides_explicit_client_failure(monkeypatch: pytest.MonkeyPatch) -> None:

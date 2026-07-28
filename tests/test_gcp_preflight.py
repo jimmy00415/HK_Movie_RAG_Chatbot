@@ -372,6 +372,10 @@ def test_gcloud_runner_is_bounded_shell_false_and_parses_json(
     )
 
     assert result == {"projectId": "motionexpaiweb"}
+    environment = observed.pop("env")
+    assert "GOOGLE_OAUTH_ACCESS_TOKEN" not in environment
+    assert "GOOGLE_APPLICATION_CREDENTIALS" not in environment
+    assert "CLOUDSDK_CONFIG" not in environment
     assert observed == {
         "argv": ["gcloud", "projects", "describe", "motionexpaiweb", "--format=json"],
         "capture_output": True,
