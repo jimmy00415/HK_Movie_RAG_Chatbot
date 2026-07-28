@@ -17,6 +17,7 @@ from .gcp_preflight import (
 )
 from .gcs_archive import (
     ArchiveError,
+    assert_archive_authority_current,
     assert_authority_state_current,
     create_storage_client,
     establish_archive_authority,
@@ -114,9 +115,13 @@ def main() -> None:
                 args.bucket,
                 preflight_runner=archive_runner,
                 token_runner=archive_runner,
-                client_factory=create_storage_client,
+                client_factory=lambda token: create_storage_client(
+                    token,
+                    settings.gcp.project_id,
+                    token_refresher=lambda: archive_runner.access_token(settings.gcp.required_account),
+                ),
             )
-            assert_authority_state_current(authority)
+            assert_archive_authority_current(authority)
             upload_report = upload_archive(
                 authority.bucket,
                 repo_root=settings.repo_root,
@@ -126,6 +131,7 @@ def main() -> None:
                 source_roots=settings.inventory_roots,
                 authority_guard=lambda: assert_authority_state_current(authority),
             )
+            assert_archive_authority_current(authority)
         except (ArchiveError, OSError, ValueError) as exc:
             _archive_error(str(exc))
         print(archive_report_to_json(upload_report), end="")
@@ -138,9 +144,13 @@ def main() -> None:
                 args.bucket,
                 preflight_runner=archive_runner,
                 token_runner=archive_runner,
-                client_factory=create_storage_client,
+                client_factory=lambda token: create_storage_client(
+                    token,
+                    settings.gcp.project_id,
+                    token_refresher=lambda: archive_runner.access_token(settings.gcp.required_account),
+                ),
             )
-            assert_authority_state_current(authority)
+            assert_archive_authority_current(authority)
             output = _resolve_preflight_output(
                 settings.repo_root, args.output, settings.inventory_roots
             )
@@ -153,6 +163,7 @@ def main() -> None:
                 source_roots=settings.inventory_roots,
                 authority_guard=lambda: assert_authority_state_current(authority),
             )
+            assert_archive_authority_current(authority)
             write_verification_report(
                 verification_report,
                 output.relative_to(settings.repo_root),

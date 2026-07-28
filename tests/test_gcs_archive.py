@@ -18,6 +18,7 @@ from hk_movie_rag.gcs_archive import (
     ArchiveError,
     ArchiveObject,
     ArchiveVerificationReport,
+    assert_archive_authority_current,
     assert_authority_state_current,
     establish_archive_authority,
     upload_archive,
@@ -76,10 +77,11 @@ class FakeBucket:
         self.name = name
         self.project = "project-a" if name != "archive-bucket" else None
         self.location = "US-CENTRAL1"
-        self.uniform_bucket_level_access = True
-        self.public_access_prevention = "enforced"
+        self.iam_configuration = SimpleNamespace(
+            uniform_bucket_level_access_enabled=True, public_access_prevention="enforced"
+        )
         self.versioning_enabled = True
-        self.soft_delete_policy = {"retention_duration_seconds": 604800}
+        self.soft_delete_policy = SimpleNamespace(retention_duration_seconds=604800)
         self.lifecycle_rules: list[object] = []
         self.metageneration = 1
         self._blobs: dict[str, FakeBlob] = {}
@@ -126,10 +128,10 @@ class FakeBucket:
         return SimpleNamespace(
             version=3,
             etag="policy-etag",
-            bindings={
-                "roles/storage.objectCreator": {writer},
-                "roles/storage.objectViewer": {writer},
-            },
+            bindings=[
+                {"role": "roles/storage.objectCreator", "members": [writer]},
+                {"role": "roles/storage.objectViewer", "members": [writer]},
+            ],
         )
 
     def test_iam_permissions(self, permissions: list[str]) -> list[str]:
@@ -514,6 +516,7 @@ def test_existing_remote_object_does_not_hide_local_inventory_drift(
 def test_create_bucket_uses_only_the_explicit_short_lived_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from google.api_core import client_options
     from google.cloud import storage
     from google.oauth2 import credentials
 
@@ -523,21 +526,65 @@ def test_create_bucket_uses_only_the_explicit_short_lived_token(
         def __init__(self, *, token: str) -> None:
             captured["token"] = token
 
+    class FakeClientOptions:
+        def __init__(self, *, api_endpoint: str) -> None:
+            captured["api_endpoint"] = api_endpoint
+
     class FakeClient:
-        def __init__(self, *, credentials: object) -> None:
+        def __init__(self, *, credentials: object, project: str, client_options: object) -> None:
             captured["credentials"] = credentials
+            captured["project"] = project
+            captured["client_options"] = client_options
 
         def bucket(self, name: str) -> FakeBucket:
             return FakeBucket(name)
 
-    monkeypatch.setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "ambient-token-must-not-be-used")
+    for name in (
+        "STORAGE_EMULATOR_HOST",
+        "API_ENDPOINT_OVERRIDE",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_OAUTH_ACCESS_TOKEN",
+        "CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE",
+        "GOOGLE_CLOUD_STORAGE_ENDPOINT",
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(credentials, "Credentials", FakeCredentials)
+    monkeypatch.setattr(client_options, "ClientOptions", FakeClientOptions)
     monkeypatch.setattr(storage, "Client", FakeClient)
 
     bucket = gcs_archive.create_bucket("archive-bucket", "exact-account-token")
 
     assert bucket.name == "archive-bucket"
     assert captured["token"] == "exact-account-token"
+    assert captured["api_endpoint"] == "storage.googleapis.com"
+
+
+def test_storage_client_rejects_ambient_endpoint_or_identity_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STORAGE_EMULATOR_HOST", "http://localhost:4443")
+
+    with pytest.raises(ArchiveError, match="storage client is unavailable"):
+        gcs_archive.create_storage_client("exact-account-token")
+
+
+def test_exact_account_credentials_refresh_only_through_the_bound_refresher() -> None:
+    calls = 0
+
+    def refresher() -> str:
+        nonlocal calls
+        calls += 1
+        return "renewed-exact-account-token"
+
+    credentials = gcs_archive._ExactAccountCredentials("initial-token", refresher)
+    credentials.refresh(object())
+
+    assert calls == 1
+    assert credentials.token == "renewed-exact-account-token"
+    assert credentials.valid is True
 
 
 def test_verify_uses_a_non_buffering_hash_sink(fake_bucket: FakeBucket) -> None:
@@ -926,6 +973,43 @@ def test_archive_authority_rejects_remote_state_generation_drift() -> None:
 
     with pytest.raises(ArchiveError, match="authority state changed"):
         assert_authority_state_current(authority)
+
+
+def test_archive_authority_boundary_rejects_live_bucket_drift() -> None:
+    settings, preflight, client = _authority_fixture()
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
+    authority = establish_archive_authority(
+        settings,
+        "project-a-123-archive",
+        preflight_runner=object(),
+        token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+        client_factory=lambda _token: client,
+        preflight_reader=lambda _settings, _runner: preflight,
+    )
+    authority.bucket.metageneration = 2
+
+    with pytest.raises(ArchiveError, match="bucket authority changed"):
+        assert_archive_authority_current(authority)
+
+
+def test_policy_binding_mapping_is_normalized() -> None:
+    assert gcs_archive._normalize_policy_bindings(
+        {
+            "roles/storage.objectViewer": {"serviceAccount:writer@example.com"},
+            "roles/storage.objectCreator": {"serviceAccount:writer@example.com"},
+        }
+    ) == [
+        {"role": "roles/storage.objectCreator", "members": ["serviceAccount:writer@example.com"]},
+        {"role": "roles/storage.objectViewer", "members": ["serviceAccount:writer@example.com"]},
+    ]
+
+    assert gcs_archive._normalize_policy_bindings(
+        [{"role": "roles/storage.objectViewer", "members": {"serviceAccount:writer@example.com"}}]
+    ) == [{"role": "roles/storage.objectViewer", "members": ["serviceAccount:writer@example.com"]}]
 
 
 def test_archive_authority_rejects_wrong_managed_resource_schema() -> None:

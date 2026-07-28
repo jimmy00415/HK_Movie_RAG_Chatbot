@@ -12,11 +12,13 @@ import tempfile
 from collections.abc import Buffer, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol, cast
 
 from google.api_core.exceptions import PreconditionFailed
+from google.auth.credentials import Credentials
+from google.auth.exceptions import RefreshError
 
 from .config import Settings
 from .gcp_preflight import CommandRunner, GcpPreflightReport, run_preflight
@@ -51,8 +53,7 @@ class Bucket(Protocol):
     name: str
     project: str | None
     location: str | None
-    uniform_bucket_level_access: bool | None
-    public_access_prevention: str | None
+    iam_configuration: object
     versioning_enabled: bool | None
     soft_delete_policy: object
     lifecycle_rules: object
@@ -415,7 +416,12 @@ def write_verification_report(
         raise ArchiveError("verification report could not be published") from exc
 
 
-def create_storage_client(token: str) -> StorageClient:
+def create_storage_client(
+    token: str,
+    project_id: str = "motionexpaiweb",
+    *,
+    token_refresher: Callable[[], str] | None = None,
+) -> StorageClient:
     """Build a client from one explicit short-lived token; ambient ADC is never consulted."""
     try:
         from google.cloud import storage  # type: ignore[import-untyped]
@@ -424,13 +430,56 @@ def create_storage_client(token: str) -> StorageClient:
             "google-cloud-storage dependency is required for archive commands"
         ) from exc
     try:
-        from google.oauth2.credentials import Credentials
+        from google.api_core.client_options import ClientOptions
+        from google.oauth2.credentials import Credentials as StaticCredentials
 
         if not token or any(character.isspace() for character in token):
             raise ValueError
-        return storage.Client(credentials=Credentials(token=token))
+        poisoned = {
+                "STORAGE_EMULATOR_HOST", "API_ENDPOINT_OVERRIDE", "GOOGLE_CLOUD_PROJECT",
+                "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_OAUTH_ACCESS_TOKEN", "CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE",
+                "GOOGLE_CLOUD_STORAGE_ENDPOINT",
+        }
+        if any(os.environ.get(name) for name in poisoned):
+            raise ValueError
+        credentials: Credentials
+        if token_refresher is None:
+            credentials = StaticCredentials(token=token)
+        else:
+            credentials = _ExactAccountCredentials(token, token_refresher)
+        return storage.Client(
+            project=project_id,
+            credentials=credentials,
+            client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
+        )
     except Exception:  # noqa: BLE001 - provider failures must be sanitized at this boundary.
         raise ArchiveError("storage client is unavailable") from None
+
+
+class _ExactAccountCredentials(Credentials):
+    """Refresh a short-lived access token only through the exact-account command runner."""
+
+    def __init__(self, token: str, refresher: Callable[[], str]) -> None:
+        super().__init__()
+        self.token = token
+        self.expiry = _credential_expiry()
+        self._refresher = refresher
+
+    def refresh(self, request: object) -> None:
+        try:
+            token = self._refresher()
+        except Exception as exc:
+            raise RefreshError("exact account token refresh failed") from exc
+        if not isinstance(token, str) or not token or any(character.isspace() for character in token):
+            raise RefreshError("exact account token refresh failed")
+        self.token = token
+        self.expiry = _credential_expiry()
+
+
+def _credential_expiry() -> datetime:
+    """Match google-auth's naive UTC expiry representation."""
+    return datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=45)
 
 
 def create_bucket(bucket_name: str, token: str) -> Bucket:
@@ -527,10 +576,24 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
     state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
     if _require_generation(state) != authority.state_generation:
         raise ArchiveError("Terraform authority state changed")
+
+
+def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
+    """Re-read every authority surface at an archive-operation boundary."""
+    state = _get_required_blob(authority.backend_bucket, _TERRAFORM_STATE_OBJECT)
+    generation = _require_generation(state)
+    if generation != authority.state_generation:
+        raise ArchiveError("Terraform authority state changed")
+    _validate_terraform_state(
+        _read_terraform_state(state, generation), authority.bucket.name, authority.project_id
+    )
     metageneration, policy_etag = _validate_live_bucket(
         authority.bucket, authority.bucket.name, authority.project_id
     )
-    if metageneration != authority.bucket_metageneration or policy_etag != authority.policy_etag:
+    if (
+        metageneration != authority.bucket_metageneration
+        or policy_etag != authority.policy_etag
+    ):
         raise ArchiveError("archive bucket authority changed")
 
 
@@ -543,33 +606,69 @@ def _validate_live_bucket(bucket: Bucket, expected_bucket: str, expected_project
         )
     except Exception as exc:
         raise ArchiveError("archive bucket authority is unavailable") from exc
+    iam = getattr(bucket, "iam_configuration", None)
     soft_delete = getattr(bucket, "soft_delete_policy", None)
-    retention = soft_delete.get("retention_duration_seconds") if isinstance(soft_delete, dict) else None
+    retention = getattr(soft_delete, "retention_duration_seconds", None)
     if (
         bucket.name != expected_bucket
         or bucket.project != expected_project
         or bucket.location != "US-CENTRAL1"
-        or bucket.uniform_bucket_level_access is not True
-        or bucket.public_access_prevention != "enforced"
+        or getattr(iam, "uniform_bucket_level_access_enabled", None) is not True
+        or getattr(iam, "public_access_prevention", None) != "enforced"
         or bucket.versioning_enabled is not True
         or retention != 604800
-        or bucket.lifecycle_rules not in ([], None)
+        or tuple(cast(Iterable[object], bucket.lifecycle_rules)) != ()
         or bucket.metageneration is None
     ):
         raise ArchiveError("archive bucket authority is invalid")
-    bindings = getattr(policy, "bindings", None)
+    bindings = _normalize_policy_bindings(getattr(policy, "bindings", None))
     etag = getattr(policy, "etag", None)
     expected_writer = f"serviceAccount:hk-rag-archive-writer@{expected_project}.iam.gserviceaccount.com"
-    expected_bindings = {
-        "roles/storage.objectCreator": {expected_writer},
-        "roles/storage.objectViewer": {expected_writer},
-    }
-    if getattr(policy, "version", None) != 3 or bindings != expected_bindings or not isinstance(etag, str) or not etag:
+    expected_bindings = [
+        {"role": "roles/storage.objectCreator", "members": [expected_writer]},
+        {"role": "roles/storage.objectViewer", "members": [expected_writer]},
+    ]
+    if (
+        getattr(policy, "version", None) not in {1, 3}
+        or bindings is None
+        or any(binding not in bindings for binding in expected_bindings)
+        or not isinstance(etag, str)
+        or not etag
+    ):
         raise ArchiveError("archive bucket IAM authority is invalid")
     required = {"storage.objects.create", "storage.objects.get", "storage.objects.list"}
     if not isinstance(permissions, list) or set(permissions) != required:
         raise ArchiveError("archive caller permissions are insufficient")
     return bucket.metageneration, etag
+
+
+def _normalize_policy_bindings(value: object) -> list[dict[str, object]] | None:
+    if isinstance(value, dict):
+        mapping_bindings: list[dict[str, object]] = []
+        for role, members in value.items():
+            if (
+                not isinstance(role, str)
+                or not isinstance(members, (set, list, tuple))
+                or not all(isinstance(member, str) for member in members)
+            ):
+                return None
+            mapping_bindings.append({"role": role, "members": sorted(members)})
+        value = mapping_bindings
+    if not isinstance(value, list):
+        return None
+    normalized: list[dict[str, object]] = []
+    for binding in value:
+        if not isinstance(binding, dict) or set(binding) != {"role", "members"}:
+            return None
+        role, members = binding.get("role"), binding.get("members")
+        if (
+            not isinstance(role, str)
+            or not isinstance(members, (set, list, tuple))
+            or not all(isinstance(member, str) for member in members)
+        ):
+            return None
+        normalized.append({"role": role, "members": sorted(members)})
+    return sorted(normalized, key=lambda binding: str(binding["role"]))
 
 
 def _client_bucket(client: StorageClient, name: str) -> Bucket:
@@ -1100,6 +1199,7 @@ def _upload_immutable_file(
         )
         winner = _get_required_blob(bucket, object_name)
         _assert_existing_matches(winner, expected_size, expected_sha256, metadata)
+        _run_authority_guard(authority_guard)
         return ArchiveObjectResult(
             object_name=object_name,
             generation=_require_generation(winner),
@@ -1195,6 +1295,7 @@ def _upload_immutable_bytes(
         winner = _get_required_blob(bucket, object_name)
         expected_sha256 = hashlib.sha256(content).hexdigest()
         _assert_existing_matches(winner, len(content), expected_sha256, metadata)
+        _run_authority_guard(authority_guard)
         return ArchiveObjectResult(
             object_name=object_name,
             generation=_require_generation(winner),

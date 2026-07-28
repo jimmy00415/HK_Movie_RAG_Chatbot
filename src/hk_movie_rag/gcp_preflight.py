@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import subprocess
 from collections.abc import Sequence
@@ -98,6 +97,7 @@ class GcloudJsonRunner:
         """Return a short-lived token for one exact account without logging or persisting it."""
         if not _safe_account(account):
             raise GcloudCommandError("invalid_account")
+        self.validate_identity()
         command = [
             self._executable,
             "auth",
@@ -600,18 +600,16 @@ def _safe_account(value: str) -> bool:
 def _trusted_gcloud_executable(executable: str | None) -> str:
     if executable is not None:
         return executable
-    candidate = shutil.which("gcloud") or shutil.which("gcloud.cmd")
-    if candidate is None:
-        raise GcloudCommandError("gcloud_unavailable")
-    path = Path(candidate)
+    path = Path(r"C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd")
     try:
         lexical = Path(os.path.abspath(path))
-        path_stat = lexical.lstat()
-        if not lexical.is_absolute() or os.path.islink(lexical) or not lexical.is_file():
+        if not lexical.is_absolute() or not lexical.is_file():
             raise OSError
-        attributes = getattr(path_stat, "st_file_attributes", 0)
-        if attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-            raise OSError
+        for ancestor in (lexical, *lexical.parents):
+            path_stat = ancestor.lstat()
+            attributes = getattr(path_stat, "st_file_attributes", 0)
+            if os.path.islink(ancestor) or attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                raise OSError
     except OSError:
         raise GcloudCommandError("gcloud_unavailable") from None
     return str(lexical)
