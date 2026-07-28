@@ -31,6 +31,7 @@ $ExpectedBucketUri = "gs://$ExpectedBucket"
 $ExpectedBucketResourceName = "projects/_/buckets/$ExpectedBucket"
 $ExpectedLocation = 'US-CENTRAL1'
 $ExpectedSoftDeleteSeconds = 604800
+$MinimumConditionCapableGcloudMajor = 263
 $ExpectedLabels = [ordered]@{
     'managed-by' = 'hk-rag-backend-bootstrap'
     'purpose' = 'terraform-state'
@@ -67,6 +68,38 @@ function Assert-ExactValue {
 
     if ([string]$Actual -cne [string]$Expected) {
         throw "$Name mismatch: expected '$Expected', received '$Actual'"
+    }
+}
+
+function Write-BoundedWarning {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message
+    )
+
+    $sanitized = [regex]::Replace(
+        $Message,
+        '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]',
+        '?'
+    ).Trim()
+    if ($sanitized.Length -gt 512) {
+        $sanitized = $sanitized.Substring(0, 512) + '...[truncated]'
+    }
+    [Console]::Error.WriteLine("WARNING: $sanitized")
+}
+
+function Remove-TemporaryJsonFile {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    }
+    catch {
+        Write-BoundedWarning `
+            -Message "temporary recovery file cleanup failed for '$Path': $($_.Exception.Message)"
     }
 }
 
@@ -208,6 +241,22 @@ function Invoke-GcloudJson {
     }
 }
 
+function Assert-ConditionCapableGcloudVersion {
+    $versionDocument = Invoke-GcloudJson -Arguments @('version', '--format=json')
+    $versionProperty = $versionDocument.PSObject.Properties['Google Cloud SDK']
+    if ($null -eq $versionProperty) {
+        throw 'gcloud version JSON is missing the Google Cloud SDK version'
+    }
+    $versionText = [string]$versionProperty.Value
+    if ($versionText -cnotmatch '^(?<major>[0-9]+)\.(?<minor>[0-9]+)\.(?<patch>[0-9]+)$') {
+        throw "gcloud version is not an exact semantic version: '$versionText'"
+    }
+    $major = [int]$Matches.major
+    if ($major -lt $MinimumConditionCapableGcloudMajor) {
+        throw "gcloud $versionText cannot safely read conditional IAM; version 263.0.0 or newer is required"
+    }
+}
+
 function New-TemporaryJsonFile {
     param(
         [Parameter(Mandatory)]
@@ -240,7 +289,7 @@ function New-TemporaryJsonFile {
     }
     catch {
         $stream.Dispose()
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        Remove-TemporaryJsonFile -Path $path
         throw
     }
     return [pscustomobject]@{
@@ -489,6 +538,92 @@ function Assert-InheritedIamPolicyMatches {
         -Expected $AcceptedRecord.CanonicalJson
 }
 
+function Test-InheritedIamPolicyMatches {
+    param(
+        [Parameter(Mandatory)]
+        [object]$LivePolicy,
+
+        [Parameter(Mandatory)]
+        [object]$AcceptedRecord
+    )
+
+    try {
+        $liveEvidence = Get-IamPolicyEvidence `
+            -Policy $LivePolicy `
+            -Context 'live IAM policy after temporary cleanup' `
+            -AllowEtag
+        return $liveEvidence.Sha256 -ceq [string]$AcceptedRecord.sha256 -and `
+            $liveEvidence.Json -ceq [string]$AcceptedRecord.CanonicalJson
+    }
+    catch {
+        return $false
+    }
+}
+
+function New-TemporaryBinding {
+    return [pscustomobject]([ordered]@{
+            role = 'roles/storage.admin'
+            members = @("user:$ExpectedAccount")
+            condition = [pscustomobject]([ordered]@{
+                    title = $TemporaryBindingTitle
+                    description = $TemporaryBindingDescription
+                    expression = $TemporaryBindingExpression
+                })
+        })
+}
+
+function Test-ExactTemporaryBinding {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Binding
+    )
+
+    $properties = @($Binding.PSObject.Properties.Name | Sort-Object)
+    if (@(Compare-Object @('condition', 'members', 'role') $properties).Count -ne 0) {
+        return $false
+    }
+    if ([string]$Binding.role -cne 'roles/storage.admin') {
+        return $false
+    }
+    $members = @($Binding.members | ForEach-Object { [string]$_ })
+    if ($members.Count -ne 1 -or $members[0] -cne "user:$ExpectedAccount") {
+        return $false
+    }
+    if ($null -eq $Binding.condition) {
+        return $false
+    }
+    $conditionProperties = @($Binding.condition.PSObject.Properties.Name | Sort-Object)
+    if (@(Compare-Object @('description', 'expression', 'title') $conditionProperties).Count -ne 0) {
+        return $false
+    }
+    return [string]$Binding.condition.title -ceq $TemporaryBindingTitle -and `
+        [string]$Binding.condition.description -ceq $TemporaryBindingDescription -and `
+        [string]$Binding.condition.expression -ceq $TemporaryBindingExpression
+}
+
+function Assert-NoWithcondPlaceholder {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Policy
+    )
+
+    $serialized = $Policy | ConvertTo-Json -Depth 100 -Compress
+    if ($serialized -cmatch '_withcond_') {
+        throw 'IAM policy contains a lossy _withcond_ placeholder; conditional bindings are not safe to mutate'
+    }
+}
+
+function Get-ExactTemporaryBindingCount {
+    param(
+        [Parameter(Mandatory)]
+        [object]$Policy
+    )
+
+    return @(
+        @($Policy.bindings) | Where-Object { Test-ExactTemporaryBinding -Binding $_ }
+    ).Count
+}
+
 function New-TemporaryProjectPolicy {
     param(
         [Parameter(Mandatory)]
@@ -500,15 +635,7 @@ function New-TemporaryProjectPolicy {
 
     return [pscustomobject]([ordered]@{
             bindings = @($AcceptedProjectPolicy.bindings) + @(
-                [pscustomobject]([ordered]@{
-                        role = 'roles/storage.admin'
-                        members = @("user:$ExpectedAccount")
-                        condition = [pscustomobject]([ordered]@{
-                                title = $TemporaryBindingTitle
-                                description = $TemporaryBindingDescription
-                                expression = $TemporaryBindingExpression
-                            })
-                    })
+                New-TemporaryBinding
             )
             etag = $Etag
             version = 3
@@ -524,6 +651,7 @@ function Get-ProjectPolicyState {
         [object]$Acceptance
     )
 
+    Assert-NoWithcondPlaceholder -Policy $Policy
     $properties = @($Policy.PSObject.Properties.Name)
     if ('etag' -notin $properties -or [string]::IsNullOrWhiteSpace([string]$Policy.etag)) {
         throw 'live project IAM policy is missing a non-empty etag'
@@ -546,6 +674,38 @@ function Get-ProjectPolicyState {
         return 'temporary'
     }
     throw 'live project IAM is neither the exact accepted baseline nor baseline plus the approved temporary binding'
+}
+
+function New-ProjectPolicyWithoutTemporaryBinding {
+    param(
+        [Parameter(Mandatory)]
+        [object]$CurrentPolicy
+    )
+
+    Assert-NoWithcondPlaceholder -Policy $CurrentPolicy
+    $properties = @($CurrentPolicy.PSObject.Properties.Name | Sort-Object)
+    if (@(Compare-Object @('bindings', 'etag', 'version') $properties).Count -ne 0) {
+        throw 'temporary cleanup requires an exact full project IAM policy envelope'
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$CurrentPolicy.etag)) {
+        throw 'temporary cleanup requires a non-empty live project IAM etag'
+    }
+    if ([int]$CurrentPolicy.version -ne 3) {
+        throw 'temporary cleanup requires condition-capable project IAM policy version 3'
+    }
+    $temporaryCount = Get-ExactTemporaryBindingCount -Policy $CurrentPolicy
+    if ($temporaryCount -ne 1) {
+        throw "temporary cleanup requires exactly one exact approved binding; found $temporaryCount"
+    }
+    $preservedBindings = @(
+        @($CurrentPolicy.bindings) |
+        Where-Object { -not (Test-ExactTemporaryBinding -Binding $_) }
+    )
+    return [pscustomobject]([ordered]@{
+            bindings = $preservedBindings
+            etag = [string]$CurrentPolicy.etag
+            version = [int]$CurrentPolicy.version
+        })
 }
 
 function Assert-BucketMetadata {
@@ -664,17 +824,21 @@ function Get-BucketPolicyState {
 }
 
 function Get-LiveProjectIam {
-    return Invoke-GcloudJson -Arguments @(
+    $policy = Invoke-GcloudJson -Arguments @(
         'projects', 'get-iam-policy', $ExpectedProjectId,
         "--account=$ExpectedAccount", '--format=json'
     )
+    Assert-NoWithcondPlaceholder -Policy $policy
+    return $policy
 }
 
 function Get-LiveOrganizationIam {
-    return Invoke-GcloudJson -Arguments @(
+    $policy = Invoke-GcloudJson -Arguments @(
         'organizations', 'get-iam-policy', $ExpectedOrganizationId,
         "--account=$ExpectedAccount", '--format=json'
     )
+    Assert-NoWithcondPlaceholder -Policy $policy
+    return $policy
 }
 
 function Get-LiveBucket {
@@ -683,7 +847,8 @@ function Get-LiveBucket {
         -AllowExactBucketPermissionDenied:$AllowExactBucketPermissionDenied `
         -Arguments @(
             'storage', 'buckets', 'describe', $ExpectedBucketUri,
-            "--project=$ExpectedProjectId", '--raw', '--format=json'
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount",
+            '--raw', '--format=json'
         )
 }
 
@@ -693,8 +858,47 @@ function Get-LiveBucketIam {
         -AllowExactBucketPermissionDenied:$AllowExactBucketPermissionDenied `
         -Arguments @(
             'storage', 'buckets', 'get-iam-policy', $ExpectedBucketUri,
-            "--project=$ExpectedProjectId", '--format=json'
+            "--project=$ExpectedProjectId", "--account=$ExpectedAccount", '--format=json'
         )
+}
+
+function Wait-TemporaryBindingRemoved {
+    param(
+        [Parameter(Mandatory)]
+        [object]$BeforePolicy,
+
+        [Parameter(Mandatory)]
+        [object]$ExpectedPolicy
+    )
+
+    $beforeEvidence = Get-IamPolicyEvidence `
+        -Policy $BeforePolicy `
+        -Context 'project IAM before temporary cleanup' `
+        -AllowEtag
+    $expectedEvidence = Get-IamPolicyEvidence `
+        -Policy $ExpectedPolicy `
+        -Context 'expected project IAM after temporary cleanup' `
+        -AllowEtag
+    for ($attempt = 1; $attempt -le $MaxProbeAttempts; $attempt++) {
+        $policy = Get-LiveProjectIam
+        $evidence = Get-IamPolicyEvidence `
+            -Policy $policy `
+            -Context 'live project IAM after temporary cleanup' `
+            -AllowEtag
+        if ($evidence.Json -ceq $expectedEvidence.Json) {
+            if ((Get-ExactTemporaryBindingCount -Policy $policy) -ne 0) {
+                throw 'temporary binding remained in the verified cleanup target'
+            }
+            return $policy
+        }
+        if ($evidence.Json -cne $beforeEvidence.Json) {
+            throw 'project IAM changed unexpectedly while waiting for temporary binding removal'
+        }
+        if ($attempt -lt $MaxProbeAttempts -and $ProbeIntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $ProbeIntervalSeconds
+        }
+    }
+    throw "temporary binding was not removed after $MaxProbeAttempts read-only probes"
 }
 
 function Wait-ProjectPolicyState {
@@ -782,7 +986,7 @@ function Set-ProjectPolicyOnce {
     }
     finally {
         $policyFile.Stream.Dispose()
-        Remove-Item -LiteralPath $policyFile.Path -Force -ErrorAction SilentlyContinue
+        Remove-TemporaryJsonFile -Path $policyFile.Path
     }
 }
 
@@ -815,7 +1019,7 @@ function Set-DurableBucketPolicyOnce {
     }
     finally {
         $policyFile.Stream.Dispose()
-        Remove-Item -LiteralPath $policyFile.Path -Force -ErrorAction SilentlyContinue
+        Remove-TemporaryJsonFile -Path $policyFile.Path
     }
 }
 
@@ -840,6 +1044,7 @@ $script:ResolvedGcloudCommand = Get-Command -Name $GcloudExecutable -ErrorAction
 if ($null -eq $script:ResolvedGcloudCommand) {
     throw "gcloud executable not found: $GcloudExecutable"
 }
+Assert-ConditionCapableGcloudVersion
 
 $resolvedPreflight = (Resolve-Path -LiteralPath $PreflightPath -ErrorAction Stop).Path
 $preflight = Get-Content -Raw -LiteralPath $resolvedPreflight | ConvertFrom-Json -Depth 100
@@ -864,7 +1069,8 @@ $configuration = Invoke-GcloudJson -Arguments @('config', 'list', '--format=json
 Assert-ExactValue -Name 'configured gcloud account' -Actual $configuration.core.account -Expected $ExpectedAccount
 Assert-ExactValue -Name 'configured gcloud project' -Actual $configuration.core.project -Expected $ExpectedProjectId
 $project = Invoke-GcloudJson -Arguments @(
-    'projects', 'describe', $ExpectedProjectId, '--format=json'
+    'projects', 'describe', $ExpectedProjectId,
+    "--account=$ExpectedAccount", '--format=json'
 )
 Assert-ExactValue -Name 'live project ID' -Actual $project.projectId -Expected $ExpectedProjectId
 Assert-ExactValue -Name 'live project number' -Actual $project.projectNumber -Expected $ExpectedProjectNumber
@@ -872,7 +1078,8 @@ Assert-ExactValue -Name 'live project lifecycle' -Actual $project.lifecycleState
 Assert-ExactValue -Name 'live project parent type' -Actual $project.parent.type -Expected 'organization'
 Assert-ExactValue -Name 'live project parent organization' -Actual $project.parent.id -Expected $ExpectedOrganizationId
 $billing = Invoke-GcloudJson -Arguments @(
-    'billing', 'projects', 'describe', $ExpectedProjectId, '--format=json'
+    'billing', 'projects', 'describe', $ExpectedProjectId,
+    "--account=$ExpectedAccount", '--format=json'
 )
 Assert-ExactValue -Name 'billing project ID' -Actual $billing.projectId -Expected $ExpectedProjectId
 if ($billing.billingEnabled -ne $true) {
@@ -880,6 +1087,52 @@ if ($billing.billingEnabled -ne $true) {
 }
 
 $projectPolicy = Get-LiveProjectIam
+
+if ($Mode -ceq 'RevokeTemporary') {
+    $temporaryCount = Get-ExactTemporaryBindingCount -Policy $projectPolicy
+    if ($temporaryCount -gt 1) {
+        throw "temporary cleanup requires at most one exact approved binding; found $temporaryCount"
+    }
+
+    $bucketAccess = Wait-BucketAccess
+    if ((Get-BucketPolicyState -Policy $bucketAccess.Policy) -cne 'durable') {
+        throw 'temporary project binding cannot be revoked before durable bucket IAM is verified'
+    }
+
+    $mutated = $false
+    if ($temporaryCount -eq 1) {
+        $cleanedPolicy = New-ProjectPolicyWithoutTemporaryBinding -CurrentPolicy $projectPolicy
+        Set-ProjectPolicyOnce -Policy $cleanedPolicy
+        $projectPolicy = Wait-TemporaryBindingRemoved `
+            -BeforePolicy $projectPolicy `
+            -ExpectedPolicy $cleanedPolicy
+        $mutated = $true
+    }
+
+    $finalOrganizationPolicy = Get-LiveOrganizationIam
+    $finalBucket = Get-LiveBucket
+    Assert-BucketMetadata -Bucket $finalBucket
+    $finalBucketPolicy = Get-LiveBucketIam
+    if ((Get-BucketPolicyState -Policy $finalBucketPolicy) -cne 'durable') {
+        throw 'final bucket IAM is not the approved durable target'
+    }
+
+    $projectAccepted = Test-InheritedIamPolicyMatches `
+        -LivePolicy $projectPolicy `
+        -AcceptedRecord $acceptance.project_policy
+    $organizationAccepted = Test-InheritedIamPolicyMatches `
+        -LivePolicy $finalOrganizationPolicy `
+        -AcceptedRecord $acceptance.organization_policy
+    if ($projectAccepted -and $organizationAccepted) {
+        Write-Report -Status 'recovery_complete' -Mutated $mutated
+        exit 0
+    }
+    Write-Report `
+        -Status 'temporary_removed_drift_requires_escalation' `
+        -Mutated $mutated
+    exit 2
+}
+
 $projectPolicyState = Get-ProjectPolicyState -Policy $projectPolicy -Acceptance $acceptance
 $organizationPolicy = Get-LiveOrganizationIam
 Assert-InheritedIamPolicyMatches `
@@ -890,7 +1143,21 @@ Assert-InheritedIamPolicyMatches `
 switch ($Mode) {
     'Check' {
         if ($projectPolicyState -ceq 'baseline') {
-            Write-Report -Status 'requires_temporary_grant' -Mutated $false
+            $bucket = Get-LiveBucket -AllowExactBucketPermissionDenied
+            if ($null -eq $bucket) {
+                Write-Report -Status 'requires_temporary_grant' -Mutated $false
+                exit 0
+            }
+            Assert-BucketMetadata -Bucket $bucket
+            $bucketPolicy = Get-LiveBucketIam -AllowExactBucketPermissionDenied
+            if ($null -eq $bucketPolicy) {
+                Write-Report -Status 'requires_temporary_grant' -Mutated $false
+                exit 0
+            }
+            if ((Get-BucketPolicyState -Policy $bucketPolicy) -cne 'durable') {
+                throw 'baseline project IAM can access a backend whose direct IAM is not durable'
+            }
+            Write-Report -Status 'recovery_complete' -Mutated $false
             exit 0
         }
         $bucketAccess = Wait-BucketAccess
@@ -937,44 +1204,6 @@ switch ($Mode) {
         Set-DurableBucketPolicyOnce -CurrentPolicy $bucketAccess.Policy
         $null = Wait-BucketPolicyState -TargetState 'durable' -TransitionalState 'lockout'
         Write-Report -Status 'bucket_repaired' -Mutated $true
-        exit 0
-    }
-    'RevokeTemporary' {
-        if ($projectPolicyState -ceq 'temporary') {
-            $bucketAccess = Wait-BucketAccess
-            if ((Get-BucketPolicyState -Policy $bucketAccess.Policy) -cne 'durable') {
-                throw 'temporary project binding cannot be revoked before durable bucket IAM is verified'
-            }
-            $baselineWrite = [pscustomobject]([ordered]@{
-                    bindings = @($acceptance.project_policy.policy.bindings)
-                    etag = [string]$projectPolicy.etag
-                    version = 3
-                })
-            Set-ProjectPolicyOnce -Policy $baselineWrite
-            $projectPolicy = Wait-ProjectPolicyState `
-                -TargetState 'baseline' `
-                -TransitionalState 'temporary' `
-                -Acceptance $acceptance
-        }
-        else {
-            Assert-InheritedIamPolicyMatches `
-                -Scope 'project' `
-                -LivePolicy $projectPolicy `
-                -AcceptedRecord $acceptance.project_policy
-        }
-
-        $finalOrganizationPolicy = Get-LiveOrganizationIam
-        Assert-InheritedIamPolicyMatches `
-            -Scope 'organization' `
-            -LivePolicy $finalOrganizationPolicy `
-            -AcceptedRecord $acceptance.organization_policy
-        $finalBucket = Get-LiveBucket
-        Assert-BucketMetadata -Bucket $finalBucket
-        $finalBucketPolicy = Get-LiveBucketIam
-        if ((Get-BucketPolicyState -Policy $finalBucketPolicy) -cne 'durable') {
-            throw 'final bucket IAM is not the approved durable target'
-        }
-        Write-Report -Status 'recovery_complete' -Mutated ($projectPolicyState -ceq 'temporary')
         exit 0
     }
 }

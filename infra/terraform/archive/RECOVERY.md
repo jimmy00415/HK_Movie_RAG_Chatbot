@@ -10,7 +10,7 @@ That role can manage state objects but cannot read bucket metadata or bucket IAM
 
 ## Recovery invariants
 
-Every phase revalidates the local preflight, exact account/project/organization identity, billing, and the checked-in inherited-IAM acceptance contract. The organization policy must always equal its accepted snapshot. The project policy may be only one of two states:
+Every phase revalidates the local preflight, exact account/project/organization identity, billing, and the checked-in inherited-IAM acceptance contract. `Check`, `GrantTemporary`, and `RepairBucket` require the organization policy to equal its accepted snapshot and the project policy to be only one of two states:
 
 1. the exact accepted baseline; or
 2. that full baseline plus this single conditional binding:
@@ -25,9 +25,11 @@ expression: resource.type == "storage.googleapis.com/Bucket" && resource.name ==
 
 The resource-type guard is required before the resource-name comparison. The temporary role is never placed in bucket IAM, and `roles/storage.legacyBucketOwner` is never granted at project scope.
 
-Project IAM changes replace the full policy with policy version 3 and the current live etag. Bucket IAM repair uses the current bucket IAM etag. Each mutating phase performs at most one write. Propagation is handled only by bounded, read-only probes; a write is never repeated automatically. Only the exact observed permission-denied messages for `storage.buckets.get` and `storage.buckets.getIamPolicy` are treated as propagation. Generic 403, mixed errors, unknown policies, unrelated drift and probe exhaustion fail closed.
+Before any authenticated read or mutation, the tool requires an exactly parsed Google Cloud SDK version of at least `263.0.0`, which is the minimum condition-capable version. Every authenticated read pins `--account=admin@motionexp.com`; a concurrent shared-configuration change therefore cannot redirect it. Any `_withcond_` placeholder proves a lossy conditional-policy read and blocks all mutation.
 
-Temporary policy files use unpredictable names, remain open with read-only sharing while `gcloud` reads them, contain no token or credential, and are closed and removed in `finally`. The tool performs no raw HTTP request and never acquires or prints an OAuth token.
+Project IAM changes use the current full policy, version 3 and live etag. Bucket IAM repair uses the current bucket IAM etag. Each mutating phase performs at most one write. Propagation is handled only by bounded, read-only probes; a write is never repeated automatically. Only the exact observed permission-denied messages for `storage.buckets.get` and `storage.buckets.getIamPolicy` are treated as propagation. Generic 403, mixed errors, unknown policies and probe exhaustion fail closed.
+
+Temporary policy files use unpredictable names, remain open with read-only sharing while `gcloud` reads them, and contain no token or credential. Cleanup is attempted in `finally`; if deletion fails, the tool emits a sanitized, bounded warning to stderr so the operator can remove the named residual file. The tool performs no raw HTTP request and never acquires or prints an OAuth token.
 
 ## Phased procedure
 
@@ -37,7 +39,7 @@ Run every command from the repository root. Review the JSON report and audit evi
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode Check
 ```
 
-For the accepted baseline plus inaccessible bucket, `Check` reports `requires_temporary_grant`. Grant the exact temporary conditional binding:
+For the accepted baseline, `Check` probes the bucket. The exact reviewed permission denial reports `requires_temporary_grant`; an accessible durable policy reports `recovery_complete`; an accessible lockout or unrecognized policy fails closed. Grant the exact temporary conditional binding only for the first result:
 
 ```powershell
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode GrantTemporary
@@ -64,7 +66,9 @@ Revoke the temporary project binding only after the durable bucket target is ver
 pwsh -NoProfile -File infra/terraform/archive/recover_backend_iam.ps1 -Mode RevokeTemporary
 ```
 
-This phase writes the full accepted project baseline with the current etag, waits for exact baseline visibility, then freshly verifies the project baseline, organization acceptance, bucket metadata and durable bucket policy. The only successful terminal status is `recovery_complete`. Rerunning `RevokeTemporary` after completion is read-only and verifies the same terminal state.
+This cleanup phase deliberately remains reachable if unrelated project or organization drift appears after bucket repair. It first verifies the durable bucket policy, then requires exactly one copy of the exact temporary binding in a fresh condition-capable project policy. Its single write removes only that binding while preserving every other binding, member, condition, policy version and the live etag; it never writes the stale accepted snapshot over concurrent changes. It then freshly verifies removal, project acceptance, organization acceptance, bucket metadata and durable bucket policy.
+
+If both inherited policies are again accepted, the terminal status is `recovery_complete`. If the exact temporary binding was removed but unrelated project or organization drift remains, the tool emits `temporary_removed_drift_requires_escalation` and exits nonzero. This is a successful privilege cleanup but not recovery completion: stop, preserve the audit evidence, and escalate the remaining drift for separate review. Organization drift never justifies leaving the exact temporary grant in place. Rerunning `RevokeTemporary` after full completion is read-only and verifies the same terminal state.
 
 After recovery, run the normal bootstrap check:
 
