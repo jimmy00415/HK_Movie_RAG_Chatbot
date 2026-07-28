@@ -67,6 +67,8 @@ PREFLIGHT_BLOCKER_CODES = frozenset(
     }
 )
 _PREFLIGHT_CONTRACT_MISMATCH = "preflight_contract_mismatch"
+_ARCHIVE_STORAGE_SERVICE = "storage.googleapis.com"
+_ARCHIVE_NON_STORAGE_READY_STATES = frozenset({"ENABLED", "ELIGIBLE"})
 
 
 class GcloudCommandError(RuntimeError):
@@ -394,7 +396,9 @@ def run_preflight(settings: Settings, runner: CommandRunner) -> GcpPreflightRepo
             )
             for name in settings.gcp.required_services
         }
-        if "UNAVAILABLE" in required_services.values():
+        if not archive_required_services_ready(
+            required_services, settings.gcp.required_services
+        ):
             blockers.append("required_services_unavailable")
 
     try:
@@ -709,6 +713,33 @@ def normalize_preflight_blockers(blockers: object) -> tuple[str, ...]:
     if any(not isinstance(blocker, str) or blocker not in PREFLIGHT_BLOCKER_CODES for blocker in blockers):
         normalized.add(_PREFLIGHT_CONTRACT_MISMATCH)
     return tuple(sorted(normalized))
+
+
+def archive_required_services_ready(
+    required_services: object, required_service_names: object
+) -> bool:
+    """Apply the archive access service contract to a normalized preflight report."""
+    if not isinstance(required_services, dict):
+        return False
+    if not isinstance(required_service_names, Sequence) or isinstance(
+        required_service_names, (str, bytes)
+    ):
+        return False
+    if not all(isinstance(name, str) for name in required_service_names):
+        return False
+    expected_services = set(required_service_names)
+    expected_services.add(_ARCHIVE_STORAGE_SERVICE)
+    if not expected_services.issubset(required_services):
+        return False
+    for name, state in required_services.items():
+        if not isinstance(name, str) or not isinstance(state, str):
+            return False
+        if name == _ARCHIVE_STORAGE_SERVICE:
+            if state != "ENABLED":
+                return False
+        elif state not in _ARCHIVE_NON_STORAGE_READY_STATES:
+            return False
+    return True
 
 
 def _protected_root(root: Path, protected: Path) -> Path:

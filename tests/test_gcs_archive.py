@@ -791,7 +791,11 @@ def test_archive_authority_requires_current_preflight_and_terraform_output() -> 
         project_lifecycle="ACTIVE",
         billing_enabled=True,
         caller_iam_visible=True,
-        required_services={"storage.googleapis.com": "ENABLED"},
+        required_services={
+            "storage.googleapis.com": "ENABLED",
+            "serviceusage.googleapis.com": "ENABLED",
+            "cloudresourcemanager.googleapis.com": "ENABLED",
+        },
         blockers=[],
     )
 
@@ -849,6 +853,85 @@ def test_archive_authority_reports_only_normalized_preflight_blockers(
     assert "raw_token_secret" not in str(raised.value)
     assert "admin_motionexp_com" not in str(raised.value)
     assert "untrusted-project-secret" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "required_services",
+    [
+        {
+            "storage.googleapis.com": "ELIGIBLE",
+            "serviceusage.googleapis.com": "ENABLED",
+            "cloudresourcemanager.googleapis.com": "ENABLED",
+        },
+        {
+            "storage.googleapis.com": "ENABLED",
+            "serviceusage.googleapis.com": "UNKNOWN",
+            "cloudresourcemanager.googleapis.com": "ENABLED",
+        },
+        {
+            "storage.googleapis.com": "ENABLED",
+            "serviceusage.googleapis.com": "UNAVAILABLE",
+            "cloudresourcemanager.googleapis.com": "ENABLED",
+        },
+        {"serviceusage.googleapis.com": "ENABLED"},
+    ],
+)
+def test_archive_authority_rejects_noncanonical_required_service_states(
+    required_services: dict[str, str],
+) -> None:
+    settings, preflight, _client = _authority_fixture()
+    preflight.required_services = required_services
+
+    with pytest.raises(
+        ArchiveError, match=r"^archive preflight is not ready: preflight_contract_mismatch$"
+    ):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: pytest.fail("must not mint token")),
+            client_factory=lambda _token: pytest.fail("must not create Storage client"),
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
+
+
+def test_archive_authority_accepts_eligible_nonstorage_service() -> None:
+    settings, preflight, client = _authority_fixture()
+    preflight.required_services["serviceusage.googleapis.com"] = "ELIGIBLE"
+    preflight.required_services["cloudresourcemanager.googleapis.com"] = "ENABLED"
+    client.bucket("motionexpaiweb-880586285913-hk-movie-rag-tfstate").add(
+        "hk-movie-rag/archive/default.tfstate",
+        _terraform_state("project-a-123-archive", "project-a"),
+        metadata={},
+    )
+
+    authority = establish_archive_authority(
+        settings,
+        "project-a-123-archive",
+        preflight_runner=object(),
+        token_runner=SimpleNamespace(access_token=lambda _account: "exact-token"),
+        client_factory=lambda _token: client,
+        preflight_reader=lambda _settings, _runner: preflight,
+    )
+
+    assert authority.bucket is client.bucket("project-a-123-archive")
+
+
+def test_archive_authority_rejects_empty_preflight_blockers_as_contract_mismatch() -> None:
+    settings, preflight, _client = _authority_fixture()
+    preflight.ready_for_archive = False
+
+    with pytest.raises(
+        ArchiveError, match=r"^archive preflight is not ready: preflight_contract_mismatch$"
+    ):
+        establish_archive_authority(
+            settings,
+            "project-a-123-archive",
+            preflight_runner=object(),
+            token_runner=SimpleNamespace(access_token=lambda _account: pytest.fail("must not mint token")),
+            client_factory=lambda _token: pytest.fail("must not create Storage client"),
+            preflight_reader=lambda _settings, _runner: preflight,
+        )
 
 
 def _assert_exact_token_and_return_client(token: str, client: FakeStorageClient) -> FakeStorageClient:
@@ -948,6 +1031,11 @@ def _authority_fixture() -> tuple[SimpleNamespace, SimpleNamespace, FakeStorageC
             project_id="project-a",
             required_account="admin@example.com",
             archive_bucket_template="{project_id}-{project_number}-archive",
+            required_services=(
+                "storage.googleapis.com",
+                "serviceusage.googleapis.com",
+                "cloudresourcemanager.googleapis.com",
+            ),
         ),
     )
     preflight = SimpleNamespace(
@@ -958,7 +1046,11 @@ def _authority_fixture() -> tuple[SimpleNamespace, SimpleNamespace, FakeStorageC
         project_lifecycle="ACTIVE",
         billing_enabled=True,
         caller_iam_visible=True,
-        required_services={"storage.googleapis.com": "ENABLED"},
+        required_services={
+            "storage.googleapis.com": "ENABLED",
+            "serviceusage.googleapis.com": "ENABLED",
+            "cloudresourcemanager.googleapis.com": "ENABLED",
+        },
         blockers=[],
     )
     client = FakeStorageClient()

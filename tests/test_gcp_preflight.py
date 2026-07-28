@@ -218,6 +218,72 @@ def test_preflight_blocker_normalizer_deduplicates_known_codes_and_replaces_unkn
     ) == ("preflight_contract_mismatch", "services_availability_lookup_timeout")
 
 
+@pytest.mark.parametrize(
+    ("required_services", "expected"),
+    [
+        (
+            {
+                "storage.googleapis.com": "ENABLED",
+                "serviceusage.googleapis.com": "ELIGIBLE",
+                "cloudresourcemanager.googleapis.com": "ENABLED",
+            },
+            True,
+        ),
+        (
+            {
+                "storage.googleapis.com": "ENABLED",
+                "serviceusage.googleapis.com": "ENABLED",
+                "cloudresourcemanager.googleapis.com": "ELIGIBLE",
+            },
+            True,
+        ),
+        (
+            {
+                "storage.googleapis.com": "ELIGIBLE",
+                "serviceusage.googleapis.com": "ENABLED",
+                "cloudresourcemanager.googleapis.com": "ENABLED",
+            },
+            False,
+        ),
+        (
+            {
+                "storage.googleapis.com": "ENABLED",
+                "serviceusage.googleapis.com": "UNKNOWN",
+                "cloudresourcemanager.googleapis.com": "ENABLED",
+            },
+            False,
+        ),
+        (
+            {
+                "storage.googleapis.com": "ENABLED",
+                "serviceusage.googleapis.com": "UNAVAILABLE",
+                "cloudresourcemanager.googleapis.com": "ENABLED",
+            },
+            False,
+        ),
+        (
+            {"storage.googleapis.com": "ENABLED", "serviceusage.googleapis.com": "ENABLED"},
+            False,
+        ),
+        ({"serviceusage.googleapis.com": "ENABLED"}, False),
+    ],
+)
+def test_archive_required_service_contract_is_storage_strict_and_nonstorage_eligible(
+    required_services: dict[str, str], expected: bool
+) -> None:
+    assert (
+        gcp_preflight.archive_required_services_ready(
+            required_services,
+            (
+                "storage.googleapis.com",
+                "serviceusage.googleapis.com",
+                "cloudresourcemanager.googleapis.com",
+            ),
+        )
+        is expected
+    )
+
+
 def test_preflight_fails_closed_on_malformed_account_payload(
     settings: Settings, fake_gcloud: FakeRunner
 ) -> None:

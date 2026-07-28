@@ -24,6 +24,7 @@ from .config import Settings
 from .gcp_preflight import (
     CommandRunner,
     GcpPreflightReport,
+    archive_required_services_ready,
     normalize_preflight_blockers,
     run_preflight,
 )
@@ -540,8 +541,10 @@ def establish_archive_authority(
         or not isinstance(project_number, str)
         or not project_number.isascii()
         or not project_number.isdecimal()
-        or report.required_services.get("storage.googleapis.com") != "ENABLED"
-        or any(state != "ENABLED" for state in report.required_services.values())
+        or not archive_required_services_ready(
+            report.required_services,
+            getattr(settings.gcp, "required_services", ("storage.googleapis.com",)),
+        )
     ):
         raise ArchiveError(
             f"archive preflight is not ready: {_normalized_preflight_blockers(report)}"
@@ -597,7 +600,7 @@ def assert_authority_state_current(authority: ArchiveAuthority) -> None:
 def _normalized_preflight_blockers(report: GcpPreflightReport) -> str:
     """Expose only deterministic normalized blocker codes, never provider diagnostics."""
     normalized = normalize_preflight_blockers(getattr(report, "blockers", None))
-    return ",".join(normalized)
+    return ",".join(normalized) if normalized else "preflight_contract_mismatch"
 
 
 def assert_archive_authority_current(authority: ArchiveAuthority) -> None:
