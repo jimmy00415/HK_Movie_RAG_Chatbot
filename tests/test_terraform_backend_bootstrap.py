@@ -378,6 +378,10 @@ def _target_iam(*, etag: str = "target-etag") -> dict[str, Any]:
     return {
         "bindings": [
             {
+                "role": "roles/storage.legacyBucketOwner",
+                "members": [f"user:{ACCOUNT}"],
+            },
+            {
                 "role": "roles/storage.objectAdmin",
                 "members": [f"user:{ACCOUNT}"],
             }
@@ -1026,6 +1030,10 @@ def test_ensure_mode_creates_only_the_exact_bucket_and_post_verifies(tmp_path: P
         "bindings": [
             {
                 "members": [f"user:{ACCOUNT}"],
+                "role": "roles/storage.legacyBucketOwner",
+            },
+            {
+                "members": [f"user:{ACCOUNT}"],
                 "role": "roles/storage.objectAdmin",
             }
         ],
@@ -1230,6 +1238,10 @@ def test_ensure_mode_hardens_exact_default_iam_with_etag(tmp_path: Path) -> None
             "path": set_call[4],
             "policy": {
                 "bindings": [
+                    {
+                        "members": [f"user:{ACCOUNT}"],
+                        "role": "roles/storage.legacyBucketOwner",
+                    },
                     {
                         "members": [f"user:{ACCOUNT}"],
                         "role": "roles/storage.objectAdmin",

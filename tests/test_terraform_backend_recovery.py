@@ -1,0 +1,627 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_terraform_backend_bootstrap import (
+    ACCOUNT,
+    ARCHIVE_DIR,
+    BACKEND_BUCKET,
+    BACKEND_URI,
+    ORGANIZATION_ID,
+    PROJECT_ID,
+    _accepted_inherited_iam,
+    _organization_iam,
+    _project_iam,
+    _target_iam,
+    _valid_bucket,
+    _valid_preflight,
+)
+
+RECOVERY_SCRIPT = ARCHIVE_DIR / "recover_backend_iam.ps1"
+TEMP_TITLE = "hk-rag-backend-iam-recovery"
+TEMP_DESCRIPTION = "Temporary bucket-scoped access for approved backend IAM recovery."
+TEMP_EXPRESSION = (
+    'resource.type == "storage.googleapis.com/Bucket" && '
+    f'resource.name == "projects/_/buckets/{BACKEND_BUCKET}"'
+)
+
+
+def _lockout_iam(*, etag: str = "lockout-etag") -> dict[str, Any]:
+    return {
+        "bindings": [
+            {
+                "role": "roles/storage.objectAdmin",
+                "members": [f"user:{ACCOUNT}"],
+            }
+        ],
+        "etag": etag,
+        "version": 1,
+    }
+
+
+def _temporary_binding() -> dict[str, Any]:
+    return {
+        "role": "roles/storage.admin",
+        "members": [f"user:{ACCOUNT}"],
+        "condition": {
+            "title": TEMP_TITLE,
+            "description": TEMP_DESCRIPTION,
+            "expression": TEMP_EXPRESSION,
+        },
+    }
+
+
+def _temporary_project_iam(*, etag: str = "temporary-etag") -> dict[str, Any]:
+    policy = deepcopy(_project_iam())
+    policy["bindings"].append(_temporary_binding())
+    policy["etag"] = etag
+    policy["version"] = 3
+    return policy
+
+
+def _valid_state() -> dict[str, Any]:
+    return {
+        "account": ACCOUNT,
+        "configured_account": ACCOUNT,
+        "configured_project": PROJECT_ID,
+        "project": {
+            "projectId": PROJECT_ID,
+            "projectNumber": "880586285913",
+            "lifecycleState": "ACTIVE",
+            "parent": {"type": "organization", "id": ORGANIZATION_ID},
+        },
+        "billing": {"billingEnabled": True, "projectId": PROJECT_ID},
+        "project_iam": _project_iam(),
+        "organization_iam": _organization_iam(),
+        "bucket_status": "forbidden",
+        "bucket": _valid_bucket(),
+        "iam": _lockout_iam(),
+        "project_policy_writes": [],
+        "bucket_policy_writes": [],
+        "file_probes": [],
+    }
+
+
+FAKE_GCLOUD = r'''
+import json
+import os
+from pathlib import Path
+import sys
+
+state_path = Path(os.environ["FAKE_GCLOUD_STATE"])
+log_path = Path(os.environ["FAKE_GCLOUD_LOG"])
+state = json.loads(state_path.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\n")
+
+def persist():
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+def probe_file(path, kind):
+    try:
+        with path.open("a", encoding="utf-8"):
+            pass
+        write_blocked = False
+    except PermissionError:
+        write_blocked = True
+    try:
+        path.unlink()
+        delete_blocked = False
+    except PermissionError:
+        delete_blocked = True
+    state["file_probes"].append({
+        "kind": kind,
+        "path": str(path),
+        "write_blocked": write_blocked,
+        "delete_blocked": delete_blocked,
+    })
+
+def permission_denied(command, permission):
+    return (
+        f"ERROR: (gcloud.storage.buckets.{command}) [admin@motionexp.com] does not "
+        "have permission to access b instance "
+        "[motionexpaiweb-880586285913-hk-movie-rag-tfstate] (or it may not exist): "
+        f"admin@motionexp.com does not have {permission} access to the Google Cloud "
+        f"Storage bucket. Permission '{permission}' denied on resource "
+        "'//storage.googleapis.com/projects/_/buckets/"
+        "motionexpaiweb-880586285913-hk-movie-rag-tfstate' (or it may not exist). "
+        "Remediate access with this Troubleshooter URL or share it with your "
+        "administrator - https://console.cloud.google.com/iam-admin/troubleshooter/"
+        "summary;errorId=opaque-test-id . This command is authenticated as "
+        "admin@motionexp.com which is the active account specified by the "
+        "[core/account] property."
+    )
+
+if args[:2] == ["auth", "list"]:
+    print(json.dumps([{"account": state["account"], "status": "ACTIVE"}]))
+elif args[:2] == ["config", "list"]:
+    print(json.dumps({"core": {
+        "account": state["configured_account"],
+        "project": state["configured_project"],
+    }}))
+elif args[:2] == ["projects", "describe"]:
+    print(json.dumps(state["project"]))
+elif args[:3] == ["billing", "projects", "describe"]:
+    print(json.dumps(state["billing"]))
+elif args[:2] == ["projects", "get-iam-policy"]:
+    pending = state.get("pending_project_iam")
+    remaining = state.get("project_visibility_delay", 0)
+    if pending is not None and remaining > 0:
+        state["project_visibility_delay"] = remaining - 1
+        persist()
+    elif pending is not None:
+        state["project_iam"] = pending
+        state["pending_project_iam"] = None
+        persist()
+    print(json.dumps(state["project_iam"]))
+elif args[:2] == ["projects", "set-iam-policy"]:
+    policy_path = Path(args[3])
+    policy = json.loads(policy_path.read_text(encoding="utf-8-sig"))
+    probe_file(policy_path, "project-policy")
+    state["project_policy_writes"].append({"path": str(policy_path), "policy": policy})
+    if policy.get("etag") != state["project_iam"].get("etag"):
+        persist()
+        print("ERROR: project IAM etag precondition failed", file=sys.stderr)
+        raise SystemExit(1)
+    result = deepcopy = json.loads(json.dumps(policy))
+    result["etag"] = "project-etag-after-set"
+    if not any("condition" in binding for binding in result["bindings"]):
+        result["version"] = 1
+    if state.get("unexpected_project_after_write"):
+        result["bindings"].append({
+            "role": "roles/viewer", "members": ["user:outsider@example.com"]
+        })
+    delay = state.get("next_project_visibility_delay", 0)
+    if delay:
+        state["pending_project_iam"] = result
+        state["project_visibility_delay"] = delay
+    else:
+        state["project_iam"] = result
+    if any(binding.get("condition", {}).get("title") == "hk-rag-backend-iam-recovery"
+           for binding in result["bindings"]):
+        delay = state.get("next_bucket_access_delay", 0)
+        if delay:
+            state["bucket_access_delay"] = delay
+        else:
+            state["bucket_status"] = "exists"
+    persist()
+    print(json.dumps(result))
+elif args[:2] == ["organizations", "get-iam-policy"]:
+    print(json.dumps(state["organization_iam"]))
+elif args[:3] == ["storage", "buckets", "describe"]:
+    if state["bucket_status"] == "forbidden":
+        remaining = state.get("bucket_access_delay", 0)
+        if remaining > 0:
+            state["bucket_access_delay"] = remaining - 1
+            persist()
+            print(
+                state.get(
+                    "bucket_permission_error",
+                    permission_denied("describe", "storage.buckets.get"),
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        state["bucket_status"] = "exists"
+        persist()
+    print(json.dumps(state["bucket"]))
+elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
+    remaining_permission = state.get("bucket_iam_access_delay", 0)
+    if remaining_permission > 0:
+        state["bucket_iam_access_delay"] = remaining_permission - 1
+        persist()
+        print(
+            state.get(
+                "bucket_iam_permission_error",
+                permission_denied("get-iam-policy", "storage.buckets.getIamPolicy"),
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    pending = state.get("pending_bucket_iam")
+    remaining = state.get("bucket_visibility_delay", 0)
+    if pending is not None and remaining > 0:
+        state["bucket_visibility_delay"] = remaining - 1
+        persist()
+    elif pending is not None:
+        state["iam"] = pending
+        state["pending_bucket_iam"] = None
+        persist()
+    print(json.dumps(state["iam"]))
+elif args[:3] == ["storage", "buckets", "set-iam-policy"]:
+    policy_path = Path(args[4])
+    policy = json.loads(policy_path.read_text(encoding="utf-8-sig"))
+    probe_file(policy_path, "bucket-policy")
+    requested_etag = next(
+        (arg.removeprefix("--etag=") for arg in args if arg.startswith("--etag=")), None
+    )
+    state["bucket_policy_writes"].append({
+        "etag": requested_etag, "path": str(policy_path), "policy": policy
+    })
+    if requested_etag != state["iam"].get("etag"):
+        persist()
+        print("ERROR: bucket IAM etag precondition failed", file=sys.stderr)
+        raise SystemExit(1)
+    result = {**policy, "etag": "bucket-etag-after-set"}
+    if state.get("unexpected_bucket_after_write"):
+        result["bindings"].append({
+            "role": "roles/storage.objectViewer",
+            "members": ["user:outsider@example.com"],
+        })
+    delay = state.get("next_bucket_visibility_delay", 0)
+    if delay:
+        state["pending_bucket_iam"] = result
+        state["bucket_visibility_delay"] = delay
+    else:
+        state["iam"] = result
+    persist()
+    print(json.dumps(result))
+else:
+    print(f"unexpected fake gcloud argv: {args!r}", file=sys.stderr)
+    raise SystemExit(2)
+'''
+
+
+def _run_recovery(
+    tmp_path: Path,
+    *,
+    mode: str = "Check",
+    state: dict[str, Any] | None = None,
+    preflight: dict[str, Any] | None = None,
+    acceptance: dict[str, Any] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, Any]]:
+    assert RECOVERY_SCRIPT.exists(), "dedicated recovery script is missing"
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    assert powershell is not None
+
+    preflight_path = tmp_path / "preflight.json"
+    state_path = tmp_path / "state.json"
+    log_path = tmp_path / "calls.jsonl"
+    acceptance_path = tmp_path / "inherited_iam_acceptance.json"
+    fake_sdk = tmp_path / "fake-cloud-sdk"
+    fake_bin = fake_sdk / "bin"
+    fake_lib = fake_sdk / "lib"
+    fake_bin.mkdir(parents=True)
+    fake_lib.mkdir(parents=True)
+    fake_python = fake_lib / "gcloud.py"
+    fake_command = fake_bin / "gcloud.ps1"
+    preflight_path.write_text(json.dumps(preflight or _valid_preflight()), encoding="utf-8")
+    state_path.write_text(json.dumps(state or _valid_state()), encoding="utf-8")
+    acceptance_path.write_text(
+        json.dumps(acceptance or _accepted_inherited_iam()), encoding="utf-8"
+    )
+    fake_python.write_text(FAKE_GCLOUD, encoding="utf-8")
+    fake_command.write_text("# fake gcloud launcher marker\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["FAKE_GCLOUD_STATE"] = str(state_path)
+    env["FAKE_GCLOUD_LOG"] = str(log_path)
+    env["CLOUDSDK_PYTHON"] = sys.executable
+    completed = subprocess.run(
+        [
+            powershell,
+            "-NoProfile",
+            "-File",
+            str(RECOVERY_SCRIPT),
+            "-Mode",
+            mode,
+            "-PreflightPath",
+            str(preflight_path),
+            "-InheritedIamAcceptancePath",
+            str(acceptance_path),
+            "-GcloudExecutable",
+            str(fake_command),
+            "-MaxProbeAttempts",
+            "5",
+            "-ProbeIntervalSeconds",
+            "0",
+        ],
+        cwd=ARCHIVE_DIR.parents[2],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    calls = []
+    if log_path.exists():
+        calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    return completed, calls, final_state
+
+
+def _writes(calls: list[list[str]]) -> list[list[str]]:
+    return [
+        call
+        for call in calls
+        if call[:2] == ["projects", "set-iam-policy"]
+        or call[:3] == ["storage", "buckets", "set-iam-policy"]
+    ]
+
+
+def test_check_reports_lockout_without_mutation(tmp_path: Path) -> None:
+    completed, calls, _ = _run_recovery(tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {
+        "bucket": BACKEND_BUCKET,
+        "mode": "Check",
+        "mutated": False,
+        "status": "requires_temporary_grant",
+    }
+    assert _writes(calls) == []
+
+
+def test_grant_temporary_writes_exact_conditional_full_policy_once(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["next_project_visibility_delay"] = 2
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="GrantTemporary", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "temporary_granted"
+    writes = _writes(calls)
+    assert len(writes) == 1
+    write = writes[0]
+    assert write[:3] == ["projects", "set-iam-policy", PROJECT_ID]
+    assert write[4:] == [f"--account={ACCOUNT}", "--quiet", "--format=json"]
+    record = final_state["project_policy_writes"][0]
+    assert record["policy"] == {
+        "bindings": _accepted_inherited_iam()["project_policy"]["policy"]["bindings"]
+        + [_temporary_binding()],
+        "etag": "live-project-etag",
+        "version": 3,
+    }
+    assert not Path(record["path"]).exists()
+    assert final_state["file_probes"] == [
+        {
+            "kind": "project-policy",
+            "path": record["path"],
+            "write_blocked": True,
+            "delete_blocked": True,
+        }
+    ]
+    assert len([call for call in calls if call[:2] == ["projects", "set-iam-policy"]]) == 1
+    assert len([call for call in calls if call[:2] == ["projects", "get-iam-policy"]]) >= 3
+
+
+def test_grant_waits_on_exact_live_bucket_permission_errors_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    state = _valid_state()
+    state["next_bucket_access_delay"] = 2
+    state["bucket_iam_access_delay"] = 1
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="GrantTemporary", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "temporary_granted"
+    assert len(_writes(calls)) == 1
+    assert len(
+        [call for call in calls if call[:3] == ["storage", "buckets", "describe"]]
+    ) == 4
+    assert len(
+        [
+            call
+            for call in calls
+            if call[:3] == ["storage", "buckets", "get-iam-policy"]
+        ]
+    ) == 2
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "ERROR: HTTPError 403: generic forbidden",
+        (
+            "ERROR: (gcloud.storage.buckets.describe) [admin@motionexp.com] does not "
+            "have storage.buckets.get access. Permission denied 403 plus unrelated error."
+        ),
+    ],
+)
+def test_grant_rejects_nonexact_permission_errors_without_rewriting(
+    tmp_path: Path, error_text: str
+) -> None:
+    state = _valid_state()
+    state["next_bucket_access_delay"] = 2
+    state["bucket_permission_error"] = error_text
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="GrantTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert len(_writes(calls)) == 1
+
+
+def test_check_rejects_nonexact_get_iam_permission_error(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    state["bucket_iam_access_delay"] = 1
+    state["bucket_iam_permission_error"] = (
+        "ERROR: HTTPError 403: generic getIamPolicy permission failure"
+    )
+    completed, calls, _ = _run_recovery(tmp_path, state=state)
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+
+
+def test_repair_bucket_requires_exact_lockout_policy_and_uses_etag(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    state["next_bucket_visibility_delay"] = 2
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RepairBucket", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "bucket_repaired"
+    writes = _writes(calls)
+    assert len(writes) == 1
+    assert writes[0][:4] == ["storage", "buckets", "set-iam-policy", BACKEND_URI]
+    assert writes[0][5:] == [
+        f"--project={PROJECT_ID}",
+        f"--account={ACCOUNT}",
+        "--etag=lockout-etag",
+        "--quiet",
+        "--format=json",
+    ]
+    record = final_state["bucket_policy_writes"][0]
+    assert record["policy"] == {
+        "bindings": _target_iam()["bindings"],
+        "version": 1,
+    }
+    assert not Path(record["path"]).exists()
+    assert len([call for call in calls if call[:3] == ["storage", "buckets", "set-iam-policy"]]) == 1
+    assert len([call for call in calls if call[:3] == ["storage", "buckets", "get-iam-policy"]]) >= 3
+
+
+def test_revoke_temporary_restores_exact_baseline_and_final_verifies(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+    state["next_project_visibility_delay"] = 2
+    completed, calls, final_state = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "recovery_complete"
+    writes = _writes(calls)
+    assert len(writes) == 1
+    record = final_state["project_policy_writes"][0]
+    assert record["policy"] == {
+        "bindings": _accepted_inherited_iam()["project_policy"]["policy"]["bindings"],
+        "etag": "temporary-etag",
+        "version": 3,
+    }
+    assert final_state["project_iam"] == {
+        **_accepted_inherited_iam()["project_policy"]["policy"],
+        "etag": "project-etag-after-set",
+    }
+    assert final_state["iam"] == _target_iam()
+    assert not Path(record["path"]).exists()
+    assert len([call for call in calls if call[:2] == ["projects", "set-iam-policy"]]) == 1
+    assert calls[-1][:3] == ["storage", "buckets", "get-iam-policy"]
+
+
+@pytest.mark.parametrize("scope", ["project", "organization"])
+def test_grant_blocks_inherited_iam_drift_before_any_write(
+    tmp_path: Path, scope: str
+) -> None:
+    state = _valid_state()
+    state[f"{scope}_iam"]["bindings"].append(
+        {"role": "roles/viewer", "members": ["user:outsider@example.com"]}
+    )
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="GrantTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+
+
+def test_repair_blocks_noncanonical_bucket_policy_before_write(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    state["iam"]["bindings"][0]["members"].append("user:outsider@example.com")
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="RepairBucket", state=state
+    )
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+
+
+@pytest.mark.parametrize("mutation", ["expression", "title", "member"])
+def test_repair_blocks_nonexact_temporary_binding_before_bucket_access(
+    tmp_path: Path, mutation: str
+) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    temporary = state["project_iam"]["bindings"][-1]
+    if mutation == "expression":
+        temporary["condition"]["expression"] = "true"
+    elif mutation == "title":
+        temporary["condition"]["title"] = "wrong-title"
+    else:
+        temporary["members"] = ["user:outsider@example.com"]
+    state["bucket_status"] = "exists"
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="RepairBucket", state=state
+    )
+
+    assert completed.returncode != 0
+    assert not any(call[:2] == ["storage", "buckets"] for call in calls)
+    assert _writes(calls) == []
+
+
+def test_revoke_blocks_until_durable_bucket_target_is_verified(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["project_iam"] = _temporary_project_iam()
+    state["bucket_status"] = "exists"
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode != 0
+    assert _writes(calls) == []
+
+
+@pytest.mark.parametrize("phase", ["GrantTemporary", "RepairBucket"])
+def test_post_write_unrelated_drift_fails_without_repeating_write(
+    tmp_path: Path, phase: str
+) -> None:
+    state = _valid_state()
+    if phase == "GrantTemporary":
+        state["unexpected_project_after_write"] = True
+    else:
+        state["project_iam"] = _temporary_project_iam()
+        state["bucket_status"] = "exists"
+        state["unexpected_bucket_after_write"] = True
+    completed, calls, _ = _run_recovery(tmp_path, mode=phase, state=state)
+
+    assert completed.returncode != 0
+    assert len(_writes(calls)) == 1
+
+
+def test_final_state_is_idempotently_reported_without_write(tmp_path: Path) -> None:
+    state = _valid_state()
+    state["bucket_status"] = "exists"
+    state["iam"] = _target_iam()
+    completed, calls, _ = _run_recovery(
+        tmp_path, mode="RevokeTemporary", state=state
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["status"] == "recovery_complete"
+    assert _writes(calls) == []
+
+
+def test_recovery_interface_has_no_token_or_http_transport_path() -> None:
+    source = RECOVERY_SCRIPT.read_text(encoding="utf-8")
+
+    for forbidden in (
+        "Invoke-RestMethod",
+        "Invoke-WebRequest",
+        "print-access-token",
+        "Authorization",
+        "Bearer ",
+    ):
+        assert forbidden not in source

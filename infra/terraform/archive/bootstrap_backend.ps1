@@ -29,6 +29,7 @@ $ExpectedLabels = [ordered]@{
     'purpose' = 'terraform-state'
 }
 $ExpectedTargetIamBindings = [ordered]@{
+    'roles/storage.legacyBucketOwner' = @("user:$ExpectedAccount")
     'roles/storage.objectAdmin' = @("user:$ExpectedAccount")
 }
 $ExpectedDefaultIamBindings = [ordered]@{
@@ -607,6 +608,10 @@ function Set-TargetBucketIamPolicy {
 
     $policyFile = New-TemporaryJsonFile -Value ([ordered]@{
             bindings = @(
+                [ordered]@{
+                    role = 'roles/storage.legacyBucketOwner'
+                    members = @("user:$ExpectedAccount")
+                },
                 [ordered]@{
                     role = 'roles/storage.objectAdmin'
                     members = @("user:$ExpectedAccount")

@@ -21,11 +21,14 @@ The script defaults to `-Mode Check`, which is read-only. Before it reports read
 
 Bucket metadata is read with exact `gcloud storage buckets describe ... --raw --format=json` arguments. The fail-closed validator therefore consumes the raw Storage API camelCase schema, including `projectNumber`; the standardized snake_case output returned without `--raw` is not accepted as ownership or security evidence.
 
-The exact target direct policy is one binding and no other binding:
+The exact target direct policy is two bindings for the operator and no other binding:
 
 ```text
+roles/storage.legacyBucketOwner -> user:admin@motionexp.com
 roles/storage.objectAdmin -> user:admin@motionexp.com
 ```
+
+`roles/storage.legacyBucketOwner` is granted directly on this bucket, never at project scope. It supplies the bucket metadata and bucket-IAM permissions needed to verify and maintain the backend without granting project-wide Storage administration. `roles/storage.objectAdmin` supplies the state-object permissions. Removing the bucket-owner binding can leave an operator able to manage objects but unable to verify or repair the bucket itself.
 
 When the bucket is absent, explicit `-Mode Ensure` uses only `gcloud storage` commands. Creation fixes `US-CENTRAL1`, uniform bucket-level access, enforced public access prevention, and seven-day soft delete; the immediately following update enables versioning and sets exactly these provenance labels:
 
@@ -68,6 +71,8 @@ pwsh -NoProfile -File infra/terraform/archive/bootstrap_backend.ps1 -Mode Ensure
 ```
 
 If bucket creation succeeds but a later label, versioning, IAM, or post-verification step fails, stop automation. Do not delete, recreate, or automatically adopt the partially created bucket, and do not bypass the required provenance labels. Under separate recovery authorization, manually inspect the exact bucket metadata, versioning and recovery settings, direct bucket IAM, current inherited project and organization IAM, and Cloud Audit Logs for the failed attempt. Compare all evidence with this contract, resolve the discrepancy explicitly, and only then rerun Check. A partial bucket without the exact bootstrap labels is intentionally non-adoptable by this script.
+
+If the direct policy is the specifically observed object-admin-only lockout policy, do not weaken this bootstrap's inherited-IAM gate and do not retry `Ensure`. Use the separately reviewed, fail-closed [backend IAM recovery runbook](RECOVERY.md). Its temporary `roles/storage.admin` grant is a conditional project binding restricted to the exact backend bucket, and its final durable policy is the two-binding target above.
 
 After the backend reports `ready_existing` or a verified mutation result, establish explicit short-lived Terraform authentication immediately before any separately approved remote initialization, plan, or apply. The preferred procedure is:
 
