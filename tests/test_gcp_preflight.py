@@ -386,6 +386,70 @@ def test_gcloud_runner_is_bounded_shell_false_and_parses_json(
     }
 
 
+def test_identity_validation_uses_scalar_config_values_and_allows_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert "--format=value" not in argv
+        assert argv[:3] == ["gcloud", "config", "get-value"]
+        return subprocess.CompletedProcess(argv, 0, "(unset)\n", "diagnostic-secret")
+
+    monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
+
+    GcloudJsonRunner(executable="gcloud").validate_identity()
+
+    assert calls == [
+        ["gcloud", "config", "get-value", "auth/access_token_file"],
+        ["gcloud", "config", "get-value", "auth/credential_file_override"],
+        ["gcloud", "config", "get-value", "auth/impersonate_service_account"],
+    ]
+
+
+def test_identity_validation_rejects_configured_override_without_leaking_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, "C:/private/credential.json\n", "diagnostic-secret")
+
+    monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
+
+    with pytest.raises(GcloudCommandError) as raised:
+        GcloudJsonRunner(executable="gcloud").validate_identity()
+
+    assert raised.value.reason == "identity_override_configured"
+    assert "credential.json" not in repr(raised.value)
+    assert "diagnostic-secret" not in repr(raised.value)
+
+
+@pytest.mark.parametrize(
+    "effect",
+    [
+        subprocess.CompletedProcess(["gcloud"], 1, "value-secret", "diagnostic-secret"),
+        subprocess.TimeoutExpired(["gcloud"], 60, output="value-secret", stderr="diagnostic-secret"),
+    ],
+)
+def test_identity_validation_fails_closed_without_leaking_provider_output(
+    monkeypatch: pytest.MonkeyPatch,
+    effect: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired,
+) -> None:
+    def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if isinstance(effect, subprocess.TimeoutExpired):
+            raise effect
+        return effect
+
+    monkeypatch.setattr("hk_movie_rag.gcp_preflight.subprocess.run", fake_run)
+
+    with pytest.raises(GcloudCommandError) as raised:
+        GcloudJsonRunner(executable="gcloud").validate_identity()
+
+    assert raised.value.reason == "identity_config_unavailable"
+    assert "value-secret" not in repr(raised.value)
+    assert "diagnostic-secret" not in repr(raised.value)
+
+
 @pytest.mark.parametrize(
     ("effect", "reason"),
     [

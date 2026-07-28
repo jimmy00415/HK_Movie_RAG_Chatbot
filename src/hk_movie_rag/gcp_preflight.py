@@ -133,7 +133,7 @@ class GcloudJsonRunner:
         ):
             try:
                 completed = subprocess.run(
-                    [self._executable, "config", "get-value", property_name, "--format=value"],
+                    [self._executable, "config", "get-value", property_name],
                     capture_output=True,
                     check=False,
                     shell=False,
