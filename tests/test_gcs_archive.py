@@ -1000,7 +1000,7 @@ def _terraform_state(bucket: str, project: str) -> bytes:
                     "instances": [
                         {
                             "attributes": {
-                                "bucket": bucket,
+                                "bucket": f"b/{bucket}",
                                 "policy_data": json.dumps(
                                     {
                                         "bindings": [
@@ -1124,6 +1124,33 @@ def test_terraform_state_rejects_noncanonical_provider_soft_delete_policy(
     state["resources"][0]["instances"][0]["attributes"]["soft_delete_policy"] = policy
 
     with pytest.raises(ArchiveError, match="archive bucket is invalid"):
+        gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
+def test_terraform_state_accepts_locked_provider_canonical_iam_bucket_reference() -> None:
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+
+    gcs_archive._validate_terraform_state(state, bucket, "project-a")
+
+
+@pytest.mark.parametrize(
+    "iam_bucket",
+    [
+        "project-a-123-archive",
+        "b/project-a-123-archive/extra",
+        "b/other-archive",
+        "x/project-a-123-archive",
+        "b/",
+    ],
+)
+def test_terraform_state_rejects_noncanonical_iam_bucket_reference(iam_bucket: str) -> None:
+    """Fails if raw or extended IAM bucket references can authorize the archive policy."""
+    bucket = "project-a-123-archive"
+    state = json.loads(_terraform_state(bucket, "project-a"))
+    state["resources"][2]["instances"][0]["attributes"]["bucket"] = iam_bucket
+
+    with pytest.raises(ArchiveError, match="IAM resource is invalid"):
         gcs_archive._validate_terraform_state(state, bucket, "project-a")
 
 

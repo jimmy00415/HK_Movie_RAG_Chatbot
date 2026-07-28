@@ -794,7 +794,7 @@ def _validate_terraform_state(state: dict[str, object], bucket: str, project: st
     ):
         raise ArchiveError("Terraform authority writer resource is invalid")
     iam_resource = addresses[("google_storage_bucket_iam_policy", "archive_writer")]
-    if iam_resource.get("bucket") != bucket or not _valid_iam_policy_data(
+    if iam_resource.get("bucket") != f"b/{bucket}" or not _valid_iam_policy_data(
         iam_resource.get("policy_data"), expected_writer
     ):
         raise ArchiveError("Terraform authority IAM resource is invalid")
