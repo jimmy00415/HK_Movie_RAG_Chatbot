@@ -107,17 +107,27 @@ any source move.
 
 For each target, execution fully revalidates the source, creates only its bound empty slot
 parents, and fsyncs an `in_progress` intent containing the exact source, slot, and proof before
-the atomic rename. It then revalidates the complete identity/hash proof at that slot before
-adding the target to `quarantined_targets` and fsyncing the acceptance checkpoint. It never
-overwrites or rolls back either namespace. If the old path is recreated, the new content is
-preserved outside the quarantined target and execution reports failure. If post-move proof
-fails, the slot is preserved but is not accepted as quarantined.
+the atomic rename. During acceptance it holds no-write/no-delete handles for the complete slot
+tree, proves the slot, appends a provisional accepted checkpoint that retains the active intent,
+then immediately proves both source absence and the slot again. A gap mutation produces a later
+overriding failed checkpoint that excludes the current target. Only a successful post-append
+proof is followed by the stable checkpoint without an intent. It never overwrites or rolls back
+either namespace. If the old path is recreated, the new content is preserved outside the
+quarantined target and execution reports failure. If post-move proof fails, the slot is preserved
+but is not accepted as quarantined.
+
+Acceptance is proof at that exact point in time. The held handles close after post-append proof;
+they do not promise permanent immutability of an externally writable quarantine tree. Detecting
+later drift requires a new explicit verification.
 
 A short write, disk-full error, fsync failure, or process interruption can damage only the
 journal tail. `recover_cleanup_report_checkpoint()` returns the last complete schema-valid
-line. `assess_cleanup_recovery()` then read-only classifies the active intent from the exact
-source/slot presence and bound proof as `no_intent`, `not_moved`, `quarantined`, or
-`conflict`; it never moves or overwrites either path. The report embeds the reviewed inventory,
+line without first requiring an intentionally moved source root to exist.
+`assess_cleanup_recovery()` then strictly validates the configured roots and external quarantine
+and read-only classifies an active intent from the exact source/slot presence and bound proof as
+`no_intent`, `not_moved`, `quarantined`, or `conflict`; only the exact active root target may be
+absent while that intent is assessed. It never moves or overwrites either path. The report embeds
+the reviewed inventory,
 duplicate-proof, archive-verification, plan and per-target size/source-hash/content-proof
 bindings. CLI stdout remains a single final report object on ordinary completion/failure; the
 on-disk `report.json` is the durable JSONL history.

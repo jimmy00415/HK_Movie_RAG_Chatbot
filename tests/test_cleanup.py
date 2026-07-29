@@ -495,6 +495,207 @@ def test_cleanup_recovery_revalidates_external_quarantine_root(
         )
 
 
+def test_cleanup_recovery_reads_normal_complete_quarantine(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    report = _execute(plan, cleanup_inputs)
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert report.status == "quarantined"
+    assert recovered["status"] == "quarantined"
+    assert recovery.state == "no_intent"
+
+
+def test_cleanup_recovery_without_intent_rejects_missing_source_root(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(plan, "prepared", ()),
+    ):
+        pass
+    missing_root = cleanup_inputs.root / "posters1"
+    missing_root.rename(cleanup_inputs.root.parent / "held-no-intent-root")
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovered["status"] == "prepared"
+    with pytest.raises(CleanupError, match="missing"):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_recovery_classifies_final_posters1_after_acceptance_write_failure(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[-1]
+    assert target.relative_path == "posters1"
+    original_write_all = cleanup._write_all
+    writes = 0
+
+    def fail_final_provisional_acceptance(
+        descriptor: int,
+        content: bytes,
+    ) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 12:
+            cleanup.os.write(descriptor, content[: max(1, len(content) // 3)])
+            raise OSError("simulated final acceptance write failure")
+        original_write_all(descriptor, content)
+
+    monkeypatch.setattr(cleanup, "_write_all", fail_final_provisional_acceptance)
+
+    with pytest.raises(CleanupError, match="publish cleanup report"):
+        _execute(plan, cleanup_inputs)
+
+    source = cleanup_inputs.root / "posters1"
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    assert not source.exists()
+    assert slot.exists()
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovered["intent"]["source_relative_path"] == "posters1"
+    assert recovery.state == "quarantined"
+
+
+def test_cleanup_recovery_rejects_missing_non_target_source_root_after_journal_read(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[-1]
+    assert target.relative_path == "posters1"
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(plan, "prepared", ()),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    (cleanup_inputs.root / "posters1").rename(slot)
+    missing_root = cleanup_inputs.root / "FinalDelivery_2026-07-16"
+    missing_root.rename(cleanup_inputs.root.parent / "held-non-target-root")
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovered["status"] == "in_progress"
+    with pytest.raises(
+        CleanupError,
+        match="recovery non-target source root is missing",
+    ):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_recovery_allows_exact_active_target_root_to_be_absent(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[-1]
+    assert target.relative_path == "posters1"
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(plan, "prepared", ()),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    (cleanup_inputs.root / "posters1").rename(slot)
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovered["status"] == "in_progress"
+    assert recovery.state == "quarantined"
+
+
 def test_cleanup_crash_after_move_recovers_from_durable_intent(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -667,6 +868,94 @@ def test_cleanup_mutation_before_acceptance_checkpoint_is_never_accepted(
     assert (slot / "a.jpg").read_bytes() == b"mutated-before-acceptance"
 
 
+def test_cleanup_slot_rewrite_after_final_proof_before_acceptance_is_overridden(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    original_publish = cleanup._ReportReservation.publish
+    scheduled = False
+
+    def rewrite_before_acceptance_append(
+        reservation: cleanup._ReportReservation,
+        report: cleanup.CleanupReport,
+    ) -> None:
+        nonlocal scheduled
+        if not scheduled and target.relative_path in report.quarantined_targets:
+            scheduled = True
+            (slot / "a.jpg").write_bytes(b"rewrite-in-final-append-gap")
+        original_publish(reservation, report)
+
+    monkeypatch.setattr(
+        cleanup._ReportReservation,
+        "publish",
+        rewrite_before_acceptance_append,
+    )
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert scheduled is True
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    records = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    assert records[-1]["status"] == "failed"
+    assert records[-1]["quarantined_targets"] == []
+    assert records[-1]["intent"]["source_relative_path"] == target.relative_path
+
+
+def test_cleanup_source_recreation_after_final_absence_check_is_overridden(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    original_lstat = Path.lstat
+    source_absence_checks = 0
+    scheduled = False
+
+    def recreate_after_final_source_absence(path: Path) -> os.stat_result:
+        nonlocal source_absence_checks, scheduled
+        if path == source and slot.exists():
+            source_absence_checks += 1
+            try:
+                return original_lstat(path)
+            except FileNotFoundError:
+                if source_absence_checks == 2:
+                    scheduled = True
+                    source.mkdir(parents=True)
+                    (source / "new.txt").write_text("gap-content", encoding="utf-8")
+                raise
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", recreate_after_final_source_absence)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert scheduled is True
+    assert (source / "new.txt").read_text(encoding="utf-8") == "gap-content"
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    records = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    assert any(
+        record["status"] == "in_progress"
+        and record["quarantined_targets"] == [target.relative_path]
+        and record["intent"]["source_relative_path"] == target.relative_path
+        for record in records
+    )
+    assert records[-1]["status"] == "failed"
+    assert records[-1]["quarantined_targets"] == []
+
+
 def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -686,8 +975,9 @@ def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
     report = _execute(plan, cleanup_inputs)
 
     assert report.status == "failed"
-    assert report.quarantined_targets == (plan.targets[0].relative_path,)
-    assert report.failure_reason == "original target recreated after quarantine move"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    assert report.failure_reason == "original target recreated before quarantine acceptance"
     source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
     assert (source / "unauthorized.txt").read_text(encoding="utf-8") == "new"
     slot = cleanup_inputs.quarantine_root / PurePosixPath(

@@ -41,6 +41,12 @@ class CleanupError(ValueError):
     """Raised before cleanup whenever immutable evidence or a target is unsafe."""
 
 
+class _AcceptancePublishFailure(Exception):
+    def __init__(self, error: CleanupError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 @dataclass(frozen=True)
 class _CleanupAuthority:
     archive_report_sha256: str
@@ -504,34 +510,49 @@ def execute_cleanup(
                             )
                             reservation.publish(failed)
                             return failed
-                        source_recreated = False
                         try:
-                            absolute.lstat()
-                        except FileNotFoundError:
-                            pass
-                        except OSError:
+                            _require_source_namespace_absent(absolute)
+                        except CleanupError:
                             failed = _failed_report(
                                 plan,
                                 quarantined_targets,
                                 target.relative_path,
-                                "cannot confirm source namespace after quarantine",
+                                "original target recreated before quarantine acceptance",
+                                intent=intent,
                             )
                             reservation.publish(failed)
                             return failed
-                        else:
-                            source_recreated = True
+                        provisionally_accepted = [
+                            *quarantined_targets,
+                            target.relative_path,
+                        ]
                         try:
-                            with _locked_output_ancestors(
-                                quarantine, quarantined.parent
+                            with _hold_quarantine_acceptance_tree(
+                                slot_root,
+                                target,
+                                evidence.entries,
                             ):
                                 _require_external_quarantine_binding(
                                     plan,
                                     root_created=True,
                                     expected_root_identity=quarantine_identity,
                                 )
-                                _revalidate_target(
+                                _verify_target_bindings(
                                     slot_root, target, evidence.entries
                                 )
+                                try:
+                                    reservation.publish(
+                                        _report_for(
+                                            plan,
+                                            "in_progress",
+                                            provisionally_accepted,
+                                            intent=intent,
+                                            active_target=target.relative_path,
+                                        )
+                                    )
+                                except CleanupError as exc:
+                                    raise _AcceptancePublishFailure(exc) from exc
+                                _require_source_namespace_absent(absolute)
                                 _verify_target_bindings(
                                     slot_root, target, evidence.entries
                                 )
@@ -540,6 +561,8 @@ def execute_cleanup(
                                     root_created=True,
                                     expected_root_identity=quarantine_identity,
                                 )
+                        except _AcceptancePublishFailure as exc:
+                            raise exc.error
                         except (CleanupError, OSError, PosterError):
                             failed = _failed_report(
                                 plan,
@@ -551,15 +574,6 @@ def execute_cleanup(
                             reservation.publish(failed)
                             return failed
                         quarantined_targets.append(target.relative_path)
-                        if source_recreated:
-                            failed = _failed_report(
-                                plan,
-                                quarantined_targets,
-                                target.relative_path,
-                                "original target recreated after quarantine move",
-                            )
-                            reservation.publish(failed)
-                            return failed
                         reservation.publish(
                             _report_for(
                                 plan,
@@ -618,7 +632,7 @@ def recover_cleanup_report_checkpoint(
 ) -> dict[str, Any]:
     """Return the last complete, schema-valid record from the append-only report."""
     root = _workspace_root(repo_root)
-    protected = _validate_source_roots(root, protected_roots)
+    protected = _configured_source_root_paths(root, protected_roots)
     artifact = _exact_artifact_input(
         root, path, _REPORT_OUTPUT, protected, "cleanup report"
     )
@@ -651,8 +665,19 @@ def assess_cleanup_recovery(
         repo_root=repo_root,
         protected_roots=protected_roots,
     )
+    root = _workspace_root(repo_root)
+    reported_quarantine_root = Path(
+        cast(str, checkpoint.get("quarantine_root"))
+    )
     payload = checkpoint.get("intent")
     if payload is None:
+        if checkpoint.get("status") == "prepared":
+            _validate_source_roots(root, protected_roots)
+        _validate_recovery_quarantine_root(
+            root,
+            reported_quarantine_root,
+            require_present=checkpoint.get("status") != "prepared",
+        )
         return QuarantineRecovery("no_intent", None, None, None)
     intent = _parse_quarantine_intent(payload)
     targets = checkpoint.get("targets")
@@ -674,17 +699,18 @@ def assess_cleanup_recovery(
         or target.content_digest != intent.content_digest
     ):
         raise CleanupError("cleanup recovery intent proof is invalid")
-    root = _workspace_root(repo_root)
     try:
         _valid_relative_path(intent.source_relative_path)
     except ArchiveError as exc:
         raise CleanupError("cleanup recovery source path is invalid") from exc
     if not _is_below_source_root(intent.source_relative_path):
         raise CleanupError("cleanup recovery source path is invalid")
-    source = root / PurePosixPath(intent.source_relative_path)
-    reported_quarantine_root = Path(
-        cast(str, checkpoint.get("quarantine_root"))
+    _validate_recovery_source_roots(
+        root,
+        protected_roots,
+        active_target=intent.source_relative_path,
     )
+    source = root / PurePosixPath(intent.source_relative_path)
     slot = PurePosixPath(intent.quarantine_slot)
     if (
         not reported_quarantine_root.is_absolute()
@@ -696,10 +722,10 @@ def assess_cleanup_recovery(
         or PurePosixPath(*slot.parts[1:]) != PurePosixPath(target.relative_path)
     ):
         raise CleanupError("cleanup recovery path binding is invalid")
-    quarantine_root, _ = _validate_external_quarantine_root(
+    quarantine_root = _validate_recovery_quarantine_root(
         root,
         reported_quarantine_root,
-        require_absent=False,
+        require_present=True,
     )
     if os.path.normcase(str(quarantine_root)) != os.path.normcase(
         str(reported_quarantine_root)
@@ -1435,6 +1461,112 @@ def _verify_target_bindings(
     )
 
 
+@contextmanager
+def _hold_quarantine_acceptance_tree(
+    slot_root: Path,
+    target: CleanupTarget,
+    entries: Sequence[InventoryEntry],
+) -> Iterator[None]:
+    """Hold the complete slot tree against write/delete through acceptance."""
+    descriptors: list[
+        tuple[Path, int, DirectoryBinding | SourceBinding]
+    ] = []
+    try:
+        for directory_binding in target.directories:
+            path = slot_root / PurePosixPath(directory_binding.relative_path)
+            descriptor = _open_quarantine_acceptance_descriptor(
+                path, directory=True
+            )
+            descriptors.append((path, descriptor, directory_binding))
+        for source_binding in target.sources:
+            path = slot_root / PurePosixPath(source_binding.relative_path)
+            descriptor = _open_quarantine_acceptance_descriptor(
+                path, directory=False
+            )
+            descriptors.append((path, descriptor, source_binding))
+        for path, descriptor, entry_binding in descriptors:
+            _verify_quarantine_acceptance_descriptor(
+                slot_root,
+                path,
+                descriptor,
+                entry_binding,
+            )
+        _verify_target_bindings(slot_root, target, entries)
+        yield
+        for path, descriptor, entry_binding in descriptors:
+            _verify_quarantine_acceptance_descriptor(
+                slot_root,
+                path,
+                descriptor,
+                entry_binding,
+            )
+        _verify_target_bindings(slot_root, target, entries)
+    except CleanupError:
+        raise
+    except OSError as exc:
+        raise CleanupError("cannot hold quarantine acceptance proof") from exc
+    finally:
+        for _, descriptor, _ in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _verify_quarantine_acceptance_descriptor(
+    slot_root: Path,
+    path: Path,
+    descriptor: int,
+    binding: DirectoryBinding | SourceBinding,
+) -> None:
+    opened = os.fstat(descriptor)
+    try:
+        _require_windows_canonical_relative_path(
+            slot_root,
+            path,
+            descriptor,
+            "cleanup quarantine acceptance",
+        )
+    except ArchiveError as exc:
+        raise CleanupError("quarantine acceptance path changed") from exc
+    if isinstance(binding, DirectoryBinding):
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or _is_reparse(opened)
+            or _directory_binding(slot_root, path, opened) != binding
+        ):
+            raise CleanupError("quarantine acceptance directory changed")
+        return
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or _is_reparse(opened)
+        or _node_identity(opened)
+        != (
+            binding.device,
+            binding.inode,
+            binding.size_bytes,
+            binding.modified_ns,
+            binding.link_count,
+        )
+    ):
+        raise CleanupError("quarantine acceptance source changed")
+    content = _read_descriptor(descriptor)
+    final = os.fstat(descriptor)
+    if (
+        _node_identity(final) != _node_identity(opened)
+        or len(content) != binding.size_bytes
+        or hashlib.sha256(content).hexdigest() != binding.sha256
+    ):
+        raise CleanupError("quarantine acceptance source changed")
+
+
+def _require_source_namespace_absent(source: Path) -> None:
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CleanupError("cannot inspect source namespace") from exc
+    raise CleanupError("source namespace exists")
+
+
 def _recheck_all_target_bindings(
     root: Path,
     target: CleanupTarget,
@@ -1637,13 +1769,8 @@ def _capture_external_directory_bindings(
 
 
 def _validate_source_roots(root: Path, source_roots: Sequence[Path]) -> tuple[Path, ...]:
-    if len(source_roots) != len(_SOURCE_ROOTS):
-        raise CleanupError("configured cleanup source roots are invalid")
-    result: list[Path] = []
-    for expected, supplied in zip(_SOURCE_ROOTS, source_roots, strict=True):
-        lexical = Path(os.path.abspath(supplied if supplied.is_absolute() else root / supplied))
-        if lexical != root / expected:
-            raise CleanupError("configured cleanup source roots are invalid")
+    result = _configured_source_root_paths(root, source_roots)
+    for lexical in result:
         _assert_no_reparse_path(root, lexical)
         try:
             value = lexical.lstat()
@@ -1651,8 +1778,85 @@ def _validate_source_roots(root: Path, source_roots: Sequence[Path]) -> tuple[Pa
             raise CleanupError("configured cleanup source root is missing") from exc
         if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
             raise CleanupError("configured cleanup source root is unsafe")
+    return result
+
+
+def _configured_source_root_paths(
+    root: Path,
+    source_roots: Sequence[Path],
+) -> tuple[Path, ...]:
+    if len(source_roots) != len(_SOURCE_ROOTS):
+        raise CleanupError("configured cleanup source roots are invalid")
+    result: list[Path] = []
+    for expected, supplied in zip(_SOURCE_ROOTS, source_roots, strict=True):
+        lexical = Path(os.path.abspath(supplied if supplied.is_absolute() else root / supplied))
+        if lexical != root / expected:
+            raise CleanupError("configured cleanup source roots are invalid")
         result.append(lexical)
     return tuple(result)
+
+
+def _validate_recovery_source_roots(
+    root: Path,
+    source_roots: Sequence[Path],
+    *,
+    active_target: str,
+) -> tuple[Path, ...]:
+    configured = _configured_source_root_paths(root, source_roots)
+    active = PurePosixPath(active_target)
+    active_root = active.parts[0] if active.parts else ""
+    missing_active_root_is_valid = active.as_posix() == active_root
+    for expected, path in zip(_SOURCE_ROOTS, configured, strict=True):
+        try:
+            value = path.lstat()
+        except FileNotFoundError:
+            if missing_active_root_is_valid and expected == active_root:
+                continue
+            raise CleanupError(
+                "cleanup recovery non-target source root is missing"
+            ) from None
+        except OSError as exc:
+            raise CleanupError(
+                "cleanup recovery source root is unreadable"
+            ) from exc
+        _assert_no_reparse_path(root, path)
+        if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
+            raise CleanupError("cleanup recovery source root is unsafe")
+    return configured
+
+
+def _validate_recovery_quarantine_root(
+    workspace_root: Path,
+    quarantine_root: Path,
+    *,
+    require_present: bool,
+) -> Path:
+    if require_present:
+        validated, _ = _validate_external_quarantine_root(
+            workspace_root,
+            quarantine_root,
+            require_absent=False,
+        )
+        return validated
+    try:
+        quarantine_root.lstat()
+    except FileNotFoundError:
+        validated, _ = _validate_external_quarantine_root(
+            workspace_root,
+            quarantine_root,
+            require_absent=True,
+        )
+    except OSError as exc:
+        raise CleanupError(
+            "cleanup recovery quarantine root cannot be inspected"
+        ) from exc
+    else:
+        validated, _ = _validate_external_quarantine_root(
+            workspace_root,
+            quarantine_root,
+            require_absent=False,
+        )
+    return validated
 
 
 def _artifact_input(
@@ -1953,6 +2157,58 @@ def _atomic_rename_no_replace(source: Path, destination: Path) -> None:
     if result != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(source), str(destination))
+
+
+def _open_quarantine_acceptance_descriptor(
+    path: Path,
+    *,
+    directory: bool,
+) -> int:
+    if os.name != "nt":
+        return os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    desired_access = (0x1 if directory else 0x80000000) | 0x80
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = create_file(
+        str(path),
+        desired_access,
+        0x1,
+        None,
+        3,
+        flags,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        raise OSError(
+            ctypes.get_last_error(),
+            "cannot open quarantine acceptance handle",
+            str(path),
+        )
+    try:
+        return msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
 
 
 def _path_is_missing(path: Path) -> bool:

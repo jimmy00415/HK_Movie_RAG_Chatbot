@@ -58,21 +58,28 @@ journal:
    proof.
 3. The source is atomically renamed to its unique slot.
 4. The complete target proof is recomputed at that slot.
-5. Only then is the target appended to `quarantined_targets` and checkpointed.
+5. No-write/no-delete handles are held for the complete slot tree while the final proof runs.
+6. A provisional accepted checkpoint is fsynced while retaining the active intent.
+7. Source absence and the complete slot proof are checked again immediately after that append.
+8. Only then is the stable accepted checkpoint without an intent fsynced.
 
 Execution stops on the first failure. It never overwrites or rolls back either namespace.
 A recreated source path is preserved and reported. A target whose post-move proof fails stays
 in its slot but is not counted as an accepted quarantine. Partial reports contain only earlier
 proof-accepted quarantines plus the unresolved current intent.
 
-Acceptance performs a second complete slot proof after the source namespace check. Tests inject
-mutations both immediately after the initial proof and immediately before the acceptance
-checkpoint; neither state can enter `quarantined_targets`.
+Acceptance is point-in-time proof. Tests inject a slot rewrite after the final pre-append proof
+and source recreation after the final pre-append absence check. In either schedule, an overriding
+failed checkpoint excludes the current target from final accepted truth. The held handles close
+after post-append proof, so later external drift is not claimed to be permanently prevented and
+requires a new explicit verification.
 
 `recover_cleanup_report_checkpoint()` returns the last complete schema-valid journal line.
-`assess_cleanup_recovery()` is read-only: from the exact source/slot presence and bound proof
-it classifies `no_intent`, `not_moved`, `quarantined`, or `conflict`. It never moves or
-overwrites either path.
+Journal reading validates the exact workspace, plan, report path, and schema without first
+requiring all four source roots to exist. `assess_cleanup_recovery()` then validates the external
+root and all non-target source roots; only an exact active root target may be absent, and its
+state is determined from its intent, source/slot presence, and bound proof. It classifies
+`no_intent`, `not_moved`, `quarantined`, or `conflict` without moving or overwriting either path.
 
 The old provider and ACL mutation surfaces and their runtime/type dependencies are absent.
 
@@ -86,8 +93,13 @@ query service remain outside Phase 1.
 
 ## Verification evidence
 
-- Focused cleanup suite: `81 passed, 1 skipped in 30.60s`.
-- Full suite: `627 passed, 5 skipped in 541.58s (0:09:01)`.
+- Acceptance race RED: `2 failed, 82 deselected`; after implementation the two schedules plus
+  existing crash/checkpoint regressions were `4 passed, 80 deselected`.
+- Recovery RED: `4 failed, 84 deselected`; the expanded recovery set was
+  `13 passed, 76 deselected` after implementation. A separate prepared/no-intent root check was
+  also observed RED before its fail-closed implementation.
+- Focused cleanup suite: `88 passed, 1 skipped in 35.20s`.
+- Full suite: `634 passed, 5 skipped in 546.96s (0:09:06)`.
 - Full Ruff: pass.
 - Focused mypy for `cleanup.py` and `cli.py`: zero issues.
 - `uv lock --check`, `git diff --check`, and the final forbidden

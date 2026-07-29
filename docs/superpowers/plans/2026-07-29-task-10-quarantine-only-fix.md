@@ -12,8 +12,8 @@ checkpoint without overwriting either namespace.
 root outside the workspace on the same volume, including stable ancestor identities and a unique
 slot for every target. `cleanup-execute` reserves its report first, durably writes a per-target
 intent, atomically renames the verified target into its slot, revalidates the complete quarantined
-proof, and checkpoints acceptance. No provider, ACL mutation, deletion, purge, or rollback is in
-scope.
+proof, then uses a provisional append plus immediate post-append proof before the stable
+acceptance checkpoint. No provider, ACL mutation, deletion, purge, or rollback is in scope.
 
 **Tech Stack:** Python 3.11, pathlib/os atomic rename, append-only JSONL journal, pytest, Ruff,
 mypy, uv.
@@ -81,6 +81,12 @@ mypy, uv.
 - [x] Publish intent before rename and acceptance after complete post-detach proof.
 - [x] Implement read-only reconciliation without moving or overwriting either path.
 - [x] Re-run crash/recovery tests to green.
+
+Follow-up hardening holds the complete slot tree against write/delete through final proof,
+provisional append, and immediate post-append proof. The journal reader no longer requires an
+intentionally moved target root to exist before it can recover the active intent. Acceptance is
+point-in-time evidence and does not claim permanent immutability after those handles close; see
+`2026-07-29-task-10-acceptance-recovery-fix.md`.
 
 ### Task 4: Preserve partial-failure truth
 
