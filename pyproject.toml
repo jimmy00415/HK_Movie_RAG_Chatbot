@@ -16,7 +16,6 @@ dependencies = [
   "pyarrow==21.0.0",
   "PyYAML>=6.0.2",
   "jsonschema==4.25.1",
-  "Send2Trash==1.8.3",
 ]
 
 [project.scripts]
@@ -27,7 +26,6 @@ dev = [
   "pytest>=8.3",
   "python-hcl2==8.1.2",
   "ruff>=0.6",
-  "types-Send2Trash>=1.8.2.7",
 ]
 
 [tool.pytest.ini_options]

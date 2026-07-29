@@ -72,6 +72,7 @@ def main() -> None:
     cleanup_plan_parser = subparsers.add_parser("cleanup-plan")
     cleanup_plan_parser.add_argument("--inventory", required=True, type=Path)
     cleanup_plan_parser.add_argument("--archive-verification", required=True, type=Path)
+    cleanup_plan_parser.add_argument("--quarantine-root", required=True, type=Path)
     cleanup_plan_parser.add_argument("--output", required=True, type=Path)
     cleanup_execute_parser = subparsers.add_parser("cleanup-execute")
     cleanup_execute_parser.add_argument("--plan", required=True, type=Path)
@@ -205,6 +206,7 @@ def main() -> None:
             duplicate_proof = inventory.parent / "duplicate_proof.json"
             cleanup_plan = build_cleanup_plan(
                 workspace_root=settings.repo_root,
+                quarantine_root=args.quarantine_root,
                 release_version=settings.release_version,
                 source_roots=settings.inventory_roots,
                 inventory_path=inventory,
@@ -237,7 +239,7 @@ def main() -> None:
         except (CleanupError, OSError, ValueError) as exc:
             _cleanup_error(str(exc))
         print(cleanup_report_to_json(cleanup_report), end="")
-        if cleanup_report.status != "completed":
+        if cleanup_report.status != "quarantined":
             raise SystemExit(1)
     elif args.command == "build-release-data":
         build_release_data(

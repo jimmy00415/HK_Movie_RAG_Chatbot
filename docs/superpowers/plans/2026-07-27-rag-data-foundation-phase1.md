@@ -18,7 +18,7 @@
 - Unknown poster rights block publication even when image quality passes.
 - Production ingestion is authorized only by `data/release/v1.2/release_manifest.json`.
 - No permanent or recoverable cleanup action is allowed until GCS object count, byte length, and streamed SHA-256 read-back all match the local inventory.
-- Cleanup targets are limited to `posters/__MACOSX`, `.DS_Store` files, `1-1500posters/1-1500posters`, and `posters1`; unique source files and `FinalDelivery_2026-07-16` are not deleted in this phase.
+- Cleanup targets are limited to `posters/__MACOSX`, `.DS_Store` files, `1-1500posters/1-1500posters`, and `posters1`; unique source files and `FinalDelivery_2026-07-16` are never quarantine targets.
 - GCP project is `motionexpaiweb`, region is `us-central1`, and interactive authentication must use `admin@motionexp.com`; no service-account JSON keys may be created or stored.
 - GCP resource creation is prohibited until lifecycle, billing, IAM visibility, and required-API preflight checks pass.
 - Every destructive path must resolve below `D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG` and must exactly match the generated cleanup plan.
@@ -778,7 +778,7 @@ git commit -m "feat: archive and verify immutable source bytes"
 **Interfaces:**
 - Consumes: source inventory, duplicate proof, archive verification report, workspace root, and release version.
 - Produces: `build_cleanup_plan(...) -> CleanupPlan` with exact resolved targets and proof digests.
-- Produces: `execute_cleanup(plan: CleanupPlan, confirmation: str) -> CleanupReport` using the Windows Recycle Bin.
+- Produces: `execute_cleanup(plan: CleanupPlan, confirmation: str) -> CleanupReport` that stops at proof-verified external quarantine.
 - Produces: CLI `hk-movie-rag cleanup-plan` and `hk-movie-rag cleanup-execute`.
 
 - [ ] **Step 1: Write failing tests for every destructive boundary**
@@ -816,11 +816,11 @@ The plan may contain only:
 each inventoried .DS_Store below the four configured source roots
 ```
 
-Resolve every target immediately before action. Require it to be below the workspace, not equal to the workspace, not a symlink/reparse point escaping containment, and exactly present in the allowlist. Recompute mirror proofs and compare the inventory and archive-verification digests. Send each target to the Windows Recycle Bin with `send2trash`; do not use a glob, `Remove-Item -Recurse`, or a generated cross-shell delete command. If one target fails, stop and report which earlier targets reached the Recycle Bin.
+Resolve every target immediately before action. Require it to be below the workspace, not equal to the workspace, not a symlink/reparse point escaping containment, and exactly present in the allowlist. Recompute mirror proofs and compare the inventory and archive-verification digests. Bind a caller-approved exact quarantine root that is absent, workspace-external, same-volume, and reached through stable non-reparse ancestors. Journal intent before the atomic rename, accept a target only after complete proof at its unique slot, and never overwrite or roll back either namespace. If one target fails, stop and report only earlier proof-accepted quarantines.
 
 - [ ] **Step 4: Generate and review the dry-run plan**
 
-Run: `uv run hk-movie-rag cleanup-plan --inventory artifacts/inventory/v1.2/source_inventory.jsonl --archive-verification artifacts/archive/v1.2/verification.json --output artifacts/cleanup/v1.2/plan.json`
+Run: `uv run hk-movie-rag cleanup-plan --inventory artifacts/inventory/v1.2/source_inventory.jsonl --archive-verification artifacts/archive/v1.2/verification.json --quarantine-root <reviewed-absolute-external-same-volume-path> --output artifacts/cleanup/v1.2/plan.json`
 
 Run: `Get-Content -Raw artifacts/cleanup/v1.2/plan.json`
 
@@ -830,7 +830,7 @@ Expected: only the three exact directories plus inventoried `.DS_Store` files ap
 
 Run: `uv run hk-movie-rag cleanup-execute --plan artifacts/cleanup/v1.2/plan.json --confirm-release v1.2 --output artifacts/cleanup/v1.2/report.json`
 
-Expected: all planned targets are moved to the Recycle Bin and no other path changes. The report records exact targets, sizes, source hashes/proof digests, and completion status.
+Expected: all planned targets are proof-verified in their bound external quarantine slots and no unrelated path changes. The report records exact targets, slots, sizes, source hashes/proof digests, durable intents, and quarantine status. Any purge or other destructive follow-up remains separately unauthorized.
 
 - [ ] **Step 6: Re-run the complete local acceptance ladder**
 

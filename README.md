@@ -70,12 +70,19 @@ generation is a dry run:
 uv run hk-movie-rag cleanup-plan `
   --inventory artifacts/inventory/v1.2/source_inventory.jsonl `
   --archive-verification artifacts/archive/v1.2/verification.json `
+  --quarantine-root 'D:\approved-hk-movie-quarantine\v1.2-<reviewed-run-id>' `
   --output artifacts/cleanup/v1.2/plan.json
 ```
 
+The quarantine root is a caller-approved exact absolute path. It must be absent, outside the
+workspace, on the same volume, and reached only through stable non-reparse ancestors. The
+plan binds those ancestor identities and one deterministic, non-overlapping logical slot per
+target.
+
 Cleanup execution requires a separately reviewed immutable plan and the exact confirmation
-`v1.2`. It sends one exact target at a time to the Windows Recycle Bin and stops at the first
-failure while recording any earlier targets already moved:
+`v1.2`. It atomically moves one exact target at a time into that external quarantine and
+stops at the first failure while recording only earlier targets whose complete identity/hash
+proof passed in quarantine:
 
 ```powershell
 uv run hk-movie-rag cleanup-execute `
@@ -85,32 +92,32 @@ uv run hk-movie-rag cleanup-execute `
 ```
 
 Generating a plan does not authorize executing it. Archive verification does not authorize
-cleanup by itself. The plan output is fixed to
+quarantine by itself. A successful quarantine does not authorize purge, recycle-provider use,
+or any other destructive follow-up; those require a future, separately reviewed action. The
+plan output is fixed to
 `artifacts/cleanup/v1.2/plan.json`, is created once, and never replaces an existing file. A
 plan is physically bound to the workspace that created it; copying it to another checkout or
 worktree makes validation fail before source evidence or targets are read.
 
 The execution report output is fixed to `artifacts/cleanup/v1.2/report.json` and is also
 create-only. It is an append-only JSON Lines checkpoint journal: every complete line is one
-full cleanup report. Execution verifies the parent identities and fsyncs a `prepared`
-zero-action checkpoint before reserving the exact temporary quarantine directory at
-`artifacts/cleanup/v1.2/quarantine`. A collision or unsafe destination stops before any source
-move. Before each Recycle Bin call, the allowlisted target is atomically detached into a
-private slot under that quarantine and fully reverified there. On Windows, execution snapshots
-every original DACL and applies a per-object seal that denies content writes and descendant
-add/remove/rename operations, and rejects conflicting pre-existing writer/deleter handles
-before the provider call. Only a share-all handle to the target root remains open while the
-provider runs, so the root can move; afterward that handle resolves the target's actual
-location and every exact DACL is restored by identity. Mutations racing the detach are detected
-and restored to the original path; mutations against either the old namespace or ordinary
-add/write/remove/rename attempts against the provider-visible quarantine tree cannot alter the
-detached target. If an old path is recreated, it remains outside the recycled target and
-execution reports the condition as a failure.
+full cleanup report. Execution fsyncs a `prepared` zero-action checkpoint before it reserves
+the exact external quarantine root create-only. A collision or unsafe destination stops before
+any source move.
 
-Each confirmed move appends and fsyncs a new checkpoint without altering earlier bytes. A
-short write, disk-full error, fsync failure, or process interruption can damage only the tail;
-the last complete schema-valid line remains recoverable with
-`recover_cleanup_report_checkpoint()`. The report embeds the reviewed inventory,
+For each target, execution fully revalidates the source, creates only its bound empty slot
+parents, and fsyncs an `in_progress` intent containing the exact source, slot, and proof before
+the atomic rename. It then revalidates the complete identity/hash proof at that slot before
+adding the target to `quarantined_targets` and fsyncing the acceptance checkpoint. It never
+overwrites or rolls back either namespace. If the old path is recreated, the new content is
+preserved outside the quarantined target and execution reports failure. If post-move proof
+fails, the slot is preserved but is not accepted as quarantined.
+
+A short write, disk-full error, fsync failure, or process interruption can damage only the
+journal tail. `recover_cleanup_report_checkpoint()` returns the last complete schema-valid
+line. `assess_cleanup_recovery()` then read-only classifies the active intent from the exact
+source/slot presence and bound proof as `no_intent`, `not_moved`, `quarantined`, or
+`conflict`; it never moves or overwrites either path. The report embeds the reviewed inventory,
 duplicate-proof, archive-verification, plan and per-target size/source-hash/content-proof
 bindings. CLI stdout remains a single final report object on ordinary completion/failure; the
 on-disk `report.json` is the durable JSONL history.

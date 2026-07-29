@@ -6,7 +6,7 @@ import os
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +52,9 @@ def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
     )
     for path in roots:
         path.mkdir(parents=True)
+    quarantine_parent = tmp_path / "approved-quarantine"
+    quarantine_parent.mkdir()
+    quarantine_root = quarantine_parent / "v1.2-run-001"
     files = {
         "FinalDelivery_2026-07-16/formal.csv": (b"formal", "formal_release_source"),
         "1-1500posters/a.jpg": (b"outer", "poster_candidate"),
@@ -130,6 +133,7 @@ def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
     monkeypatch.setattr(cleanup, "_V12_AUTHORITY", authority)
     kwargs = {
         "workspace_root": root,
+        "quarantine_root": quarantine_root,
         "release_version": "v1.2",
         "source_roots": roots,
         "inventory_path": inventory,
@@ -138,6 +142,7 @@ def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
     }
     return SimpleNamespace(
         root=root,
+        quarantine_root=quarantine_root,
         roots=roots,
         entries=entries,
         inventory=inventory,
@@ -175,12 +180,6 @@ def _checkpoint_records(path: Path) -> list[dict[str, object]]:
     return records
 
 
-def _windows_dacl(path: Path, *, directory: bool) -> bytes:
-    handle = cleanup._open_windows_security_handle(path, directory=directory)
-    try:
-        return cleanup._read_windows_dacl(handle)
-    finally:
-        cleanup._close_windows_raw_handle(handle)
 
 
 def test_cleanup_plan_contains_only_exact_generated_allowlist(cleanup_inputs: SimpleNamespace) -> None:
@@ -205,6 +204,535 @@ def test_cleanup_plan_is_deterministic_while_sources_are_unchanged(
 
     assert first == second
     assert first.plan_sha256 == second.plan_sha256
+
+
+def test_cleanup_module_has_no_provider_or_acl_mutation_surface() -> None:
+    forbidden = {
+        "_WindowsAclBinding",
+        "_apply_windows_quarantine_dacl",
+        "_read_windows_dacl",
+        "_restore_quarantined_target",
+        "_send_to_trash",
+        "_set_windows_handle_dacl",
+        "_try_restore_quarantined_target",
+    }
+
+    assert forbidden.isdisjoint(vars(cleanup))
+
+
+def test_atomic_quarantine_move_never_replaces_an_occupied_slot(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.write_bytes(b"source")
+    destination.write_bytes(b"occupied")
+
+    with pytest.raises(OSError):
+        cleanup._atomic_rename_no_replace(source, destination)
+
+    assert source.read_bytes() == b"source"
+    assert destination.read_bytes() == b"occupied"
+
+
+def test_cleanup_execute_stops_at_proof_verified_external_quarantine(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    quarantine_root = cleanup_inputs.quarantine_root
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "quarantined"
+    assert report.quarantined_targets == tuple(
+        target.relative_path for target in plan.targets
+    )
+    assert Path(plan.quarantine_root) == quarantine_root.resolve(strict=True)
+    for target in plan.targets:
+        source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+        quarantined = quarantine_root / PurePosixPath(target.quarantine_slot)
+        assert not source.exists()
+        assert quarantined.exists()
+        cleanup._verify_target_bindings(
+            quarantine_root / PurePosixPath(target.quarantine_slot).parts[0],
+            target,
+            tuple(cleanup._parse_inventory(cleanup_inputs.inventory.read_bytes())),
+        )
+
+
+@pytest.mark.parametrize("kind", ["relative", "workspace", "alias"])
+def test_cleanup_plan_rejects_non_exact_or_internal_quarantine_root(
+    cleanup_inputs: SimpleNamespace,
+    kind: str,
+) -> None:
+    if kind == "relative":
+        quarantine_root = Path("approved-quarantine/v1.2-run-001")
+    elif kind == "workspace":
+        quarantine_root = cleanup_inputs.root / "internal-quarantine"
+    else:
+        alias_parent = cleanup_inputs.quarantine_root.parent / "alias-parent"
+        alias_parent.mkdir()
+        quarantine_root = alias_parent / ".." / cleanup_inputs.quarantine_root.name
+
+    with pytest.raises(CleanupError, match="quarantine root"):
+        build_cleanup_plan(
+            **{**cleanup_inputs.kwargs, "quarantine_root": quarantine_root}
+        )
+
+
+def test_cleanup_plan_rejects_cross_volume_quarantine_root(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cleanup, "_same_volume", lambda left, right: False, raising=False
+    )
+
+    with pytest.raises(CleanupError, match="workspace volume"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_plan_rejects_reparse_quarantine_parent(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent_stat = cleanup_inputs.quarantine_root.parent.lstat()
+    original = cleanup._is_reparse
+    monkeypatch.setattr(
+        cleanup,
+        "_is_reparse",
+        lambda value: (value.st_dev, value.st_ino)
+        == (parent_stat.st_dev, parent_stat.st_ino)
+        or original(value),
+    )
+
+    with pytest.raises(CleanupError, match="quarantine parent"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+@pytest.mark.parametrize("leaf_kind", ["file", "directory"])
+def test_cleanup_plan_rejects_existing_quarantine_leaf(
+    cleanup_inputs: SimpleNamespace,
+    leaf_kind: str,
+) -> None:
+    if leaf_kind == "file":
+        cleanup_inputs.quarantine_root.write_text("occupied", encoding="utf-8")
+    else:
+        cleanup_inputs.quarantine_root.mkdir()
+
+    with pytest.raises(CleanupError, match="already exists"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_plan_binds_unique_deterministic_quarantine_slots(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    assert [target.quarantine_slot for target in plan.targets] == [
+        f"{index:04d}/{target.relative_path}"
+        for index, target in enumerate(plan.targets)
+    ]
+    assert len({target.quarantine_slot for target in plan.targets}) == len(plan.targets)
+
+
+def test_cleanup_quarantine_leaf_collision_is_journaled_before_zero_moves(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    cleanup_inputs.quarantine_root.mkdir()
+
+    with pytest.raises(CleanupError, match="already exists"):
+        _execute(plan, cleanup_inputs)
+
+    records = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    assert [record["status"] for record in records] == ["prepared"]
+    assert records[0]["quarantined_targets"] == []
+
+
+def test_cleanup_rejects_reserved_quarantine_root_identity_swap(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    held_root = cleanup_inputs.quarantine_root.with_name("held-root")
+    cleanup_inputs.quarantine_root.mkdir()
+    reserved = cleanup_inputs.quarantine_root.lstat()
+    cleanup_inputs.quarantine_root.rename(held_root)
+    cleanup_inputs.quarantine_root.mkdir()
+
+    with pytest.raises(CleanupError, match="root identity changed"):
+        cleanup._require_external_quarantine_binding(
+            plan,
+            root_created=True,
+            expected_root_identity=(reserved.st_dev, reserved.st_ino),
+        )
+
+    assert held_root.exists()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("no-intent", "no_intent"),
+        ("not-moved", "not_moved"),
+        ("quarantined", "quarantined"),
+        ("both-present", "conflict"),
+        ("neither-present", "conflict"),
+        ("mutated-slot", "conflict"),
+        ("replaced-root", "conflict"),
+    ],
+)
+def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
+    cleanup_inputs: SimpleNamespace,
+    scenario: str,
+    expected: str,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[1]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(plan, "prepared", ()),
+    ) as reservation:
+        if scenario != "no-intent":
+            reservation.publish(
+                cleanup._report_for(
+                    plan,
+                    "in_progress",
+                    (),
+                    intent=intent,
+                    active_target=target.relative_path,
+                )
+            )
+
+    if scenario in {"quarantined", "both-present", "mutated-slot"}:
+        source.rename(slot)
+    elif scenario == "neither-present":
+        source.rename(cleanup_inputs.root.parent / "held-away")
+    elif scenario == "replaced-root":
+        cleanup_inputs.quarantine_root.rename(
+            cleanup_inputs.quarantine_root.with_name("held-quarantine-root")
+        )
+        slot.parent.mkdir(parents=True)
+    if scenario == "both-present":
+        source.mkdir(parents=True)
+        (source / "unauthorized.txt").write_text("new", encoding="utf-8")
+    elif scenario == "mutated-slot":
+        (slot / "deep" / "leaf" / "._x.jpg").write_bytes(b"mutated")
+
+    before_source = source.exists()
+    before_slot = slot.exists()
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == expected
+    assert source.exists() is before_source
+    assert slot.exists() is before_slot
+    assert recovery.target == (None if scenario == "no-intent" else target.relative_path)
+
+
+def test_cleanup_recovery_revalidates_external_quarantine_root(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(plan, "prepared", ()),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    monkeypatch.setattr(cleanup, "_same_volume", lambda left, right: False)
+
+    with pytest.raises(CleanupError, match="workspace volume"):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_crash_after_move_recovers_from_durable_intent(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_write_all = cleanup._write_all
+    writes = 0
+
+    def fail_acceptance_checkpoint(descriptor: int, content: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            cleanup.os.write(descriptor, content[: max(1, len(content) // 3)])
+            raise OSError("simulated crash after atomic quarantine move")
+        original_write_all(descriptor, content)
+
+    monkeypatch.setattr(cleanup, "_write_all", fail_acceptance_checkpoint)
+
+    with pytest.raises(CleanupError, match="publish cleanup report"):
+        _execute(plan, cleanup_inputs)
+
+    records = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    assert [record["status"] for record in records] == ["prepared", "in_progress"]
+    assert records[-1]["intent"]["quarantine_slot"] == plan.targets[0].quarantine_slot
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    assert records[-1]["intent"]["quarantine_root_device"] == quarantine_stat.st_dev
+    assert records[-1]["intent"]["quarantine_root_inode"] == quarantine_stat.st_ino
+    source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(
+        plan.targets[0].quarantine_slot
+    )
+    assert not source.exists()
+    assert slot.exists()
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "quarantined"
+
+
+def test_cleanup_quarantine_proof_failure_preserves_slot_and_reports_unaccepted_intent(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_detach = cleanup._detach_target_to_quarantine
+
+    def mutate_after_move(
+        source: Path, destination: Path, target: cleanup.CleanupTarget
+    ) -> None:
+        original_detach(source, destination, target)
+        (destination / "a.jpg").write_bytes(b"mutated-in-quarantine")
+
+    monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", mutate_after_move)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    assert report.failure_reason == "quarantine transaction failed"
+    source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(
+        plan.targets[0].quarantine_slot
+    )
+    assert not source.exists()
+    assert (slot / "a.jpg").read_bytes() == b"mutated-in-quarantine"
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "conflict"
+
+
+def test_cleanup_mutation_after_initial_quarantine_proof_is_never_accepted(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_verify = cleanup._verify_target_bindings
+    mutated = False
+
+    def mutate_after_initial_quarantine_proof(
+        root: Path,
+        target: cleanup.CleanupTarget,
+        entries: object,
+    ) -> None:
+        nonlocal mutated
+        original_verify(root, target, entries)  # type: ignore[arg-type]
+        if (
+            not mutated
+            and root != cleanup_inputs.root
+            and target.relative_path == plan.targets[0].relative_path
+        ):
+            mutated = True
+            (root / target.relative_path / "a.jpg").write_bytes(
+                b"mutated-after-initial-proof"
+            )
+
+    monkeypatch.setattr(
+        cleanup,
+        "_verify_target_bindings",
+        mutate_after_initial_quarantine_proof,
+    )
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    assert report.failure_reason == "quarantine transaction failed"
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(
+        plan.targets[0].quarantine_slot
+    )
+    assert (slot / "a.jpg").read_bytes() == b"mutated-after-initial-proof"
+
+
+def test_cleanup_mutation_before_acceptance_checkpoint_is_never_accepted(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    original_verify = cleanup._verify_target_bindings
+    original_lstat = Path.lstat
+    quarantine_proof_complete = False
+    mutated = False
+
+    def mark_initial_quarantine_proof(
+        root: Path,
+        candidate: cleanup.CleanupTarget,
+        entries: object,
+    ) -> None:
+        nonlocal quarantine_proof_complete
+        original_verify(root, candidate, entries)  # type: ignore[arg-type]
+        if (
+            root != cleanup_inputs.root
+            and candidate.relative_path == target.relative_path
+        ):
+            quarantine_proof_complete = True
+
+    def mutate_before_source_absence_check(path: Path) -> os.stat_result:
+        nonlocal mutated
+        if (
+            path == source
+            and quarantine_proof_complete
+            and not mutated
+            and slot.exists()
+        ):
+            mutated = True
+            (slot / "a.jpg").write_bytes(b"mutated-before-acceptance")
+            raise FileNotFoundError(str(path))
+        return original_lstat(path)
+
+    monkeypatch.setattr(cleanup, "_verify_target_bindings", mark_initial_quarantine_proof)
+    monkeypatch.setattr(Path, "lstat", mutate_before_source_absence_check)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    assert report.failure_reason == "quarantine acceptance proof failed"
+    assert (slot / "a.jpg").read_bytes() == b"mutated-before-acceptance"
+
+
+def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_detach = cleanup._detach_target_to_quarantine
+
+    def recreate_after_move(
+        source: Path, destination: Path, target: cleanup.CleanupTarget
+    ) -> None:
+        original_detach(source, destination, target)
+        source.mkdir(parents=True)
+        (source / "unauthorized.txt").write_text("new", encoding="utf-8")
+
+    monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", recreate_after_move)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.quarantined_targets == (plan.targets[0].relative_path,)
+    assert report.failure_reason == "original target recreated after quarantine move"
+    source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
+    assert (source / "unauthorized.txt").read_text(encoding="utf-8") == "new"
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(
+        plan.targets[0].quarantine_slot
+    )
+    assert (slot / "a.jpg").read_bytes() == b"outer"
+
+
+def test_cleanup_multi_target_partial_failure_reports_only_accepted_quarantines(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_detach = cleanup._detach_target_to_quarantine
+    calls = 0
+
+    def fail_second(
+        source: Path, destination: Path, target: cleanup.CleanupTarget
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated second quarantine failure")
+        original_detach(source, destination, target)
+
+    monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", fail_second)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.quarantined_targets == (plan.targets[0].relative_path,)
+    assert report.intent is not None
+    assert report.intent.source_relative_path == plan.targets[1].relative_path
+    first_slot = cleanup_inputs.quarantine_root / PurePosixPath(
+        plan.targets[0].quarantine_slot
+    )
+    second_source = cleanup_inputs.root / PurePosixPath(plan.targets[1].relative_path)
+    assert first_slot.exists()
+    assert second_source.exists()
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "not_moved"
 
 
 def test_cleanup_revalidates_realistic_1631_file_nested_target(
@@ -392,6 +920,17 @@ def test_cleanup_rejects_target_marked_as_reparse_without_platform_symlink_privi
         build_cleanup_plan(**cleanup_inputs.kwargs)
 
 
+def test_cleanup_rejects_hardlinked_target_content(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    target = cleanup_inputs.root / "posters" / "posters" / ".DS_Store"
+    linked = cleanup_inputs.root / "linked-dirty-metadata"
+    os.link(target, linked)
+
+    with pytest.raises(CleanupError, match="hard link"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
 def test_cleanup_plan_writer_rejects_protected_alias_reparse_and_hardlink_outputs(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
@@ -504,7 +1043,11 @@ def test_cleanup_unsafe_report_output_causes_zero_actions(
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="exact v1.2 report path"):
         execute_cleanup(
@@ -526,7 +1069,11 @@ def test_cleanup_existing_or_unwritable_report_causes_zero_actions(
     report.parent.mkdir(parents=True)
     report.write_text("reviewed", encoding="utf-8")
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="already exists"):
         _execute(plan, cleanup_inputs)
@@ -557,33 +1104,16 @@ def test_cleanup_report_parent_guard_failure_causes_zero_actions(
         original(root, parent, expected)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_require_ancestor_identities", reject_report_parent)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="cannot reserve cleanup report"):
         _execute(plan, cleanup_inputs)
 
     assert calls == []
-
-
-def test_cleanup_quarantine_collision_causes_zero_actions_after_prepared_checkpoint(
-    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    quarantine = (
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "quarantine"
-    )
-    quarantine.mkdir(parents=True)
-    calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(path))
-
-    with pytest.raises(CleanupError, match="quarantine already exists"):
-        _execute(plan, cleanup_inputs)
-
-    assert calls == []
-    report = quarantine.parent / "report.json"
-    records = _checkpoint_records(report)
-    assert len(records) == 1
-    assert records[0]["status"] == "prepared"
 
 
 def test_cleanup_requires_exact_release_confirmation(cleanup_inputs: SimpleNamespace) -> None:
@@ -599,7 +1129,11 @@ def test_cleanup_tampered_plan_causes_no_action(
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
     tampered = replace(plan, release_version="v1.3")
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="plan digest"):
         _execute(tampered, cleanup_inputs, confirmation="v1.3")
@@ -642,7 +1176,11 @@ def test_cleanup_plan_cannot_cross_workspace_roots(
         (cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "plan.json").read_bytes()
     )
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="workspace root mismatch"):
         load_cleanup_plan(copied, repo_root=other, protected_roots=other_roots)
@@ -678,7 +1216,11 @@ def test_cleanup_reacquisition_failure_causes_no_action(
         raise CleanupError("target ancestor identity changed")
 
     monkeypatch.setattr(cleanup, "_revalidate_target", fail_first)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="ancestor identity changed"):
         _execute(plan, cleanup_inputs)
@@ -687,7 +1229,7 @@ def test_cleanup_reacquisition_failure_causes_no_action(
     monkeypatch.setattr(cleanup, "_revalidate_target", original)
 
 
-def test_cleanup_parent_swap_is_detected_before_first_recycle_action(
+def test_cleanup_parent_swap_is_detected_before_first_quarantine_action(
     cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -710,12 +1252,15 @@ def test_cleanup_parent_swap_is_detected_before_first_recycle_action(
         original(root, target, entries)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_revalidate_target", swap_before_first_action)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: trash_calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: trash_calls.append(str(source)),
+    )
 
-    report = _execute(plan, cleanup_inputs)
+    with pytest.raises(CleanupError, match="cannot reserve cleanup quarantine root"):
+        _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.failure_reason == "target validation failed"
     assert trash_calls == []
 
 
@@ -753,7 +1298,11 @@ def test_cleanup_deep_mutation_after_scan_causes_zero_actions(
         original(root, target, entries)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_verify_target_bindings", mutate_then_verify)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(
         CleanupError,
@@ -785,208 +1334,18 @@ def test_cleanup_deep_add_just_before_send_causes_zero_actions(
         original(root, target, entries)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_verify_target_bindings", add_before_final_verify)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: trash_calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: trash_calls.append(str(source)),
+    )
 
-    report = _execute(plan, cleanup_inputs)
+    with pytest.raises(CleanupError, match="target changed after binding"):
+        _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.failure_reason == "target validation failed"
     assert trash_calls == []
 
 
-@pytest.mark.parametrize(
-    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
-)
-def test_cleanup_quarantines_before_recycle_when_deep_mutation_occurs_after_verifier_returns(
-    cleanup_inputs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    original = cleanup._verify_target_bindings
-    calls_for_target = 0
-    trash_calls: list[Path] = []
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-
-    def mutate_strictly_after_verify(
-        root: Path,
-        target: cleanup.CleanupTarget,
-        entries: object,
-    ) -> None:
-        nonlocal calls_for_target
-        original(root, target, entries)  # type: ignore[arg-type]
-        if target.relative_path != "posters/__MACOSX":
-            return
-        calls_for_target += 1
-        if calls_for_target != 3:
-            return
-        deep = cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf"
-        if mutation == "deep-add":
-            (deep / "late.txt").write_text("late", encoding="utf-8")
-        elif mutation == "deep-rewrite":
-            (deep / "._x.jpg").write_bytes(b"rewritten-after-final-verify")
-        elif mutation == "deep-remove":
-            (deep / "._x.jpg").unlink()
-        else:
-            (deep / "._x.jpg").rename(deep / "renamed-after-final-verify.jpg")
-
-    def sender(path: str) -> None:
-        candidate = Path(path)
-        trash_calls.append(candidate)
-        candidate.rename(trash / f"moved-{len(trash_calls)}")
-
-    monkeypatch.setattr(cleanup, "_verify_target_bindings", mutate_strictly_after_verify)
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "failed"
-    assert report.failed_target == "posters/__MACOSX"
-    assert report.moved_targets == (plan.targets[0].relative_path,)
-    assert len(trash_calls) == 1
-    assert (cleanup_inputs.root / "posters" / "__MACOSX").exists()
-
-
-@pytest.mark.parametrize(
-    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
-)
-def test_cleanup_original_namespace_cannot_inject_descendants_during_recycle(
-    cleanup_inputs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    attempts: list[OSError] = []
-    sends = 0
-
-    def sender(path: str) -> None:
-        nonlocal sends
-        sends += 1
-        candidate = Path(path)
-        if sends == 2:
-            deep = cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf"
-            try:
-                if mutation == "deep-add":
-                    (deep / "late-during-send.txt").write_text("late", encoding="utf-8")
-                elif mutation == "deep-rewrite":
-                    (deep / "._x.jpg").write_bytes(b"rewrite-during-send")
-                elif mutation == "deep-remove":
-                    (deep / "._x.jpg").unlink()
-                else:
-                    (deep / "._x.jpg").rename(deep / "renamed-during-send.jpg")
-            except OSError as exc:
-                attempts.append(exc)
-        candidate.rename(trash / f"moved-{sends}")
-
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "completed"
-    assert sends == len(plan.targets)
-    assert len(attempts) == 1
-    recycled = trash / "moved-2"
-    assert not (recycled / "deep" / "leaf" / "late-during-send.txt").exists()
-    assert (recycled / "deep" / "leaf" / "._x.jpg").read_bytes() == b"deep-metadata"
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows seal/share semantics")
-@pytest.mark.parametrize(
-    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
-)
-def test_cleanup_provider_cannot_mutate_quarantine_tree_during_recycle(
-    cleanup_inputs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    target_root = cleanup_inputs.root / "posters" / "__MACOSX"
-    acl_paths = {
-        Path("."): True,
-        Path("deep"): True,
-        Path("deep/leaf"): True,
-        Path("deep/leaf/._x.jpg"): False,
-    }
-    original_dacls = {
-        relative: _windows_dacl(target_root / relative, directory=directory)
-        for relative, directory in acl_paths.items()
-    }
-    attempts: list[OSError] = []
-    sends = 0
-
-    def sender(path: str) -> None:
-        nonlocal sends
-        sends += 1
-        candidate = Path(path)
-        if sends == 2:
-            deep = candidate / "deep" / "leaf"
-            try:
-                if mutation == "deep-add":
-                    (deep / "late-in-quarantine.txt").write_text("late", encoding="utf-8")
-                elif mutation == "deep-rewrite":
-                    (deep / "._x.jpg").write_bytes(b"rewrite-in-quarantine")
-                elif mutation == "deep-remove":
-                    (deep / "._x.jpg").unlink()
-                else:
-                    (deep / "._x.jpg").rename(deep / "renamed-in-quarantine.jpg")
-            except OSError as exc:
-                attempts.append(exc)
-        candidate.rename(trash / f"moved-{sends}")
-
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "completed", (report, sends, attempts)
-    assert sends == len(plan.targets)
-    assert len(attempts) == 1
-    recycled = trash / "moved-2"
-    assert not (recycled / "deep" / "leaf" / "late-in-quarantine.txt").exists()
-    assert not (recycled / "deep" / "leaf" / "renamed-in-quarantine.jpg").exists()
-    assert (recycled / "deep" / "leaf" / "._x.jpg").read_bytes() == b"deep-metadata"
-    assert {
-        relative: _windows_dacl(recycled / relative, directory=directory)
-        for relative, directory in acl_paths.items()
-    } == original_dacls
-
-
-def test_cleanup_recreated_original_namespace_is_not_recycled_and_is_reported(
-    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    sends = 0
-
-    def sender(path: str) -> None:
-        nonlocal sends
-        sends += 1
-        candidate = Path(path)
-        if sends == 2:
-            recreated = cleanup_inputs.root / "posters" / "__MACOSX"
-            recreated.mkdir()
-            (recreated / "unauthorized.txt").write_text("outside quarantine", encoding="utf-8")
-        candidate.rename(trash / f"moved-{sends}")
-
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "failed"
-    assert report.failure_reason == "original target recreated during recycle operation"
-    assert report.failed_target == plan.targets[1].relative_path
-    assert report.moved_targets == tuple(
-        target.relative_path for target in plan.targets[:2]
-    )
-    assert (
-        cleanup_inputs.root / "posters" / "__MACOSX" / "unauthorized.txt"
-    ).read_text(encoding="utf-8") == "outside quarantine"
-    assert not (trash / "moved-2" / "unauthorized.txt").exists()
 
 
 def test_cleanup_rechecks_early_source_after_later_deep_source_is_scanned(
@@ -1011,7 +1370,11 @@ def test_cleanup_rechecks_early_source_after_later_deep_source_is_scanned(
         return original(root, path, expected_entries)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_source_binding", replace_early_source)
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="source bindings changed|target changed"):
         _execute(plan, cleanup_inputs)
@@ -1019,48 +1382,6 @@ def test_cleanup_rechecks_early_source_after_later_deep_source_is_scanned(
     assert calls == []
 
 
-def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
-    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    calls: list[Path] = []
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    restored_file = (
-        cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf" / "._x.jpg"
-    )
-    original_dacl = (
-        _windows_dacl(restored_file, directory=False) if os.name == "nt" else None
-    )
-
-    def sender(path: str) -> None:
-        candidate = Path(path)
-        calls.append(candidate)
-        if len(calls) == 2:
-            raise OSError("simulated recycle failure")
-        candidate.rename(trash / "first")
-
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "failed"
-    assert report.moved_targets == (plan.targets[0].relative_path,)
-    assert report.failed_target == plan.targets[1].relative_path
-    assert report.failure_reason == "recycle operation failed"
-    assert len(calls) == 2
-    if original_dacl is not None:
-        assert _windows_dacl(restored_file, directory=False) == original_dacl
-    durable = _checkpoint_records(
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-    )[-1]
-    assert durable["status"] == "failed"
-    assert durable["moved_targets"] == [plan.targets[0].relative_path]
-    assert durable["targets"][0]["total_bytes"] == plan.targets[0].total_bytes
-    assert durable["targets"][0]["sources"][0]["sha256"] == plan.targets[0].sources[0].sha256
-    assert durable["inventory"]["sha256"] == plan.inventory.sha256
-    assert durable["duplicate_proof"]["sha256"] == plan.duplicate_proof.sha256
-    assert durable["archive_verification"]["sha256"] == plan.archive_verification.sha256
 
 
 @pytest.mark.parametrize(
@@ -1132,31 +1453,23 @@ def test_cleanup_checkpoint_fault_preserves_prior_parseable_record(
     assert recovered["status"] == records[-1]["status"]
 
 
-def test_cleanup_release_guard_exit_failure_preserves_all_moved_targets(
+def test_cleanup_release_guard_exit_failure_preserves_all_quarantined_targets(
     cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    moved_count = 0
-
-    def sender(path: str) -> None:
-        nonlocal moved_count
-        moved_count += 1
-        Path(path).rename(trash / f"moved-{moved_count}")
-
     @contextmanager
     def failing_guard(*args: object, **kwargs: object) -> object:
         yield
         raise ReleaseLockError("simulated guard release failure")
 
-    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
     monkeypatch.setattr(cleanup, "release_guard", failing_guard)
 
     report = _execute(plan, cleanup_inputs)
 
     assert report.status == "failed"
-    assert report.moved_targets == tuple(target.relative_path for target in plan.targets)
+    assert report.quarantined_targets == tuple(
+        target.relative_path for target in plan.targets
+    )
     assert report.failed_target is None
     assert report.failure_reason == "release guard failed"
 
@@ -1168,7 +1481,11 @@ def test_cleanup_revalidates_all_targets_before_first_action(
     last_source = cleanup_inputs.root / plan.targets[-1].sources[0].relative_path
     last_source.write_bytes(b"changed")
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
 
     with pytest.raises(CleanupError, match="target source changed"):
         _execute(plan, cleanup_inputs)
@@ -1176,40 +1493,6 @@ def test_cleanup_revalidates_all_targets_before_first_action(
     assert calls == []
 
 
-def test_cleanup_later_lstat_error_writes_durable_partial_report(
-    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    original_capture = cleanup._capture_target
-    capture_calls = 0
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-
-    def fail_later(*args: object, **kwargs: object) -> cleanup.CleanupTarget:
-        nonlocal capture_calls
-        capture_calls += 1
-        if capture_calls == len(plan.targets) + 3:
-            raise OSError("simulated lstat failure")
-        return original_capture(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(cleanup, "_capture_target", fail_later)
-    monkeypatch.setattr(
-        cleanup,
-        "_send_to_trash",
-        lambda path: Path(path).rename(trash / "first"),
-    )
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert report.status == "failed"
-    assert report.moved_targets == (plan.targets[0].relative_path,)
-    assert report.failed_target == plan.targets[1].relative_path
-    assert report.failure_reason == "target validation failed"
-    durable = _checkpoint_records(
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-    )[-1]
-    assert durable["status"] == "failed"
-    assert durable["moved_targets"] == [plan.targets[0].relative_path]
 
 
 def test_cleanup_plan_load_accepts_the_bound_create_only_artifact(
@@ -1229,6 +1512,90 @@ def test_cleanup_plan_load_accepts_the_bound_create_only_artifact(
         protected_roots=cleanup_inputs.roots,
     )
     assert loaded == plan
+
+
+def test_cleanup_plan_cli_binds_caller_approved_external_quarantine_root(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        cli.Settings,
+        "load",
+        lambda _: SimpleNamespace(
+            repo_root=cleanup_inputs.root,
+            release_version="v1.2",
+            inventory_roots=cleanup_inputs.roots,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "cleanup-plan",
+            "--inventory",
+            str(cleanup_inputs.inventory),
+            "--archive-verification",
+            str(cleanup_inputs.archive),
+            "--quarantine-root",
+            str(cleanup_inputs.quarantine_root),
+            "--output",
+            "artifacts/cleanup/v1.2/plan.json",
+        ],
+    )
+
+    cli.main()
+
+    emitted = json.loads(capsys.readouterr().out)
+    assert emitted["schema_version"] == "cleanup-plan/v2"
+    assert emitted["quarantine_root"] == str(
+        cleanup_inputs.quarantine_root.resolve(strict=False)
+    )
+
+
+def test_cleanup_execute_cli_accepts_only_proof_verified_quarantine_completion(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    plan_path = Path("artifacts/cleanup/v1.2/plan.json")
+    write_cleanup_plan(
+        plan,
+        plan_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    monkeypatch.setattr(
+        cli.Settings,
+        "load",
+        lambda _: SimpleNamespace(
+            repo_root=cleanup_inputs.root,
+            release_version="v1.2",
+            inventory_roots=cleanup_inputs.roots,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "cleanup-execute",
+            "--plan",
+            str(plan_path),
+            "--confirm-release",
+            "v1.2",
+            "--output",
+            "artifacts/cleanup/v1.2/report.json",
+        ],
+    )
+
+    cli.main()
+
+    emitted = json.loads(capsys.readouterr().out)
+    assert emitted["schema_version"] == "cleanup-report/v2"
+    assert emitted["status"] == "quarantined"
 
 
 def test_cleanup_cli_emits_json_without_traceback_on_confirmation_failure(
@@ -1304,18 +1671,21 @@ def test_cleanup_cli_persists_partial_failure_before_nonzero_exit(
             inventory_roots=cleanup_inputs.roots,
         ),
     )
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
     calls = 0
+    original_detach = cleanup._detach_target_to_quarantine
 
-    def fail_second(path: str) -> None:
+    def fail_second(
+        source: Path,
+        destination: Path,
+        target: cleanup.CleanupTarget,
+    ) -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise OSError("simulated recycle failure")
-        Path(path).rename(trash / "first")
+            raise OSError("simulated quarantine failure")
+        original_detach(source, destination, target)
 
-    monkeypatch.setattr(cleanup, "_send_to_trash", fail_second)
+    monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", fail_second)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1343,7 +1713,7 @@ def test_cleanup_cli_persists_partial_failure_before_nonzero_exit(
     )[-1]
     assert emitted == durable
     assert durable["status"] == "failed"
-    assert durable["moved_targets"] == [plan.targets[0].relative_path]
+    assert durable["quarantined_targets"] == [plan.targets[0].relative_path]
     assert durable["failed_target"] == plan.targets[1].relative_path
     assert "Traceback" not in captured.out
 
@@ -1370,13 +1740,6 @@ def test_cleanup_cli_checkpoint_failure_after_move_is_nonzero_and_prior_record_r
             inventory_roots=cleanup_inputs.roots,
         ),
     )
-    trash = cleanup_inputs.root / "trash"
-    trash.mkdir()
-    monkeypatch.setattr(
-        cleanup,
-        "_send_to_trash",
-        lambda path: Path(path).rename(trash / "moved-first"),
-    )
     original_write_all = cleanup._write_all
     writes = 0
 
@@ -1385,7 +1748,7 @@ def test_cleanup_cli_checkpoint_failure_after_move_is_nonzero_and_prior_record_r
         writes += 1
         if writes == 3:
             cleanup.os.write(descriptor, content[: max(1, len(content) // 3)])
-            raise OSError("simulated disk full after recycle")
+            raise OSError("simulated disk full after quarantine")
         original_write_all(descriptor, content)
 
     monkeypatch.setattr(cleanup, "_write_all", fail_first_post_move_checkpoint)
@@ -1413,12 +1776,16 @@ def test_cleanup_cli_checkpoint_failure_after_move_is_nonzero_and_prior_record_r
     error = json.loads(captured.out)
     assert error["ok"] is False
     assert error["reason"] == "cannot publish cleanup report"
-    assert (trash / "moved-first").exists()
+    first_quarantined = (
+        cleanup_inputs.quarantine_root
+        / PurePosixPath(plan.targets[0].quarantine_slot)
+    )
+    assert first_quarantined.exists()
     report_path = cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
     records = _checkpoint_records(report_path)
     assert [record["status"] for record in records] == ["prepared", "in_progress"]
     assert records[-1]["active_target"] == plan.targets[0].relative_path
-    assert records[-1]["moved_targets"] == []
+    assert records[-1]["quarantined_targets"] == []
     recovered = cleanup.recover_cleanup_report_checkpoint(
         Path("artifacts/cleanup/v1.2/report.json"),
         repo_root=cleanup_inputs.root,
@@ -1450,7 +1817,11 @@ def test_cleanup_cli_unsafe_report_output_exits_before_any_action(
         ),
     )
     calls: list[str] = []
-    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+    monkeypatch.setattr(
+        cleanup,
+        "_detach_target_to_quarantine",
+        lambda source, destination, target: calls.append(str(source)),
+    )
     monkeypatch.setattr(
         sys,
         "argv",
