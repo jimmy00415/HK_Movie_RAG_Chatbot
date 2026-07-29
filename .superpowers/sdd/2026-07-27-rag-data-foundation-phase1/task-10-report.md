@@ -50,36 +50,42 @@ collisions, aliases, reparse paths, cross-volume roots, and altered ancestors.
 
 ## Quarantine transaction and journal
 
-The report path remains exact and create-only. `cleanup-report/v2` is an append-only JSONL
-journal:
+The report path remains exact and create-only. `cleanup-report/v3` persists all four source-root
+device/inode identities and, after reservation, the quarantine-root identity. It is an append-only
+JSONL journal:
 
 1. `prepared` is fsynced before reserving the external quarantine root create-only.
 2. Before each source move, `in_progress` is fsynced with the exact source, slot, and bound
    proof.
 3. The source is atomically renamed to its unique slot.
 4. The complete target proof is recomputed at that slot.
-5. No-write/no-delete handles are held for the complete slot tree while the final proof runs.
+5. Identity-bound descriptors are held for the complete slot tree while the final proof runs.
 6. A provisional accepted checkpoint is fsynced while retaining the active intent.
 7. Source absence and the complete slot proof are checked again immediately after that append.
-8. Only then is the stable accepted checkpoint without an intent fsynced.
+8. The descriptors close; directory descriptors never claim to block child entry creation.
+9. The stable accepted checkpoint without an intent is fsynced.
+10. Root identity, source absence, and the complete slot proof are immediately checked again.
 
 Execution stops on the first failure. It never overwrites or rolls back either namespace.
 A recreated source path is preserved and reported. A target whose post-move proof fails stays
 in its slot but is not counted as an accepted quarantine. Partial reports contain only earlier
 proof-accepted quarantines plus the unresolved current intent.
 
-Acceptance is point-in-time proof. Tests inject a slot rewrite after the final pre-append proof
-and source recreation after the final pre-append absence check. In either schedule, an overriding
-failed checkpoint excludes the current target from final accepted truth. The held handles close
-after post-append proof, so later external drift is not claimed to be permanently prevented and
-requires a new explicit verification.
+Acceptance is point-in-time only when post-stable validation completes. Tests add an unbound
+directory child after the last held-tree proof but before stable append and recreate the source
+after the true final pre-stable absence observation. In either schedule, post-stable validation
+appends an overriding failed checkpoint that excludes the current target and retains its intent
+and root evidence. Later external drift is not permanently prevented and requires an explicit
+post-cleanup recovery assessment.
 
 `recover_cleanup_report_checkpoint()` returns the last complete schema-valid journal line.
 Journal reading validates the exact workspace, plan, report path, and schema without first
-requiring all four source roots to exist. `assess_cleanup_recovery()` then validates the external
-root and all non-target source roots; only an exact active root target may be absent, and its
-state is determined from its intent, source/slot presence, and bound proof. It classifies
-`no_intent`, `not_moved`, `quarantined`, or `conflict` without moving or overwriting either path.
+requiring all four source roots to exist. `assess_cleanup_recovery()` then validates the persisted
+quarantine-root device/inode and all non-target source roots. Active intent is classified from
+exact source/slot presence and proof. Stable and terminal no-intent records re-prove every
+accepted source absence and exact slot; only an accepted root target may explain a missing source
+root. It classifies `no_intent`, `not_moved`, `quarantined`, or `conflict` without moving or
+overwriting either path.
 
 The old provider and ACL mutation surfaces and their runtime/type dependencies are absent.
 
@@ -93,13 +99,24 @@ query service remain outside Phase 1.
 
 ## Verification evidence
 
+Round 6 stable-acceptance/terminal-recovery evidence:
+
+- Five deterministic reviewer schedules: `5 failed, 88 deselected` before implementation, then
+  `5 passed, 88 deselected` after implementation.
+- Non-target source-root identity swap: `1 failed, 93 deselected` before identity evidence was
+  persisted; final recovery selection: `17 passed, 77 deselected`.
+- Focused cleanup suite: `93 passed, 1 skipped in 42.01s`.
+- Full suite: `639 passed, 5 skipped in 593.44s (0:09:53)`.
+- Full Ruff, focused mypy, `uv lock --check`, `git diff --check`, and the forbidden
+  execution/dependency-surface scan: pass.
+
 - Acceptance race RED: `2 failed, 82 deselected`; after implementation the two schedules plus
   existing crash/checkpoint regressions were `4 passed, 80 deselected`.
 - Recovery RED: `4 failed, 84 deselected`; the expanded recovery set was
   `13 passed, 76 deselected` after implementation. A separate prepared/no-intent root check was
   also observed RED before its fail-closed implementation.
-- Focused cleanup suite: `88 passed, 1 skipped in 35.20s`.
-- Full suite: `634 passed, 5 skipped in 546.96s (0:09:06)`.
+- Prior round focused cleanup suite: `88 passed, 1 skipped in 35.20s`.
+- Prior round full suite: `634 passed, 5 skipped in 546.96s (0:09:06)`.
 - Full Ruff: pass.
 - Focused mypy for `cleanup.py` and `cli.py`: zero issues.
 - `uv lock --check`, `git diff --check`, and the final forbidden

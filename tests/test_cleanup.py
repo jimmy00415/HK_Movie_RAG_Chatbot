@@ -131,6 +131,7 @@ def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
         mirror_counts=(1, 1),
     )
     monkeypatch.setattr(cleanup, "_V12_AUTHORITY", authority)
+    source_root_identities = cleanup._capture_source_root_identities(root, roots)
     kwargs = {
         "workspace_root": root,
         "quarantine_root": quarantine_root,
@@ -149,6 +150,7 @@ def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNam
         duplicate_proof=duplicate_proof,
         archive=archive,
         report=report,
+        source_root_identities=source_root_identities,
         kwargs=kwargs,
     )
 
@@ -409,7 +411,12 @@ def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
         cleanup_inputs.root,
         report_path,
         protected_roots=cleanup_inputs.roots,
-        initial=cleanup._report_for(plan, "prepared", ()),
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
     ) as reservation:
         if scenario != "no-intent":
             reservation.publish(
@@ -417,6 +424,7 @@ def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
                     plan,
                     "in_progress",
                     (),
+                    source_root_identities=cleanup_inputs.source_root_identities,
                     intent=intent,
                     active_target=target.relative_path,
                 )
@@ -474,13 +482,19 @@ def test_cleanup_recovery_revalidates_external_quarantine_root(
         cleanup_inputs.root,
         report_path,
         protected_roots=cleanup_inputs.roots,
-        initial=cleanup._report_for(plan, "prepared", ()),
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
     ) as reservation:
         reservation.publish(
             cleanup._report_for(
                 plan,
                 "in_progress",
                 (),
+                source_root_identities=cleanup_inputs.source_root_identities,
                 intent=intent,
                 active_target=target.relative_path,
             )
@@ -517,6 +531,69 @@ def test_cleanup_recovery_reads_normal_complete_quarantine(
     assert recovery.state == "no_intent"
 
 
+def test_cleanup_terminal_recovery_rejects_missing_non_target_source_root(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    _execute(plan, cleanup_inputs)
+    non_target_root = cleanup_inputs.root / "FinalDelivery_2026-07-16"
+    non_target_root.rename(cleanup_inputs.root.parent / "held-terminal-root")
+
+    with pytest.raises(
+        CleanupError,
+        match="recovery non-target source root is missing",
+    ):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_terminal_recovery_rejects_non_target_source_root_identity_swap(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    _execute(plan, cleanup_inputs)
+    non_target_root = cleanup_inputs.root / "FinalDelivery_2026-07-16"
+    non_target_root.rename(cleanup_inputs.root.parent / "held-terminal-root")
+    non_target_root.mkdir()
+
+    with pytest.raises(
+        CleanupError,
+        match="recovery source root identity changed",
+    ):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_terminal_recovery_detects_accepted_slot_mutation(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    _execute(plan, cleanup_inputs)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    (slot / "late-unbound-file.jpg").write_bytes(b"terminal-slot-drift")
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "conflict"
+    assert recovery.target == target.relative_path
+    assert recovery.source_present is False
+    assert recovery.quarantine_present is True
+
+
 def test_cleanup_recovery_without_intent_rejects_missing_source_root(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
@@ -526,7 +603,12 @@ def test_cleanup_recovery_without_intent_rejects_missing_source_root(
         cleanup_inputs.root,
         report_path,
         protected_roots=cleanup_inputs.roots,
-        initial=cleanup._report_for(plan, "prepared", ()),
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
     ):
         pass
     missing_root = cleanup_inputs.root / "posters1"
@@ -613,13 +695,19 @@ def test_cleanup_recovery_rejects_missing_non_target_source_root_after_journal_r
         cleanup_inputs.root,
         report_path,
         protected_roots=cleanup_inputs.roots,
-        initial=cleanup._report_for(plan, "prepared", ()),
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
     ) as reservation:
         reservation.publish(
             cleanup._report_for(
                 plan,
                 "in_progress",
                 (),
+                source_root_identities=cleanup_inputs.source_root_identities,
                 intent=intent,
                 active_target=target.relative_path,
             )
@@ -668,13 +756,19 @@ def test_cleanup_recovery_allows_exact_active_target_root_to_be_absent(
         cleanup_inputs.root,
         report_path,
         protected_roots=cleanup_inputs.roots,
-        initial=cleanup._report_for(plan, "prepared", ()),
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
     ) as reservation:
         reservation.publish(
             cleanup._report_for(
                 plan,
                 "in_progress",
                 (),
+                source_root_identities=cleanup_inputs.source_root_identities,
                 intent=intent,
                 active_target=target.relative_path,
             )
@@ -908,7 +1002,49 @@ def test_cleanup_slot_rewrite_after_final_proof_before_acceptance_is_overridden(
     assert records[-1]["intent"]["source_relative_path"] == target.relative_path
 
 
-def test_cleanup_source_recreation_after_final_absence_check_is_overridden(
+def test_cleanup_directory_add_after_final_held_proof_before_stable_is_overridden(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    original_close = cleanup.os.close
+    scheduled = False
+
+    def add_child_before_held_directory_close(descriptor: int) -> None:
+        nonlocal scheduled
+        try:
+            opened = cleanup.os.fstat(descriptor)
+        except OSError:
+            opened = None
+        if (
+            not scheduled
+            and opened is not None
+            and slot.exists()
+            and (opened.st_dev, opened.st_ino) == (target.device, target.inode)
+        ):
+            scheduled = True
+            (slot / "late-unbound-file.jpg").write_bytes(b"held-directory-add")
+        original_close(descriptor)
+
+    monkeypatch.setattr(cleanup.os, "close", add_child_before_held_directory_close)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert scheduled is True
+    assert report.status == "failed"
+    assert report.quarantined_targets == ()
+    assert report.intent is not None
+    assert (slot / "late-unbound-file.jpg").read_bytes() == b"held-directory-add"
+    records = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    assert records[-1]["status"] == "failed"
+    assert records[-1]["quarantined_targets"] == []
+
+
+def test_cleanup_source_recreation_after_true_final_absence_is_overridden(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -916,25 +1052,34 @@ def test_cleanup_source_recreation_after_final_absence_check_is_overridden(
     target = plan.targets[0]
     source = cleanup_inputs.root / PurePosixPath(target.relative_path)
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
-    original_lstat = Path.lstat
-    source_absence_checks = 0
+    report_path = (
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    original_require_absent = cleanup._require_source_namespace_absent
     scheduled = False
 
-    def recreate_after_final_source_absence(path: Path) -> os.stat_result:
-        nonlocal source_absence_checks, scheduled
-        if path == source and slot.exists():
-            source_absence_checks += 1
-            try:
-                return original_lstat(path)
-            except FileNotFoundError:
-                if source_absence_checks == 2:
-                    scheduled = True
-                    source.mkdir(parents=True)
-                    (source / "new.txt").write_text("gap-content", encoding="utf-8")
-                raise
-        return original_lstat(path)
+    def recreate_after_final_source_absence(path: Path) -> None:
+        nonlocal scheduled
+        original_require_absent(path)
+        if scheduled or path != source or not slot.exists() or not report_path.exists():
+            return
+        records = _checkpoint_records(report_path)
+        last = records[-1]
+        intent = last.get("intent")
+        if (
+            target.relative_path in last["quarantined_targets"]
+            and isinstance(intent, dict)
+            and intent.get("source_relative_path") == target.relative_path
+        ):
+            scheduled = True
+            source.mkdir(parents=True)
+            (source / "new.txt").write_text("gap-content", encoding="utf-8")
 
-    monkeypatch.setattr(Path, "lstat", recreate_after_final_source_absence)
+    monkeypatch.setattr(
+        cleanup,
+        "_require_source_namespace_absent",
+        recreate_after_final_source_absence,
+    )
 
     report = _execute(plan, cleanup_inputs)
 
@@ -943,9 +1088,7 @@ def test_cleanup_source_recreation_after_final_absence_check_is_overridden(
     assert report.status == "failed"
     assert report.quarantined_targets == ()
     assert report.intent is not None
-    records = _checkpoint_records(
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-    )
+    records = _checkpoint_records(report_path)
     assert any(
         record["status"] == "in_progress"
         and record["quarantined_targets"] == [target.relative_path]
@@ -954,6 +1097,54 @@ def test_cleanup_source_recreation_after_final_absence_check_is_overridden(
     )
     assert records[-1]["status"] == "failed"
     assert records[-1]["quarantined_targets"] == []
+
+
+def test_cleanup_recovery_reproves_stable_record_after_process_interruption(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SimulatedProcessInterruption(BaseException):
+        pass
+
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    original_publish = cleanup._ReportReservation.publish
+    stable_appended = False
+
+    def interrupt_after_stable_append(
+        reservation: cleanup._ReportReservation,
+        report: cleanup.CleanupReport,
+    ) -> None:
+        nonlocal stable_appended
+        original_publish(reservation, report)
+        if (
+            not stable_appended
+            and report.status == "in_progress"
+            and report.intent is None
+            and report.quarantined_targets == (target.relative_path,)
+        ):
+            stable_appended = True
+            raise SimulatedProcessInterruption
+
+    monkeypatch.setattr(
+        cleanup._ReportReservation,
+        "publish",
+        interrupt_after_stable_append,
+    )
+
+    with pytest.raises(SimulatedProcessInterruption):
+        _execute(plan, cleanup_inputs)
+
+    assert stable_appended is True
+    (slot / "late-unbound-file.jpg").write_bytes(b"post-crash-drift")
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "conflict"
+    assert recovery.target == target.relative_path
 
 
 def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
@@ -1686,7 +1877,12 @@ def test_cleanup_checkpoint_fault_preserves_prior_parseable_record(
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
     root = cleanup_inputs.root
     report_path = root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-    prepared = cleanup._report_for(plan, "prepared", ())
+    prepared = cleanup._report_for(
+        plan,
+        "prepared",
+        (),
+        source_root_identities=cleanup_inputs.source_root_identities,
+    )
     original_write_all = cleanup._write_all
     original_fsync = cleanup.os.fsync
 
@@ -1725,7 +1921,15 @@ def test_cleanup_checkpoint_fault_preserves_prior_parseable_record(
 
         raised = KeyboardInterrupt if fault == "interruption-before-fsync" else CleanupError
         with pytest.raises(raised):
-            reservation.publish(cleanup._report_for(plan, "in_progress", ()))
+            reservation.publish(
+                cleanup._report_for(
+                    plan,
+                    "in_progress",
+                    (),
+                    quarantine_root_identity=(1, 2),
+                    source_root_identities=cleanup_inputs.source_root_identities,
+                )
+            )
 
         current = report_path.read_bytes()
         assert current.startswith(prior)
@@ -1884,7 +2088,7 @@ def test_cleanup_execute_cli_accepts_only_proof_verified_quarantine_completion(
     cli.main()
 
     emitted = json.loads(capsys.readouterr().out)
-    assert emitted["schema_version"] == "cleanup-report/v2"
+    assert emitted["schema_version"] == "cleanup-report/v3"
     assert emitted["status"] == "quarantined"
 
 

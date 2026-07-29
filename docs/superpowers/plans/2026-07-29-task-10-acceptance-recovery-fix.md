@@ -9,14 +9,15 @@ intentionally absent target source root without weakening workspace, plan, repor
 quarantine validation.
 
 **Architecture:** Acceptance becomes a provisional journal commit followed immediately by
-post-append verification. A complete identity-bound slot tree is held with no-write/no-delete
-handles from the final proof through the provisional append and post-append proof; a gap
+post-append verification. Identity-bound descriptors remain open from the final proof through
+the provisional append and post-append proof, without claiming that an open directory descriptor
+prevents child additions; a gap
 mutation produces a later overriding failed checkpoint whose accepted-target list excludes the
 current target. Recovery reads the exact report without first requiring every source root to
 exist, then validates every non-target source root while allowing only the active target root
 itself to be absent.
 
-**Tech Stack:** Python 3.11, Windows no-write/no-delete file and directory handles, append-only
+**Tech Stack:** Python 3.11, Windows identity-bound file and directory handles, append-only
 JSONL checkpoints, pathlib/os identity checks, pytest, Ruff, mypy, uv.
 
 ## Global Constraints
@@ -48,7 +49,7 @@ JSONL checkpoints, pathlib/os identity checks, pytest, Ruff, mypy, uv.
 - [x] Add a RED test that recreates the source after the final absence check and before the
       provisional append; assert the schedule ran and an overriding failed checkpoint follows
       the provisional record.
-- [x] Hold every bound slot directory and source with no-write/no-delete handles across final
+- [x] Hold identity-bound descriptors for every slot directory and source across final
       proof, provisional acceptance append, and post-append source/slot verification.
 - [x] Append the stable accepted checkpoint only after post-append verification succeeds.
 - [x] Run the two schedule tests and the existing mutation/partial-failure tests to green.
@@ -97,3 +98,7 @@ JSONL checkpoints, pathlib/os identity checks, pytest, Ruff, mypy, uv.
 - [x] Run `uv run --with mypy mypy src/hk_movie_rag/cleanup.py src/hk_movie_rag/cli.py`.
 - [x] Run `uv lock --check`, the forbidden-surface scan, and `git diff --check`.
 - [x] Review staged scope, create one commit, and confirm a clean worktree.
+
+Round 6 supersedes the stable-checkpoint boundary above: stable/no-intent append is phase one,
+post-stable proof is the point-in-time acceptance, and terminal recovery re-proves every accepted
+slot. See `2026-07-29-task-10-stable-acceptance-recovery-fix.md`.

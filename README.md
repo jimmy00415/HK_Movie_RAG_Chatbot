@@ -103,30 +103,36 @@ The execution report output is fixed to `artifacts/cleanup/v1.2/report.json` and
 create-only. It is an append-only JSON Lines checkpoint journal: every complete line is one
 full cleanup report. Execution fsyncs a `prepared` zero-action checkpoint before it reserves
 the exact external quarantine root create-only. A collision or unsafe destination stops before
-any source move.
+any source move. `cleanup-report/v3` persists all four source-root device/inode identities;
+post-reservation records also persist the reserved quarantine-root identity even when no active
+intent exists.
 
 For each target, execution fully revalidates the source, creates only its bound empty slot
 parents, and fsyncs an `in_progress` intent containing the exact source, slot, and proof before
-the atomic rename. During acceptance it holds no-write/no-delete handles for the complete slot
-tree, proves the slot, appends a provisional accepted checkpoint that retains the active intent,
-then immediately proves both source absence and the slot again. A gap mutation produces a later
-overriding failed checkpoint that excludes the current target. Only a successful post-append
-proof is followed by the stable checkpoint without an intent. It never overwrites or rolls back
-either namespace. If the old path is recreated, the new content is preserved outside the
-quarantined target and execution reports failure. If post-move proof fails, the slot is preserved
-but is not accepted as quarantined.
+the atomic rename. During provisional acceptance it opens identity-bound descriptors for every
+bound slot directory and file, proves the slot, appends an accepted checkpoint that retains the
+active intent, then immediately proves source absence, slot contents, and root identity again.
+On Windows the bound file handles deny writes/deletes to those exact files, but an open directory
+handle does not prevent adding a child entry. After descriptor closure, execution appends the
+stable no-intent checkpoint and immediately repeats complete slot proof, source absence, and root
+identity validation. A gap mutation produces a later overriding failed checkpoint that excludes
+the current target and retains its intent/evidence. It never overwrites or rolls back either
+namespace.
 
-Acceptance is proof at that exact point in time. The held handles close after post-append proof;
-they do not promise permanent immutability of an externally writable quarantine tree. Detecting
-later drift requires a new explicit verification.
+Acceptance is point-in-time proof only when that post-stable validation completes. Neither the
+descriptors nor the journal promise permanent immutability of an externally writable quarantine
+tree. Detecting later drift requires an explicit post-cleanup call to
+`assess_cleanup_recovery()`.
 
 A short write, disk-full error, fsync failure, or process interruption can damage only the
 journal tail. `recover_cleanup_report_checkpoint()` returns the last complete schema-valid
 line without first requiring an intentionally moved source root to exist.
-`assess_cleanup_recovery()` then strictly validates the configured roots and external quarantine
-and read-only classifies an active intent from the exact source/slot presence and bound proof as
-`no_intent`, `not_moved`, `quarantined`, or `conflict`; only the exact active root target may be
-absent while that intent is assessed. It never moves or overwrites either path. The report embeds
+`assess_cleanup_recovery()` then strictly validates the configured roots and external quarantine.
+For an active intent, only that exact root target may be absent. For stable or terminal no-intent
+records, every entry in `quarantined_targets` is re-proved at its exact slot, every accepted source must be
+absent, quarantine-root identity must match, and only an accepted one-component root target may
+explain a missing source root. Any accepted-slot or namespace drift returns `conflict`; a missing
+non-target root is rejected. The check never moves or overwrites either path. The report embeds
 the reviewed inventory,
 duplicate-proof, archive-verification, plan and per-target size/source-hash/content-proof
 bindings. CLI stdout remains a single final report object on ordinary completion/failure; the
