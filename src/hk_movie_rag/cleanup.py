@@ -7,7 +7,8 @@ import json
 import os
 import re
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -27,12 +28,11 @@ from .gcs_archive import (
 from .inventory import InventoryEntry
 from .posters import (
     PosterError,
-    _atomic_replace_bytes,
     _capture_ancestor_identities,
     _is_reparse,
+    _locked_output_ancestors,
     _require_ancestor_identities,
     _safe_directory,
-    _safe_output_root,
 )
 from .release_lock import ReleaseLockError, release_guard
 
@@ -100,6 +100,8 @@ _CLASSIFICATIONS = {
     "macos_metadata",
 }
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_PLAN_OUTPUT = Path("artifacts/cleanup/v1.2/plan.json")
+_REPORT_OUTPUT = Path("artifacts/cleanup/v1.2/report.json")
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,8 @@ class CleanupPlan:
     verified: bool
     release_version: str
     workspace_root: str
+    workspace_device: int
+    workspace_inode: int
     source_roots: tuple[str, ...]
     inventory: EvidenceBinding
     duplicate_proof: EvidenceBinding
@@ -167,9 +171,17 @@ class CleanupReport:
     schema_version: str
     release_version: str
     plan_sha256: str
-    status: Literal["completed", "failed"]
+    inventory: EvidenceBinding
+    duplicate_proof: EvidenceBinding
+    archive_verification: EvidenceBinding
+    inventory_digest: str
+    bucket: str
+    prefix: str
+    targets: tuple[CleanupTarget, ...]
+    status: Literal["prepared", "in_progress", "completed", "failed"]
     total_targets: int
     moved_targets: tuple[str, ...]
+    active_target: str | None
     failed_target: str | None
     failure_reason: str | None
 
@@ -181,6 +193,55 @@ class _CleanupEvidence:
     inventory: EvidenceBinding
     duplicate_proof: EvidenceBinding
     archive_verification: EvidenceBinding
+
+
+@dataclass
+class _ReportReservation:
+    root: Path
+    path: Path
+    descriptor: int
+    binding: tuple[int, int]
+    ancestors: tuple[Any, ...]
+
+    def publish(self, report: CleanupReport) -> None:
+        """Durably update only the create-new report file held by this reservation."""
+        try:
+            _require_ancestor_identities(self.root, self.path.parent, self.ancestors)
+            opened = os.fstat(self.descriptor)
+            named = self.path.lstat()
+        except (OSError, PosterError) as exc:
+            raise CleanupError("cleanup report destination identity changed") from exc
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(named.st_mode)
+            or _is_reparse(opened)
+            or _is_reparse(named)
+            or opened.st_nlink != 1
+            or named.st_nlink != 1
+            or (opened.st_dev, opened.st_ino) != self.binding
+            or (named.st_dev, named.st_ino) != self.binding
+        ):
+            raise CleanupError("cleanup report destination identity changed")
+        payload = report_to_json(report).encode()
+        try:
+            os.lseek(self.descriptor, 0, os.SEEK_SET)
+            os.ftruncate(self.descriptor, 0)
+            _write_all(self.descriptor, payload)
+            os.fsync(self.descriptor)
+            os.lseek(self.descriptor, 0, os.SEEK_SET)
+            installed = _read_descriptor(self.descriptor)
+            final = os.fstat(self.descriptor)
+        except OSError as exc:
+            raise CleanupError("cannot publish cleanup report") from exc
+        if installed != payload or final.st_size != len(payload):
+            raise CleanupError("cannot publish cleanup report")
+        try:
+            _require_ancestor_identities(self.root, self.path.parent, self.ancestors)
+            named = self.path.lstat()
+        except (OSError, PosterError) as exc:
+            raise CleanupError("cleanup report destination identity changed") from exc
+        if (named.st_dev, named.st_ino) != self.binding or named.st_nlink != 1:
+            raise CleanupError("cleanup report destination identity changed")
 
 
 def build_cleanup_plan(
@@ -213,6 +274,8 @@ def build_cleanup_plan(
         verified=True,
         release_version=release_version,
         workspace_root=str(root),
+        workspace_device=root.lstat().st_dev,
+        workspace_inode=root.lstat().st_ino,
         source_roots=_SOURCE_ROOTS,
         inventory=evidence.inventory,
         duplicate_proof=evidence.duplicate_proof,
@@ -228,13 +291,14 @@ def build_cleanup_plan(
     return replace(plan, plan_sha256=_plan_digest(plan))
 
 
-def validate_cleanup_plan(plan: CleanupPlan) -> None:
+def validate_cleanup_plan(plan: CleanupPlan, *, repo_root: Path) -> None:
     """Rebind every immutable artifact and local target before any action."""
     _validate_target_allowlist(plan)
     if plan.plan_sha256 != _plan_digest(plan):
         raise CleanupError("cleanup plan digest mismatch")
     _validate_static_plan(plan)
-    root = _workspace_root(Path(plan.workspace_root))
+    root = _workspace_root(repo_root)
+    _validate_plan_workspace(plan, root)
     roots = tuple(root / relative for relative in plan.source_roots)
     evidence = _load_cleanup_evidence(
         root,
@@ -256,12 +320,20 @@ def validate_cleanup_plan(plan: CleanupPlan) -> None:
         _revalidate_target(root, target, evidence.entries)
 
 
-def execute_cleanup(plan: CleanupPlan, confirmation: str) -> CleanupReport:
+def execute_cleanup(
+    plan: CleanupPlan,
+    confirmation: str,
+    *,
+    repo_root: Path,
+    report_output: Path,
+    protected_roots: Sequence[Path],
+) -> CleanupReport:
     """Move one validated target at a time to the Recycle Bin."""
-    validate_cleanup_plan(plan)
+    validate_cleanup_plan(plan, repo_root=repo_root)
     if confirmation != "v1.2" or confirmation != plan.release_version:
         raise CleanupError("confirmation mismatch")
-    root = _workspace_root(Path(plan.workspace_root))
+    root = _workspace_root(repo_root)
+    _require_exact_output(report_output, _REPORT_OUTPUT, "report")
     evidence = _load_cleanup_evidence(
         root,
         tuple(root / relative for relative in plan.source_roots),
@@ -270,41 +342,80 @@ def execute_cleanup(plan: CleanupPlan, confirmation: str) -> CleanupReport:
         root / plan.archive_verification.relative_path,
     )
     moved: list[str] = []
-    try:
-        with release_guard(root, plan.release_version, exclusive=True):
-            for target in plan.targets:
-                try:
-                    _revalidate_target(root, target, evidence.entries)
-                except CleanupError:
-                    if not moved:
-                        raise
-                    return _failed_report(
-                        plan, moved, target.relative_path, "target validation failed"
+    prepared = _report_for(plan, "prepared", moved)
+    with _reserve_cleanup_report(
+        root,
+        report_output,
+        protected_roots=protected_roots,
+        initial=prepared,
+    ) as reservation:
+        try:
+            with release_guard(root, plan.release_version, exclusive=True):
+                for target in plan.targets:
+                    reservation.publish(
+                        _report_for(
+                            plan,
+                            "in_progress",
+                            moved,
+                            active_target=target.relative_path,
+                        )
                     )
-                absolute = root / PurePosixPath(target.relative_path)
-                try:
-                    _send_to_trash(str(absolute))
-                except OSError:
-                    return _failed_report(
-                        plan, moved, target.relative_path, "recycle operation failed"
+                    absolute = root / PurePosixPath(target.relative_path)
+                    try:
+                        with _locked_output_ancestors(root, absolute.parent):
+                            _revalidate_target(root, target, evidence.entries)
+                            _verify_target_bindings(root, target, evidence.entries)
+                            try:
+                                _send_to_trash(str(absolute))
+                            except OSError:
+                                failed = _failed_report(
+                                    plan,
+                                    moved,
+                                    target.relative_path,
+                                    "recycle operation failed",
+                                )
+                                reservation.publish(failed)
+                                return failed
+                    except (CleanupError, OSError, PosterError):
+                        failed = _failed_report(
+                            plan, moved, target.relative_path, "target validation failed"
+                        )
+                        reservation.publish(failed)
+                        return failed
+                    try:
+                        absolute.lstat()
+                    except FileNotFoundError:
+                        moved.append(target.relative_path)
+                        reservation.publish(_report_for(plan, "in_progress", moved))
+                        continue
+                    except OSError:
+                        failed = _failed_report(
+                            plan,
+                            moved,
+                            target.relative_path,
+                            "cannot confirm recycle operation",
+                        )
+                        reservation.publish(failed)
+                        return failed
+                    failed = _failed_report(
+                        plan,
+                        moved,
+                        target.relative_path,
+                        "target remains after recycle operation",
                     )
-                try:
-                    absolute.lstat()
-                except FileNotFoundError:
-                    moved.append(target.relative_path)
-                    continue
-                except OSError:
-                    return _failed_report(
-                        plan, moved, target.relative_path, "cannot confirm recycle operation"
-                    )
-                return _failed_report(
-                    plan, moved, target.relative_path, "target remains after recycle operation"
-                )
-    except ReleaseLockError as exc:
-        if moved:
-            return _failed_report(plan, moved, None, "release guard failed")
-        raise CleanupError("cannot acquire cleanup release guard") from exc
-    return _completed_report(plan, tuple(moved))
+                    reservation.publish(failed)
+                    return failed
+        except ReleaseLockError as exc:
+            if moved:
+                failed = _failed_report(plan, moved, None, "release guard failed")
+                reservation.publish(failed)
+                return failed
+            failed = _failed_report(plan, moved, None, "release guard failed")
+            reservation.publish(failed)
+            raise CleanupError("cannot acquire cleanup release guard") from exc
+        completed = _completed_report(plan, tuple(moved))
+        reservation.publish(completed)
+        return completed
 
 
 def write_cleanup_plan(
@@ -315,8 +426,9 @@ def write_cleanup_plan(
     protected_roots: Sequence[Path],
 ) -> None:
     """Atomically write a plan outside all raw/generated protected roots."""
-    validate_cleanup_plan(plan)
-    _write_json_artifact(
+    _require_exact_output(output, _PLAN_OUTPUT, "plan")
+    validate_cleanup_plan(plan, repo_root=repo_root)
+    _write_create_only_json_artifact(
         asdict(plan), output, repo_root=repo_root, protected_roots=protected_roots
     )
 
@@ -330,25 +442,12 @@ def load_cleanup_plan(
     """Load one no-follow, single-link cleanup plan with an exact schema."""
     root = _workspace_root(repo_root)
     protected = _validate_source_roots(root, protected_roots)
-    artifact = _artifact_input(root, path, protected, "cleanup plan")
+    artifact = _exact_artifact_input(root, path, _PLAN_OUTPUT, protected, "cleanup plan")
     content = _read_bound_artifact(root, artifact, "cleanup plan")
     payload = _json_object(content, "cleanup plan")
     plan = _parse_cleanup_plan(payload)
-    validate_cleanup_plan(plan)
+    validate_cleanup_plan(plan, repo_root=root)
     return plan
-
-
-def write_cleanup_report(
-    report: CleanupReport,
-    output: Path,
-    *,
-    repo_root: Path,
-    protected_roots: Sequence[Path],
-) -> None:
-    """Atomically persist the exact outcome, including any prior moved targets."""
-    _write_json_artifact(
-        asdict(report), output, repo_root=repo_root, protected_roots=protected_roots
-    )
 
 
 def plan_to_json(plan: CleanupPlan) -> str:
@@ -365,16 +464,7 @@ def _completed_report(
     moved = moved_targets if moved_targets is not None else tuple(
         target.relative_path for target in plan.targets
     )
-    return CleanupReport(
-        schema_version="cleanup-report/v1",
-        release_version=plan.release_version,
-        plan_sha256=plan.plan_sha256,
-        status="completed",
-        total_targets=len(plan.targets),
-        moved_targets=moved,
-        failed_target=None,
-        failure_reason=None,
-    )
+    return _report_for(plan, "completed", moved)
 
 
 def _failed_report(
@@ -383,15 +473,41 @@ def _failed_report(
     failed_target: str | None,
     reason: str,
 ) -> CleanupReport:
+    return _report_for(
+        plan,
+        "failed",
+        moved,
+        failed_target=failed_target,
+        failure_reason=reason,
+    )
+
+
+def _report_for(
+    plan: CleanupPlan,
+    status: Literal["prepared", "in_progress", "completed", "failed"],
+    moved: Sequence[str],
+    *,
+    active_target: str | None = None,
+    failed_target: str | None = None,
+    failure_reason: str | None = None,
+) -> CleanupReport:
     return CleanupReport(
         schema_version="cleanup-report/v1",
         release_version=plan.release_version,
         plan_sha256=plan.plan_sha256,
-        status="failed",
+        inventory=plan.inventory,
+        duplicate_proof=plan.duplicate_proof,
+        archive_verification=plan.archive_verification,
+        inventory_digest=plan.inventory_digest,
+        bucket=plan.bucket,
+        prefix=plan.prefix,
+        targets=plan.targets,
+        status=status,
         total_targets=len(plan.targets),
         moved_targets=tuple(moved),
+        active_target=active_target,
         failed_target=failed_target,
-        failure_reason=reason,
+        failure_reason=failure_reason,
     )
 
 
@@ -415,6 +531,24 @@ def _validate_static_plan(plan: CleanupPlan) -> None:
             raise CleanupError("cleanup plan evidence path is invalid") from exc
         if _is_below_source_root(evidence.relative_path):
             raise CleanupError("cleanup plan evidence path is under a protected source root")
+
+
+def _validate_plan_workspace(plan: CleanupPlan, root: Path) -> None:
+    supplied = Path(plan.workspace_root)
+    if not supplied.is_absolute():
+        raise CleanupError("cleanup plan workspace root mismatch")
+    lexical = Path(os.path.abspath(supplied))
+    if os.path.normcase(str(lexical)) != os.path.normcase(str(root)):
+        raise CleanupError("cleanup plan workspace root mismatch")
+    try:
+        root_stat = root.lstat()
+    except OSError as exc:
+        raise CleanupError("cleanup workspace root is unreadable") from exc
+    if (root_stat.st_dev, root_stat.st_ino) != (
+        plan.workspace_device,
+        plan.workspace_inode,
+    ):
+        raise CleanupError("cleanup plan workspace physical identity mismatch")
 
 
 def _validate_target_allowlist(plan: CleanupPlan) -> None:
@@ -660,7 +794,10 @@ def _capture_target(
         pending = [path]
         while pending:
             directory = pending.pop()
-            directory_stat = directory.lstat()
+            try:
+                directory_stat = directory.lstat()
+            except OSError as exc:
+                raise CleanupError("cleanup target is unreadable") from exc
             if not stat.S_ISDIR(directory_stat.st_mode) or _is_reparse(directory_stat):
                 raise CleanupError("cleanup target violates no-follow containment")
             directories.append(_directory_binding(root, directory, directory_stat))
@@ -693,13 +830,16 @@ def _capture_target(
         _require_ancestor_identities(root, path.parent, ancestors)
     except PosterError as exc:
         raise CleanupError("cleanup target ancestor identity changed") from exc
-    final = path.lstat()
+    try:
+        final = path.lstat()
+    except OSError as exc:
+        raise CleanupError("cleanup target changed during binding") from exc
     if _node_identity(final) != _node_identity(target_stat):
         raise CleanupError("cleanup target changed during binding")
     content_digest = hashlib.sha256(
         _compact_json([asdict(source) for source in sources]).encode()
     ).hexdigest()
-    return CleanupTarget(
+    target = CleanupTarget(
         relative_path=relative_path,
         kind=cast(Literal["directory", "file"], expected_kind),
         device=target_stat.st_dev,
@@ -713,6 +853,8 @@ def _capture_target(
         directories=tuple(directories),
         sources=tuple(sources),
     )
+    _verify_target_bindings(root, target, entries)
+    return target
 
 
 def _source_binding(
@@ -771,9 +913,180 @@ def _source_binding(
 def _revalidate_target(
     root: Path, target: CleanupTarget, entries: Sequence[InventoryEntry]
 ) -> None:
-    current = _capture_target(root, target.relative_path, entries)
+    try:
+        current = _capture_target(root, target.relative_path, entries)
+    except CleanupError:
+        raise
+    except OSError as exc:
+        raise CleanupError("cleanup target is unreadable during reacquisition") from exc
     if current != target:
         raise CleanupError("cleanup target source changed after plan binding")
+
+
+def _verify_target_bindings(
+    root: Path, target: CleanupTarget, entries: Sequence[InventoryEntry]
+) -> None:
+    """Recheck the complete bound tree after scanning and immediately before recycle."""
+    path = root / PurePosixPath(target.relative_path)
+    _assert_no_reparse_path(root, path)
+    try:
+        target_stat = path.lstat()
+    except OSError as exc:
+        raise CleanupError("cleanup target changed after binding") from exc
+    if _node_identity(target_stat) != (
+        target.device,
+        target.inode,
+        target.node_size_bytes,
+        target.modified_ns,
+        target.link_count,
+    ):
+        raise CleanupError("cleanup target changed after binding")
+    expected_entries = {
+        entry.relative_path: entry
+        for entry in entries
+        if entry.relative_path == target.relative_path
+        or entry.relative_path.startswith(target.relative_path.rstrip("/") + "/")
+    }
+    observed_directories: dict[str, DirectoryBinding] = {}
+    observed_sources: list[SourceBinding] = []
+    if target.kind == "directory":
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            try:
+                directory_stat = directory.lstat()
+            except OSError as exc:
+                raise CleanupError("cleanup target directory changed after binding") from exc
+            if not stat.S_ISDIR(directory_stat.st_mode) or _is_reparse(directory_stat):
+                raise CleanupError("cleanup target directory changed after binding")
+            binding = _directory_binding(root, directory, directory_stat)
+            observed_directories[binding.relative_path] = binding
+            try:
+                with os.scandir(directory) as iterator:
+                    children = sorted(iterator, key=lambda item: item.name)
+            except OSError as exc:
+                raise CleanupError("cleanup target directory is unreadable") from exc
+            for child in children:
+                child_path = Path(child.path)
+                try:
+                    child_stat = child.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise CleanupError("cleanup target entry is unreadable") from exc
+                if _is_reparse(child_stat):
+                    raise CleanupError("cleanup target violates no-follow containment")
+                if stat.S_ISDIR(child_stat.st_mode):
+                    pending.append(child_path)
+                elif stat.S_ISREG(child_stat.st_mode):
+                    observed_sources.append(
+                        _source_binding(root, child_path, expected_entries)
+                    )
+                else:
+                    raise CleanupError("cleanup target contains a special file")
+    else:
+        observed_sources.append(_source_binding(root, path, expected_entries))
+    observed_sources.sort(key=lambda item: item.relative_path)
+    expected_directories = {item.relative_path: item for item in target.directories}
+    if observed_directories != expected_directories:
+        raise CleanupError("cleanup target directory bindings changed")
+    if tuple(observed_sources) != target.sources:
+        raise CleanupError("cleanup target source bindings changed")
+    if {item.relative_path for item in observed_sources} != set(expected_entries):
+        raise CleanupError("cleanup target differs from inventory")
+    content_digest = hashlib.sha256(
+        _compact_json([asdict(source) for source in observed_sources]).encode()
+    ).hexdigest()
+    if (
+        len(observed_sources) != target.file_count
+        or sum(source.size_bytes for source in observed_sources) != target.total_bytes
+        or content_digest != target.content_digest
+    ):
+        raise CleanupError("cleanup target content proof changed")
+    _recheck_all_target_bindings(
+        root,
+        target,
+        expected_entries,
+        expected_directories=set(expected_directories),
+        expected_sources={source.relative_path for source in target.sources},
+    )
+
+
+def _recheck_all_target_bindings(
+    root: Path,
+    target: CleanupTarget,
+    expected_entries: Mapping[str, InventoryEntry],
+    *,
+    expected_directories: set[str],
+    expected_sources: set[str],
+) -> None:
+    """Second full pass catches changes made while the first verification was running."""
+    path = root / PurePosixPath(target.relative_path)
+    observed_directories: set[str] = set()
+    observed_sources: set[str] = set()
+    directory_bindings = {item.relative_path: item for item in target.directories}
+    source_bindings = {item.relative_path: item for item in target.sources}
+    if target.kind == "directory":
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            try:
+                directory_stat = directory.lstat()
+            except OSError as exc:
+                raise CleanupError("cleanup target directory changed after verification") from exc
+            binding = _directory_binding(root, directory, directory_stat)
+            expected_binding = directory_bindings.get(binding.relative_path)
+            if (
+                not stat.S_ISDIR(directory_stat.st_mode)
+                or _is_reparse(directory_stat)
+                or binding != expected_binding
+            ):
+                raise CleanupError("cleanup target directory bindings changed")
+            observed_directories.add(binding.relative_path)
+            try:
+                with os.scandir(directory) as iterator:
+                    children = sorted(iterator, key=lambda item: item.name)
+            except OSError as exc:
+                raise CleanupError("cleanup target directory is unreadable") from exc
+            for child in children:
+                child_path = Path(child.path)
+                try:
+                    child_stat = child.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise CleanupError("cleanup target entry is unreadable") from exc
+                if _is_reparse(child_stat):
+                    raise CleanupError("cleanup target violates no-follow containment")
+                if stat.S_ISDIR(child_stat.st_mode):
+                    pending.append(child_path)
+                elif stat.S_ISREG(child_stat.st_mode):
+                    relative = child_path.relative_to(root).as_posix()
+                    expected_source = source_bindings.get(relative)
+                    if expected_source is None or _source_binding(
+                        root, child_path, expected_entries
+                    ) != expected_source:
+                        raise CleanupError("cleanup target source bindings changed")
+                    observed_sources.add(relative)
+                else:
+                    raise CleanupError("cleanup target contains a special file")
+    else:
+        expected_source = target.sources[0] if len(target.sources) == 1 else None
+        if expected_source is None or _source_binding(
+            root, path, expected_entries
+        ) != expected_source:
+            raise CleanupError("cleanup target source bindings changed")
+        observed_sources.add(target.relative_path)
+    if observed_directories != expected_directories or observed_sources != expected_sources:
+        raise CleanupError("cleanup target differs from inventory")
+    try:
+        final = path.lstat()
+    except OSError as exc:
+        raise CleanupError("cleanup target changed after verification") from exc
+    if _node_identity(final) != (
+        target.device,
+        target.inode,
+        target.node_size_bytes,
+        target.modified_ns,
+        target.link_count,
+    ):
+        raise CleanupError("cleanup target changed after verification")
 
 
 def _directory_binding(root: Path, path: Path, value: os.stat_result) -> DirectoryBinding:
@@ -851,6 +1164,20 @@ def _artifact_input(
     return lexical
 
 
+def _exact_artifact_input(
+    root: Path,
+    path: Path,
+    expected: Path,
+    protected_roots: Sequence[Path],
+    label: str,
+) -> Path:
+    candidate = path if path.is_absolute() else root / path
+    lexical = Path(os.path.abspath(candidate))
+    if os.path.normcase(str(lexical)) != os.path.normcase(str(root / expected)):
+        raise CleanupError(f"{label} must use the exact v1.2 plan path")
+    return _artifact_input(root, lexical, protected_roots, label)
+
+
 def _read_bound_artifact(root: Path, path: Path, label: str) -> bytes:
     try:
         with _hold_archive_file(root, path, label) as held:
@@ -861,57 +1188,166 @@ def _read_bound_artifact(root: Path, path: Path, label: str) -> bytes:
         raise CleanupError(f"{label} is unsafe or unreadable") from exc
 
 
-def _write_json_artifact(
+def _write_create_only_json_artifact(
     value: object,
     output: Path,
     *,
     repo_root: Path,
     protected_roots: Sequence[Path],
 ) -> None:
-    if output.is_absolute() or ".." in output.parts:
-        raise CleanupError("cleanup artifact output is outside workspace")
+    root = _workspace_root(repo_root)
+    protected = _validate_source_roots(root, protected_roots)
+    destination = _artifact_input(root, output, protected, "cleanup artifact output")
     try:
-        _valid_relative_path(output.as_posix())
+        parent = _safe_directory(root, destination.parent.relative_to(root))
+    except PosterError as exc:
+        raise CleanupError("cleanup artifact output parent is unsafe") from exc
+    destination = parent / destination.name
+    payload = (_compact_json(value) + "\n").encode()
+    with _locked_output_ancestors(root, parent) as guard:
+        try:
+            _require_ancestor_identities(root, parent, guard.identities)
+            descriptor = _open_create_only_descriptor(destination)
+        except FileExistsError as exc:
+            raise CleanupError("cleanup artifact already exists") from exc
+        except (OSError, PosterError) as exc:
+            raise CleanupError("cannot create cleanup artifact") from exc
+        try:
+            _verify_created_descriptor(root, destination, descriptor)
+            _write_all(descriptor, payload)
+            os.fsync(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if _read_descriptor(descriptor) != payload:
+                raise CleanupError("cannot publish cleanup artifact")
+            _require_ancestor_identities(root, parent, guard.identities)
+            _verify_created_descriptor(root, destination, descriptor)
+        except (OSError, PosterError) as exc:
+            raise CleanupError("cannot publish cleanup artifact") from exc
+        finally:
+            os.close(descriptor)
+
+
+def _require_exact_output(output: Path, expected: Path, kind: str) -> None:
+    if output.is_absolute() or output.as_posix() != expected.as_posix():
+        raise CleanupError(f"cleanup output must use the exact v1.2 {kind} path")
+
+
+@contextmanager
+def _reserve_cleanup_report(
+    root: Path,
+    output: Path,
+    *,
+    protected_roots: Sequence[Path],
+    initial: CleanupReport,
+) -> Iterator[_ReportReservation]:
+    _require_exact_output(output, _REPORT_OUTPUT, "report")
+    protected = _validate_source_roots(root, protected_roots)
+    destination = _artifact_input(root, output, protected, "cleanup report")
+    try:
+        parent = _safe_directory(root, destination.parent.relative_to(root))
+    except PosterError as exc:
+        raise CleanupError("cleanup report destination is unsafe") from exc
+    destination = parent / destination.name
+    descriptor: int | None = None
+    with _locked_output_ancestors(root, parent) as guard:
+        try:
+            _require_ancestor_identities(root, parent, guard.identities)
+            descriptor = _open_create_only_descriptor(destination)
+        except FileExistsError as exc:
+            raise CleanupError("cleanup report already exists") from exc
+        except (OSError, PosterError) as exc:
+            raise CleanupError("cannot reserve cleanup report") from exc
+        try:
+            _verify_created_descriptor(root, destination, descriptor)
+            opened = os.fstat(descriptor)
+            reservation = _ReportReservation(
+                root=root,
+                path=destination,
+                descriptor=descriptor,
+                binding=(opened.st_dev, opened.st_ino),
+                ancestors=guard.identities,
+            )
+            reservation.publish(initial)
+            yield reservation
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+
+def _open_create_only_descriptor(path: Path) -> int:
+    if os.name != "nt":
+        return os.open(
+            path,
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_RDWR
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    handle = create_file(
+        str(path),
+        0x80000000 | 0x40000000 | 0x80,
+        0x1,
+        None,
+        1,
+        0x00200000,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        error = ctypes.get_last_error()
+        if error in {80, 183}:
+            raise FileExistsError(error, "cleanup artifact already exists", str(path))
+        raise OSError(error, "cannot create cleanup artifact", str(path))
+    try:
+        return msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDWR)
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+
+
+def _verify_created_descriptor(root: Path, path: Path, descriptor: int) -> None:
+    opened = os.fstat(descriptor)
+    named = path.lstat()
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(named.st_mode)
+        or _is_reparse(opened)
+        or _is_reparse(named)
+        or opened.st_nlink != 1
+        or named.st_nlink != 1
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise CleanupError("cleanup artifact destination is unsafe")
+    try:
+        _require_windows_canonical_relative_path(root, path, descriptor, "cleanup artifact")
     except ArchiveError as exc:
         raise CleanupError("cleanup artifact output uses an unsafe alias") from exc
-    try:
-        root = _safe_output_root(repo_root)
-        lexical = Path(os.path.abspath(root / output))
-        if lexical == root or not lexical.is_relative_to(root):
-            raise CleanupError("cleanup artifact output is outside workspace")
-        protected = _validate_source_roots(root, protected_roots)
-        if any(lexical.is_relative_to(item) for item in protected):
-            raise CleanupError("cleanup artifact output is under a protected source root")
-        parent = _safe_directory(root, lexical.parent.relative_to(root))
-        ancestors = _capture_ancestor_identities(root, parent)
-        destination = parent / lexical.name
 
-        def validate_destination() -> None:
-            _require_ancestor_identities(root, parent, ancestors)
-            if any(destination.is_relative_to(item) for item in protected):
-                raise CleanupError("cleanup artifact output is under a protected source root")
-            try:
-                destination_stat = destination.lstat()
-            except FileNotFoundError:
-                return
-            if (
-                not stat.S_ISREG(destination_stat.st_mode)
-                or _is_reparse(destination_stat)
-                or destination_stat.st_nlink != 1
-            ):
-                raise CleanupError("cleanup artifact destination is unsafe")
 
-        _atomic_replace_bytes(
-            root,
-            destination,
-            (_compact_json(value) + "\n").encode(),
-            pre_install=validate_destination,
-            post_install=validate_destination,
-        )
-    except CleanupError:
-        raise
-    except PosterError as exc:
-        raise CleanupError(str(exc)) from exc
+def _write_all(descriptor: int, content: bytes) -> None:
+    view = memoryview(content)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short cleanup artifact write")
+        view = view[written:]
 
 
 def _assert_no_reparse_path(root: Path, target: Path) -> None:
@@ -984,6 +1420,8 @@ def _parse_cleanup_plan(payload: Mapping[str, Any]) -> CleanupPlan:
         "verified",
         "release_version",
         "workspace_root",
+        "workspace_device",
+        "workspace_inode",
         "source_roots",
         "inventory",
         "duplicate_proof",
@@ -1008,6 +1446,8 @@ def _parse_cleanup_plan(payload: Mapping[str, Any]) -> CleanupPlan:
         verified=payload.get("verified") is True,
         release_version=_strict_string(payload, "release_version", "cleanup plan schema"),
         workspace_root=_strict_string(payload, "workspace_root", "cleanup plan schema"),
+        workspace_device=_strict_int(payload, "workspace_device", "cleanup plan schema"),
+        workspace_inode=_strict_int(payload, "workspace_inode", "cleanup plan schema"),
         source_roots=tuple(cast(list[str], source_roots)),
         inventory=_parse_evidence(payload.get("inventory")),
         duplicate_proof=_parse_evidence(payload.get("duplicate_proof")),

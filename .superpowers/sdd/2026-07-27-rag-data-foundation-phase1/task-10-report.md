@@ -50,9 +50,25 @@ call, uses the exact `v1.2` confirmation, holds the Release guard, and stops on 
 failure. Partial reports contain only targets whose original path was confirmed absent after
 the recycle call; a Release-guard exit failure also preserves the complete moved-target list.
 
-Plan/report output paths use the repository's protected atomic-write pattern. Absolute,
-traversal, protected-root, reparse/symlink, Windows device, alternate-data-stream, DOS
-short-name, hardlink-destination, and ancestor-identity-swap paths fail closed.
+Plan/report outputs are fixed respectively to `artifacts/cleanup/v1.2/plan.json` and
+`artifacts/cleanup/v1.2/report.json`. Both are create-only and never replace an existing
+file. The execution report is opened with exclusive create semantics, durably initialized
+to `prepared`, and held together with its ancestor identities throughout cleanup. It is
+updated after every confirmed move and before every partial-failure return. Unsafe,
+unwritable, colliding, reparse/hardlink, aliased, or parent-swapped destinations fail before
+the first recycle action.
+
+Plans now bind the canonical workspace path and its physical device/inode identity. Loading,
+validating, and executing also require the caller's explicit repository root to match both;
+a copied plan fails before evidence or target access. Target verification performs a second
+complete post-scan pass over all directory and source identities, sizes, mtimes, link counts,
+and source hashes, plus another complete verification immediately before `send2trash` while
+target-parent ancestor handles are held. Tests cover scheduled deep add, replacement,
+directory swap, late pre-send add, and a 1,631-file nested target.
+
+Every durable cleanup report embeds the exact target sizes and source hashes/content proofs,
+inventory and archive digests, duplicate-proof and archive-verification artifact bindings,
+plan digest, moved targets, active/failing target, failure category, and completion status.
 
 ## Operator and future-ingestion boundary
 
@@ -64,12 +80,12 @@ pgvector, embeddings, retrieval evaluation, and a query service remain outside P
 
 ## Verification evidence
 
-- Focused cleanup suite: `30 passed, 1 skipped in 2.46s`. The skipped case is the real Windows
+- Focused cleanup suite: `48 passed, 1 skipped in 24.93s`. The skipped case is the real Windows
   symlink creation variant when the host lacks symlink privilege; a separate privilege-free
   reparse simulation test passed, so the no-follow branch is covered.
-- Final full suite: `576 passed, 5 skipped in 527.69s (0:08:47)`.
+- Final full suite: `594 passed, 5 skipped in 543.75s (0:09:03)`.
 - Full Ruff: pass.
-- Focused mypy for the two touched source files: zero errors.
+- Focused mypy for the two touched source files: zero errors (`uv run --with mypy mypy ...`).
 - `uv lock --check` and `git diff --check`: pass.
 - Full-package mypy was executed and reported 24 pre-existing errors in six untouched files:
   `config.py`, `release_lock.py`, `release_data.py`, `posters.py`, `staging.py`, and

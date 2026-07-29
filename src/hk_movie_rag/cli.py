@@ -15,7 +15,6 @@ from .cleanup import (
     load_cleanup_plan,
     plan_to_json,
     write_cleanup_plan,
-    write_cleanup_report,
 )
 from .cleanup import (
     report_to_json as cleanup_report_to_json,
@@ -228,11 +227,11 @@ def main() -> None:
                 repo_root=settings.repo_root,
                 protected_roots=settings.inventory_roots,
             )
-            cleanup_report = execute_cleanup(cleanup_plan, args.confirm_release)
-            write_cleanup_report(
-                cleanup_report,
-                args.output,
+            cleanup_report = execute_cleanup(
+                cleanup_plan,
+                args.confirm_release,
                 repo_root=settings.repo_root,
+                report_output=args.output,
                 protected_roots=settings.inventory_roots,
             )
         except (CleanupError, OSError, ValueError) as exc:

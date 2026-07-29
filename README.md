@@ -85,7 +85,18 @@ uv run hk-movie-rag cleanup-execute `
 ```
 
 Generating a plan does not authorize executing it. Archive verification does not authorize
-cleanup by itself.
+cleanup by itself. The plan output is fixed to
+`artifacts/cleanup/v1.2/plan.json`, is created once, and never replaces an existing file. A
+plan is physically bound to the workspace that created it; copying it to another checkout or
+worktree makes validation fail before source evidence or targets are read.
+
+The execution report output is fixed to `artifacts/cleanup/v1.2/report.json` and is also
+create-only. Execution reserves this report, verifies its parent identities, and durably
+writes a `prepared` state before the first Recycle Bin action. It records progress after each
+confirmed move and writes `failed` before a nonzero partial-failure exit. The report embeds
+the reviewed inventory, duplicate-proof, archive-verification, plan and per-target
+size/source-hash/content-proof bindings. If the report cannot be safely reserved, no cleanup
+action occurs.
 
 ## Phase boundary
 
