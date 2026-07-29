@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hk_movie_rag import cleanup, cli
+from hk_movie_rag.cleanup import (
+    CleanupError,
+    build_cleanup_plan,
+    execute_cleanup,
+    load_cleanup_plan,
+    validate_cleanup_plan,
+    write_cleanup_plan,
+    write_cleanup_report,
+)
+from hk_movie_rag.release_lock import ReleaseLockError
+
+
+def _json_bytes(value: object) -> bytes:
+    return (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    ).encode()
+
+
+def _inventory_line(relative_path: str, content: bytes, classification: str) -> dict[str, object]:
+    return {
+        "classification": classification,
+        "relative_path": relative_path,
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_bytes": len(content),
+    }
+
+
+@pytest.fixture
+def cleanup_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    root = tmp_path / "repo"
+    roots = tuple(
+        root / name
+        for name in (
+            "FinalDelivery_2026-07-16",
+            "1-1500posters",
+            "posters",
+            "posters1",
+        )
+    )
+    for path in roots:
+        path.mkdir(parents=True)
+    files = {
+        "FinalDelivery_2026-07-16/formal.csv": (b"formal", "formal_release_source"),
+        "1-1500posters/a.jpg": (b"outer", "poster_candidate"),
+        "1-1500posters/1-1500posters/a.jpg": (b"outer", "duplicate_candidate"),
+        "posters/posters/b.jpg": (b"canonical", "poster_candidate"),
+        "posters1/b.jpg": (b"canonical", "duplicate_candidate"),
+        "posters/__MACOSX/._b.jpg": (b"metadata", "macos_metadata"),
+        "posters/posters/.DS_Store": (b"finder", "macos_metadata"),
+    }
+    entries: list[dict[str, object]] = []
+    for relative_path, (content, classification) in files.items():
+        path = root / Path(relative_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        entries.append(_inventory_line(relative_path, content, classification))
+    entries.sort(key=lambda item: str(item["relative_path"]))
+    evidence = root / "artifacts" / "inventory" / "v1.2"
+    evidence.mkdir(parents=True)
+    inventory = evidence / "source_inventory.jsonl"
+    inventory.write_bytes(b"".join(_json_bytes(entry) for entry in entries))
+    inventory_digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    duplicate_proof = evidence / "duplicate_proof.json"
+    duplicate_proof.write_bytes(
+        _json_bytes(
+            {
+                "pairs": [
+                    {
+                        "canonical_root": "1-1500posters",
+                        "duplicate_root": "nested_1-1500posters",
+                        "file_count": 1,
+                    },
+                    {
+                        "canonical_root": "posters/posters",
+                        "duplicate_root": "posters1",
+                        "file_count": 1,
+                    },
+                ]
+            }
+        )
+    )
+    archive = root / "artifacts" / "archive" / "v1.2" / "verification.json"
+    archive.parent.mkdir(parents=True)
+    total_bytes = sum(int(entry["size_bytes"]) for entry in entries)
+    bucket = "test-project-123-hk-movie-rag-source-archive"
+    prefix = "source/v1.2"
+    report = {
+        "bucket": bucket,
+        "inventory_digest": inventory_digest,
+        "object_count": len(entries),
+        "objects": [
+            {
+                "action": "verified",
+                "generation": index + 1,
+                "hash_verified": True,
+                "object_name": f"{prefix}/files/{entry['relative_path']}",
+                "sha256": entry["sha256"],
+            }
+            for index, entry in enumerate(entries)
+        ],
+        "prefix": prefix,
+        "total_bytes": total_bytes,
+        "verification_timestamp": "2026-07-29T07:27:16.597310+00:00",
+        "verified": True,
+    }
+    archive.write_bytes(_json_bytes(report))
+    authority = cleanup._CleanupAuthority(
+        archive_report_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+        bucket=bucket,
+        inventory_digest=inventory_digest,
+        object_count=len(entries),
+        prefix=prefix,
+        total_bytes=total_bytes,
+        mirror_counts=(1, 1),
+    )
+    monkeypatch.setattr(cleanup, "_V12_AUTHORITY", authority)
+    kwargs = {
+        "workspace_root": root,
+        "release_version": "v1.2",
+        "source_roots": roots,
+        "inventory_path": inventory,
+        "duplicate_proof_path": duplicate_proof,
+        "archive_verification_path": archive,
+    }
+    return SimpleNamespace(
+        root=root,
+        roots=roots,
+        entries=entries,
+        inventory=inventory,
+        duplicate_proof=duplicate_proof,
+        archive=archive,
+        report=report,
+        kwargs=kwargs,
+    )
+
+
+def test_cleanup_plan_contains_only_exact_generated_allowlist(cleanup_inputs: SimpleNamespace) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    assert [target.relative_path for target in plan.targets] == [
+        "1-1500posters/1-1500posters",
+        "posters/__MACOSX",
+        "posters/posters/.DS_Store",
+        "posters1",
+    ]
+    assert all(not target.relative_path.startswith("FinalDelivery_2026-07-16") for target in plan.targets)
+    assert "1-1500posters" not in {target.relative_path for target in plan.targets}
+    assert "posters/posters" not in {target.relative_path for target in plan.targets}
+
+
+def test_cleanup_plan_is_deterministic_while_sources_are_unchanged(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    first = build_cleanup_plan(**cleanup_inputs.kwargs)
+    second = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    assert first == second
+    assert first.plan_sha256 == second.plan_sha256
+
+
+def test_cleanup_refuses_unverified_archive(cleanup_inputs: SimpleNamespace) -> None:
+    payload = dict(cleanup_inputs.report)
+    payload["verified"] = False
+    cleanup_inputs.archive.write_bytes(_json_bytes(payload))
+    cleanup._V12_AUTHORITY = replace(
+        cleanup._V12_AUTHORITY,
+        archive_report_sha256=hashlib.sha256(cleanup_inputs.archive.read_bytes()).hexdigest(),
+    )
+
+    with pytest.raises(CleanupError, match="archive is not verified"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+@pytest.mark.parametrize(
+    ("mutator", "message"),
+    [
+        (lambda report: report.update({"inventory_digest": "0" * 64}), "inventory digest"),
+        (lambda report: report["objects"].pop(), "object set"),
+        (lambda report: report["objects"][0].update({"generation": "1"}), "generation"),
+        (lambda report: report["objects"][0].update({"action": "uploaded"}), "object schema"),
+        (lambda report: report["objects"][0].update({"hash_verified": False}), "object schema"),
+        (lambda report: report["objects"][0].update({"sha256": "0" * 64}), "inventory SHA"),
+        (lambda report: report.update({"bucket": "wrong"}), "authority"),
+        (lambda report: report.update({"prefix": "source/v1.1"}), "authority"),
+        (lambda report: report.update({"object_count": 1}), "counts"),
+        (lambda report: report.update({"total_bytes": 1}), "counts"),
+        (lambda report: report.update({"extra": True}), "report schema"),
+    ],
+)
+def test_cleanup_rejects_wrong_archive_report_contract(
+    cleanup_inputs: SimpleNamespace,
+    mutator: object,
+    message: str,
+) -> None:
+    payload = json.loads(json.dumps(cleanup_inputs.report))
+    mutator(payload)  # type: ignore[operator]
+    cleanup_inputs.archive.write_bytes(_json_bytes(payload))
+    cleanup._V12_AUTHORITY = replace(
+        cleanup._V12_AUTHORITY,
+        archive_report_sha256=hashlib.sha256(cleanup_inputs.archive.read_bytes()).hexdigest(),
+    )
+
+    with pytest.raises(CleanupError, match=message):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_rejects_archive_report_with_wrong_artifact_sha256(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    cleanup_inputs.archive.write_bytes(cleanup_inputs.archive.read_bytes() + b" ")
+
+    with pytest.raises(CleanupError, match="archive verification artifact SHA-256"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_rejects_tampered_inventory(cleanup_inputs: SimpleNamespace) -> None:
+    cleanup_inputs.inventory.write_bytes(cleanup_inputs.inventory.read_bytes() + b"\n")
+
+    with pytest.raises(CleanupError, match="inventory digest"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_recomputes_duplicate_proof(cleanup_inputs: SimpleNamespace) -> None:
+    cleanup_inputs.duplicate_proof.write_bytes(
+        _json_bytes(
+            {
+                "pairs": [
+                    {
+                        "canonical_root": "1-1500posters",
+                        "duplicate_root": "nested_1-1500posters",
+                        "file_count": 1,
+                    }
+                ]
+            }
+        )
+    )
+
+    with pytest.raises(CleanupError, match="duplicate proof"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_rejects_workspace_root_or_unlisted_path(cleanup_inputs: SimpleNamespace) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    root_target = replace(plan.targets[0], relative_path=".")
+    unlisted_target = replace(plan.targets[0], relative_path="FinalDelivery_2026-07-16")
+
+    with pytest.raises(CleanupError, match="target is not allowlisted"):
+        validate_cleanup_plan(replace(plan, targets=(root_target,), plan_sha256="ignored"))
+    with pytest.raises(CleanupError, match="target is not allowlisted"):
+        validate_cleanup_plan(replace(plan, targets=(unlisted_target,), plan_sha256="ignored"))
+
+
+def test_cleanup_rejects_reparse_target(cleanup_inputs: SimpleNamespace) -> None:
+    target = cleanup_inputs.root / "posters" / "__MACOSX"
+    real = cleanup_inputs.root / "metadata-real"
+    target.rename(real)
+    try:
+        target.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation is unavailable")
+
+    with pytest.raises(CleanupError, match="no-follow"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_rejects_target_marked_as_reparse_without_platform_symlink_privilege(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = cleanup_inputs.root / "posters" / "__MACOSX"
+    target_identity = (target.lstat().st_dev, target.lstat().st_ino)
+    real_is_reparse = cleanup._is_reparse
+
+    def mark_target_reparse(value: os.stat_result) -> bool:
+        return (value.st_dev, value.st_ino) == target_identity or real_is_reparse(value)
+
+    monkeypatch.setattr(cleanup, "_is_reparse", mark_target_reparse)
+
+    with pytest.raises(CleanupError, match="no-follow"):
+        build_cleanup_plan(**cleanup_inputs.kwargs)
+
+
+def test_cleanup_plan_writer_rejects_protected_alias_reparse_and_hardlink_outputs(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    with pytest.raises(CleanupError, match="protected source root"):
+        write_cleanup_plan(
+            plan,
+            Path("posters/plan.json"),
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+    with pytest.raises(CleanupError, match="outside workspace"):
+        write_cleanup_plan(
+            plan,
+            Path("artifacts/../posters/plan.json"),
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+    for unsafe_alias in (
+        Path("artifacts/plan.json:alternate"),
+        Path("ARTIFA~1/plan.json"),
+        Path("CON/plan.json"),
+    ):
+        with pytest.raises(CleanupError, match="unsafe alias"):
+            write_cleanup_plan(
+                plan,
+                unsafe_alias,
+                repo_root=cleanup_inputs.root,
+                protected_roots=cleanup_inputs.roots,
+            )
+
+    hardlink = cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "plan.json"
+    hardlink.parent.mkdir(parents=True)
+    original = hardlink.with_name("other.json")
+    original.write_text("{}", encoding="utf-8")
+    os.link(original, hardlink)
+    with pytest.raises(CleanupError, match="destination is unsafe"):
+        write_cleanup_plan(
+            plan,
+            hardlink.relative_to(cleanup_inputs.root),
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+    linked_parent = cleanup_inputs.root / "linked-output"
+    real_parent = cleanup_inputs.root / "real-output"
+    real_parent.mkdir()
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(CleanupError, match="followed link"):
+        write_cleanup_plan(
+            plan,
+            Path("linked-output/plan.json"),
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
+
+
+def test_cleanup_requires_exact_release_confirmation(cleanup_inputs: SimpleNamespace) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    with pytest.raises(CleanupError, match="confirmation mismatch"):
+        execute_cleanup(plan, confirmation="v1.1")
+
+
+def test_cleanup_tampered_plan_causes_no_action(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    tampered = replace(plan, release_version="v1.3")
+    calls: list[str] = []
+    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+
+    with pytest.raises(CleanupError, match="plan digest"):
+        execute_cleanup(tampered, confirmation="v1.3")
+
+    assert calls == []
+
+
+def test_cleanup_plan_rejects_absolute_evidence_alias_even_with_recomputed_digest(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    aliased = replace(
+        plan,
+        inventory=replace(plan.inventory, relative_path=str(cleanup_inputs.inventory)),
+        plan_sha256="",
+    )
+    aliased = replace(aliased, plan_sha256=cleanup._plan_digest(aliased))
+
+    with pytest.raises(CleanupError, match="evidence path"):
+        validate_cleanup_plan(aliased)
+
+
+def test_cleanup_reacquisition_failure_causes_no_action(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    calls: list[str] = []
+    original = cleanup._revalidate_target
+
+    def fail_first(*args: object, **kwargs: object) -> None:
+        raise CleanupError("target ancestor identity changed")
+
+    monkeypatch.setattr(cleanup, "_revalidate_target", fail_first)
+    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+
+    with pytest.raises(CleanupError, match="ancestor identity changed"):
+        execute_cleanup(plan, confirmation="v1.2")
+
+    assert calls == []
+    monkeypatch.setattr(cleanup, "_revalidate_target", original)
+
+
+def test_cleanup_parent_swap_is_detected_before_first_recycle_action(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original = cleanup._revalidate_target
+    validation_calls = 0
+    trash_calls: list[str] = []
+
+    def swap_before_first_action(
+        root: Path,
+        target: cleanup.CleanupTarget,
+        entries: object,
+    ) -> None:
+        nonlocal validation_calls
+        validation_calls += 1
+        if validation_calls == len(plan.targets) + 1:
+            parent = root / "1-1500posters"
+            parent.rename(root / "swapped-parent")
+            (parent / "1-1500posters").mkdir(parents=True)
+            (parent / "1-1500posters" / "a.jpg").write_bytes(b"outer")
+        original(root, target, entries)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cleanup, "_revalidate_target", swap_before_first_action)
+    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: trash_calls.append(str(path)))
+
+    with pytest.raises(CleanupError, match="changed after plan binding"):
+        execute_cleanup(plan, confirmation="v1.2")
+
+    assert trash_calls == []
+
+
+def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    calls: list[Path] = []
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+
+    def sender(path: str) -> None:
+        candidate = Path(path)
+        calls.append(candidate)
+        if len(calls) == 2:
+            raise OSError("simulated recycle failure")
+        candidate.rename(trash / "first")
+
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+
+    report = execute_cleanup(plan, confirmation="v1.2")
+
+    assert report.status == "failed"
+    assert report.moved_targets == (plan.targets[0].relative_path,)
+    assert report.failed_target == plan.targets[1].relative_path
+    assert report.failure_reason == "recycle operation failed"
+    assert len(calls) == 2
+
+
+def test_cleanup_release_guard_exit_failure_preserves_all_moved_targets(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+    moved_count = 0
+
+    def sender(path: str) -> None:
+        nonlocal moved_count
+        moved_count += 1
+        Path(path).rename(trash / f"moved-{moved_count}")
+
+    @contextmanager
+    def failing_guard(*args: object, **kwargs: object) -> object:
+        yield
+        raise ReleaseLockError("simulated guard release failure")
+
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+    monkeypatch.setattr(cleanup, "release_guard", failing_guard)
+
+    report = execute_cleanup(plan, confirmation="v1.2")
+
+    assert report.status == "failed"
+    assert report.moved_targets == tuple(target.relative_path for target in plan.targets)
+    assert report.failed_target is None
+    assert report.failure_reason == "release guard failed"
+
+
+def test_cleanup_revalidates_all_targets_before_first_action(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    last_source = cleanup_inputs.root / plan.targets[-1].sources[0].relative_path
+    last_source.write_bytes(b"changed")
+    calls: list[str] = []
+    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(str(path)))
+
+    with pytest.raises(CleanupError, match="target source changed"):
+        execute_cleanup(plan, confirmation="v1.2")
+
+    assert calls == []
+
+
+def test_cleanup_plan_load_detects_parent_swap_and_report_writer_is_safe(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    path = Path("artifacts/cleanup/v1.2/plan.json")
+    write_cleanup_plan(
+        plan,
+        path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    loaded = load_cleanup_plan(
+        cleanup_inputs.root / path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert loaded == plan
+
+    report = replace(
+        cleanup._completed_report(plan),
+        status="failed",
+        failure_reason="recycle operation failed",
+    )
+    write_cleanup_report(
+        report,
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+
+def test_cleanup_cli_emits_json_without_traceback_on_confirmation_failure(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    plan_path = Path("artifacts/cleanup/v1.2/plan.json")
+    write_cleanup_plan(
+        plan,
+        plan_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    monkeypatch.setattr(
+        cli.Settings,
+        "load",
+        lambda _: SimpleNamespace(
+            repo_root=cleanup_inputs.root,
+            release_version="v1.2",
+            inventory_roots=cleanup_inputs.roots,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "cleanup-execute",
+            "--plan",
+            str(plan_path),
+            "--confirm-release",
+            "v1.1",
+            "--output",
+            "artifacts/cleanup/v1.2/report.json",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+
+    assert raised.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "error": "cleanup_operation_failed",
+        "ok": False,
+        "reason": "confirmation mismatch",
+    }
+    assert "Traceback" not in captured.out

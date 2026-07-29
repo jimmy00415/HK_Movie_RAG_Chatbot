@@ -8,6 +8,18 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
+from .cleanup import (
+    CleanupError,
+    build_cleanup_plan,
+    execute_cleanup,
+    load_cleanup_plan,
+    plan_to_json,
+    write_cleanup_plan,
+    write_cleanup_report,
+)
+from .cleanup import (
+    report_to_json as cleanup_report_to_json,
+)
 from .config import ConfigError, Settings
 from .gcp_preflight import (
     GcloudJsonRunner,
@@ -58,6 +70,14 @@ def main() -> None:
     archive_verify_parser.add_argument("--inventory", required=True, type=Path)
     archive_verify_parser.add_argument("--bucket", required=True)
     archive_verify_parser.add_argument("--output", required=True, type=Path)
+    cleanup_plan_parser = subparsers.add_parser("cleanup-plan")
+    cleanup_plan_parser.add_argument("--inventory", required=True, type=Path)
+    cleanup_plan_parser.add_argument("--archive-verification", required=True, type=Path)
+    cleanup_plan_parser.add_argument("--output", required=True, type=Path)
+    cleanup_execute_parser = subparsers.add_parser("cleanup-execute")
+    cleanup_execute_parser.add_argument("--plan", required=True, type=Path)
+    cleanup_execute_parser.add_argument("--confirm-release", required=True)
+    cleanup_execute_parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
@@ -83,7 +103,14 @@ def main() -> None:
     try:
         settings = Settings.load(Path.cwd())
     except ConfigError as exc:
-        if args.command in {"archive-upload", "archive-verify"}:
+        if args.command in {
+            "archive-upload",
+            "archive-verify",
+            "cleanup-plan",
+            "cleanup-execute",
+        }:
+            if args.command.startswith("cleanup-"):
+                _cleanup_error("cleanup configuration is invalid")
             _archive_error("archive configuration is invalid")
         parser.error(str(exc))
     if args.command == "inventory":
@@ -173,6 +200,46 @@ def main() -> None:
         except (ArchiveError, OSError, ValueError) as exc:
             _archive_error(str(exc))
         print(archive_report_to_json(verification_report), end="")
+    elif args.command == "cleanup-plan":
+        try:
+            inventory = args.inventory
+            duplicate_proof = inventory.parent / "duplicate_proof.json"
+            cleanup_plan = build_cleanup_plan(
+                workspace_root=settings.repo_root,
+                release_version=settings.release_version,
+                source_roots=settings.inventory_roots,
+                inventory_path=inventory,
+                duplicate_proof_path=duplicate_proof,
+                archive_verification_path=args.archive_verification,
+            )
+            write_cleanup_plan(
+                cleanup_plan,
+                args.output,
+                repo_root=settings.repo_root,
+                protected_roots=settings.inventory_roots,
+            )
+        except (CleanupError, OSError, ValueError) as exc:
+            _cleanup_error(str(exc))
+        print(plan_to_json(cleanup_plan), end="")
+    elif args.command == "cleanup-execute":
+        try:
+            cleanup_plan = load_cleanup_plan(
+                args.plan,
+                repo_root=settings.repo_root,
+                protected_roots=settings.inventory_roots,
+            )
+            cleanup_report = execute_cleanup(cleanup_plan, args.confirm_release)
+            write_cleanup_report(
+                cleanup_report,
+                args.output,
+                repo_root=settings.repo_root,
+                protected_roots=settings.inventory_roots,
+            )
+        except (CleanupError, OSError, ValueError) as exc:
+            _cleanup_error(str(exc))
+        print(cleanup_report_to_json(cleanup_report), end="")
+        if cleanup_report.status != "completed":
+            raise SystemExit(1)
     elif args.command == "build-release-data":
         build_release_data(
             settings,
@@ -299,6 +366,16 @@ def _archive_error(reason: str) -> None:
     print(
         json.dumps(
             {"ok": False, "error": "archive_operation_failed", "reason": reason}, sort_keys=True
+        )
+    )
+    raise SystemExit(1)
+
+
+def _cleanup_error(reason: str) -> None:
+    print(
+        json.dumps(
+            {"ok": False, "error": "cleanup_operation_failed", "reason": reason},
+            sort_keys=True,
         )
     )
     raise SystemExit(1)
