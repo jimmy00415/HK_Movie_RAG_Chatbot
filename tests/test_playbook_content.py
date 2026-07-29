@@ -65,6 +65,14 @@ class PlaybookContentContractTest(unittest.TestCase):
             self.text,
         )
 
+    def test_unverified_chase_example_is_not_presented_as_observation(self) -> None:
+        self.assertIn("追逐段落在未核验前不可用", self.text)
+        self.assertIn("若核对片源版本、场景和实际时间码后确认", self.text)
+        self.assertNotIn(
+            "在一段追逐中，低角度镜头让车辆和道路边缘占据画面前景",
+            self.text,
+        )
+
     def test_copy_has_no_unfinished_or_fake_locator(self) -> None:
         self.assertIsNone(
             re.search(r"\b(?:TO(?:DO)|T(?:BD))\b", self.text, re.IGNORECASE)
