@@ -175,6 +175,14 @@ def _checkpoint_records(path: Path) -> list[dict[str, object]]:
     return records
 
 
+def _windows_dacl(path: Path, *, directory: bool) -> bytes:
+    handle = cleanup._open_windows_security_handle(path, directory=directory)
+    try:
+        return cleanup._read_windows_dacl(handle)
+    finally:
+        cleanup._close_windows_raw_handle(handle)
+
+
 def test_cleanup_plan_contains_only_exact_generated_allowlist(cleanup_inputs: SimpleNamespace) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
 
@@ -885,6 +893,68 @@ def test_cleanup_original_namespace_cannot_inject_descendants_during_recycle(
     assert (recycled / "deep" / "leaf" / "._x.jpg").read_bytes() == b"deep-metadata"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows seal/share semantics")
+@pytest.mark.parametrize(
+    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
+)
+def test_cleanup_provider_cannot_mutate_quarantine_tree_during_recycle(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+    target_root = cleanup_inputs.root / "posters" / "__MACOSX"
+    acl_paths = {
+        Path("."): True,
+        Path("deep"): True,
+        Path("deep/leaf"): True,
+        Path("deep/leaf/._x.jpg"): False,
+    }
+    original_dacls = {
+        relative: _windows_dacl(target_root / relative, directory=directory)
+        for relative, directory in acl_paths.items()
+    }
+    attempts: list[OSError] = []
+    sends = 0
+
+    def sender(path: str) -> None:
+        nonlocal sends
+        sends += 1
+        candidate = Path(path)
+        if sends == 2:
+            deep = candidate / "deep" / "leaf"
+            try:
+                if mutation == "deep-add":
+                    (deep / "late-in-quarantine.txt").write_text("late", encoding="utf-8")
+                elif mutation == "deep-rewrite":
+                    (deep / "._x.jpg").write_bytes(b"rewrite-in-quarantine")
+                elif mutation == "deep-remove":
+                    (deep / "._x.jpg").unlink()
+                else:
+                    (deep / "._x.jpg").rename(deep / "renamed-in-quarantine.jpg")
+            except OSError as exc:
+                attempts.append(exc)
+        candidate.rename(trash / f"moved-{sends}")
+
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "completed", (report, sends, attempts)
+    assert sends == len(plan.targets)
+    assert len(attempts) == 1
+    recycled = trash / "moved-2"
+    assert not (recycled / "deep" / "leaf" / "late-in-quarantine.txt").exists()
+    assert not (recycled / "deep" / "leaf" / "renamed-in-quarantine.jpg").exists()
+    assert (recycled / "deep" / "leaf" / "._x.jpg").read_bytes() == b"deep-metadata"
+    assert {
+        relative: _windows_dacl(recycled / relative, directory=directory)
+        for relative, directory in acl_paths.items()
+    } == original_dacls
+
+
 def test_cleanup_recreated_original_namespace_is_not_recycled_and_is_reported(
     cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -956,6 +1026,12 @@ def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
     calls: list[Path] = []
     trash = cleanup_inputs.root / "trash"
     trash.mkdir()
+    restored_file = (
+        cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf" / "._x.jpg"
+    )
+    original_dacl = (
+        _windows_dacl(restored_file, directory=False) if os.name == "nt" else None
+    )
 
     def sender(path: str) -> None:
         candidate = Path(path)
@@ -973,6 +1049,8 @@ def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
     assert report.failed_target == plan.targets[1].relative_path
     assert report.failure_reason == "recycle operation failed"
     assert len(calls) == 2
+    if original_dacl is not None:
+        assert _windows_dacl(restored_file, directory=False) == original_dacl
     durable = _checkpoint_records(
         cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
     )[-1]

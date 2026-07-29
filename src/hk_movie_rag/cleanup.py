@@ -24,6 +24,8 @@ from .gcs_archive import (
     _require_windows_canonical_relative_path,
     _valid_relative_path,
     _verify_held_archive_file,
+    _windows_long_path,
+    _windows_path_from_handle,
 )
 from .inventory import InventoryEntry
 from .posters import (
@@ -214,6 +216,18 @@ class _CleanupEvidence:
     inventory: EvidenceBinding
     duplicate_proof: EvidenceBinding
     archive_verification: EvidenceBinding
+
+
+@dataclass
+class _WindowsAclBinding:
+    path: Path
+    relative_path: Path
+    handle: int | None
+    dacl: bytes
+    directory: bool
+    root_object: bool
+    device: int
+    inode: int
 
 
 @dataclass
@@ -423,18 +437,20 @@ def execute_cleanup(
                                         )
                                 _revalidate_target(slot_root, target, evidence.entries)
                                 _verify_target_bindings(slot_root, target, evidence.entries)
-                                with _hold_quarantined_tree(
-                                    slot_root, target, evidence.entries
-                                ):
-                                    pass
                                 if os.name == "nt":
                                     _release_windows_directory_locks(source_guard)
                                     _release_windows_directory_locks(
                                         quarantine_guard
                                     )
-                                try:
-                                    _send_to_trash(str(quarantined))
-                                except (OSError, RuntimeError):
+                                provider_failed = False
+                                with _hold_quarantined_tree(
+                                    slot_root, target, evidence.entries
+                                ):
+                                    try:
+                                        _send_to_trash(str(quarantined))
+                                    except (OSError, RuntimeError):
+                                        provider_failed = True
+                                if provider_failed:
                                     if _path_is_missing(quarantined):
                                         moved.append(target.relative_path)
                                         _remove_empty_quarantine_slot(
@@ -1585,7 +1601,11 @@ def _hold_quarantined_tree(
     target: CleanupTarget,
     entries: Sequence[InventoryEntry],
 ) -> Iterator[None]:
-    """Hold read/share-delete handles through the final detached-tree verification."""
+    """Seal the detached tree against mutation for the complete provider call."""
+    if os.name == "nt":
+        with _hold_windows_acl_seal(slot_root, target, entries):
+            yield
+        return
     descriptors: list[int] = []
     try:
         for directory in target.directories:
@@ -1629,6 +1649,431 @@ def _hold_quarantined_tree(
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
+
+
+@contextmanager
+def _hold_windows_acl_seal(
+    slot_root: Path,
+    target: CleanupTarget,
+    entries: Sequence[InventoryEntry],
+) -> Iterator[None]:
+    bindings: list[_WindowsAclBinding] = []
+    directory_paths = [
+        slot_root / PurePosixPath(item.relative_path) for item in target.directories
+    ]
+    directory_path_set = set(directory_paths)
+    paths = [
+        *directory_paths,
+        *(slot_root / PurePosixPath(item.relative_path) for item in target.sources),
+    ]
+    target_path = slot_root / PurePosixPath(target.relative_path)
+    prepared = False
+    try:
+        for path in paths:
+            directory = path in directory_path_set
+            handle = _open_windows_security_handle(
+                path, directory=directory
+            )
+            try:
+                _require_windows_raw_handle_path(slot_root, path, handle)
+                dacl = _read_windows_dacl(handle)
+                value = path.lstat()
+            except Exception:
+                _close_windows_raw_handle(handle)
+                raise
+            bindings.append(
+                _WindowsAclBinding(
+                    path=path,
+                    relative_path=path.relative_to(target_path),
+                    handle=handle,
+                    dacl=dacl,
+                    directory=directory,
+                    root_object=path == target_path,
+                    device=value.st_dev,
+                    inode=value.st_ino,
+                )
+            )
+        for binding in bindings:
+            _apply_windows_quarantine_dacl(binding)
+        for binding in bindings:
+            strict = _open_windows_mutation_guard(
+                binding.path,
+                directory=binding.directory,
+                share_delete=binding.root_object,
+            )
+            _close_windows_raw_handle(strict)
+        _verify_target_bindings(slot_root, target, entries)
+        _close_windows_acl_bindings(
+            tuple(binding for binding in bindings if not binding.root_object)
+        )
+        prepared = True
+        yield
+    except CleanupError:
+        raise
+    except OSError as exc:
+        raise CleanupError("cannot seal quarantined cleanup target") from exc
+    finally:
+        if prepared:
+            try:
+                actual_root = _windows_sealed_root_path(bindings)
+                _reopen_windows_acl_bindings(actual_root, bindings)
+                _restore_windows_acl_bindings(bindings)
+            finally:
+                _close_windows_acl_bindings(bindings)
+        else:
+            try:
+                _restore_windows_acl_bindings(bindings)
+            finally:
+                _close_windows_acl_bindings(bindings)
+
+
+def _reopen_windows_acl_bindings(
+    target_root: Path, bindings: Sequence[_WindowsAclBinding]
+) -> None:
+    try:
+        for binding in bindings:
+            binding.path = target_root / binding.relative_path
+            if binding.handle is not None:
+                value = binding.path.lstat()
+                if (value.st_dev, value.st_ino) != (binding.device, binding.inode):
+                    raise CleanupError("quarantine seal root identity changed")
+                continue
+            handle = _open_windows_security_handle(
+                binding.path, directory=binding.directory
+            )
+            try:
+                _require_windows_raw_handle_path(
+                    target_root.parent, binding.path, handle
+                )
+                value = binding.path.lstat()
+                if (value.st_dev, value.st_ino) != (binding.device, binding.inode):
+                    raise CleanupError("quarantine seal identity changed")
+            except Exception:
+                _close_windows_raw_handle(handle)
+                raise
+            binding.handle = handle
+    except Exception:
+        _close_windows_acl_bindings(bindings)
+        raise
+
+
+def _windows_sealed_root_path(
+    bindings: Sequence[_WindowsAclBinding],
+) -> Path:
+    import ctypes
+
+    root = next((binding for binding in bindings if binding.root_object), None)
+    if root is None or root.handle is None:
+        raise CleanupError("quarantine root security handle is not open")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        return Path(_windows_path_from_handle(kernel32, root.handle))
+    except ArchiveError as exc:
+        raise CleanupError("cannot resolve moved quarantine root") from exc
+
+
+def _restore_windows_acl_bindings(
+    bindings: Sequence[_WindowsAclBinding],
+) -> None:
+    restore_error: CleanupError | None = None
+    for binding in reversed(bindings):
+        if binding.handle is None:
+            continue
+        try:
+            _restore_windows_dacl(binding)
+        except CleanupError as exc:
+            restore_error = restore_error or exc
+    if restore_error is not None:
+        raise restore_error
+
+
+def _close_windows_acl_bindings(
+    bindings: Sequence[_WindowsAclBinding],
+) -> None:
+    close_error: OSError | None = None
+    for binding in reversed(bindings):
+        if binding.handle is None:
+            continue
+        try:
+            _close_windows_raw_handle(binding.handle)
+        except OSError as exc:
+            close_error = close_error or exc
+        else:
+            binding.handle = None
+    if close_error is not None:
+        raise close_error
+
+
+def _open_windows_security_handle(path: Path, *, directory: bool) -> int:
+    return _create_windows_seal_handle(
+        path,
+        desired_access=0x00020000 | 0x00040000,  # READ_CONTROL | WRITE_DAC
+        share_mode=0x1 | 0x2 | 0x4,
+        directory=directory,
+    )
+
+
+def _open_windows_mutation_guard(
+    path: Path, *, directory: bool, share_delete: bool
+) -> int:
+    return _create_windows_seal_handle(
+        path,
+        desired_access=0,
+        share_mode=0x1 | (0x4 if share_delete else 0),
+        directory=directory,
+    )
+
+
+def _create_windows_seal_handle(
+    path: Path,
+    *,
+    desired_access: int,
+    share_mode: int,
+    directory: bool,
+) -> int:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = create_file(
+        str(path), desired_access, share_mode, None, 3, flags, None
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot open quarantine seal handle", str(path))
+    return int(handle)
+
+
+def _require_windows_raw_handle_path(
+    root: Path, path: Path, handle: int
+) -> None:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        actual = _windows_path_from_handle(kernel32, handle)
+        expected = _windows_long_path(kernel32, path)
+        root_path = _windows_long_path(kernel32, root)
+    except ArchiveError as exc:
+        raise CleanupError("cannot resolve quarantine seal path") from exc
+    normalized_actual = os.path.normcase(actual.removeprefix("\\\\?\\").rstrip("\\"))
+    normalized_expected = os.path.normcase(expected.removeprefix("\\\\?\\").rstrip("\\"))
+    if normalized_actual != normalized_expected:
+        raise CleanupError("quarantine seal handle path changed")
+    normalized_root = os.path.normcase(
+        root_path.removeprefix("\\\\?\\").rstrip("\\")
+    )
+    if not normalized_expected.startswith(normalized_root + "\\"):
+        raise CleanupError("quarantine seal handle escaped slot root")
+
+
+def _read_windows_dacl(handle: int) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [
+            ("AceCount", wintypes.DWORD),
+            ("AclBytesInUse", wintypes.DWORD),
+            ("AclBytesFree", wintypes.DWORD),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+    get_security_info = advapi32.GetSecurityInfo
+    get_security_info.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_security_info.restype = wintypes.DWORD
+    dacl = ctypes.c_void_p()
+    security_descriptor = ctypes.c_void_p()
+    result = get_security_info(
+        ctypes.c_void_p(handle),
+        1,
+        0x4,
+        None,
+        None,
+        ctypes.byref(dacl),
+        None,
+        ctypes.byref(security_descriptor),
+    )
+    if result != 0:
+        raise OSError(result, "cannot read quarantine DACL")
+    try:
+        if not dacl.value:
+            raise CleanupError("quarantine path has an unsafe null DACL")
+        get_acl_information = advapi32.GetAclInformation
+        get_acl_information.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_int,
+        ]
+        get_acl_information.restype = wintypes.BOOL
+        size = AclSizeInformation()
+        if not get_acl_information(
+            dacl,
+            ctypes.byref(size),
+            ctypes.sizeof(size),
+            2,
+        ):
+            error = ctypes.get_last_error()
+            raise OSError(error, "cannot size quarantine DACL")
+        return ctypes.string_at(
+            dacl, size.AclBytesInUse + size.AclBytesFree
+        )
+    finally:
+        if security_descriptor.value:
+            local_free(security_descriptor)
+
+
+def _apply_windows_quarantine_dacl(binding: _WindowsAclBinding) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    class TrusteeW(ctypes.Structure):
+        _fields_ = [
+            ("pMultipleTrustee", ctypes.c_void_p),
+            ("MultipleTrusteeOperation", ctypes.c_int),
+            ("TrusteeForm", ctypes.c_int),
+            ("TrusteeType", ctypes.c_int),
+            ("ptstrName", ctypes.c_void_p),
+        ]
+
+    class ExplicitAccessW(ctypes.Structure):
+        _fields_ = [
+            ("grfAccessPermissions", wintypes.DWORD),
+            ("grfAccessMode", ctypes.c_int),
+            ("grfInheritance", wintypes.DWORD),
+            ("Trustee", TrusteeW),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+    if binding.handle is None:
+        raise CleanupError("quarantine security handle is not open")
+    original = ctypes.create_string_buffer(binding.dacl)
+    sid_size = wintypes.DWORD(68)
+    everyone_sid = ctypes.create_string_buffer(sid_size.value)
+    create_sid = advapi32.CreateWellKnownSid
+    create_sid.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    create_sid.restype = wintypes.BOOL
+    if not create_sid(1, None, everyone_sid, ctypes.byref(sid_size)):
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot create quarantine seal SID")
+    denied = 0x2 | 0x4 | 0x10 | 0x40 | 0x100
+    if not binding.root_object:
+        denied |= 0x00010000
+    access = ExplicitAccessW(
+        grfAccessPermissions=denied,
+        grfAccessMode=3,
+        grfInheritance=0,
+        Trustee=TrusteeW(
+            pMultipleTrustee=None,
+            MultipleTrusteeOperation=0,
+            TrusteeForm=0,
+            TrusteeType=5,
+            ptstrName=ctypes.addressof(everyone_sid),
+        ),
+    )
+    new_acl = ctypes.c_void_p()
+    set_entries = advapi32.SetEntriesInAclW
+    set_entries.argtypes = [
+        wintypes.ULONG,
+        ctypes.POINTER(ExplicitAccessW),
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    set_entries.restype = wintypes.DWORD
+    result = set_entries(
+        1,
+        ctypes.byref(access),
+        ctypes.cast(original, ctypes.c_void_p),
+        ctypes.byref(new_acl),
+    )
+    if result != 0:
+        raise OSError(result, "cannot build quarantine seal DACL")
+    try:
+        _set_windows_handle_dacl(binding.handle, new_acl)
+    finally:
+        if new_acl.value:
+            local_free(new_acl)
+
+
+def _restore_windows_dacl(binding: _WindowsAclBinding) -> None:
+    import ctypes
+
+    if binding.handle is None:
+        raise CleanupError("quarantine security handle is not open")
+    original = ctypes.create_string_buffer(binding.dacl)
+    try:
+        _set_windows_handle_dacl(
+            binding.handle, ctypes.cast(original, ctypes.c_void_p)
+        )
+    except OSError as exc:
+        raise CleanupError("cannot restore quarantine security descriptor") from exc
+
+
+def _set_windows_handle_dacl(handle: int, dacl: Any) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    set_security_info = advapi32.SetSecurityInfo
+    set_security_info.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    set_security_info.restype = wintypes.DWORD
+    result = set_security_info(
+        ctypes.c_void_p(handle), 1, 0x4, None, None, dacl, None
+    )
+    if result != 0:
+        raise OSError(result, "cannot set quarantine DACL")
+
+
+def _close_windows_raw_handle(handle: int) -> None:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.CloseHandle(ctypes.c_void_p(handle)):
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot close quarantine seal handle")
 
 
 def _open_recycle_descriptor(path: Path, *, directory: bool) -> int:

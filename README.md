@@ -96,11 +96,16 @@ full cleanup report. Execution verifies the parent identities and fsyncs a `prep
 zero-action checkpoint before reserving the exact temporary quarantine directory at
 `artifacts/cleanup/v1.2/quarantine`. A collision or unsafe destination stops before any source
 move. Before each Recycle Bin call, the allowlisted target is atomically detached into a
-private slot under that quarantine, fully reverified there, and opened through no-write,
-share-delete handles. Mutations racing the detach are detected and restored to the original
-path; mutations against the old namespace during recycle cannot enter the detached target.
-If an old path is recreated, it remains outside the recycled target and execution reports the
-condition as a failure.
+private slot under that quarantine and fully reverified there. On Windows, execution snapshots
+every original DACL and applies a per-object seal that denies content writes and descendant
+add/remove/rename operations, and rejects conflicting pre-existing writer/deleter handles
+before the provider call. Only a share-all handle to the target root remains open while the
+provider runs, so the root can move; afterward that handle resolves the target's actual
+location and every exact DACL is restored by identity. Mutations racing the detach are detected
+and restored to the original path; mutations against either the old namespace or ordinary
+add/write/remove/rename attempts against the provider-visible quarantine tree cannot alter the
+detached target. If an old path is recreated, it remains outside the recycled target and
+execution reports the condition as a failure.
 
 Each confirmed move appends and fsyncs a new checkpoint without altering earlier bytes. A
 short write, disk-full error, fsync failure, or process interruption can damage only the tail;

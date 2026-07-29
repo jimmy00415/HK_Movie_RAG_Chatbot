@@ -66,12 +66,21 @@ a copied plan fails before evidence or target access. Target verification perfor
 complete post-scan pass over all directory and source identities, sizes, mtimes, link counts,
 and source hashes. Execution then atomically detaches each target into its matching logical
 path under the exact pre-reserved `artifacts/cleanup/v1.2/quarantine/<slot>` namespace,
-revalidates every proof after detachment, and acquires no-write/share-delete handles before
-calling the recycle provider. A race before detachment is detected in quarantine and restored;
-a race against the original namespace during recycle cannot enter the detached tree, while a
-recreated old path stays outside the recycled tree and forces a failure report. Tests cover
-post-verifier deep add, rewrite, remove and rename schedules, provider-boundary namespace
-injection, scheduled directory swaps, and a 1,631-file nested target.
+then revalidates every proof after detachment. Windows execution snapshots each object's exact
+DACL through a canonical identity-bound security handle, applies deny entries for descendant
+creation/removal/rename and content writes, and uses strict share-mode probes to reject
+conflicting pre-existing writer/deleter handles. Descendant handles are then closed because
+Windows does not permit the outer directory move while they remain open; one share-all root
+security handle stays live for the complete provider call. The provider can therefore move the
+root, while ordinary add/write/remove/rename attempts remain denied inside its sealed tree.
+After the call, the root handle resolves the actual post-move path, descendants are rebound by
+relative path and device/inode, and every original DACL is restored exactly. A race before
+detachment is detected in quarantine and restored; a race against the original namespace
+during recycle cannot enter the detached tree, while a recreated old path stays outside the
+recycled tree and forces a failure report. Tests cover provider-visible quarantine-tree and
+old-namespace deep add, rewrite, remove and rename schedules, exact DACL restoration after both
+provider success and provider failure, scheduled directory swaps, and a 1,631-file nested
+target.
 
 Every durable cleanup report embeds the exact target sizes and source hashes/content proofs,
 inventory and archive digests, duplicate-proof and archive-verification artifact bindings,
@@ -89,10 +98,10 @@ pgvector, embeddings, retrieval evaluation, and a query service remain outside P
 
 ## Verification evidence
 
-- Focused cleanup suite: `63 passed, 1 skipped in 29.25s`. The skipped case is the real Windows
+- Focused cleanup suite: `67 passed, 1 skipped in 31.83s`. The skipped case is the real Windows
   symlink creation variant when the host lacks symlink privilege; a separate privilege-free
   reparse simulation test passed, so the no-follow branch is covered.
-- Final full suite: `609 passed, 5 skipped in 658.16s (0:10:58)`.
+- Final full suite: `613 passed, 5 skipped in 517.00s (0:08:36)`.
 - Full Ruff: pass.
 - Focused mypy for the two touched source files: zero errors (`uv run --with mypy mypy ...`).
 - `uv lock --check` and `git diff --check`: pass.
