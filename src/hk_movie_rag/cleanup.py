@@ -301,7 +301,12 @@ class CurrentObservation:
 @dataclass(frozen=True)
 class CleanupRecovery:
     state: Literal[
-        "no_event", "not_detached", "detached", "detached_with_drift", "conflict"
+        "no_event",
+        "not_detached",
+        "partial",
+        "detached",
+        "detached_with_drift",
+        "conflict",
     ]
     target: str | None
     detach_events: tuple[DetachEvent, ...]
@@ -513,6 +518,7 @@ def execute_cleanup(
     ) as reservation:
         with _reserve_external_quarantine(root, plan) as reserved_quarantine:
             quarantine, quarantine_identity = reserved_quarantine
+            terminal_observation: CurrentObservation | None = None
             try:
                 with release_guard(root, plan.release_version, exclusive=True):
                     for target in plan.targets:
@@ -618,15 +624,8 @@ def execute_cleanup(
                         )
                         reservation.publish(observed)
                         if observation.assessment != "no_drift_observed":
-                            final = _detached_report(
-                                plan,
-                                tuple(detach_events),
-                                quarantine_root_identity=quarantine_identity,
-                                source_root_identities=source_root_identities,
-                                current_observation=observation,
-                            )
-                            reservation.publish(final)
-                            return final
+                            terminal_observation = observation
+                            break
             except ReleaseLockError:
                 failed = _failed_report(
                     plan,
@@ -638,21 +637,24 @@ def execute_cleanup(
                 )
                 reservation.publish(failed)
                 return failed
-            observation = _observe_current_cleanup_state(
-                root,
-                plan.targets,
-                Path(plan.quarantine_root),
-                detach_events,
-                source_root_identities,
-                evidence.entries,
-                quarantine_identity,
-            )
+            if terminal_observation is None:
+                final_observation = _observe_current_cleanup_state(
+                    root,
+                    plan.targets,
+                    Path(plan.quarantine_root),
+                    detach_events,
+                    source_root_identities,
+                    evidence.entries,
+                    quarantine_identity,
+                )
+            else:
+                final_observation = terminal_observation
             final = _detached_report(
                 plan,
                 tuple(detach_events),
                 quarantine_root_identity=quarantine_identity,
                 source_root_identities=source_root_identities,
-                current_observation=observation,
+                current_observation=final_observation,
             )
             reservation.publish(final)
             return final
@@ -900,11 +902,15 @@ def assess_cleanup_recovery(
             entries,
             (int(root_device), int(root_inode)),
         )
-        state: Literal["detached", "detached_with_drift"] = (
-            "detached"
-            if observation.assessment == "no_drift_observed"
-            else "detached_with_drift"
-        )
+        state: Literal["partial", "detached", "detached_with_drift"]
+        if len(detach_events) != len(parsed_targets):
+            state = "partial"
+        else:
+            state = (
+                "detached"
+                if observation.assessment == "no_drift_observed"
+                else "detached_with_drift"
+            )
         return CleanupRecovery(state, None, detach_events, observation)
     quarantine_root = _validate_recovery_quarantine_root(
         root, reported_quarantine_root, require_present=True
@@ -975,11 +981,15 @@ def assess_cleanup_recovery(
         entries,
         (int(root_device), int(root_inode)),
     )
-    recovery_state: Literal["detached", "detached_with_drift"] = (
-        "detached"
-        if observation.assessment == "no_drift_observed"
-        else "detached_with_drift"
-    )
+    recovery_state: Literal["partial", "detached", "detached_with_drift"]
+    if len(detach_events) != len(parsed_targets):
+        recovery_state = "partial"
+    else:
+        recovery_state = (
+            "detached"
+            if observation.assessment == "no_drift_observed"
+            else "detached_with_drift"
+        )
     return CleanupRecovery(recovery_state, active_target, detach_events, observation)
 
 

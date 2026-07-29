@@ -121,7 +121,8 @@ and current slot contents. A recreated source, missing/replaced slot, content ch
 or unreadable state never rewrites the event. Instead execution stops with
 `detached_with_drift`; only a drift-free complete run returns `detached`. Later changes require a
 fresh `assess_cleanup_recovery()` observation. The journal never overwrites or rolls back either
-namespace.
+namespace. Both terminal statuses are published only after the release guard exits successfully;
+a guard-exit failure remains a recoverable terminal `failed` checkpoint.
 
 A short write, disk-full error, fsync failure, or process interruption can damage only the
 journal tail. `recover_cleanup_report_checkpoint()` returns the last complete schema-valid
@@ -132,7 +133,11 @@ historical event only when the exact original root device/inode is at the exact 
 is no longer at the source. It does not require the mutable tree hash to remain unchanged. The
 inferred event uses the durable intent time and recovery observation time as honest bounds instead
 of fabricating the syscall time. Both/neither/wrong-slot root-identity states remain `conflict`.
-Current content or namespace drift is reported separately as `detached_with_drift`.
+Validated events must also form the complete ordered prefix of every planned target before recovery
+can return a terminal state. An incomplete prefix returns `partial` even when its fresh observation
+finds no drift, and its observation still records any content or namespace drift. Only a complete
+prefix maps a drift-free observation to `detached` or a blocking drift observation to
+`detached_with_drift`.
 
 Every report contains `rag_readiness: not_authorized`. Cleanup paths, detach events, quarantine
 slots, and the dirty-path plan are never ingestion authority. Any later RAG readiness decision

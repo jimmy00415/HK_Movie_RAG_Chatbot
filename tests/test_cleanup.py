@@ -339,7 +339,9 @@ def test_cleanup_recovery_infers_event_from_root_identity_despite_content_drift(
         protected_roots=cleanup_inputs.roots,
     )
 
-    assert recovery.state == "detached_with_drift"
+    assert recovery.state == "partial"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "drift_observed"
     assert len(recovery.detach_events) == 1
     event = recovery.detach_events[0]
     assert event.evidence_origin == "recovery_inference"
@@ -406,7 +408,9 @@ def test_cleanup_recovery_source_replacement_does_not_erase_inferred_event(
         protected_roots=cleanup_inputs.roots,
     )
 
-    assert recovery.state == "detached_with_drift"
+    assert recovery.state == "partial"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "drift_observed"
     assert len(recovery.detach_events) == 1
     assert recovery.current_observation is not None
     assert recovery.current_observation.targets[0].source_state == "recreated"
@@ -609,10 +613,10 @@ def test_cleanup_rejects_reserved_quarantine_root_identity_swap(
     [
         ("no-intent", "no_event"),
         ("not-moved", "not_detached"),
-        ("quarantined", "detached"),
-        ("both-present", "detached_with_drift"),
+        ("quarantined", "partial"),
+        ("both-present", "partial"),
         ("neither-present", "conflict"),
-        ("mutated-slot", "detached_with_drift"),
+        ("mutated-slot", "partial"),
         ("replaced-root", "conflict"),
     ],
 )
@@ -962,8 +966,9 @@ def test_cleanup_recovery_observes_missing_non_target_source_root_after_journal_
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "detached_with_drift"
+    assert recovery.state == "partial"
     assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "drift_observed"
     assert recovery.current_observation.source_roots[0].state == "missing"
 
 
@@ -1020,7 +1025,7 @@ def test_cleanup_recovery_allows_exact_active_target_to_be_absent(
     )
 
     assert recovered["status"] == "in_progress"
-    assert recovery.state == "detached"
+    assert recovery.state == "partial"
 
 
 def test_cleanup_crash_after_move_recovers_from_durable_intent(
@@ -1063,7 +1068,8 @@ def test_cleanup_crash_after_move_recovers_from_durable_intent(
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "detached"
+    assert recovery.state == "partial"
+    assert len(recovery.detach_events) == 1 < len(plan.targets)
     assert recovery.detach_events[0].evidence_origin == "recovery_inference"
 
 
@@ -1104,7 +1110,9 @@ def test_cleanup_content_drift_after_detach_preserves_event_and_reports_drift(
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "detached_with_drift"
+    assert recovery.state == "partial"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "drift_observed"
 
 
 def test_cleanup_mutation_during_current_observation_is_reported_as_drift(
@@ -1560,7 +1568,7 @@ def test_cleanup_journal_cannot_erase_durable_active_intent(
     )
 
     assert recovered["intent"] is not None
-    assert recovery.state == "detached"
+    assert recovery.state == "partial"
     assert recovery.detach_events[0].evidence_origin == "recovery_inference"
 
 
@@ -1755,6 +1763,58 @@ def test_cleanup_recovery_rejects_escaped_slot_before_identity_lookup(
         )
 
 
+def test_cleanup_recovery_classifies_partial_event_checkpoint_as_partial(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SimulatedProcessInterruption(BaseException):
+        pass
+
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    original_publish = cleanup._ReportReservation.publish
+    event_appended = False
+
+    def interrupt_after_event_append(
+        reservation: cleanup._ReportReservation,
+        report: cleanup.CleanupReport,
+    ) -> None:
+        nonlocal event_appended
+        original_publish(reservation, report)
+        if (
+            not event_appended
+            and report.status == "in_progress"
+            and report.intent is None
+            and tuple(event.source_relative_path for event in report.detach_events)
+            == (target.relative_path,)
+            and report.current_observation is None
+        ):
+            event_appended = True
+            raise SimulatedProcessInterruption
+
+    monkeypatch.setattr(
+        cleanup._ReportReservation,
+        "publish",
+        interrupt_after_event_append,
+    )
+
+    with pytest.raises(SimulatedProcessInterruption):
+        _execute(plan, cleanup_inputs)
+
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert event_appended is True
+    assert recovery.state == "partial"
+    assert recovery.target is None
+    assert len(recovery.detach_events) == 1 < len(plan.targets)
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "no_drift_observed"
+
+
 def test_cleanup_recovery_observes_drift_after_event_process_interruption(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -1801,7 +1861,7 @@ def test_cleanup_recovery_observes_drift_after_event_process_interruption(
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "detached_with_drift"
+    assert recovery.state == "partial"
     assert recovery.target is None
     assert recovery.current_observation is not None
     assert recovery.current_observation.targets[0].slot_state == "content_drift"
@@ -1884,6 +1944,7 @@ def test_cleanup_multi_target_partial_failure_preserves_prior_detach_events(
     )
     assert recovery.state == "not_detached"
     assert recovery.detach_events == report.detach_events
+    assert len(recovery.detach_events) == 1 < len(plan.targets)
 
 
 def test_cleanup_revalidates_realistic_1631_file_nested_target(
@@ -2636,6 +2697,55 @@ def test_cleanup_release_guard_exit_failure_preserves_all_detach_events(
     )
     assert report.failed_target is None
     assert report.failure_reason == "release guard failed"
+
+
+def test_cleanup_drift_then_guard_exit_failure_recovers_failed_checkpoint(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original_detach = cleanup._detach_target_to_quarantine
+
+    def mutate_first_slot(
+        source: Path,
+        destination: Path,
+        target: cleanup.CleanupTarget,
+        **kwargs: object,
+    ) -> cleanup.DetachEvent:
+        event = original_detach(source, destination, target, **kwargs)  # type: ignore[arg-type]
+        (destination / "a.jpg").write_bytes(b"first-event-drift")
+        return event
+
+    @contextmanager
+    def failing_guard(*args: object, **kwargs: object) -> object:
+        yield
+        raise ReleaseLockError("simulated guard release failure after drift")
+
+    monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", mutate_first_slot)
+    monkeypatch.setattr(cleanup, "release_guard", failing_guard)
+
+    report = _execute(plan, cleanup_inputs)
+    relative_report = Path("artifacts/cleanup/v1.2/report.json")
+    records = _checkpoint_records(cleanup_inputs.root / relative_report)
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert report.status == "failed"
+    assert report.failure_reason == "release guard failed"
+    assert len(report.detach_events) == 1 < len(plan.targets)
+    assert records[-1]["status"] == "failed"
+    assert recovered["status"] == "failed"
+    assert recovery.state == "partial"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.assessment == "drift_observed"
 
 
 def test_cleanup_revalidates_all_targets_before_first_action(

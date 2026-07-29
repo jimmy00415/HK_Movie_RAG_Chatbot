@@ -53,6 +53,24 @@ the rename occurred.
 For inferred timing, the durable intent timestamp is the lower bound and the recovery observation
 timestamp is the upper bound. The implementation does not fabricate an exact syscall time.
 
+Round 8 closes a separate recovery-completeness defect: a valid event sequence is an ordered
+prefix, but only an exact all-target prefix is terminal. A crash after the first event of a
+four-target plan now returns `partial`, whether that event was already durable or inferred from an
+active intent. The fresh observation remains attached and may independently say no drift, drift,
+or indeterminate. A partial `detached_with_drift` execution journal therefore recovers as
+`partial` while retaining its drift observation; a partial `failed` journal remains
+`not_detached`, `partial`, or `conflict` according to its active-target identity state. Neither can
+be elevated to terminal completion by observing only the already-recorded event slots.
+
+The Round 8 review also reproduced a terminal-publication ordering defect. When the first event
+observed drift, execution previously published `detached_with_drift` inside the release guard. If
+the guard then failed on exit, execution appended and returned `failed`, but journal recovery
+correctly refused to cross the earlier terminal line and hid the later failure. Execution now
+retains the drift observation in memory, exits the guard, and only then publishes the single
+terminal drift report. A guard-exit failure therefore appends a valid `failed` line after the last
+`in_progress` observation, and restart recovery returns that failure without weakening the rule
+that no checkpoint may follow a terminal status.
+
 ## Independent review findings and closure
 
 The extra read-only contract review found four Critical issue groups and one Important issue.
@@ -98,15 +116,20 @@ append-only journal, release guard, short-write recovery, and partial-failure tr
 ## Verification evidence
 
 - New v4 contract RED: `5 failed`; minimum event/observation implementation: `5 passed`.
+- Round 8 partial-prefix RED: `2 failed`; minimal completeness gate: `2 passed`.
+- Guard-exit ordering RED: `1 failed`; targeted recovery/guard matrix: `4 passed`.
 - Independent-review regressions: event history, intent history, unreadable identity, escaped
   slot, contradictory event binding, and incomplete terminal claim all pass.
-- Focused cleanup suite: `105 passed, 1 skipped in 47.65s`.
+- Final Round 8 review: no Critical or Important findings; four independent targeted regressions
+  passed. The stale-count Minor finding is closed by the evidence below.
+- Focused cleanup suite: `107 passed, 1 skipped in 48.82s`.
 - Full Ruff: pass.
 - Focused mypy for `cleanup.py` and `cli.py`: zero issues.
 - `uv lock --check`: pass.
 - `git diff --check`: pass.
 - Protected raw/generated/data paths: zero diff.
-- Full pytest: `651 passed, 5 skipped in 609.64s (0:10:09)`.
+- Forbidden live/cloud/destructive additions: zero findings.
+- Full pytest: `653 passed, 5 skipped in 565.87s (0:09:25)`.
 
 Cleanup execution remains unauthorized. A controller must separately review a future real dry-run
 plan before any source move. Even successful detach evidence cannot authorize ingestion or

@@ -193,3 +193,27 @@ Ruff, mypy, uv.
   changed.
 - [x] Request code review, resolve findings under TDD, rerun all gates, and commit the verified
   round 7 change.
+
+### Task 10: Reject incomplete recovery event prefixes as terminal
+
+**Files:**
+- Modify: `src/hk_movie_rag/cleanup.py`
+- Modify: `tests/test_cleanup.py`
+- Modify: `README.md`
+- Modify: Task 10 report
+
+**Interfaces:**
+- Changes: `CleanupRecovery.state` adds the explicit non-terminal value `partial`.
+
+- [x] Add deterministic RED coverage for a process interruption immediately after the first
+  durable event checkpoint, with no active intent and no drift.
+- [x] Require an inferred active-target event to remain `partial` while its resulting event prefix
+  is shorter than the complete ordered target table.
+- [x] Keep partial `detached_with_drift` and `failed` journal evidence non-terminal without erasing
+  their immutable events or fresh observations.
+- [x] Permit `detached` and `detached_with_drift` recovery states only when the validated event
+  prefix exactly covers all planned targets.
+- [x] Defer `detached_with_drift` terminal publication until the release guard exits successfully,
+  so a later guard-exit failure remains the last recoverable `failed` checkpoint.
+- [x] Run focused/full verification, static checks, protected-data checks, independent review, and
+  prepare the Round 8 fix for commit.
