@@ -91,12 +91,24 @@ plan is physically bound to the workspace that created it; copying it to another
 worktree makes validation fail before source evidence or targets are read.
 
 The execution report output is fixed to `artifacts/cleanup/v1.2/report.json` and is also
-create-only. Execution reserves this report, verifies its parent identities, and durably
-writes a `prepared` state before the first Recycle Bin action. It records progress after each
-confirmed move and writes `failed` before a nonzero partial-failure exit. The report embeds
-the reviewed inventory, duplicate-proof, archive-verification, plan and per-target
-size/source-hash/content-proof bindings. If the report cannot be safely reserved, no cleanup
-action occurs.
+create-only. It is an append-only JSON Lines checkpoint journal: every complete line is one
+full cleanup report. Execution verifies the parent identities and fsyncs a `prepared`
+zero-action checkpoint before reserving the exact temporary quarantine directory at
+`artifacts/cleanup/v1.2/quarantine`. A collision or unsafe destination stops before any source
+move. Before each Recycle Bin call, the allowlisted target is atomically detached into a
+private slot under that quarantine, fully reverified there, and opened through no-write,
+share-delete handles. Mutations racing the detach are detected and restored to the original
+path; mutations against the old namespace during recycle cannot enter the detached target.
+If an old path is recreated, it remains outside the recycled target and execution reports the
+condition as a failure.
+
+Each confirmed move appends and fsyncs a new checkpoint without altering earlier bytes. A
+short write, disk-full error, fsync failure, or process interruption can damage only the tail;
+the last complete schema-valid line remains recoverable with
+`recover_cleanup_report_checkpoint()`. The report embeds the reviewed inventory,
+duplicate-proof, archive-verification, plan and per-target size/source-hash/content-proof
+bindings. CLI stdout remains a single final report object on ordinary completion/failure; the
+on-disk `report.json` is the durable JSONL history.
 
 ## Phase boundary
 

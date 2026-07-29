@@ -163,6 +163,18 @@ def _execute(
     )
 
 
+def _checkpoint_records(path: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for line in path.read_bytes().splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            break
+        assert isinstance(value, dict)
+        records.append(value)
+    return records
+
+
 def test_cleanup_plan_contains_only_exact_generated_allowlist(cleanup_inputs: SimpleNamespace) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
 
@@ -545,6 +557,27 @@ def test_cleanup_report_parent_guard_failure_causes_zero_actions(
     assert calls == []
 
 
+def test_cleanup_quarantine_collision_causes_zero_actions_after_prepared_checkpoint(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    quarantine = (
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "quarantine"
+    )
+    quarantine.mkdir(parents=True)
+    calls: list[str] = []
+    monkeypatch.setattr(cleanup, "_send_to_trash", lambda path: calls.append(path))
+
+    with pytest.raises(CleanupError, match="quarantine already exists"):
+        _execute(plan, cleanup_inputs)
+
+    assert calls == []
+    report = quarantine.parent / "report.json"
+    records = _checkpoint_records(report)
+    assert len(records) == 1
+    assert records[0]["status"] == "prepared"
+
+
 def test_cleanup_requires_exact_release_confirmation(cleanup_inputs: SimpleNamespace) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
 
@@ -753,6 +786,139 @@ def test_cleanup_deep_add_just_before_send_causes_zero_actions(
     assert trash_calls == []
 
 
+@pytest.mark.parametrize(
+    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
+)
+def test_cleanup_quarantines_before_recycle_when_deep_mutation_occurs_after_verifier_returns(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    original = cleanup._verify_target_bindings
+    calls_for_target = 0
+    trash_calls: list[Path] = []
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+
+    def mutate_strictly_after_verify(
+        root: Path,
+        target: cleanup.CleanupTarget,
+        entries: object,
+    ) -> None:
+        nonlocal calls_for_target
+        original(root, target, entries)  # type: ignore[arg-type]
+        if target.relative_path != "posters/__MACOSX":
+            return
+        calls_for_target += 1
+        if calls_for_target != 3:
+            return
+        deep = cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf"
+        if mutation == "deep-add":
+            (deep / "late.txt").write_text("late", encoding="utf-8")
+        elif mutation == "deep-rewrite":
+            (deep / "._x.jpg").write_bytes(b"rewritten-after-final-verify")
+        elif mutation == "deep-remove":
+            (deep / "._x.jpg").unlink()
+        else:
+            (deep / "._x.jpg").rename(deep / "renamed-after-final-verify.jpg")
+
+    def sender(path: str) -> None:
+        candidate = Path(path)
+        trash_calls.append(candidate)
+        candidate.rename(trash / f"moved-{len(trash_calls)}")
+
+    monkeypatch.setattr(cleanup, "_verify_target_bindings", mutate_strictly_after_verify)
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.failed_target == "posters/__MACOSX"
+    assert report.moved_targets == (plan.targets[0].relative_path,)
+    assert len(trash_calls) == 1
+    assert (cleanup_inputs.root / "posters" / "__MACOSX").exists()
+
+
+@pytest.mark.parametrize(
+    "mutation", ["deep-add", "deep-rewrite", "deep-remove", "deep-rename"]
+)
+def test_cleanup_original_namespace_cannot_inject_descendants_during_recycle(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+    attempts: list[OSError] = []
+    sends = 0
+
+    def sender(path: str) -> None:
+        nonlocal sends
+        sends += 1
+        candidate = Path(path)
+        if sends == 2:
+            deep = cleanup_inputs.root / "posters" / "__MACOSX" / "deep" / "leaf"
+            try:
+                if mutation == "deep-add":
+                    (deep / "late-during-send.txt").write_text("late", encoding="utf-8")
+                elif mutation == "deep-rewrite":
+                    (deep / "._x.jpg").write_bytes(b"rewrite-during-send")
+                elif mutation == "deep-remove":
+                    (deep / "._x.jpg").unlink()
+                else:
+                    (deep / "._x.jpg").rename(deep / "renamed-during-send.jpg")
+            except OSError as exc:
+                attempts.append(exc)
+        candidate.rename(trash / f"moved-{sends}")
+
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "completed"
+    assert sends == len(plan.targets)
+    assert len(attempts) == 1
+    recycled = trash / "moved-2"
+    assert not (recycled / "deep" / "leaf" / "late-during-send.txt").exists()
+    assert (recycled / "deep" / "leaf" / "._x.jpg").read_bytes() == b"deep-metadata"
+
+
+def test_cleanup_recreated_original_namespace_is_not_recycled_and_is_reported(
+    cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+    sends = 0
+
+    def sender(path: str) -> None:
+        nonlocal sends
+        sends += 1
+        candidate = Path(path)
+        if sends == 2:
+            recreated = cleanup_inputs.root / "posters" / "__MACOSX"
+            recreated.mkdir()
+            (recreated / "unauthorized.txt").write_text("outside quarantine", encoding="utf-8")
+        candidate.rename(trash / f"moved-{sends}")
+
+    monkeypatch.setattr(cleanup, "_send_to_trash", sender)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "failed"
+    assert report.failure_reason == "original target recreated during recycle operation"
+    assert report.failed_target == plan.targets[1].relative_path
+    assert report.moved_targets == tuple(
+        target.relative_path for target in plan.targets[:2]
+    )
+    assert (
+        cleanup_inputs.root / "posters" / "__MACOSX" / "unauthorized.txt"
+    ).read_text(encoding="utf-8") == "outside quarantine"
+    assert not (trash / "moved-2" / "unauthorized.txt").exists()
+
+
 def test_cleanup_rechecks_early_source_after_later_deep_source_is_scanned(
     cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -807,11 +973,9 @@ def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
     assert report.failed_target == plan.targets[1].relative_path
     assert report.failure_reason == "recycle operation failed"
     assert len(calls) == 2
-    durable = json.loads(
-        (
-            cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-        ).read_text(encoding="utf-8")
-    )
+    durable = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )[-1]
     assert durable["status"] == "failed"
     assert durable["moved_targets"] == [plan.targets[0].relative_path]
     assert durable["targets"][0]["total_bytes"] == plan.targets[0].total_bytes
@@ -819,6 +983,75 @@ def test_cleanup_partial_send2trash_failure_reports_only_prior_moved_targets(
     assert durable["inventory"]["sha256"] == plan.inventory.sha256
     assert durable["duplicate_proof"]["sha256"] == plan.duplicate_proof.sha256
     assert durable["archive_verification"]["sha256"] == plan.archive_verification.sha256
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["short-write", "write-error", "fsync-error", "interruption-before-fsync"],
+)
+def test_cleanup_checkpoint_fault_preserves_prior_parseable_record(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    root = cleanup_inputs.root
+    report_path = root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    prepared = cleanup._report_for(plan, "prepared", ())
+    original_write_all = cleanup._write_all
+    original_fsync = cleanup.os.fsync
+
+    with cleanup._reserve_cleanup_report(
+        root,
+        Path("artifacts/cleanup/v1.2/report.json"),
+        protected_roots=cleanup_inputs.roots,
+        initial=prepared,
+    ) as reservation:
+        prior = report_path.read_bytes()
+
+        if fault == "short-write":
+            def fail_write(descriptor: int, content: bytes) -> None:
+                cleanup.os.write(descriptor, content[: max(1, len(content) // 2)])
+                raise OSError("simulated short write")
+
+            monkeypatch.setattr(cleanup, "_write_all", fail_write)
+        elif fault == "write-error":
+            monkeypatch.setattr(
+                cleanup,
+                "_write_all",
+                lambda descriptor, content: (_ for _ in ()).throw(OSError("disk full")),
+            )
+        elif fault == "fsync-error":
+            monkeypatch.setattr(
+                cleanup.os,
+                "fsync",
+                lambda descriptor: (_ for _ in ()).throw(OSError("flush failed")),
+            )
+        else:
+            def interrupt_after_write(descriptor: int, content: bytes) -> None:
+                original_write_all(descriptor, content)
+                raise KeyboardInterrupt("simulated process interruption")
+
+            monkeypatch.setattr(cleanup, "_write_all", interrupt_after_write)
+
+        raised = KeyboardInterrupt if fault == "interruption-before-fsync" else CleanupError
+        with pytest.raises(raised):
+            reservation.publish(cleanup._report_for(plan, "in_progress", ()))
+
+        current = report_path.read_bytes()
+        assert current.startswith(prior)
+        records = _checkpoint_records(report_path)
+        assert records
+        assert records[0]["status"] == "prepared"
+        monkeypatch.setattr(cleanup, "_write_all", original_write_all)
+        monkeypatch.setattr(cleanup.os, "fsync", original_fsync)
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovered["status"] == records[-1]["status"]
 
 
 def test_cleanup_release_guard_exit_failure_preserves_all_moved_targets(
@@ -877,7 +1110,7 @@ def test_cleanup_later_lstat_error_writes_durable_partial_report(
     def fail_later(*args: object, **kwargs: object) -> cleanup.CleanupTarget:
         nonlocal capture_calls
         capture_calls += 1
-        if capture_calls == len(plan.targets) + 2:
+        if capture_calls == len(plan.targets) + 3:
             raise OSError("simulated lstat failure")
         return original_capture(*args, **kwargs)  # type: ignore[arg-type]
 
@@ -894,11 +1127,9 @@ def test_cleanup_later_lstat_error_writes_durable_partial_report(
     assert report.moved_targets == (plan.targets[0].relative_path,)
     assert report.failed_target == plan.targets[1].relative_path
     assert report.failure_reason == "target validation failed"
-    durable = json.loads(
-        (
-            cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-        ).read_text(encoding="utf-8")
-    )
+    durable = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )[-1]
     assert durable["status"] == "failed"
     assert durable["moved_targets"] == [plan.targets[0].relative_path]
 
@@ -1029,16 +1260,93 @@ def test_cleanup_cli_persists_partial_failure_before_nonzero_exit(
     captured = capsys.readouterr()
     assert captured.err == ""
     emitted = json.loads(captured.out)
-    durable = json.loads(
-        (
-            cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
-        ).read_text(encoding="utf-8")
-    )
+    durable = _checkpoint_records(
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )[-1]
     assert emitted == durable
     assert durable["status"] == "failed"
     assert durable["moved_targets"] == [plan.targets[0].relative_path]
     assert durable["failed_target"] == plan.targets[1].relative_path
     assert "Traceback" not in captured.out
+
+
+def test_cleanup_cli_checkpoint_failure_after_move_is_nonzero_and_prior_record_recovers(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    plan_path = Path("artifacts/cleanup/v1.2/plan.json")
+    write_cleanup_plan(
+        plan,
+        plan_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    monkeypatch.setattr(
+        cli.Settings,
+        "load",
+        lambda _: SimpleNamespace(
+            repo_root=cleanup_inputs.root,
+            release_version="v1.2",
+            inventory_roots=cleanup_inputs.roots,
+        ),
+    )
+    trash = cleanup_inputs.root / "trash"
+    trash.mkdir()
+    monkeypatch.setattr(
+        cleanup,
+        "_send_to_trash",
+        lambda path: Path(path).rename(trash / "moved-first"),
+    )
+    original_write_all = cleanup._write_all
+    writes = 0
+
+    def fail_first_post_move_checkpoint(descriptor: int, content: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            cleanup.os.write(descriptor, content[: max(1, len(content) // 3)])
+            raise OSError("simulated disk full after recycle")
+        original_write_all(descriptor, content)
+
+    monkeypatch.setattr(cleanup, "_write_all", fail_first_post_move_checkpoint)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "cleanup-execute",
+            "--plan",
+            str(plan_path),
+            "--confirm-release",
+            "v1.2",
+            "--output",
+            "artifacts/cleanup/v1.2/report.json",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+
+    assert raised.value.code != 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    error = json.loads(captured.out)
+    assert error["ok"] is False
+    assert error["reason"] == "cannot publish cleanup report"
+    assert (trash / "moved-first").exists()
+    report_path = cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    records = _checkpoint_records(report_path)
+    assert [record["status"] for record in records] == ["prepared", "in_progress"]
+    assert records[-1]["active_target"] == plan.targets[0].relative_path
+    assert records[-1]["moved_targets"] == []
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovered == records[-1]
 
 
 def test_cleanup_cli_unsafe_report_output_exits_before_any_action(

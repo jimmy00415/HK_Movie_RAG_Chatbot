@@ -28,9 +28,11 @@ from .gcs_archive import (
 from .inventory import InventoryEntry
 from .posters import (
     PosterError,
+    _acquire_windows_directory_locks,
     _capture_ancestor_identities,
     _is_reparse,
     _locked_output_ancestors,
+    _release_windows_directory_locks,
     _require_ancestor_identities,
     _safe_directory,
 )
@@ -91,6 +93,24 @@ _ARCHIVE_OBJECT_FIELDS = {
     "object_name",
     "sha256",
 }
+_REPORT_FIELDS = {
+    "active_target",
+    "archive_verification",
+    "bucket",
+    "duplicate_proof",
+    "failed_target",
+    "failure_reason",
+    "inventory",
+    "inventory_digest",
+    "moved_targets",
+    "plan_sha256",
+    "prefix",
+    "release_version",
+    "schema_version",
+    "status",
+    "targets",
+    "total_targets",
+}
 _CLASSIFICATIONS = {
     "formal_release_source",
     "governance_evidence",
@@ -102,6 +122,7 @@ _CLASSIFICATIONS = {
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _PLAN_OUTPUT = Path("artifacts/cleanup/v1.2/plan.json")
 _REPORT_OUTPUT = Path("artifacts/cleanup/v1.2/report.json")
+_QUARANTINE_ROOT = Path("artifacts/cleanup/v1.2/quarantine")
 
 
 @dataclass(frozen=True)
@@ -202,6 +223,7 @@ class _ReportReservation:
     descriptor: int
     binding: tuple[int, int]
     ancestors: tuple[Any, ...]
+    committed_size: int
 
     def publish(self, report: CleanupReport) -> None:
         """Durably update only the create-new report file held by this reservation."""
@@ -224,16 +246,23 @@ class _ReportReservation:
             raise CleanupError("cleanup report destination identity changed")
         payload = report_to_json(report).encode()
         try:
-            os.lseek(self.descriptor, 0, os.SEEK_SET)
-            os.ftruncate(self.descriptor, 0)
+            if opened.st_size != self.committed_size:
+                raise CleanupError("cleanup report journal tail changed")
+            start = os.lseek(self.descriptor, 0, os.SEEK_END)
+            if start != self.committed_size:
+                raise CleanupError("cleanup report journal tail changed")
             _write_all(self.descriptor, payload)
             os.fsync(self.descriptor)
-            os.lseek(self.descriptor, 0, os.SEEK_SET)
             installed = _read_descriptor(self.descriptor)
             final = os.fstat(self.descriptor)
         except OSError as exc:
             raise CleanupError("cannot publish cleanup report") from exc
-        if installed != payload or final.st_size != len(payload):
+        expected_size = self.committed_size + len(payload)
+        if (
+            final.st_size != expected_size
+            or len(installed) != expected_size
+            or installed[self.committed_size :] != payload
+        ):
             raise CleanupError("cannot publish cleanup report")
         try:
             _require_ancestor_identities(self.root, self.path.parent, self.ancestors)
@@ -242,6 +271,7 @@ class _ReportReservation:
             raise CleanupError("cleanup report destination identity changed") from exc
         if (named.st_dev, named.st_ino) != self.binding or named.st_nlink != 1:
             raise CleanupError("cleanup report destination identity changed")
+        self.committed_size = expected_size
 
 
 def build_cleanup_plan(
@@ -343,79 +373,163 @@ def execute_cleanup(
     )
     moved: list[str] = []
     prepared = _report_for(plan, "prepared", moved)
-    with _reserve_cleanup_report(
+    with _reserve_cleanup_report(  # noqa: SIM117 - report must reserve first
         root,
         report_output,
         protected_roots=protected_roots,
         initial=prepared,
     ) as reservation:
-        try:
-            with release_guard(root, plan.release_version, exclusive=True):
-                for target in plan.targets:
-                    reservation.publish(
-                        _report_for(
-                            plan,
-                            "in_progress",
-                            moved,
-                            active_target=target.relative_path,
+        with _reserve_cleanup_quarantine(
+            root, protected_roots=protected_roots
+        ) as quarantine:
+            try:
+                with release_guard(root, plan.release_version, exclusive=True):
+                    for index, target in enumerate(plan.targets):
+                        reservation.publish(
+                            _report_for(
+                                plan,
+                                "in_progress",
+                                moved,
+                                active_target=target.relative_path,
+                            )
                         )
-                    )
-                    absolute = root / PurePosixPath(target.relative_path)
-                    try:
-                        with _locked_output_ancestors(root, absolute.parent):
-                            _revalidate_target(root, target, evidence.entries)
-                            _verify_target_bindings(root, target, evidence.entries)
-                            try:
-                                _send_to_trash(str(absolute))
-                            except OSError:
-                                failed = _failed_report(
-                                    plan,
-                                    moved,
-                                    target.relative_path,
-                                    "recycle operation failed",
+                        absolute = root / PurePosixPath(target.relative_path)
+                        slot_root, quarantined = _prepare_quarantine_slot(
+                            root, quarantine, index, target
+                        )
+                        detached = False
+                        try:
+                            with (
+                                _locked_output_ancestors(
+                                    root, absolute.parent
+                                ) as source_guard,
+                                _locked_output_ancestors(
+                                    root, quarantined.parent
+                                ) as quarantine_guard,
+                            ):
+                                _revalidate_target(root, target, evidence.entries)
+                                _verify_target_bindings(root, target, evidence.entries)
+                                if os.name == "nt":
+                                    _release_windows_directory_locks(quarantine_guard)
+                                try:
+                                    _detach_target_to_quarantine(
+                                        absolute, quarantined, target
+                                    )
+                                    detached = True
+                                finally:
+                                    if os.name == "nt":
+                                        _acquire_windows_directory_locks(
+                                            quarantine_guard
+                                        )
+                                _revalidate_target(slot_root, target, evidence.entries)
+                                _verify_target_bindings(slot_root, target, evidence.entries)
+                                with _hold_quarantined_tree(
+                                    slot_root, target, evidence.entries
+                                ):
+                                    pass
+                                if os.name == "nt":
+                                    _release_windows_directory_locks(source_guard)
+                                    _release_windows_directory_locks(
+                                        quarantine_guard
+                                    )
+                                try:
+                                    _send_to_trash(str(quarantined))
+                                except (OSError, RuntimeError):
+                                    if _path_is_missing(quarantined):
+                                        moved.append(target.relative_path)
+                                        _remove_empty_quarantine_slot(
+                                            quarantine, quarantined
+                                        )
+                                    else:
+                                        _restore_quarantined_target(
+                                            absolute, quarantined, target
+                                        )
+                                        detached = False
+                                        _remove_empty_quarantine_slot(
+                                            quarantine, quarantined
+                                        )
+                                    failed = _failed_report(
+                                        plan,
+                                        moved,
+                                        target.relative_path,
+                                        "recycle operation failed",
+                                    )
+                                    reservation.publish(failed)
+                                    return failed
+                        except (CleanupError, OSError, PosterError):
+                            restored = True
+                            if not detached:
+                                try:
+                                    detached = _path_is_missing(
+                                        absolute
+                                    ) and not _path_is_missing(quarantined)
+                                except CleanupError:
+                                    restored = False
+                            if detached and not _path_is_missing(quarantined):
+                                restored = _try_restore_quarantined_target(
+                                    absolute, quarantined, target
                                 )
-                                reservation.publish(failed)
-                                return failed
-                    except (CleanupError, OSError, PosterError):
-                        failed = _failed_report(
-                            plan, moved, target.relative_path, "target validation failed"
-                        )
-                        reservation.publish(failed)
-                        return failed
-                    try:
-                        absolute.lstat()
-                    except FileNotFoundError:
+                            if restored:
+                                _remove_empty_quarantine_slot(quarantine, quarantined)
+                            failed = _failed_report(
+                                plan,
+                                moved,
+                                target.relative_path,
+                                "target validation failed"
+                                if restored
+                                else "quarantine restore failed",
+                            )
+                            reservation.publish(failed)
+                            return failed
+                        if not _path_is_missing(quarantined):
+                            restored = _try_restore_quarantined_target(
+                                absolute, quarantined, target
+                            )
+                            if restored:
+                                _remove_empty_quarantine_slot(quarantine, quarantined)
+                            failed = _failed_report(
+                                plan,
+                                moved,
+                                target.relative_path,
+                                "target remains after recycle operation"
+                                if restored
+                                else "quarantine restore failed",
+                            )
+                            reservation.publish(failed)
+                            return failed
+                        _remove_empty_quarantine_slot(quarantine, quarantined)
                         moved.append(target.relative_path)
-                        reservation.publish(_report_for(plan, "in_progress", moved))
-                        continue
-                    except OSError:
+                        try:
+                            absolute.lstat()
+                        except FileNotFoundError:
+                            reservation.publish(_report_for(plan, "in_progress", moved))
+                            continue
+                        except OSError:
+                            failed = _failed_report(
+                                plan,
+                                moved,
+                                target.relative_path,
+                                "cannot confirm recycle operation",
+                            )
+                            reservation.publish(failed)
+                            return failed
                         failed = _failed_report(
                             plan,
                             moved,
                             target.relative_path,
-                            "cannot confirm recycle operation",
+                            "original target recreated during recycle operation",
                         )
                         reservation.publish(failed)
                         return failed
-                    failed = _failed_report(
-                        plan,
-                        moved,
-                        target.relative_path,
-                        "target remains after recycle operation",
-                    )
-                    reservation.publish(failed)
-                    return failed
-        except ReleaseLockError as exc:
-            if moved:
+            except ReleaseLockError as exc:
                 failed = _failed_report(plan, moved, None, "release guard failed")
                 reservation.publish(failed)
-                return failed
-            failed = _failed_report(plan, moved, None, "release guard failed")
-            reservation.publish(failed)
-            raise CleanupError("cannot acquire cleanup release guard") from exc
-        completed = _completed_report(plan, tuple(moved))
-        reservation.publish(completed)
-        return completed
+                if moved:
+                    return failed
+                raise CleanupError("cannot acquire cleanup release guard") from exc
+            completed = _completed_report(plan, tuple(moved))
+            reservation.publish(completed)
+            return completed
 
 
 def write_cleanup_plan(
@@ -448,6 +562,35 @@ def load_cleanup_plan(
     plan = _parse_cleanup_plan(payload)
     validate_cleanup_plan(plan, repo_root=root)
     return plan
+
+
+def recover_cleanup_report_checkpoint(
+    path: Path,
+    *,
+    repo_root: Path,
+    protected_roots: Sequence[Path],
+) -> dict[str, Any]:
+    """Return the last complete, schema-valid record from the append-only report."""
+    root = _workspace_root(repo_root)
+    protected = _validate_source_roots(root, protected_roots)
+    artifact = _exact_artifact_input(
+        root, path, _REPORT_OUTPUT, protected, "cleanup report"
+    )
+    content = _read_bound_artifact(root, artifact, "cleanup report")
+    recovered: dict[str, Any] | None = None
+    for line in content.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            break
+        try:
+            value = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            break
+        if not isinstance(value, dict) or not _valid_report_checkpoint(value):
+            break
+        recovered = cast(dict[str, Any], value)
+    if recovered is None:
+        raise CleanupError("cleanup report has no recoverable checkpoint")
+    return recovered
 
 
 def plan_to_json(plan: CleanupPlan) -> str:
@@ -508,6 +651,35 @@ def _report_for(
         active_target=active_target,
         failed_target=failed_target,
         failure_reason=failure_reason,
+    )
+
+
+def _valid_report_checkpoint(value: Mapping[str, Any]) -> bool:
+    return (
+        set(value) == _REPORT_FIELDS
+        and value.get("schema_version") == "cleanup-report/v1"
+        and value.get("release_version") == "v1.2"
+        and isinstance(value.get("plan_sha256"), str)
+        and _SHA256.fullmatch(cast(str, value["plan_sha256"])) is not None
+        and isinstance(value.get("targets"), list)
+        and isinstance(value.get("total_targets"), int)
+        and not isinstance(value.get("total_targets"), bool)
+        and cast(int, value["total_targets"]) == len(cast(list[Any], value["targets"]))
+        and isinstance(value.get("moved_targets"), list)
+        and all(isinstance(item, str) for item in cast(list[Any], value["moved_targets"]))
+        and value.get("status") in {"prepared", "in_progress", "completed", "failed"}
+        and (
+            value.get("active_target") is None
+            or isinstance(value.get("active_target"), str)
+        )
+        and (
+            value.get("failed_target") is None
+            or isinstance(value.get("failed_target"), str)
+        )
+        and (
+            value.get("failure_reason") is None
+            or isinstance(value.get("failure_reason"), str)
+        )
     )
 
 
@@ -1174,7 +1346,8 @@ def _exact_artifact_input(
     candidate = path if path.is_absolute() else root / path
     lexical = Path(os.path.abspath(candidate))
     if os.path.normcase(str(lexical)) != os.path.normcase(str(root / expected)):
-        raise CleanupError(f"{label} must use the exact v1.2 plan path")
+        kind = "plan" if expected == _PLAN_OUTPUT else "report"
+        raise CleanupError(f"{label} must use the exact v1.2 {kind} path")
     return _artifact_input(root, lexical, protected_roots, label)
 
 
@@ -1266,12 +1439,245 @@ def _reserve_cleanup_report(
                 descriptor=descriptor,
                 binding=(opened.st_dev, opened.st_ino),
                 ancestors=guard.identities,
+                committed_size=0,
             )
             reservation.publish(initial)
             yield reservation
         finally:
             if descriptor is not None:
                 os.close(descriptor)
+
+
+@contextmanager
+def _reserve_cleanup_quarantine(
+    root: Path, *, protected_roots: Sequence[Path]
+) -> Iterator[Path]:
+    """Reserve the exact empty quarantine namespace before any source move."""
+    protected = _validate_source_roots(root, protected_roots)
+    destination = _artifact_input(root, _QUARANTINE_ROOT, protected, "cleanup quarantine")
+    try:
+        parent = _safe_directory(root, destination.parent.relative_to(root))
+    except PosterError as exc:
+        raise CleanupError("cleanup quarantine destination is unsafe") from exc
+    destination = parent / destination.name
+    created = False
+    with _locked_output_ancestors(root, parent) as guard:
+        try:
+            _require_ancestor_identities(root, parent, guard.identities)
+            destination.mkdir()
+            created = True
+            value = destination.lstat()
+            if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
+                raise CleanupError("cleanup quarantine destination is unsafe")
+            _assert_no_reparse_path(root, destination)
+            yield destination
+        except FileExistsError as exc:
+            raise CleanupError("cleanup quarantine already exists") from exc
+        except OSError as exc:
+            raise CleanupError("cannot reserve cleanup quarantine") from exc
+        finally:
+            if created:
+                try:
+                    destination.rmdir()
+                except OSError:
+                    pass
+
+
+def _prepare_quarantine_slot(
+    root: Path,
+    quarantine: Path,
+    index: int,
+    target: CleanupTarget,
+) -> tuple[Path, Path]:
+    slot_root = quarantine / f"{index:04d}"
+    logical = PurePosixPath(target.relative_path)
+    current = slot_root
+    try:
+        current.mkdir()
+        for part in logical.parent.parts:
+            current = current / part
+            current.mkdir()
+        _assert_no_reparse_path(root, current)
+        destination = current / logical.name
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            return slot_root, destination
+        raise CleanupError("cleanup quarantine target already exists")
+    except CleanupError:
+        _remove_empty_quarantine_slot(quarantine, current / logical.name)
+        raise
+    except OSError as exc:
+        _remove_empty_quarantine_slot(quarantine, current / logical.name)
+        raise CleanupError("cannot prepare cleanup quarantine slot") from exc
+
+
+def _detach_target_to_quarantine(
+    source: Path, destination: Path, target: CleanupTarget
+) -> None:
+    try:
+        os.rename(source, destination)
+        moved = destination.lstat()
+    except OSError as exc:
+        raise CleanupError("cannot detach cleanup target into quarantine") from exc
+    if _node_identity(moved) != (
+        target.device,
+        target.inode,
+        target.node_size_bytes,
+        target.modified_ns,
+        target.link_count,
+    ):
+        raise CleanupError("quarantined cleanup target identity changed")
+    if not _path_is_missing(source):
+        raise CleanupError("cleanup target was not atomically detached")
+
+
+def _restore_quarantined_target(
+    destination: Path, quarantined: Path, target: CleanupTarget
+) -> None:
+    if not _path_is_missing(destination):
+        raise CleanupError("cannot restore cleanup target over a recreated path")
+    try:
+        value = quarantined.lstat()
+        if (value.st_dev, value.st_ino) != (target.device, target.inode):
+            raise CleanupError("quarantined cleanup target identity changed")
+        os.rename(quarantined, destination)
+        restored = destination.lstat()
+    except OSError as exc:
+        raise CleanupError("cannot restore cleanup target from quarantine") from exc
+    if (restored.st_dev, restored.st_ino) != (target.device, target.inode):
+        raise CleanupError("restored cleanup target identity changed")
+
+
+def _try_restore_quarantined_target(
+    destination: Path, quarantined: Path, target: CleanupTarget
+) -> bool:
+    try:
+        _restore_quarantined_target(destination, quarantined, target)
+    except CleanupError:
+        return False
+    return True
+
+
+def _path_is_missing(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise CleanupError("cleanup path cannot be inspected") from exc
+    return False
+
+
+def _remove_empty_quarantine_slot(quarantine: Path, target_path: Path) -> None:
+    current = target_path.parent
+    while current != quarantine and current.is_relative_to(quarantine):
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+@contextmanager
+def _hold_quarantined_tree(
+    slot_root: Path,
+    target: CleanupTarget,
+    entries: Sequence[InventoryEntry],
+) -> Iterator[None]:
+    """Hold read/share-delete handles through the final detached-tree verification."""
+    descriptors: list[int] = []
+    try:
+        for directory in target.directories:
+            path = slot_root / PurePosixPath(directory.relative_path)
+            descriptor = _open_recycle_descriptor(path, directory=True)
+            descriptors.append(descriptor)
+            value = os.fstat(descriptor)
+            if (
+                not stat.S_ISDIR(value.st_mode)
+                or _is_reparse(value)
+                or _directory_binding(slot_root, path, value) != directory
+            ):
+                raise CleanupError("quarantined cleanup directory changed")
+            _require_recycle_canonical_path(slot_root, path, descriptor)
+        for source in target.sources:
+            path = slot_root / PurePosixPath(source.relative_path)
+            descriptor = _open_recycle_descriptor(path, directory=False)
+            descriptors.append(descriptor)
+            before = os.fstat(descriptor)
+            if _node_identity(before) != (
+                source.device,
+                source.inode,
+                source.size_bytes,
+                source.modified_ns,
+                source.link_count,
+            ):
+                raise CleanupError("quarantined cleanup source changed")
+            _require_recycle_canonical_path(slot_root, path, descriptor)
+            content = _read_descriptor(descriptor)
+            final = os.fstat(descriptor)
+            if (
+                _node_identity(final) != _node_identity(before)
+                or len(content) != source.size_bytes
+                or hashlib.sha256(content).hexdigest() != source.sha256
+            ):
+                raise CleanupError("quarantined cleanup source changed")
+        _verify_target_bindings(slot_root, target, entries)
+        yield
+    except OSError as exc:
+        raise CleanupError("cannot seal quarantined cleanup target") from exc
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _open_recycle_descriptor(path: Path, *, directory: bool) -> int:
+    if os.name != "nt":
+        return os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    import ctypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = create_file(
+        str(path),
+        0x80000000 | 0x80,
+        0x1 | 0x4,
+        None,
+        3,
+        flags,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot open quarantined cleanup path", str(path))
+    try:
+        return msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+
+
+def _require_recycle_canonical_path(root: Path, path: Path, descriptor: int) -> None:
+    try:
+        _require_windows_canonical_relative_path(root, path, descriptor, "cleanup quarantine")
+    except ArchiveError as exc:
+        raise CleanupError("quarantined cleanup path uses an unsafe alias") from exc
 
 
 def _open_create_only_descriptor(path: Path) -> int:

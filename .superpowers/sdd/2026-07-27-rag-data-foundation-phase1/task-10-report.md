@@ -52,23 +52,32 @@ the recycle call; a Release-guard exit failure also preserves the complete moved
 
 Plan/report outputs are fixed respectively to `artifacts/cleanup/v1.2/plan.json` and
 `artifacts/cleanup/v1.2/report.json`. Both are create-only and never replace an existing
-file. The execution report is opened with exclusive create semantics, durably initialized
-to `prepared`, and held together with its ancestor identities throughout cleanup. It is
-updated after every confirmed move and before every partial-failure return. Unsafe,
-unwritable, colliding, reparse/hardlink, aliased, or parent-swapped destinations fail before
-the first recycle action.
+file. The execution report is an append-only JSON Lines checkpoint journal opened with
+exclusive create semantics, durably initialized to `prepared`, and held together with its
+ancestor identities throughout cleanup. Every later checkpoint is appended and fsynced;
+prior valid bytes are never truncated or overwritten. Tail corruption from a short write,
+write/flush failure, or process interruption therefore leaves the preceding complete record
+recoverable. Unsafe, unwritable, colliding, reparse/hardlink, aliased, or parent-swapped
+destinations fail before the first recycle action.
 
 Plans now bind the canonical workspace path and its physical device/inode identity. Loading,
 validating, and executing also require the caller's explicit repository root to match both;
 a copied plan fails before evidence or target access. Target verification performs a second
 complete post-scan pass over all directory and source identities, sizes, mtimes, link counts,
-and source hashes, plus another complete verification immediately before `send2trash` while
-target-parent ancestor handles are held. Tests cover scheduled deep add, replacement,
-directory swap, late pre-send add, and a 1,631-file nested target.
+and source hashes. Execution then atomically detaches each target into its matching logical
+path under the exact pre-reserved `artifacts/cleanup/v1.2/quarantine/<slot>` namespace,
+revalidates every proof after detachment, and acquires no-write/share-delete handles before
+calling the recycle provider. A race before detachment is detected in quarantine and restored;
+a race against the original namespace during recycle cannot enter the detached tree, while a
+recreated old path stays outside the recycled tree and forces a failure report. Tests cover
+post-verifier deep add, rewrite, remove and rename schedules, provider-boundary namespace
+injection, scheduled directory swaps, and a 1,631-file nested target.
 
 Every durable cleanup report embeds the exact target sizes and source hashes/content proofs,
 inventory and archive digests, duplicate-proof and archive-verification artifact bindings,
 plan digest, moved targets, active/failing target, failure category, and completion status.
+`recover_cleanup_report_checkpoint()` returns the last complete schema-valid JSONL record;
+the CLI still emits one ordinary JSON object for its immediate final result.
 
 ## Operator and future-ingestion boundary
 
@@ -80,10 +89,10 @@ pgvector, embeddings, retrieval evaluation, and a query service remain outside P
 
 ## Verification evidence
 
-- Focused cleanup suite: `48 passed, 1 skipped in 24.93s`. The skipped case is the real Windows
+- Focused cleanup suite: `63 passed, 1 skipped in 29.25s`. The skipped case is the real Windows
   symlink creation variant when the host lacks symlink privilege; a separate privilege-free
   reparse simulation test passed, so the no-follow branch is covered.
-- Final full suite: `594 passed, 5 skipped in 543.75s (0:09:03)`.
+- Final full suite: `609 passed, 5 skipped in 658.16s (0:10:58)`.
 - Full Ruff: pass.
 - Focused mypy for the two touched source files: zero errors (`uv run --with mypy mypy ...`).
 - `uv lock --check` and `git diff --check`: pass.
