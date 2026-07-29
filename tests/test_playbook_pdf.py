@@ -58,9 +58,23 @@ class PlaybookPdfContractTest(unittest.TestCase):
             output = Path(tmp) / "playbook.pdf"
             builder.build_pdf(SOURCE, output)
             metadata = PdfReader(output).metadata
-            self.assertEqual(metadata.title, "香港电影 RAG 增量写作手册")
+            self.assertEqual(metadata.title, "香港电影 RAG 知识增量写作手册")
             self.assertEqual(metadata.author, "Jimmy Chen")
             self.assertEqual(metadata.subject, "香港电影 RAG 知识增量写作手册")
+
+    def test_ordered_workflow_steps_render_as_separate_list_items(self) -> None:
+        builder = load_builder()
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "playbook.pdf"
+            builder.build_pdf(SOURCE, output)
+            page_text = PdfReader(output).pages[1].extract_text() or ""
+            for item in (
+                "\n1. 选定一个可回答的问题。",
+                "\n2. 看片或查资料时记录证据：",
+                "\n3. 写成自足的一段：",
+                "\n4. 过一遍是或否的二元关口；",
+            ):
+                self.assertIn(item, page_text)
 
 
 if __name__ == "__main__":

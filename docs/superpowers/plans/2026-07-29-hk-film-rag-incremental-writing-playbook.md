@@ -298,9 +298,9 @@ class PlaybookPdfContractTest(unittest.TestCase):
             output = Path(tmp) / "playbook.pdf"
             builder.build_pdf(SOURCE, output)
             metadata = PdfReader(output).metadata
-            self.assertEqual(metadata.title, "香港电影 RAG 增量写作手册")
+            self.assertEqual(metadata.title, "香港电影 RAG 知识增量写作手册")
             self.assertEqual(metadata.author, "Jimmy Chen")
-            self.assertIn("作者培训", metadata.subject)
+            self.assertEqual(metadata.subject, "香港电影 RAG 知识增量写作手册")
 
 
 if __name__ == "__main__":
@@ -415,7 +415,7 @@ def render_page(canvas: Canvas, page_markdown: str, page_number: int) -> None:
         raise LayoutOverflowError(f"page {page_number} content overflowed")
 ```
 
-`draw_header_footer()` must show `香港电影 RAG 增量写作手册 · v2.0` and `Jimmy Chen · 2026-07-29 · {page_number}/4` with the embedded regular font. Every callout must include the literal text `可用` or `不可用`, so meaning does not depend on color.
+`draw_header_footer()` must show `香港电影 RAG 知识增量写作手册 · v2.0` and `Jimmy Chen · 2026-07-29 · {page_number}/4` with the embedded regular font. Every callout must include the literal text `可用` or `不可用`, so meaning does not depend on color.
 
 - [ ] **Step 6: Implement `build_pdf()` and CLI**
 
@@ -425,9 +425,9 @@ def build_pdf(source_path: Path, output_path: Path) -> Path:
     pages = read_source_pages(source_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     canvas = Canvas(str(output_path), pagesize=A4, pageCompression=1)
-    canvas.setTitle("香港电影 RAG 增量写作手册")
+    canvas.setTitle("香港电影 RAG 知识增量写作手册")
     canvas.setAuthor("Jimmy Chen")
-    canvas.setSubject("面向电影分析作者的 RAG 可用知识增量写作与二元准入培训手册")
+    canvas.setSubject("香港电影 RAG 知识增量写作手册")
     for page_number, page_markdown in enumerate(pages, 1):
         render_page(canvas, page_markdown, page_number)
         if page_number < len(pages):

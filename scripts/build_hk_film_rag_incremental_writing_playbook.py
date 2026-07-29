@@ -123,6 +123,15 @@ def make_styles() -> StyleSheet1:
     )
     styles.add(
         ParagraphStyle(
+            "ordered",
+            parent=styles["body"],
+            leftIndent=5 * mm,
+            firstLineIndent=-5 * mm,
+            spaceAfter=1.2 * mm,
+        )
+    )
+    styles.add(
+        ParagraphStyle(
             "usable",
             parent=styles["body"],
             backColor=colors.HexColor("#E8F5EE"),
@@ -232,6 +241,10 @@ def markdown_to_flowables(markdown: str, styles: StyleSheet1) -> list[Flowable]:
             _append_paragraph(flowables, paragraph_lines, styles)
             flowables.append(Paragraph(format_inline(line[2:]), styles["bullet"], bulletText="•"))
             continue
+        if re.match(r"^\d+\.\s+", line):
+            _append_paragraph(flowables, paragraph_lines, styles)
+            flowables.append(Paragraph(format_inline(line), styles["ordered"]))
+            continue
         paragraph_lines.append(line)
 
     if in_code_fence:
@@ -248,7 +261,7 @@ def draw_header_footer(canvas: Canvas, page_number: int) -> None:
     canvas.line(16 * mm, 10 * mm, A4[0] - 16 * mm, 10 * mm)
     canvas.setFillColor(NAVY)
     canvas.setFont(FONT_NAME, 8.5)
-    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 增量写作手册 · v2.0")
+    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 知识增量写作手册 · v2.0")
     canvas.setFillColor(colors.HexColor("#486581"))
     canvas.setFont(FONT_NAME, 8)
     canvas.drawRightString(A4[0] - 16 * mm, 6.5 * mm, f"Jimmy Chen · 2026-07-29 · {page_number}/4")
@@ -269,7 +282,7 @@ def build_pdf(source_path: Path, output_path: Path) -> Path:
     pages = read_source_pages(source_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     canvas = Canvas(str(output_path), pagesize=A4, pageCompression=1)
-    canvas.setTitle("香港电影 RAG 增量写作手册")
+    canvas.setTitle("香港电影 RAG 知识增量写作手册")
     canvas.setAuthor("Jimmy Chen")
     canvas.setSubject("香港电影 RAG 知识增量写作手册")
     for page_number, page_markdown in enumerate(pages, 1):
