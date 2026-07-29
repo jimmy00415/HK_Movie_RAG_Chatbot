@@ -1,127 +1,113 @@
-# Task 10 implementation report — archive-gated external quarantine
+# Task 10 implementation report — atomic detach events and current observation
 
 ## Scope and non-actions
 
-This change implements cleanup planning and quarantine execution code, CLI routing, tests,
-dependency locking, and the Phase 1 operator contract. It did not generate a plan against the
-real workspace, create a real quarantine root, invoke `cleanup-execute` outside pytest
-temporary directories, move any real source, call GCP/Cloud SDK/Storage/Terraform, or modify
-the reviewed archive verification artifact.
+This round replaces the impossible stable-quarantine-acceptance model with
+`cleanup-report/v4`. It changes cleanup code, CLI behavior, tests, the operator README, and the
+Task 10 plan/report only. It did not generate or execute a real cleanup plan, create a real
+quarantine, move real movie/poster data, call GCP, or authorize deletion, recycling, ingestion,
+or RAG readiness.
 
-All cleanup tests use independent temporary workspaces. The executor stops after an atomic,
-proof-verified move into a caller-approved external quarantine. Any purge or other destructive
-follow-up requires a future, separately reviewed authorization.
+All filesystem execution tests use pytest temporary workspaces. The protected raw/generated,
+Release, archive, Terraform, and GCP paths have zero working-tree diff.
 
-## Frozen v1.2 authority
+## Historical event contract
 
-Production planning remains hard-bound to the reviewed archive verification artifact,
-inventory digest, bucket and prefix, 9,265 unique objects, 251,769,627 source bytes, and the
-exact duplicate proofs. The verifier rereads the exact artifact schemas and recomputes the
-inventory and duplicate evidence before a plan is accepted.
+Each target is fully revalidated against the immutable plan before its durable intent. The move
+uses the existing exact-slot, same-volume, OS atomic no-replace rename. Immediately after the
+syscall, execution verifies that the destination root device/inode equals the approved source
+root and persists one immutable `detached_to_quarantine` event containing:
 
-The generated allowlist can contain only:
+- exact approved source path and deterministic quarantine slot;
+- plan SHA-256 and target content digest;
+- quarantine-root device/inode;
+- pre-move and post-move target-root device/inode;
+- an executor interval bracketing the rename syscall.
 
-- `1-1500posters/1-1500posters`;
-- `posters/__MACOSX`;
-- `posters1`;
-- inventoried `.DS_Store` files under the four fixed source roots.
+The event is historical evidence that the exact original root was atomically renamed to the
+exact slot. It does not claim that later source and slot reads form one atomic snapshot.
 
-Unique sources, the outer `1-1500posters`, `posters/posters`,
-`FinalDelivery_2026-07-16`, canonical Release outputs, and canonical poster assets cannot
-enter the plan.
+## Current observation and readiness boundary
 
-## Cleanup plan v2 boundary
+After the event checkpoint, execution records a separate `current_observation` with
+`atomic: false`, ordered start/end timestamps, all four source-root observations, and one
+source/slot observation per event. Source recreation, slot/root replacement, content change,
+missing state, unsafe state, or unreadable state never rewrites an event. It yields
+`detached_with_drift` or an indeterminate blocking observation. Only a complete all-target,
+no-drift result may be `detached` and produce CLI status 0.
 
-`build_cleanup_plan(..., quarantine_root=...)` requires the caller's exact absolute root to
-be absent, outside the workspace, on the same volume, and reached through existing stable
-non-reparse ancestors. `cleanup-plan/v2` binds the canonical workspace path and physical
-identity, quarantine root and ancestor identities, every evidence artifact, and a deterministic
-non-overlapping slot for every target.
+Every report contains `rag_readiness: not_authorized`. Cleanup evidence, dirty paths, and
+quarantine slots are not ingestion authority. A fresh post-cleanup inventory reconciled with
+the Release manifest and canonical allowlist is required before any RAG readiness decision.
+Deletion and recycling remain outside this contract.
 
-Once the root is created, execution binds its device/inode identity into every active intent
-and rechecks it before and after target proof. Source content with additional hard links is
-rejected. The target move uses an OS atomic no-replace primitive, so a raced slot can never be
-overwritten.
+## Recovery contract
 
-Each target still binds its type, node identity, directory identities, complete source list,
-per-source size/link/mtime/SHA-256, aggregate byte count, and content digest. Plan loading and
-validation reread the evidence, recapture every target, and reject cross-workspace use,
-collisions, aliases, reparse paths, cross-volume roots, and altered ancestors.
+Recovery is read-only. A crash after rename but before the event checkpoint may infer a missing
+event only when the durable intent is valid, the exact original root identity is at the exact
+reserved slot, and that original identity is not at the source. A different replacement at the
+source is current drift, not historical-event failure. Both/neither/wrong-slot or unreadable
+identity states are `conflict`. Recovery never uses a mutable current tree hash to decide whether
+the rename occurred.
 
-## Quarantine transaction and journal
+For inferred timing, the durable intent timestamp is the lower bound and the recovery observation
+timestamp is the upper bound. The implementation does not fabricate an exact syscall time.
 
-The report path remains exact and create-only. `cleanup-report/v3` persists all four source-root
-device/inode identities and, after reservation, the quarantine-root identity. It is an append-only
-JSONL journal:
+## Independent review findings and closure
 
-1. `prepared` is fsynced before reserving the external quarantine root create-only.
-2. Before each source move, `in_progress` is fsynced with the exact source, slot, and bound
-   proof.
-3. The source is atomically renamed to its unique slot.
-4. The complete target proof is recomputed at that slot.
-5. Identity-bound descriptors are held for the complete slot tree while the final proof runs.
-6. A provisional accepted checkpoint is fsynced while retaining the active intent.
-7. Source absence and the complete slot proof are checked again immediately after that append.
-8. The descriptors close; directory descriptors never claim to block child entry creation.
-9. The stable accepted checkpoint without an intent is fsynced.
-10. Root identity, source absence, and the complete slot proof are immediately checked again.
+The extra read-only contract review found four Critical issue groups and one Important issue.
+Each was reproduced before the fix and now has a focused regression:
 
-Execution stops on the first failure. It never overwrites or rolls back either namespace.
-A recreated source path is preserved and reported. A target whose post-move proof fails stays
-in its slot but is not counted as an accepted quarantine. Partial reports contain only earlier
-proof-accepted quarantines plus the unresolved current intent.
+1. **Critical — journal history or active intent could be erased by a later schema-valid line.**
+   Recovery now enforces immutable report fields, an exact monotonic event prefix, at most one new
+   event per transition, full intent-to-event binding, and byte-identical active intent retention
+   until its matching event or terminal failure. Tests:
+   `test_cleanup_journal_cannot_erase_durable_detach_event_history` and
+   `test_cleanup_journal_cannot_erase_durable_active_intent`.
+2. **Critical — unreadable source identity was treated as absence and could create a false
+   inferred event.** Identity lookup now distinguishes `matches`, `different`, `missing`, and
+   `unreadable`; any unreadable source or slot is conflict. Test:
+   `test_cleanup_recovery_unreadable_source_identity_cannot_infer_event`.
+3. **Critical — an escaped/tampered slot could point outside the reserved quarantine.** Recovery
+   now validates deterministic `NNNN/<target>` slots, no absolute/`..` paths, exact target order,
+   source/directory containment, inventory size/SHA bindings, aggregate bytes, content digest,
+   and target-root identity before any lookup. Test:
+   `test_cleanup_recovery_rejects_escaped_slot_before_identity_lookup`.
+4. **Critical — a partial journal could claim terminal `detached`.** Terminal `detached` now
+   requires all planned events, no intent/active/failure fields, a complete one-to-one observation
+   for every event and source root, and `no_drift_observed`. `detached_with_drift` remains a
+   deliberately blocking partial outcome when execution stops at the first observed drift, but
+   its observation must cover every recorded event and all source roots. Test:
+   `test_cleanup_journal_rejects_incomplete_detached_terminal_claim`.
+5. **Important — mixed-offset timestamps were compared lexically.** Event and observation
+   intervals now parse aware ISO timestamps and compare actual instants. The journal transition
+   also proves the event rename lower bound is not before the durable intent.
 
-Acceptance is point-in-time only when post-stable validation completes. Tests add an unbound
-directory child after the last held-tree proof but before stable append and recreate the source
-after the true final pre-stable absence observation. In either schedule, post-stable validation
-appends an overriding failed checkpoint that excludes the current target and retains its intent
-and root evidence. Later external drift is not permanently prevented and requires an explicit
-post-cleanup recovery assessment.
+The journal additionally rejects events not fully bound to the intent, current plan, quarantine
+root, pre/post identity, and time bound. Regression:
+`test_cleanup_journal_rejects_event_not_fully_bound_to_intent_and_plan`.
 
-`recover_cleanup_report_checkpoint()` returns the last complete schema-valid journal line.
-Journal reading validates the exact workspace, plan, report path, and schema without first
-requiring all four source roots to exist. `assess_cleanup_recovery()` then validates the persisted
-quarantine-root device/inode and all non-target source roots. Active intent is classified from
-exact source/slot presence and proof. Stable and terminal no-intent records re-prove every
-accepted source absence and exact slot; only an accepted root target may explain a missing source
-root. It classifies `no_intent`, `not_moved`, `quarantined`, or `conflict` without moving or
-overwriting either path.
+## Removed model and retained safety controls
 
-The old provider and ACL mutation surfaces and their runtime/type dependencies are absent.
-
-## Operator and future-ingestion boundary
-
-The root README documents `data/release/v1.2/release_manifest.json` as the only authorized
-production ingestion entrypoint. Future posters and movie-analysis documents remain in
-versioned staging until a later reviewed Release manifest promotes them. Unknown poster rights
-continue to block publication. Cloud SQL, pgvector, embeddings, retrieval evaluation, and a
-query service remain outside Phase 1.
+The provisional/stable acceptance records, held-tree acceptance descriptors, sequential final
+proof loops, and source-absence acceptance helper were removed. Retained safety controls include
+exact allowlists, complete pre-move target proof, no-reparse/canonical path checks, source and
+quarantine parent locks, external-root/ancestor identity checks, no-replace rename, create-only
+append-only journal, release guard, short-write recovery, and partial-failure truth.
 
 ## Verification evidence
 
-Round 6 stable-acceptance/terminal-recovery evidence:
-
-- Five deterministic reviewer schedules: `5 failed, 88 deselected` before implementation, then
-  `5 passed, 88 deselected` after implementation.
-- Non-target source-root identity swap: `1 failed, 93 deselected` before identity evidence was
-  persisted; final recovery selection: `17 passed, 77 deselected`.
-- Focused cleanup suite: `93 passed, 1 skipped in 42.01s`.
-- Full suite: `639 passed, 5 skipped in 593.44s (0:09:53)`.
-- Full Ruff, focused mypy, `uv lock --check`, `git diff --check`, and the forbidden
-  execution/dependency-surface scan: pass.
-
-- Acceptance race RED: `2 failed, 82 deselected`; after implementation the two schedules plus
-  existing crash/checkpoint regressions were `4 passed, 80 deselected`.
-- Recovery RED: `4 failed, 84 deselected`; the expanded recovery set was
-  `13 passed, 76 deselected` after implementation. A separate prepared/no-intent root check was
-  also observed RED before its fail-closed implementation.
-- Prior round focused cleanup suite: `88 passed, 1 skipped in 35.20s`.
-- Prior round full suite: `634 passed, 5 skipped in 546.96s (0:09:06)`.
+- New v4 contract RED: `5 failed`; minimum event/observation implementation: `5 passed`.
+- Independent-review regressions: event history, intent history, unreadable identity, escaped
+  slot, contradictory event binding, and incomplete terminal claim all pass.
+- Focused cleanup suite: `105 passed, 1 skipped in 47.65s`.
 - Full Ruff: pass.
 - Focused mypy for `cleanup.py` and `cli.py`: zero issues.
-- `uv lock --check`, `git diff --check`, and the final forbidden
-  execution/dependency-surface scan: pass.
-- No live plan, quarantine, GCP, archive, or raw-data operation was run.
+- `uv lock --check`: pass.
+- `git diff --check`: pass.
+- Protected raw/generated/data paths: zero diff.
+- Full pytest: `651 passed, 5 skipped in 609.64s (0:10:09)`.
 
-Quarantine execution remains unauthorized. The controller must independently review this code
-and a later real dry-run plan before any source move is allowed.
+Cleanup execution remains unauthorized. A controller must separately review a future real dry-run
+plan before any source move. Even successful detach evidence cannot authorize ingestion or
+production RAG readiness.

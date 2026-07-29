@@ -9,7 +9,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
@@ -39,12 +39,6 @@ from .release_lock import ReleaseLockError, release_guard
 
 class CleanupError(ValueError):
     """Raised before cleanup whenever immutable evidence or a target is unsafe."""
-
-
-class _AcceptancePublishFailure(Exception):
-    def __init__(self, error: CleanupError) -> None:
-        super().__init__(str(error))
-        self.error = error
 
 
 @dataclass(frozen=True)
@@ -112,7 +106,9 @@ _REPORT_FIELDS = {
     "quarantine_root",
     "quarantine_root_device",
     "quarantine_root_inode",
-    "quarantined_targets",
+    "current_observation",
+    "detach_events",
+    "rag_readiness",
     "release_version",
     "schema_version",
     "source_root_identities",
@@ -221,9 +217,13 @@ class CleanupReport:
     quarantine_root_inode: int | None
     source_root_identities: tuple[ExternalDirectoryBinding, ...]
     targets: tuple[CleanupTarget, ...]
-    status: Literal["prepared", "in_progress", "quarantined", "failed"]
+    status: Literal[
+        "prepared", "in_progress", "detached", "detached_with_drift", "failed"
+    ]
     total_targets: int
-    quarantined_targets: tuple[str, ...]
+    detach_events: tuple[DetachEvent, ...]
+    current_observation: CurrentObservation | None
+    rag_readiness: Literal["not_authorized"]
     intent: QuarantineIntent | None
     active_target: str | None
     failed_target: str | None
@@ -239,14 +239,73 @@ class QuarantineIntent:
     device: int
     inode: int
     content_digest: str
+    recorded_at: str = field(default_factory=lambda: datetime.now().astimezone().isoformat())
 
 
 @dataclass(frozen=True)
-class QuarantineRecovery:
-    state: Literal["no_intent", "not_moved", "quarantined", "conflict"]
+class DetachEvent:
+    event_type: Literal["detached_to_quarantine"]
+    evidence_origin: Literal["executor", "recovery_inference"]
+    source_relative_path: str
+    quarantine_slot: str
+    plan_sha256: str
+    content_digest: str
+    quarantine_root_device: int
+    quarantine_root_inode: int
+    pre_move_root_device: int
+    pre_move_root_inode: int
+    post_move_root_device: int
+    post_move_root_inode: int
+    rename_not_before: str
+    rename_observed_by: str
+
+
+@dataclass(frozen=True)
+class TargetObservation:
+    source_relative_path: str
+    quarantine_slot: str
+    source_state: Literal["absent", "recreated", "original_present", "unreadable"]
+    slot_state: Literal[
+        "matches_plan",
+        "content_drift",
+        "root_identity_changed",
+        "missing",
+        "unsafe",
+        "unreadable",
+    ]
+
+
+@dataclass(frozen=True)
+class SourceRootObservation:
+    path: str
+    state: Literal[
+        "matches_recorded_identity",
+        "detached_root_absent",
+        "missing",
+        "identity_changed",
+        "unsafe",
+        "unreadable",
+    ]
+
+
+@dataclass(frozen=True)
+class CurrentObservation:
+    observed_at_start: str
+    observed_at_end: str
+    atomic: Literal[False]
+    assessment: Literal["no_drift_observed", "drift_observed", "indeterminate"]
+    source_roots: tuple[SourceRootObservation, ...]
+    targets: tuple[TargetObservation, ...]
+
+
+@dataclass(frozen=True)
+class CleanupRecovery:
+    state: Literal[
+        "no_event", "not_detached", "detached", "detached_with_drift", "conflict"
+    ]
     target: str | None
-    source_present: bool | None
-    quarantine_present: bool | None
+    detach_events: tuple[DetachEvent, ...]
+    current_observation: CurrentObservation | None
 
 
 @dataclass(frozen=True)
@@ -423,7 +482,7 @@ def execute_cleanup(
     report_output: Path,
     protected_roots: Sequence[Path],
 ) -> CleanupReport:
-    """Atomically move validated targets into the caller-approved quarantine."""
+    """Record exact atomic detach events and separately observe current drift."""
     validate_cleanup_plan(
         plan, repo_root=repo_root, quarantine_must_be_absent=None
     )
@@ -439,11 +498,11 @@ def execute_cleanup(
         root / plan.archive_verification.relative_path,
     )
     source_root_identities = _capture_source_root_identities(root, protected_roots)
-    quarantined_targets: list[str] = []
+    detach_events: list[DetachEvent] = []
     prepared = _report_for(
         plan,
         "prepared",
-        quarantined_targets,
+        detach_events,
         source_root_identities=source_root_identities,
     )
     with _reserve_cleanup_report(  # noqa: SIM117 - report must reserve first
@@ -458,7 +517,7 @@ def execute_cleanup(
                 with release_guard(root, plan.release_version, exclusive=True):
                     for target in plan.targets:
                         absolute = root / PurePosixPath(target.relative_path)
-                        slot_root, quarantined = _prepare_quarantine_slot(
+                        _, quarantined = _prepare_quarantine_slot(
                             quarantine, target
                         )
                         intent = QuarantineIntent(
@@ -476,7 +535,7 @@ def execute_cleanup(
                             _report_for(
                                 plan,
                                 "in_progress",
-                                quarantined_targets,
+                                detach_events,
                                 quarantine_root_identity=quarantine_identity,
                                 source_root_identities=source_root_identities,
                                 intent=intent,
@@ -503,8 +562,12 @@ def execute_cleanup(
                                     _release_windows_directory_locks(source_guard)
                                     _release_windows_directory_locks(quarantine_guard)
                                 try:
-                                    _detach_target_to_quarantine(
-                                        absolute, quarantined, target
+                                    event = _detach_target_to_quarantine(
+                                        absolute,
+                                        quarantined,
+                                        target,
+                                        plan_sha256=plan.plan_sha256,
+                                        quarantine_root_identity=quarantine_identity,
                                     )
                                 finally:
                                     if os.name == "nt":
@@ -512,129 +575,62 @@ def execute_cleanup(
                                         _acquire_windows_directory_locks(
                                             quarantine_guard
                                         )
-                                _revalidate_target(slot_root, target, evidence.entries)
-                                _verify_target_bindings(slot_root, target, evidence.entries)
                         except (CleanupError, OSError, PosterError):
                             failed = _failed_report(
                                 plan,
-                                quarantined_targets,
+                                detach_events,
                                 target.relative_path,
-                                "quarantine transaction failed",
+                                "detach transaction failed",
                                 quarantine_root_identity=quarantine_identity,
                                 source_root_identities=source_root_identities,
                                 intent=intent,
                             )
                             reservation.publish(failed)
                             return failed
-                        try:
-                            _require_source_namespace_absent(absolute)
-                        except CleanupError:
-                            failed = _failed_report(
+                        detach_events.append(event)
+                        # The event checkpoint is the durable historical record. Current
+                        # namespace/content state is deliberately sampled afterwards.
+                        reservation.publish(
+                            _report_for(
                                 plan,
-                                quarantined_targets,
-                                target.relative_path,
-                                "original target recreated before quarantine acceptance",
+                                "in_progress",
+                                detach_events,
                                 quarantine_root_identity=quarantine_identity,
                                 source_root_identities=source_root_identities,
-                                intent=intent,
                             )
-                            reservation.publish(failed)
-                            return failed
-                        provisionally_accepted = [
-                            *quarantined_targets,
-                            target.relative_path,
-                        ]
-                        try:
-                            with _hold_quarantine_acceptance_tree(
-                                slot_root,
-                                target,
-                                evidence.entries,
-                            ):
-                                _require_external_quarantine_binding(
-                                    plan,
-                                    root_created=True,
-                                    expected_root_identity=quarantine_identity,
-                                )
-                                _verify_target_bindings(
-                                    slot_root, target, evidence.entries
-                                )
-                                try:
-                                    reservation.publish(
-                                        _report_for(
-                                            plan,
-                                            "in_progress",
-                                            provisionally_accepted,
-                                            quarantine_root_identity=quarantine_identity,
-                                            source_root_identities=source_root_identities,
-                                            intent=intent,
-                                            active_target=target.relative_path,
-                                        )
-                                    )
-                                except CleanupError as exc:
-                                    raise _AcceptancePublishFailure(exc) from exc
-                                _require_source_namespace_absent(absolute)
-                                _verify_target_bindings(
-                                    slot_root, target, evidence.entries
-                                )
-                                _require_external_quarantine_binding(
-                                    plan,
-                                    root_created=True,
-                                    expected_root_identity=quarantine_identity,
-                                )
-                        except _AcceptancePublishFailure as exc:
-                            raise exc.error
-                        except (CleanupError, OSError, PosterError):
-                            failed = _failed_report(
+                        )
+                        observation = _observe_current_cleanup_state(
+                            root,
+                            plan.targets,
+                            Path(plan.quarantine_root),
+                            detach_events,
+                            source_root_identities,
+                            evidence.entries,
+                            quarantine_identity,
+                        )
+                        observed = _report_for(
+                            plan,
+                            "in_progress",
+                            detach_events,
+                            quarantine_root_identity=quarantine_identity,
+                            source_root_identities=source_root_identities,
+                            current_observation=observation,
+                        )
+                        reservation.publish(observed)
+                        if observation.assessment != "no_drift_observed":
+                            final = _detached_report(
                                 plan,
-                                quarantined_targets,
-                                target.relative_path,
-                                "quarantine acceptance proof failed",
+                                tuple(detach_events),
                                 quarantine_root_identity=quarantine_identity,
                                 source_root_identities=source_root_identities,
-                                intent=intent,
+                                current_observation=observation,
                             )
-                            reservation.publish(failed)
-                            return failed
-                        try:
-                            try:
-                                reservation.publish(
-                                    _report_for(
-                                        plan,
-                                        "in_progress",
-                                        provisionally_accepted,
-                                        quarantine_root_identity=quarantine_identity,
-                                        source_root_identities=source_root_identities,
-                                    )
-                                )
-                            except CleanupError as exc:
-                                raise _AcceptancePublishFailure(exc) from exc
-                            _verify_quarantine_acceptance_state(
-                                plan,
-                                slot_root,
-                                absolute,
-                                target,
-                                evidence.entries,
-                                quarantine_identity,
-                            )
-                        except _AcceptancePublishFailure as exc:
-                            raise exc.error
-                        except (CleanupError, OSError, PosterError):
-                            failed = _failed_report(
-                                plan,
-                                quarantined_targets,
-                                target.relative_path,
-                                "post-stable quarantine acceptance proof failed",
-                                quarantine_root_identity=quarantine_identity,
-                                source_root_identities=source_root_identities,
-                                intent=intent,
-                            )
-                            reservation.publish(failed)
-                            return failed
-                        quarantined_targets.append(target.relative_path)
+                            reservation.publish(final)
+                            return final
             except ReleaseLockError:
                 failed = _failed_report(
                     plan,
-                    quarantined_targets,
+                    detach_events,
                     None,
                     "release guard failed",
                     quarantine_root_identity=quarantine_identity,
@@ -642,11 +638,21 @@ def execute_cleanup(
                 )
                 reservation.publish(failed)
                 return failed
-            final = _quarantined_report(
+            observation = _observe_current_cleanup_state(
+                root,
+                plan.targets,
+                Path(plan.quarantine_root),
+                detach_events,
+                source_root_identities,
+                evidence.entries,
+                quarantine_identity,
+            )
+            final = _detached_report(
                 plan,
-                tuple(quarantined_targets),
+                tuple(detach_events),
                 quarantine_root_identity=quarantine_identity,
                 source_root_identities=source_root_identities,
+                current_observation=observation,
             )
             reservation.publish(final)
             return final
@@ -705,7 +711,11 @@ def recover_cleanup_report_checkpoint(
             value = json.loads(line)
         except (UnicodeDecodeError, json.JSONDecodeError):
             break
-        if not isinstance(value, dict) or not _valid_report_checkpoint(value):
+        if (
+            not isinstance(value, dict)
+            or not _valid_report_checkpoint(value)
+            or not _valid_report_transition(recovered, value)
+        ):
             break
         recovered = cast(dict[str, Any], value)
     if recovered is None:
@@ -713,13 +723,112 @@ def recover_cleanup_report_checkpoint(
     return recovered
 
 
+def _valid_report_transition(
+    previous: Mapping[str, Any] | None,
+    current: Mapping[str, Any],
+) -> bool:
+    events = cast(list[Any], current["detach_events"])
+    if previous is None:
+        return (
+            current.get("status") == "prepared"
+            and events == []
+            and current.get("intent") is None
+            and current.get("current_observation") is None
+            and current.get("quarantine_root_device") is None
+            and current.get("quarantine_root_inode") is None
+        )
+    if previous.get("status") in {"detached", "detached_with_drift", "failed"}:
+        return False
+    dynamic_fields = {
+        "active_target",
+        "current_observation",
+        "detach_events",
+        "failed_target",
+        "failure_reason",
+        "intent",
+        "quarantine_root_device",
+        "quarantine_root_inode",
+        "status",
+    }
+    if any(
+        previous.get(name) != current.get(name)
+        for name in _REPORT_FIELDS - dynamic_fields
+    ):
+        return False
+    previous_device = previous.get("quarantine_root_device")
+    previous_inode = previous.get("quarantine_root_inode")
+    current_device = current.get("quarantine_root_device")
+    current_inode = current.get("quarantine_root_inode")
+    if previous_device is not None and (
+        current_device != previous_device or current_inode != previous_inode
+    ):
+        return False
+    previous_events = cast(list[Any], previous["detach_events"])
+    if (
+        len(events) < len(previous_events)
+        or len(events) > len(previous_events) + 1
+        or events[: len(previous_events)] != previous_events
+    ):
+        return False
+    if len(events) == len(previous_events) + 1:
+        intent = previous.get("intent")
+        event = events[-1]
+        if not isinstance(intent, dict) or not isinstance(event, dict):
+            return False
+        if (
+            current.get("intent") is not None
+            or current.get("current_observation") is not None
+            or event.get("evidence_origin") != "executor"
+            or event.get("source_relative_path") != intent.get("source_relative_path")
+            or event.get("quarantine_slot") != intent.get("quarantine_slot")
+            or event.get("content_digest") != intent.get("content_digest")
+            or event.get("pre_move_root_device") != intent.get("device")
+            or event.get("pre_move_root_inode") != intent.get("inode")
+            or event.get("post_move_root_device") != intent.get("device")
+            or event.get("post_move_root_inode") != intent.get("inode")
+            or event.get("plan_sha256") != current.get("plan_sha256")
+            or event.get("quarantine_root_device")
+            != current.get("quarantine_root_device")
+            or event.get("quarantine_root_inode")
+            != current.get("quarantine_root_inode")
+            or not _timestamps_ordered(
+                intent.get("recorded_at"), event.get("rename_not_before")
+            )
+        ):
+            return False
+    elif isinstance(previous.get("intent"), dict):
+        if (
+            current.get("intent") != previous.get("intent")
+            or current.get("active_target") != previous.get("active_target")
+        ):
+            return False
+    elif isinstance(current.get("intent"), dict):
+        intent = cast(dict[str, Any], current["intent"])
+        targets = cast(list[Any], current["targets"])
+        if len(events) >= len(targets):
+            return False
+        next_target = targets[len(events)]
+        if (
+            current.get("status") != "in_progress"
+            or not isinstance(next_target, dict)
+            or current.get("active_target") != intent.get("source_relative_path")
+            or next_target.get("relative_path") != intent.get("source_relative_path")
+            or next_target.get("quarantine_slot") != intent.get("quarantine_slot")
+            or next_target.get("device") != intent.get("device")
+            or next_target.get("inode") != intent.get("inode")
+            or next_target.get("content_digest") != intent.get("content_digest")
+        ):
+            return False
+    return True
+
+
 def assess_cleanup_recovery(
     path: Path,
     *,
     repo_root: Path,
     protected_roots: Sequence[Path],
-) -> QuarantineRecovery:
-    """Classify the last durable intent without changing either namespace."""
+) -> CleanupRecovery:
+    """Recover immutable detach events and take a fresh read-only observation."""
     checkpoint = recover_cleanup_report_checkpoint(
         path,
         repo_root=repo_root,
@@ -735,236 +844,263 @@ def assess_cleanup_recovery(
     source_root_identities = tuple(
         _parse_external_directory(item) for item in source_identity_payload
     )
-    payload = checkpoint.get("intent")
-    if payload is None:
-        return _assess_accepted_quarantines(
-            root,
-            protected_roots,
-            reported_quarantine_root,
-            checkpoint,
-            source_root_identities,
-        )
-    intent = _parse_quarantine_intent(payload)
-    if (
-        checkpoint.get("quarantine_root_device")
-        != intent.quarantine_root_device
-        or checkpoint.get("quarantine_root_inode")
-        != intent.quarantine_root_inode
-    ):
-        raise CleanupError("cleanup recovery quarantine root evidence is invalid")
+    configured_source_roots = _configured_source_root_paths(root, protected_roots)
+    _require_recovery_source_root_identity_paths(
+        configured_source_roots, source_root_identities
+    )
     targets = checkpoint.get("targets")
     if not isinstance(targets, list):
         raise CleanupError("cleanup recovery target schema is invalid")
-    matches = [
-        _parse_target(item)
-        for item in targets
-        if isinstance(item, dict)
-        and item.get("relative_path") == intent.source_relative_path
-    ]
-    if len(matches) != 1:
-        raise CleanupError("cleanup recovery target binding is invalid")
-    target = matches[0]
+    parsed_targets = tuple(_parse_target(item) for item in targets)
+    target_map = {target.relative_path: target for target in parsed_targets}
+    entries = _recovery_inventory_entries(root, checkpoint)
+    _validate_recovery_target_table(parsed_targets, entries)
+    event_payload = checkpoint.get("detach_events")
+    if not isinstance(event_payload, list):
+        raise CleanupError("cleanup recovery detach event schema is invalid")
+    detach_events = tuple(_parse_detach_event(item) for item in event_payload)
+    _validate_recovery_detach_events(
+        detach_events,
+        parsed_targets,
+        cast(str, checkpoint["plan_sha256"]),
+        checkpoint.get("quarantine_root_device"),
+        checkpoint.get("quarantine_root_inode"),
+    )
     if (
+        not reported_quarantine_root.is_absolute()
+        or reported_quarantine_root == root
+        or reported_quarantine_root.is_relative_to(root)
+    ):
+        raise CleanupError("cleanup recovery path binding is invalid")
+    payload = checkpoint.get("intent")
+    root_device = checkpoint.get("quarantine_root_device")
+    root_inode = checkpoint.get("quarantine_root_inode")
+    if payload is None and not detach_events:
+        observation = _observe_current_cleanup_state(
+            root,
+            parsed_targets,
+            reported_quarantine_root,
+            (),
+            source_root_identities,
+            entries,
+            (-1, -1),
+        )
+        return CleanupRecovery("no_event", None, (), observation)
+    root_device = checkpoint.get("quarantine_root_device")
+    root_inode = checkpoint.get("quarantine_root_inode")
+    if type(root_device) is not int or type(root_inode) is not int:
+        raise CleanupError("cleanup recovery quarantine root evidence is invalid")
+    if payload is None:
+        observation = _observe_current_cleanup_state(
+            root,
+            parsed_targets,
+            reported_quarantine_root,
+            detach_events,
+            source_root_identities,
+            entries,
+            (int(root_device), int(root_inode)),
+        )
+        state: Literal["detached", "detached_with_drift"] = (
+            "detached"
+            if observation.assessment == "no_drift_observed"
+            else "detached_with_drift"
+        )
+        return CleanupRecovery(state, None, detach_events, observation)
+    quarantine_root = _validate_recovery_quarantine_root(
+        root, reported_quarantine_root, require_present=True
+    )
+    if os.path.normcase(str(quarantine_root)) != os.path.normcase(
+        str(reported_quarantine_root)
+    ):
+        raise CleanupError("cleanup recovery quarantine root binding is invalid")
+    try:
+        quarantine_stat = quarantine_root.lstat()
+    except OSError:
+        return CleanupRecovery("conflict", None, detach_events, None)
+    if (
+        not stat.S_ISDIR(quarantine_stat.st_mode)
+        or _is_reparse(quarantine_stat)
+        or (quarantine_stat.st_dev, quarantine_stat.st_ino)
+        != (root_device, root_inode)
+    ):
+        return CleanupRecovery("conflict", None, detach_events, None)
+    intent = _parse_quarantine_intent(payload)
+    active_target = intent.source_relative_path
+    target = target_map.get(intent.source_relative_path)
+    if target is None or (
         target.quarantine_slot != intent.quarantine_slot
         or target.device != intent.device
         or target.inode != intent.inode
         or target.content_digest != intent.content_digest
     ):
         raise CleanupError("cleanup recovery intent proof is invalid")
-    try:
-        _valid_relative_path(intent.source_relative_path)
-    except ArchiveError as exc:
-        raise CleanupError("cleanup recovery source path is invalid") from exc
-    if not _is_below_source_root(intent.source_relative_path):
-        raise CleanupError("cleanup recovery source path is invalid")
-    _validate_recovery_source_roots(
-        root,
-        protected_roots,
-        active_target=intent.source_relative_path,
-        expected_identities=source_root_identities,
-    )
     source = root / PurePosixPath(intent.source_relative_path)
-    slot = PurePosixPath(intent.quarantine_slot)
-    if (
-        not reported_quarantine_root.is_absolute()
-        or reported_quarantine_root == root
-        or reported_quarantine_root.is_relative_to(root)
-        or slot.is_absolute()
-        or ".." in slot.parts
-        or len(slot.parts) < 2
-        or PurePosixPath(*slot.parts[1:]) != PurePosixPath(target.relative_path)
-    ):
-        raise CleanupError("cleanup recovery path binding is invalid")
-    quarantine_root = _validate_recovery_quarantine_root(
+    slot_path = reported_quarantine_root / PurePosixPath(intent.quarantine_slot)
+    source_identity = _path_identity_state(source, intent.device, intent.inode)
+    slot_identity = _path_identity_state(slot_path, intent.device, intent.inode)
+    if "unreadable" in {source_identity, slot_identity}:
+        return CleanupRecovery("conflict", active_target, detach_events, None)
+    if source_identity == "matches" and slot_identity == "missing":
+        return CleanupRecovery("not_detached", active_target, detach_events, None)
+    if source_identity == "matches" or slot_identity != "matches":
+        return CleanupRecovery("conflict", active_target, detach_events, None)
+    inferred_observed_by = datetime.now().astimezone().isoformat()
+    if not _timestamps_ordered(intent.recorded_at, inferred_observed_by):
+        raise CleanupError("cleanup recovery intent time is invalid")
+    inferred = DetachEvent(
+        event_type="detached_to_quarantine",
+        evidence_origin="recovery_inference",
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        plan_sha256=cast(str, checkpoint["plan_sha256"]),
+        content_digest=target.content_digest,
+        quarantine_root_device=int(root_device),
+        quarantine_root_inode=int(root_inode),
+        pre_move_root_device=target.device,
+        pre_move_root_inode=target.inode,
+        post_move_root_device=target.device,
+        post_move_root_inode=target.inode,
+        rename_not_before=intent.recorded_at,
+        rename_observed_by=inferred_observed_by,
+    )
+    if target.relative_path in {event.source_relative_path for event in detach_events}:
+        raise CleanupError("cleanup recovery detach events are contradictory")
+    detach_events = (*detach_events, inferred)
+    observation = _observe_current_cleanup_state(
         root,
+        parsed_targets,
         reported_quarantine_root,
-        require_present=True,
+        detach_events,
+        source_root_identities,
+        entries,
+        (int(root_device), int(root_inode)),
     )
-    if os.path.normcase(str(quarantine_root)) != os.path.normcase(
-        str(reported_quarantine_root)
-    ):
-        raise CleanupError("cleanup recovery quarantine root binding is invalid")
-    quarantine_stat = quarantine_root.lstat()
-    if (quarantine_stat.st_dev, quarantine_stat.st_ino) != (
-        intent.quarantine_root_device,
-        intent.quarantine_root_inode,
-    ):
-        return QuarantineRecovery(
-            "conflict",
-            target.relative_path,
-            not _path_is_missing(source),
-            not _path_is_missing(quarantine_root / slot),
-        )
-    slot_root = quarantine_root / slot.parts[0]
-    try:
-        _assert_no_reparse_path(quarantine_root, slot_root)
-        slot_root_stat = slot_root.lstat()
-    except (CleanupError, OSError) as exc:
-        raise CleanupError("cleanup recovery quarantine slot is unsafe") from exc
-    if (
-        not stat.S_ISDIR(slot_root_stat.st_mode)
-        or _is_reparse(slot_root_stat)
-        or slot_root_stat.st_dev != root.lstat().st_dev
-    ):
-        raise CleanupError("cleanup recovery quarantine slot is unsafe")
-    quarantined = quarantine_root / slot
-    source_present = not _path_is_missing(source)
-    quarantine_present = not _path_is_missing(quarantined)
-    state: Literal["not_moved", "quarantined", "conflict"] = "conflict"
-    entries = _recovery_inventory_entries(root, checkpoint)
-    if target.relative_path not in _expected_target_paths(entries):
-        raise CleanupError("cleanup recovery target is not allowlisted")
-    try:
-        if source_present and not quarantine_present:
-            _revalidate_target(root, target, entries)
-            _verify_target_bindings(root, target, entries)
-            state = "not_moved"
-        elif quarantine_present and not source_present:
-            _revalidate_target(slot_root, target, entries)
-            _verify_target_bindings(slot_root, target, entries)
-            state = "quarantined"
-    except CleanupError:
-        state = "conflict"
-    return QuarantineRecovery(
-        state,
-        target.relative_path,
-        source_present,
-        quarantine_present,
+    recovery_state: Literal["detached", "detached_with_drift"] = (
+        "detached"
+        if observation.assessment == "no_drift_observed"
+        else "detached_with_drift"
     )
+    return CleanupRecovery(recovery_state, active_target, detach_events, observation)
 
 
-def _assess_accepted_quarantines(
-    root: Path,
-    protected_roots: Sequence[Path],
-    reported_quarantine_root: Path,
-    checkpoint: Mapping[str, Any],
-    source_root_identities: Sequence[ExternalDirectoryBinding],
-) -> QuarantineRecovery:
-    accepted_payload = checkpoint.get("quarantined_targets")
-    targets_payload = checkpoint.get("targets")
-    if not isinstance(accepted_payload, list) or not isinstance(targets_payload, list):
-        raise CleanupError("cleanup recovery target schema is invalid")
-    accepted = tuple(cast(str, item) for item in accepted_payload)
-    if len(set(accepted)) != len(accepted):
-        raise CleanupError("cleanup recovery accepted targets are invalid")
-    targets = tuple(_parse_target(item) for item in targets_payload)
-    target_names = tuple(target.relative_path for target in targets)
-    if accepted != target_names[: len(accepted)]:
-        raise CleanupError("cleanup recovery accepted targets are invalid")
-    if checkpoint.get("status") == "quarantined" and accepted != target_names:
-        raise CleanupError("cleanup recovery accepted targets are incomplete")
-    if not accepted:
-        _validate_terminal_recovery_source_roots(
-            root,
-            protected_roots,
-            accepted_targets=(),
-            expected_identities=source_root_identities,
-        )
-        _validate_recovery_quarantine_root(
-            root,
-            reported_quarantine_root,
-            require_present=checkpoint.get("status") != "prepared",
-        )
-        return QuarantineRecovery("no_intent", None, None, None)
-    root_device = checkpoint.get("quarantine_root_device")
-    root_inode = checkpoint.get("quarantine_root_inode")
-    if type(root_device) is not int or type(root_inode) is not int:
-        raise CleanupError("cleanup recovery quarantine root evidence is invalid")
-    quarantine_root = _validate_recovery_quarantine_root(
-        root,
-        reported_quarantine_root,
-        require_present=True,
-    )
-    if os.path.normcase(str(quarantine_root)) != os.path.normcase(
-        str(reported_quarantine_root)
-    ):
-        raise CleanupError("cleanup recovery quarantine root binding is invalid")
-    quarantine_stat = quarantine_root.lstat()
-    first = targets[0]
-    if (quarantine_stat.st_dev, quarantine_stat.st_ino) != (
-        root_device,
-        root_inode,
-    ):
-        return QuarantineRecovery(
-            "conflict",
-            first.relative_path,
-            not _path_is_missing(root / PurePosixPath(first.relative_path)),
-            not _path_is_missing(
-                quarantine_root / PurePosixPath(first.quarantine_slot)
-            ),
-        )
-    _validate_terminal_recovery_source_roots(
-        root,
-        protected_roots,
-        accepted_targets=accepted,
-        expected_identities=source_root_identities,
-    )
-    entries = _recovery_inventory_entries(root, checkpoint)
-    expected_targets = _expected_target_paths(entries)
-    if target_names != expected_targets:
-        raise CleanupError("cleanup recovery target table is invalid")
+def _path_identity_state(
+    path: Path, device: int, inode: int
+) -> Literal["matches", "different", "missing", "unreadable"]:
+    try:
+        value = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return "matches" if (value.st_dev, value.st_ino) == (device, inode) else "different"
+
+
+def _validate_recovery_detach_events(
+    events: Sequence[DetachEvent],
+    targets: Sequence[CleanupTarget],
+    plan_sha256: str,
+    quarantine_root_device: object,
+    quarantine_root_inode: object,
+) -> None:
     target_map = {target.relative_path: target for target in targets}
-    for relative_path in accepted:
-        target = target_map[relative_path]
-        source = root / PurePosixPath(relative_path)
+    names: list[str] = []
+    for event in events:
+        target = target_map.get(event.source_relative_path)
+        if target is None or (
+            event.quarantine_slot != target.quarantine_slot
+            or event.plan_sha256 != plan_sha256
+            or event.content_digest != target.content_digest
+            or (event.pre_move_root_device, event.pre_move_root_inode)
+            != (target.device, target.inode)
+            or (event.post_move_root_device, event.post_move_root_inode)
+            != (target.device, target.inode)
+            or event.quarantine_root_device != quarantine_root_device
+            or event.quarantine_root_inode != quarantine_root_inode
+        ):
+            raise CleanupError("cleanup recovery detach event binding is invalid")
+        names.append(event.source_relative_path)
+    expected = [target.relative_path for target in targets]
+    if len(names) != len(set(names)) or names != expected[: len(names)]:
+        raise CleanupError("cleanup recovery detach events are contradictory")
+
+
+def _validate_recovery_target_table(
+    targets: Sequence[CleanupTarget], entries: Sequence[InventoryEntry]
+) -> None:
+    expected_paths = _expected_target_paths(entries)
+    if tuple(target.relative_path for target in targets) != expected_paths:
+        raise CleanupError("cleanup recovery target table is invalid")
+    entry_map = {entry.relative_path: entry for entry in entries}
+    for index, target in enumerate(targets):
+        expected_slot = f"{index:04d}/{target.relative_path}"
         slot = PurePosixPath(target.quarantine_slot)
+        try:
+            _valid_relative_path(target.relative_path)
+            _valid_relative_path(target.quarantine_slot)
+        except ArchiveError as exc:
+            raise CleanupError("cleanup recovery slot binding is invalid") from exc
         if (
-            slot.is_absolute()
+            target.quarantine_slot != expected_slot
+            or slot.is_absolute()
             or ".." in slot.parts
             or len(slot.parts) < 2
-            or PurePosixPath(*slot.parts[1:]) != PurePosixPath(relative_path)
+            or PurePosixPath(*slot.parts[1:])
+            != PurePosixPath(target.relative_path)
         ):
-            raise CleanupError("cleanup recovery path binding is invalid")
-        quarantined = quarantine_root / slot
-        source_present = not _path_is_missing(source)
-        quarantine_present = not _path_is_missing(quarantined)
-        if source_present or not quarantine_present:
-            return QuarantineRecovery(
-                "conflict",
-                relative_path,
-                source_present,
-                quarantine_present,
+            raise CleanupError("cleanup recovery slot binding is invalid")
+        logical = PurePosixPath(target.relative_path)
+        expected_sources = tuple(
+            sorted(
+                path
+                for path in entry_map
+                if PurePosixPath(path) == logical
+                or PurePosixPath(path).is_relative_to(logical)
             )
-        slot_root = quarantine_root / slot.parts[0]
-        try:
-            _assert_no_reparse_path(quarantine_root, slot_root)
-            slot_root_stat = slot_root.lstat()
+        )
+        source_paths = tuple(source.relative_path for source in target.sources)
+        if source_paths != expected_sources or len(source_paths) != len(set(source_paths)):
+            raise CleanupError("cleanup recovery target source table is invalid")
+        for source in target.sources:
+            inventory_entry = entry_map[source.relative_path]
             if (
-                not stat.S_ISDIR(slot_root_stat.st_mode)
-                or _is_reparse(slot_root_stat)
-                or slot_root_stat.st_dev != root.lstat().st_dev
+                source.sha256 != inventory_entry.sha256
+                or source.size_bytes != inventory_entry.size_bytes
             ):
-                raise CleanupError("cleanup recovery quarantine slot is unsafe")
-            _revalidate_target(slot_root, target, entries)
-            _verify_target_bindings(slot_root, target, entries)
-        except (CleanupError, OSError):
-            return QuarantineRecovery(
-                "conflict",
-                relative_path,
-                source_present,
-                quarantine_present,
+                raise CleanupError("cleanup recovery target source proof is invalid")
+        recomputed_digest = hashlib.sha256(
+            _compact_json([asdict(source) for source in target.sources]).encode()
+        ).hexdigest()
+        if (
+            target.file_count != len(target.sources)
+            or target.total_bytes != sum(source.size_bytes for source in target.sources)
+            or target.content_digest != recomputed_digest
+        ):
+            raise CleanupError("cleanup recovery target content proof is invalid")
+        directory_paths = tuple(item.relative_path for item in target.directories)
+        if len(directory_paths) != len(set(directory_paths)) or any(
+            not (
+                PurePosixPath(path) == logical
+                or PurePosixPath(path).is_relative_to(logical)
             )
-    return QuarantineRecovery("no_intent", None, None, None)
+            for path in directory_paths
+        ):
+            raise CleanupError("cleanup recovery target directory table is invalid")
+        if target.kind == "directory":
+            roots = [
+                item
+                for item in target.directories
+                if item.relative_path == target.relative_path
+            ]
+            if len(roots) != 1 or (roots[0].device, roots[0].inode) != (
+                target.device,
+                target.inode,
+            ):
+                raise CleanupError("cleanup recovery target root proof is invalid")
+        elif target.directories or len(target.sources) != 1 or (
+            target.sources[0].device,
+            target.sources[0].inode,
+        ) != (target.device, target.inode):
+            raise CleanupError("cleanup recovery target root proof is invalid")
 
 
 def _recovery_inventory_entries(
@@ -1010,6 +1146,33 @@ def _parse_quarantine_intent(value: object) -> QuarantineIntent:
         content_digest=_strict_sha(
             value, "content_digest", "cleanup quarantine intent schema"
         ),
+        recorded_at=_strict_string(
+            value, "recorded_at", "cleanup quarantine intent schema"
+        ),
+    )
+
+
+def _parse_detach_event(value: object) -> DetachEvent:
+    if not _valid_detach_event_payload(value):
+        raise CleanupError("cleanup detach event schema is invalid")
+    assert isinstance(value, dict)
+    return DetachEvent(
+        event_type="detached_to_quarantine",
+        evidence_origin=cast(
+            Literal["executor", "recovery_inference"], value["evidence_origin"]
+        ),
+        source_relative_path=cast(str, value["source_relative_path"]),
+        quarantine_slot=cast(str, value["quarantine_slot"]),
+        plan_sha256=cast(str, value["plan_sha256"]),
+        content_digest=cast(str, value["content_digest"]),
+        quarantine_root_device=cast(int, value["quarantine_root_device"]),
+        quarantine_root_inode=cast(int, value["quarantine_root_inode"]),
+        pre_move_root_device=cast(int, value["pre_move_root_device"]),
+        pre_move_root_inode=cast(int, value["pre_move_root_inode"]),
+        post_move_root_device=cast(int, value["post_move_root_device"]),
+        post_move_root_inode=cast(int, value["post_move_root_inode"]),
+        rename_not_before=cast(str, value["rename_not_before"]),
+        rename_observed_by=cast(str, value["rename_observed_by"]),
     )
 
 
@@ -1021,42 +1184,48 @@ def report_to_json(report: CleanupReport) -> str:
     return _compact_json(asdict(report)) + "\n"
 
 
-def _quarantined_report(
+def _detached_report(
     plan: CleanupPlan,
-    quarantined_targets: tuple[str, ...] | None = None,
+    detach_events: tuple[DetachEvent, ...],
     *,
     quarantine_root_identity: tuple[int, int],
     source_root_identities: Sequence[ExternalDirectoryBinding],
+    current_observation: CurrentObservation,
 ) -> CleanupReport:
-    accepted = quarantined_targets if quarantined_targets is not None else tuple(
-        target.relative_path for target in plan.targets
+    status: Literal["detached", "detached_with_drift"] = (
+        "detached"
+        if current_observation.assessment == "no_drift_observed"
+        else "detached_with_drift"
     )
     return _report_for(
         plan,
-        "quarantined",
-        accepted,
+        status,
+        detach_events,
         quarantine_root_identity=quarantine_root_identity,
         source_root_identities=source_root_identities,
+        current_observation=current_observation,
     )
 
 
 def _failed_report(
     plan: CleanupPlan,
-    quarantined: Sequence[str],
+    detach_events: Sequence[DetachEvent],
     failed_target: str | None,
     reason: str,
     *,
     quarantine_root_identity: tuple[int, int],
     source_root_identities: Sequence[ExternalDirectoryBinding],
     intent: QuarantineIntent | None = None,
+    current_observation: CurrentObservation | None = None,
 ) -> CleanupReport:
     return _report_for(
         plan,
         "failed",
-        quarantined,
+        detach_events,
         quarantine_root_identity=quarantine_root_identity,
         source_root_identities=source_root_identities,
         intent=intent,
+        current_observation=current_observation,
         failed_target=failed_target,
         failure_reason=reason,
     )
@@ -1064,8 +1233,10 @@ def _failed_report(
 
 def _report_for(
     plan: CleanupPlan,
-    status: Literal["prepared", "in_progress", "quarantined", "failed"],
-    quarantined: Sequence[str],
+    status: Literal[
+        "prepared", "in_progress", "detached", "detached_with_drift", "failed"
+    ],
+    detach_events: Sequence[DetachEvent],
     *,
     source_root_identities: Sequence[ExternalDirectoryBinding],
     quarantine_root_identity: tuple[int, int] | None = None,
@@ -1073,6 +1244,7 @@ def _report_for(
     active_target: str | None = None,
     failed_target: str | None = None,
     failure_reason: str | None = None,
+    current_observation: CurrentObservation | None = None,
 ) -> CleanupReport:
     if quarantine_root_identity is None and intent is not None:
         quarantine_root_identity = (
@@ -1080,7 +1252,7 @@ def _report_for(
             intent.quarantine_root_inode,
         )
     return CleanupReport(
-        schema_version="cleanup-report/v3",
+        schema_version="cleanup-report/v4",
         release_version=plan.release_version,
         plan_sha256=plan.plan_sha256,
         inventory=plan.inventory,
@@ -1104,7 +1276,9 @@ def _report_for(
         targets=plan.targets,
         status=status,
         total_targets=len(plan.targets),
-        quarantined_targets=tuple(quarantined),
+        detach_events=tuple(detach_events),
+        current_observation=current_observation,
+        rag_readiness="not_authorized",
         intent=intent,
         active_target=active_target,
         failed_target=failed_target,
@@ -1121,7 +1295,7 @@ def _valid_report_checkpoint(value: Mapping[str, Any]) -> bool:
     intent = value.get("intent")
     return (
         set(value) == _REPORT_FIELDS
-        and value.get("schema_version") == "cleanup-report/v3"
+        and value.get("schema_version") == "cleanup-report/v4"
         and value.get("release_version") == "v1.2"
         and isinstance(value.get("plan_sha256"), str)
         and _SHA256.fullmatch(cast(str, value["plan_sha256"])) is not None
@@ -1129,11 +1303,10 @@ def _valid_report_checkpoint(value: Mapping[str, Any]) -> bool:
         and isinstance(value.get("total_targets"), int)
         and not isinstance(value.get("total_targets"), bool)
         and cast(int, value["total_targets"]) == len(cast(list[Any], value["targets"]))
-        and isinstance(value.get("quarantined_targets"), list)
-        and all(
-            isinstance(item, str)
-            for item in cast(list[Any], value["quarantined_targets"])
-        )
+        and isinstance(value.get("detach_events"), list)
+        and all(_valid_detach_event_payload(item) for item in cast(list[Any], value["detach_events"]))
+        and _valid_current_observation_payload(value.get("current_observation"))
+        and value.get("rag_readiness") == "not_authorized"
         and isinstance(value.get("quarantine_root"), str)
         and isinstance(source_root_identities, list)
         and len(source_root_identities) == len(_SOURCE_ROOTS)
@@ -1142,7 +1315,8 @@ def _valid_report_checkpoint(value: Mapping[str, Any]) -> bool:
             for item in source_root_identities
         )
         and (root_identity_is_absent or root_identity_is_bound)
-        and value.get("status") in {"prepared", "in_progress", "quarantined", "failed"}
+        and value.get("status")
+        in {"prepared", "in_progress", "detached", "detached_with_drift", "failed"}
         and _valid_intent_payload(intent)
         and (
             not isinstance(intent, dict)
@@ -1169,6 +1343,73 @@ def _valid_report_checkpoint(value: Mapping[str, Any]) -> bool:
             value.get("failure_reason") is None
             or isinstance(value.get("failure_reason"), str)
         )
+        and _valid_report_state(value)
+    )
+
+
+def _valid_report_state(value: Mapping[str, Any]) -> bool:
+    status = value.get("status")
+    events = value.get("detach_events")
+    observation = value.get("current_observation")
+    if not isinstance(events, list):
+        return False
+    if status == "detached":
+        return (
+            len(events) == value.get("total_targets")
+            and value.get("intent") is None
+            and value.get("active_target") is None
+            and value.get("failed_target") is None
+            and value.get("failure_reason") is None
+            and isinstance(observation, dict)
+            and observation.get("assessment") == "no_drift_observed"
+            and _observation_matches_report(value, observation)
+        )
+    if status == "detached_with_drift":
+        return (
+            len(events) > 0
+            and value.get("intent") is None
+            and value.get("active_target") is None
+            and value.get("failed_target") is None
+            and value.get("failure_reason") is None
+            and isinstance(observation, dict)
+            and observation.get("assessment")
+            in {"drift_observed", "indeterminate"}
+            and _observation_matches_report(value, observation)
+        )
+    return True
+
+
+def _observation_matches_report(
+    report: Mapping[str, Any], observation: Mapping[str, Any]
+) -> bool:
+    source_roots = report.get("source_root_identities")
+    observed_roots = observation.get("source_roots")
+    events = report.get("detach_events")
+    observed_targets = observation.get("targets")
+    if not all(
+        isinstance(item, list)
+        for item in (source_roots, observed_roots, events, observed_targets)
+    ):
+        return False
+    assert isinstance(source_roots, list)
+    assert isinstance(observed_roots, list)
+    assert isinstance(events, list)
+    assert isinstance(observed_targets, list)
+    return (
+        [item.get("path") for item in observed_roots if isinstance(item, dict)]
+        == [item.get("path") for item in source_roots if isinstance(item, dict)]
+        and [
+            (item.get("source_relative_path"), item.get("quarantine_slot"))
+            for item in observed_targets
+            if isinstance(item, dict)
+        ]
+        == [
+            (item.get("source_relative_path"), item.get("quarantine_slot"))
+            for item in events
+            if isinstance(item, dict)
+        ]
+        and len(observed_roots) == len(source_roots)
+        and len(observed_targets) == len(events)
     )
 
 
@@ -1187,6 +1428,7 @@ def _valid_intent_payload(value: object) -> bool:
             "device",
             "inode",
             "content_digest",
+            "recorded_at",
         }
         and isinstance(value.get("source_relative_path"), str)
         and isinstance(value.get("quarantine_slot"), str)
@@ -1196,6 +1438,122 @@ def _valid_intent_payload(value: object) -> bool:
         and type(value.get("inode")) is int
         and isinstance(value.get("content_digest"), str)
         and _SHA256.fullmatch(cast(str, value["content_digest"])) is not None
+        and _valid_timestamp(value.get("recorded_at"))
+    )
+
+
+def _valid_timestamp(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
+def _timestamps_ordered(start: object, end: object) -> bool:
+    if not _valid_timestamp(start) or not _valid_timestamp(end):
+        return False
+    assert isinstance(start, str) and isinstance(end, str)
+    return datetime.fromisoformat(start) <= datetime.fromisoformat(end)
+
+
+def _valid_detach_event_payload(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    fields = {
+        "event_type",
+        "evidence_origin",
+        "source_relative_path",
+        "quarantine_slot",
+        "plan_sha256",
+        "content_digest",
+        "quarantine_root_device",
+        "quarantine_root_inode",
+        "pre_move_root_device",
+        "pre_move_root_inode",
+        "post_move_root_device",
+        "post_move_root_inode",
+        "rename_not_before",
+        "rename_observed_by",
+    }
+    return (
+        set(value) == fields
+        and value.get("event_type") == "detached_to_quarantine"
+        and value.get("evidence_origin") in {"executor", "recovery_inference"}
+        and isinstance(value.get("source_relative_path"), str)
+        and isinstance(value.get("quarantine_slot"), str)
+        and isinstance(value.get("plan_sha256"), str)
+        and _SHA256.fullmatch(cast(str, value["plan_sha256"])) is not None
+        and isinstance(value.get("content_digest"), str)
+        and _SHA256.fullmatch(cast(str, value["content_digest"])) is not None
+        and all(type(value.get(name)) is int for name in fields if name.endswith(("device", "inode")))
+        and _timestamps_ordered(
+            value.get("rename_not_before"), value.get("rename_observed_by")
+        )
+    )
+
+
+def _valid_current_observation_payload(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict):
+        return False
+    if set(value) != {
+        "observed_at_start",
+        "observed_at_end",
+        "atomic",
+        "assessment",
+        "source_roots",
+        "targets",
+    }:
+        return False
+    roots = value.get("source_roots")
+    targets = value.get("targets")
+    return (
+        _timestamps_ordered(
+            value.get("observed_at_start"), value.get("observed_at_end")
+        )
+        and value.get("atomic") is False
+        and value.get("assessment")
+        in {"no_drift_observed", "drift_observed", "indeterminate"}
+        and isinstance(roots, list)
+        and all(
+            isinstance(item, dict)
+            and set(item) == {"path", "state"}
+            and isinstance(item.get("path"), str)
+            and item.get("state")
+            in {
+                "matches_recorded_identity",
+                "detached_root_absent",
+                "missing",
+                "identity_changed",
+                "unsafe",
+                "unreadable",
+            }
+            for item in roots
+        )
+        and isinstance(targets, list)
+        and all(
+            isinstance(item, dict)
+            and set(item)
+            == {"source_relative_path", "quarantine_slot", "source_state", "slot_state"}
+            and isinstance(item.get("source_relative_path"), str)
+            and isinstance(item.get("quarantine_slot"), str)
+            and item.get("source_state")
+            in {"absent", "recreated", "original_present", "unreadable"}
+            and item.get("slot_state")
+            in {
+                "matches_plan",
+                "content_drift",
+                "root_identity_changed",
+                "missing",
+                "unsafe",
+                "unreadable",
+            }
+            for item in targets
+        )
     )
 
 
@@ -1716,137 +2074,6 @@ def _verify_target_bindings(
     )
 
 
-@contextmanager
-def _hold_quarantine_acceptance_tree(
-    slot_root: Path,
-    target: CleanupTarget,
-    entries: Sequence[InventoryEntry],
-) -> Iterator[None]:
-    """Hold identity-bound slot descriptors through provisional acceptance."""
-    descriptors: list[
-        tuple[Path, int, DirectoryBinding | SourceBinding]
-    ] = []
-    try:
-        for directory_binding in target.directories:
-            path = slot_root / PurePosixPath(directory_binding.relative_path)
-            descriptor = _open_quarantine_acceptance_descriptor(
-                path, directory=True
-            )
-            descriptors.append((path, descriptor, directory_binding))
-        for source_binding in target.sources:
-            path = slot_root / PurePosixPath(source_binding.relative_path)
-            descriptor = _open_quarantine_acceptance_descriptor(
-                path, directory=False
-            )
-            descriptors.append((path, descriptor, source_binding))
-        for path, descriptor, entry_binding in descriptors:
-            _verify_quarantine_acceptance_descriptor(
-                slot_root,
-                path,
-                descriptor,
-                entry_binding,
-            )
-        _verify_target_bindings(slot_root, target, entries)
-        yield
-        for path, descriptor, entry_binding in descriptors:
-            _verify_quarantine_acceptance_descriptor(
-                slot_root,
-                path,
-                descriptor,
-                entry_binding,
-            )
-        _verify_target_bindings(slot_root, target, entries)
-    except CleanupError:
-        raise
-    except OSError as exc:
-        raise CleanupError("cannot hold quarantine acceptance proof") from exc
-    finally:
-        for _, descriptor, _ in reversed(descriptors):
-            os.close(descriptor)
-
-
-def _verify_quarantine_acceptance_descriptor(
-    slot_root: Path,
-    path: Path,
-    descriptor: int,
-    binding: DirectoryBinding | SourceBinding,
-) -> None:
-    opened = os.fstat(descriptor)
-    try:
-        _require_windows_canonical_relative_path(
-            slot_root,
-            path,
-            descriptor,
-            "cleanup quarantine acceptance",
-        )
-    except ArchiveError as exc:
-        raise CleanupError("quarantine acceptance path changed") from exc
-    if isinstance(binding, DirectoryBinding):
-        if (
-            not stat.S_ISDIR(opened.st_mode)
-            or _is_reparse(opened)
-            or _directory_binding(slot_root, path, opened) != binding
-        ):
-            raise CleanupError("quarantine acceptance directory changed")
-        return
-    if (
-        not stat.S_ISREG(opened.st_mode)
-        or _is_reparse(opened)
-        or _node_identity(opened)
-        != (
-            binding.device,
-            binding.inode,
-            binding.size_bytes,
-            binding.modified_ns,
-            binding.link_count,
-        )
-    ):
-        raise CleanupError("quarantine acceptance source changed")
-    content = _read_descriptor(descriptor)
-    final = os.fstat(descriptor)
-    if (
-        _node_identity(final) != _node_identity(opened)
-        or len(content) != binding.size_bytes
-        or hashlib.sha256(content).hexdigest() != binding.sha256
-    ):
-        raise CleanupError("quarantine acceptance source changed")
-
-
-def _require_source_namespace_absent(source: Path) -> None:
-    try:
-        source.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise CleanupError("cannot inspect source namespace") from exc
-    raise CleanupError("source namespace exists")
-
-
-def _verify_quarantine_acceptance_state(
-    plan: CleanupPlan,
-    slot_root: Path,
-    source: Path,
-    target: CleanupTarget,
-    entries: Sequence[InventoryEntry],
-    quarantine_root_identity: tuple[int, int],
-) -> None:
-    """Re-prove one stable record; directory descriptors never block child adds."""
-    _require_external_quarantine_binding(
-        plan,
-        root_created=True,
-        expected_root_identity=quarantine_root_identity,
-    )
-    _require_source_namespace_absent(source)
-    _revalidate_target(slot_root, target, entries)
-    _verify_target_bindings(slot_root, target, entries)
-    _require_source_namespace_absent(source)
-    _require_external_quarantine_binding(
-        plan,
-        root_created=True,
-        expected_root_identity=quarantine_root_identity,
-    )
-
-
 def _recheck_all_target_bindings(
     root: Path,
     target: CleanupTarget,
@@ -2092,92 +2319,6 @@ def _configured_source_root_paths(
             raise CleanupError("configured cleanup source roots are invalid")
         result.append(lexical)
     return tuple(result)
-
-
-def _validate_recovery_source_roots(
-    root: Path,
-    source_roots: Sequence[Path],
-    *,
-    active_target: str,
-    expected_identities: Sequence[ExternalDirectoryBinding],
-) -> tuple[Path, ...]:
-    configured = _configured_source_root_paths(root, source_roots)
-    _require_recovery_source_root_identity_paths(
-        configured,
-        expected_identities,
-    )
-    active = PurePosixPath(active_target)
-    active_root = active.parts[0] if active.parts else ""
-    missing_active_root_is_valid = active.as_posix() == active_root
-    for expected, path, identity in zip(
-        _SOURCE_ROOTS,
-        configured,
-        expected_identities,
-        strict=True,
-    ):
-        try:
-            value = path.lstat()
-        except FileNotFoundError:
-            if missing_active_root_is_valid and expected == active_root:
-                continue
-            raise CleanupError(
-                "cleanup recovery non-target source root is missing"
-            ) from None
-        except OSError as exc:
-            raise CleanupError(
-                "cleanup recovery source root is unreadable"
-            ) from exc
-        _assert_no_reparse_path(root, path)
-        if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
-            raise CleanupError("cleanup recovery source root is unsafe")
-        if (value.st_dev, value.st_ino) != (identity.device, identity.inode):
-            raise CleanupError("cleanup recovery source root identity changed")
-    return configured
-
-
-def _validate_terminal_recovery_source_roots(
-    root: Path,
-    source_roots: Sequence[Path],
-    *,
-    accepted_targets: Sequence[str],
-    expected_identities: Sequence[ExternalDirectoryBinding],
-) -> tuple[Path, ...]:
-    configured = _configured_source_root_paths(root, source_roots)
-    _require_recovery_source_root_identity_paths(
-        configured,
-        expected_identities,
-    )
-    accepted_root_targets = {
-        accepted_path.parts[0]
-        for value in accepted_targets
-        if (accepted_path := PurePosixPath(value)).parts
-        and len(accepted_path.parts) == 1
-        and accepted_path.parts[0] in _SOURCE_ROOTS
-    }
-    for expected, path, identity in zip(
-        _SOURCE_ROOTS,
-        configured,
-        expected_identities,
-        strict=True,
-    ):
-        try:
-            value = path.lstat()
-        except FileNotFoundError:
-            if expected in accepted_root_targets:
-                continue
-            raise CleanupError(
-                "cleanup recovery non-target source root is missing"
-            ) from None
-        except OSError as exc:
-            raise CleanupError(
-                "cleanup recovery source root is unreadable"
-            ) from exc
-        _assert_no_reparse_path(root, path)
-        if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
-            raise CleanupError("cleanup recovery source root is unsafe")
-        if (value.st_dev, value.st_ino) != (identity.device, identity.inode):
-            raise CleanupError("cleanup recovery source root identity changed")
-    return configured
 
 
 def _require_recovery_source_root_identity_paths(
@@ -2458,23 +2599,181 @@ def _prepare_quarantine_slot(
 
 
 def _detach_target_to_quarantine(
-    source: Path, destination: Path, target: CleanupTarget
-) -> None:
+    source: Path,
+    destination: Path,
+    target: CleanupTarget,
+    *,
+    plan_sha256: str,
+    quarantine_root_identity: tuple[int, int],
+) -> DetachEvent:
+    rename_not_before = datetime.now().astimezone().isoformat()
     try:
         _atomic_rename_no_replace(source, destination)
+        rename_observed_by = datetime.now().astimezone().isoformat()
         moved = destination.lstat()
     except OSError as exc:
         raise CleanupError("cannot detach cleanup target into quarantine") from exc
-    if _node_identity(moved) != (
-        target.device,
-        target.inode,
-        target.node_size_bytes,
-        target.modified_ns,
-        target.link_count,
-    ):
-        raise CleanupError("quarantined cleanup target identity changed")
-    if not _path_is_missing(source):
-        raise CleanupError("cleanup target was not atomically detached")
+    if (moved.st_dev, moved.st_ino) != (target.device, target.inode):
+        raise CleanupError("detached cleanup target root identity changed")
+    return DetachEvent(
+        event_type="detached_to_quarantine",
+        evidence_origin="executor",
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        plan_sha256=plan_sha256,
+        content_digest=target.content_digest,
+        quarantine_root_device=quarantine_root_identity[0],
+        quarantine_root_inode=quarantine_root_identity[1],
+        pre_move_root_device=target.device,
+        pre_move_root_inode=target.inode,
+        post_move_root_device=moved.st_dev,
+        post_move_root_inode=moved.st_ino,
+        rename_not_before=rename_not_before,
+        rename_observed_by=rename_observed_by,
+    )
+
+
+def _observe_current_cleanup_state(
+    root: Path,
+    targets: Sequence[CleanupTarget],
+    quarantine: Path,
+    detach_events: Sequence[DetachEvent],
+    source_root_identities: Sequence[ExternalDirectoryBinding],
+    entries: Sequence[InventoryEntry],
+    quarantine_root_identity: tuple[int, int],
+) -> CurrentObservation:
+    """Take one explicitly non-atomic sample without changing historical events."""
+    observed_at_start = datetime.now().astimezone().isoformat()
+    event_names = {event.source_relative_path for event in detach_events}
+    source_observations: list[SourceRootObservation] = []
+    for binding in source_root_identities:
+        path = Path(binding.path)
+        relative = path.relative_to(root).as_posix()
+        exact_root_detached = relative in event_names
+        try:
+            value = path.lstat()
+        except FileNotFoundError:
+            state: Literal[
+                "matches_recorded_identity",
+                "detached_root_absent",
+                "missing",
+                "identity_changed",
+                "unsafe",
+                "unreadable",
+            ] = "detached_root_absent" if exact_root_detached else "missing"
+        except OSError:
+            state = "unreadable"
+        else:
+            if not stat.S_ISDIR(value.st_mode) or _is_reparse(value):
+                state = "unsafe"
+            elif (value.st_dev, value.st_ino) == (binding.device, binding.inode):
+                state = "matches_recorded_identity"
+            else:
+                state = "identity_changed"
+        source_observations.append(SourceRootObservation(path=binding.path, state=state))
+
+    target_map = {target.relative_path: target for target in targets}
+    target_observations: list[TargetObservation] = []
+    try:
+        quarantine_stat = quarantine.lstat()
+        quarantine_matches = (
+            stat.S_ISDIR(quarantine_stat.st_mode)
+            and not _is_reparse(quarantine_stat)
+            and (quarantine_stat.st_dev, quarantine_stat.st_ino)
+            == quarantine_root_identity
+        )
+    except OSError:
+        quarantine_matches = False
+    for event in detach_events:
+        target = target_map[event.source_relative_path]
+        source = root / PurePosixPath(event.source_relative_path)
+        try:
+            source_stat = source.lstat()
+        except FileNotFoundError:
+            source_state: Literal[
+                "absent", "recreated", "original_present", "unreadable"
+            ] = "absent"
+        except OSError:
+            source_state = "unreadable"
+        else:
+            source_state = (
+                "original_present"
+                if (source_stat.st_dev, source_stat.st_ino)
+                == (event.pre_move_root_device, event.pre_move_root_inode)
+                else "recreated"
+            )
+        slot = quarantine / PurePosixPath(event.quarantine_slot)
+        if not quarantine_matches:
+            slot_state: Literal[
+                "matches_plan",
+                "content_drift",
+                "root_identity_changed",
+                "missing",
+                "unsafe",
+                "unreadable",
+            ] = "root_identity_changed"
+        else:
+            try:
+                slot_stat = slot.lstat()
+            except FileNotFoundError:
+                slot_state = "missing"
+            except OSError:
+                slot_state = "unreadable"
+            else:
+                if _is_reparse(slot_stat):
+                    slot_state = "unsafe"
+                elif (slot_stat.st_dev, slot_stat.st_ino) != (
+                    event.post_move_root_device,
+                    event.post_move_root_inode,
+                ):
+                    slot_state = "root_identity_changed"
+                else:
+                    slot_root = quarantine / PurePosixPath(event.quarantine_slot).parts[0]
+                    try:
+                        _revalidate_target(slot_root, target, entries)
+                        _verify_target_bindings(slot_root, target, entries)
+                    except CleanupError:
+                        slot_state = "content_drift"
+                    else:
+                        slot_state = "matches_plan"
+        target_observations.append(
+            TargetObservation(
+                source_relative_path=event.source_relative_path,
+                quarantine_slot=event.quarantine_slot,
+                source_state=source_state,
+                slot_state=slot_state,
+            )
+        )
+    indeterminate = any(
+        item.state == "unreadable" for item in source_observations
+    ) or any(
+        item.source_state == "unreadable" or item.slot_state == "unreadable"
+        for item in target_observations
+    )
+    drift = any(
+        item.state not in {"matches_recorded_identity", "detached_root_absent"}
+        for item in source_observations
+    ) or any(
+        item.source_state != "absent" or item.slot_state != "matches_plan"
+        for item in target_observations
+    )
+    assessment: Literal[
+        "no_drift_observed", "drift_observed", "indeterminate"
+    ] = (
+        "indeterminate"
+        if indeterminate
+        else "drift_observed"
+        if drift
+        else "no_drift_observed"
+    )
+    return CurrentObservation(
+        observed_at_start=observed_at_start,
+        observed_at_end=datetime.now().astimezone().isoformat(),
+        atomic=False,
+        assessment=assessment,
+        source_roots=tuple(source_observations),
+        targets=tuple(target_observations),
+    )
 
 
 def _atomic_rename_no_replace(source: Path, destination: Path) -> None:
@@ -2523,68 +2822,6 @@ def _atomic_rename_no_replace(source: Path, destination: Path) -> None:
     if result != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(source), str(destination))
-
-
-def _open_quarantine_acceptance_descriptor(
-    path: Path,
-    *,
-    directory: bool,
-) -> int:
-    if os.name != "nt":
-        return os.open(
-            path,
-            os.O_RDONLY
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NOFOLLOW", 0),
-        )
-    import ctypes
-    import msvcrt
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_file = kernel32.CreateFileW
-    create_file.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    ]
-    create_file.restype = ctypes.c_void_p
-    desired_access = (0x1 if directory else 0x80000000) | 0x80
-    flags = 0x00200000 | (0x02000000 if directory else 0)
-    handle = create_file(
-        str(path),
-        desired_access,
-        0x1,
-        None,
-        3,
-        flags,
-        None,
-    )
-    invalid = ctypes.c_void_p(-1).value
-    if handle == invalid:
-        raise OSError(
-            ctypes.get_last_error(),
-            "cannot open quarantine acceptance handle",
-            str(path),
-        )
-    try:
-        return msvcrt.open_osfhandle(int(handle), os.O_BINARY | os.O_RDONLY)
-    except OSError:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-        raise
-
-
-def _path_is_missing(path: Path) -> bool:
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return True
-    except OSError as exc:
-        raise CleanupError("cleanup path cannot be inspected") from exc
-    return False
 
 
 def _remove_empty_quarantine_slot(quarantine: Path, target_path: Path) -> None:

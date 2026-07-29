@@ -80,9 +80,8 @@ plan binds those ancestor identities and one deterministic, non-overlapping logi
 target.
 
 Cleanup execution requires a separately reviewed immutable plan and the exact confirmation
-`v1.2`. It atomically moves one exact target at a time into that external quarantine and
-stops at the first failure while recording only earlier targets whose complete identity/hash
-proof passed in quarantine:
+`v1.2`. It atomically renames one exact target at a time into that external quarantine and
+stops at the first transaction failure or observed drift:
 
 ```powershell
 uv run hk-movie-rag cleanup-execute `
@@ -92,8 +91,9 @@ uv run hk-movie-rag cleanup-execute `
 ```
 
 Generating a plan does not authorize executing it. Archive verification does not authorize
-quarantine by itself. A successful quarantine does not authorize purge, recycle-provider use,
-or any other destructive follow-up; those require a future, separately reviewed action. The
+detach by itself. A recorded detach does not authorize purge, recycle-provider use, ingestion,
+RAG readiness, or any other destructive follow-up; those require a future, separately reviewed
+action. The
 plan output is fixed to
 `artifacts/cleanup/v1.2/plan.json`, is created once, and never replaces an existing file. A
 plan is physically bound to the workspace that created it; copying it to another checkout or
@@ -103,37 +103,41 @@ The execution report output is fixed to `artifacts/cleanup/v1.2/report.json` and
 create-only. It is an append-only JSON Lines checkpoint journal: every complete line is one
 full cleanup report. Execution fsyncs a `prepared` zero-action checkpoint before it reserves
 the exact external quarantine root create-only. A collision or unsafe destination stops before
-any source move. `cleanup-report/v3` persists all four source-root device/inode identities;
+any source move. `cleanup-report/v4` persists all four source-root device/inode identities;
 post-reservation records also persist the reserved quarantine-root identity even when no active
 intent exists.
 
 For each target, execution fully revalidates the source, creates only its bound empty slot
 parents, and fsyncs an `in_progress` intent containing the exact source, slot, and proof before
-the atomic rename. During provisional acceptance it opens identity-bound descriptors for every
-bound slot directory and file, proves the slot, appends an accepted checkpoint that retains the
-active intent, then immediately proves source absence, slot contents, and root identity again.
-On Windows the bound file handles deny writes/deletes to those exact files, but an open directory
-handle does not prevent adding a child entry. After descriptor closure, execution appends the
-stable no-intent checkpoint and immediately repeats complete slot proof, source absence, and root
-identity validation. A gap mutation produces a later overriding failed checkpoint that excludes
-the current target and retains its intent/evidence. It never overwrites or rolls back either
-namespace.
+the no-replace atomic rename. A `detached_to_quarantine` event then records the approved source,
+exact slot, plan/content digests, quarantine-root identity, original root device/inode observed
+before and immediately after the rename, and the time interval bracketing the syscall. That event
+is immutable historical evidence of the rename; it is not a claim that two later namespace reads
+were atomic.
 
-Acceptance is point-in-time proof only when that post-stable validation completes. Neither the
-descriptors nor the journal promise permanent immutability of an externally writable quarantine
-tree. Detecting later drift requires an explicit post-cleanup call to
-`assess_cleanup_recovery()`.
+After persisting the event, execution records a separately timed `current_observation` with
+`atomic: false`. It samples source-root identities, the old source name, exact slot root identity,
+and current slot contents. A recreated source, missing/replaced slot, content change, unsafe path,
+or unreadable state never rewrites the event. Instead execution stops with
+`detached_with_drift`; only a drift-free complete run returns `detached`. Later changes require a
+fresh `assess_cleanup_recovery()` observation. The journal never overwrites or rolls back either
+namespace.
 
 A short write, disk-full error, fsync failure, or process interruption can damage only the
 journal tail. `recover_cleanup_report_checkpoint()` returns the last complete schema-valid
 line without first requiring an intentionally moved source root to exist.
-`assess_cleanup_recovery()` then strictly validates the configured roots and external quarantine.
-For an active intent, only that exact root target may be absent. For stable or terminal no-intent
-records, every entry in `quarantined_targets` is re-proved at its exact slot, every accepted source must be
-absent, quarantine-root identity must match, and only an accepted one-component root target may
-explain a missing source root. Any accepted-slot or namespace drift returns `conflict`; a missing
-non-target root is rejected. The check never moves or overwrites either path. The report embeds
-the reviewed inventory,
+`assess_cleanup_recovery()` then validates the report bindings and external quarantine without
+changing either namespace. After a crash between rename and event checkpoint, it infers the
+historical event only when the exact original root device/inode is at the exact reserved slot and
+is no longer at the source. It does not require the mutable tree hash to remain unchanged. The
+inferred event uses the durable intent time and recovery observation time as honest bounds instead
+of fabricating the syscall time. Both/neither/wrong-slot root-identity states remain `conflict`.
+Current content or namespace drift is reported separately as `detached_with_drift`.
+
+Every report contains `rag_readiness: not_authorized`. Cleanup paths, detach events, quarantine
+slots, and the dirty-path plan are never ingestion authority. Any later RAG readiness decision
+requires a fresh post-cleanup inventory reconciled against the release manifest and canonical
+allowlist. The report embeds the reviewed inventory,
 duplicate-proof, archive-verification, plan and per-target size/source-hash/content-proof
 bindings. CLI stdout remains a single final report object on ordinary completion/failure; the
 on-disk `report.json` is the durable JSONL history.

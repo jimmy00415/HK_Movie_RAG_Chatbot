@@ -239,7 +239,7 @@ def main() -> None:
         except (CleanupError, OSError, ValueError) as exc:
             _cleanup_error(str(exc))
         print(cleanup_report_to_json(cleanup_report), end="")
-        if cleanup_report.status != "quarantined":
+        if cleanup_report.status != "detached":
             raise SystemExit(1)
     elif args.command == "build-release-data":
         build_release_data(

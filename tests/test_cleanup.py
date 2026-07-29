@@ -182,6 +182,236 @@ def _checkpoint_records(path: Path) -> list[dict[str, object]]:
     return records
 
 
+def _publish_then_mutate_first_detach(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: object,
+) -> None:
+    original_publish = cleanup._ReportReservation.publish
+    scheduled = False
+
+    def publish_and_mutate(
+        reservation: cleanup._ReportReservation,
+        report: cleanup.CleanupReport,
+    ) -> None:
+        nonlocal scheduled
+        original_publish(reservation, report)
+        if (
+            not scheduled
+            and report.status == "in_progress"
+            and report.intent is None
+            and len(report.detach_events) == 1
+            and report.current_observation is None
+        ):
+            scheduled = True
+            assert callable(mutation)
+            mutation(report.detach_events[0])
+
+    monkeypatch.setattr(cleanup._ReportReservation, "publish", publish_and_mutate)
+
+
+def test_cleanup_report_v4_separates_detach_events_from_current_observation(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    report = _execute(plan, cleanup_inputs)
+    payload = json.loads(cleanup.report_to_json(report))
+
+    assert report.status == "detached"
+    assert report.rag_readiness == "not_authorized"
+    assert report.current_observation is not None
+    assert report.current_observation.atomic is False
+    assert (
+        report.current_observation.observed_at_start
+        <= report.current_observation.observed_at_end
+    )
+    assert report.current_observation.assessment == "no_drift_observed"
+    assert len(report.detach_events) == len(plan.targets)
+    assert payload["schema_version"] == "cleanup-report/v4"
+    assert payload["rag_readiness"] == "not_authorized"
+    assert "detach_events" in payload
+    assert "current_observation" in payload
+    assert "quarantined_targets" not in payload
+
+
+def test_cleanup_slot_drift_after_event_checkpoint_preserves_event_truth(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    def mutate_slot(event: cleanup.DetachEvent) -> None:
+        slot = cleanup_inputs.quarantine_root / PurePosixPath(event.quarantine_slot)
+        (slot / "late-drift.jpg").write_bytes(b"late-slot-drift")
+
+    _publish_then_mutate_first_detach(monkeypatch, mutate_slot)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    event = report.detach_events[0]
+    assert event.event_type == "detached_to_quarantine"
+    assert event.source_relative_path == plan.targets[0].relative_path
+    assert event.quarantine_slot == plan.targets[0].quarantine_slot
+    assert event.pre_move_root_device == event.post_move_root_device
+    assert event.pre_move_root_inode == event.post_move_root_inode
+    assert event.rename_not_before <= event.rename_observed_by
+    assert report.current_observation is not None
+    assert report.current_observation.assessment == "drift_observed"
+    assert report.current_observation.targets[0].slot_state == "content_drift"
+
+
+def test_cleanup_source_recreation_after_event_checkpoint_is_current_drift(
+    cleanup_inputs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+
+    def recreate_source(event: cleanup.DetachEvent) -> None:
+        source = cleanup_inputs.root / PurePosixPath(event.source_relative_path)
+        source.mkdir(parents=True)
+        (source / "replacement.txt").write_text("replacement", encoding="utf-8")
+
+    _publish_then_mutate_first_detach(monkeypatch, recreate_source)
+
+    report = _execute(plan, cleanup_inputs)
+
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    assert report.detach_events[0].event_type == "detached_to_quarantine"
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].source_state == "recreated"
+    assert report.current_observation.assessment == "drift_observed"
+
+
+def test_cleanup_recovery_infers_event_from_root_identity_despite_content_drift(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+        recorded_at="2026-07-29T12:00:00+00:00",
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                source_root_identities=cleanup_inputs.source_root_identities,
+                quarantine_root_identity=(
+                    quarantine_stat.st_dev,
+                    quarantine_stat.st_ino,
+                ),
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    source.rename(slot)
+    (slot / "a.jpg").write_bytes(b"content-drift-after-crash")
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "detached_with_drift"
+    assert len(recovery.detach_events) == 1
+    event = recovery.detach_events[0]
+    assert event.evidence_origin == "recovery_inference"
+    assert event.rename_not_before == intent.recorded_at
+    assert event.rename_not_before <= event.rename_observed_by
+    assert event.pre_move_root_inode == target.inode
+    assert event.post_move_root_inode == target.inode
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.targets[0].slot_state == "content_drift"
+
+
+def test_cleanup_recovery_source_replacement_does_not_erase_inferred_event(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+        recorded_at="2026-07-29T12:00:00+00:00",
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                source_root_identities=cleanup_inputs.source_root_identities,
+                quarantine_root_identity=(
+                    quarantine_stat.st_dev,
+                    quarantine_stat.st_ino,
+                ),
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    source.rename(slot)
+    source.mkdir()
+    (source / "replacement.txt").write_text("new object", encoding="utf-8")
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "detached_with_drift"
+    assert len(recovery.detach_events) == 1
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.targets[0].source_state == "recreated"
+
+
 
 
 def test_cleanup_plan_contains_only_exact_generated_allowlist(cleanup_inputs: SimpleNamespace) -> None:
@@ -245,8 +475,8 @@ def test_cleanup_execute_stops_at_proof_verified_external_quarantine(
 
     report = _execute(plan, cleanup_inputs)
 
-    assert report.status == "quarantined"
-    assert report.quarantined_targets == tuple(
+    assert report.status == "detached"
+    assert tuple(event.source_relative_path for event in report.detach_events) == tuple(
         target.relative_path for target in plan.targets
     )
     assert Path(plan.quarantine_root) == quarantine_root.resolve(strict=True)
@@ -351,7 +581,7 @@ def test_cleanup_quarantine_leaf_collision_is_journaled_before_zero_moves(
         cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
     )
     assert [record["status"] for record in records] == ["prepared"]
-    assert records[0]["quarantined_targets"] == []
+    assert records[0]["detach_events"] == []
 
 
 def test_cleanup_rejects_reserved_quarantine_root_identity_swap(
@@ -377,12 +607,12 @@ def test_cleanup_rejects_reserved_quarantine_root_identity_swap(
 @pytest.mark.parametrize(
     ("scenario", "expected"),
     [
-        ("no-intent", "no_intent"),
-        ("not-moved", "not_moved"),
-        ("quarantined", "quarantined"),
-        ("both-present", "conflict"),
+        ("no-intent", "no_event"),
+        ("not-moved", "not_detached"),
+        ("quarantined", "detached"),
+        ("both-present", "detached_with_drift"),
         ("neither-present", "conflict"),
-        ("mutated-slot", "conflict"),
+        ("mutated-slot", "detached_with_drift"),
         ("replaced-root", "conflict"),
     ],
 )
@@ -392,7 +622,7 @@ def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
     expected: str,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    target = plan.targets[1]
+    target = plan.targets[0]
     source = cleanup_inputs.root / PurePosixPath(target.relative_path)
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
     slot.parent.mkdir(parents=True)
@@ -443,7 +673,7 @@ def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
         source.mkdir(parents=True)
         (source / "unauthorized.txt").write_text("new", encoding="utf-8")
     elif scenario == "mutated-slot":
-        (slot / "deep" / "leaf" / "._x.jpg").write_bytes(b"mutated")
+        (slot / "a.jpg").write_bytes(b"mutated")
 
     before_source = source.exists()
     before_slot = slot.exists()
@@ -456,7 +686,9 @@ def test_cleanup_recovery_classifies_intent_without_moving_or_overwriting(
     assert recovery.state == expected
     assert source.exists() is before_source
     assert slot.exists() is before_slot
-    assert recovery.target == (None if scenario == "no-intent" else target.relative_path)
+    assert recovery.target == (
+        None if scenario in {"no-intent", "replaced-root"} else target.relative_path
+    )
 
 
 def test_cleanup_recovery_revalidates_external_quarantine_root(
@@ -526,12 +758,12 @@ def test_cleanup_recovery_reads_normal_complete_quarantine(
         protected_roots=cleanup_inputs.roots,
     )
 
-    assert report.status == "quarantined"
-    assert recovered["status"] == "quarantined"
-    assert recovery.state == "no_intent"
+    assert report.status == "detached"
+    assert recovered["status"] == "detached"
+    assert recovery.state == "detached"
 
 
-def test_cleanup_terminal_recovery_rejects_missing_non_target_source_root(
+def test_cleanup_terminal_recovery_observes_missing_non_target_source_root_as_drift(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -540,18 +772,18 @@ def test_cleanup_terminal_recovery_rejects_missing_non_target_source_root(
     non_target_root = cleanup_inputs.root / "FinalDelivery_2026-07-16"
     non_target_root.rename(cleanup_inputs.root.parent / "held-terminal-root")
 
-    with pytest.raises(
-        CleanupError,
-        match="recovery non-target source root is missing",
-    ):
-        cleanup.assess_cleanup_recovery(
-            report_path,
-            repo_root=cleanup_inputs.root,
-            protected_roots=cleanup_inputs.roots,
-        )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "detached_with_drift"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.source_roots[0].state == "missing"
 
 
-def test_cleanup_terminal_recovery_rejects_non_target_source_root_identity_swap(
+def test_cleanup_terminal_recovery_observes_non_target_source_root_identity_swap(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -561,18 +793,18 @@ def test_cleanup_terminal_recovery_rejects_non_target_source_root_identity_swap(
     non_target_root.rename(cleanup_inputs.root.parent / "held-terminal-root")
     non_target_root.mkdir()
 
-    with pytest.raises(
-        CleanupError,
-        match="recovery source root identity changed",
-    ):
-        cleanup.assess_cleanup_recovery(
-            report_path,
-            repo_root=cleanup_inputs.root,
-            protected_roots=cleanup_inputs.roots,
-        )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "detached_with_drift"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.source_roots[0].state == "identity_changed"
 
 
-def test_cleanup_terminal_recovery_detects_accepted_slot_mutation(
+def test_cleanup_terminal_recovery_detects_detached_slot_mutation(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -588,13 +820,14 @@ def test_cleanup_terminal_recovery_detects_accepted_slot_mutation(
         protected_roots=cleanup_inputs.roots,
     )
 
-    assert recovery.state == "conflict"
-    assert recovery.target == target.relative_path
-    assert recovery.source_present is False
-    assert recovery.quarantine_present is True
+    assert recovery.state == "detached_with_drift"
+    assert recovery.target is None
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.targets[0].source_state == "absent"
+    assert recovery.current_observation.targets[0].slot_state == "content_drift"
 
 
-def test_cleanup_recovery_without_intent_rejects_missing_source_root(
+def test_cleanup_recovery_without_event_observes_missing_source_root(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -620,15 +853,17 @@ def test_cleanup_recovery_without_intent_rejects_missing_source_root(
         protected_roots=cleanup_inputs.roots,
     )
     assert recovered["status"] == "prepared"
-    with pytest.raises(CleanupError, match="missing"):
-        cleanup.assess_cleanup_recovery(
-            report_path,
-            repo_root=cleanup_inputs.root,
-            protected_roots=cleanup_inputs.roots,
-        )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "no_event"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.source_roots[-1].state == "missing"
 
 
-def test_cleanup_recovery_classifies_final_posters1_after_acceptance_write_failure(
+def test_cleanup_recovery_classifies_final_posters1_after_event_write_failure(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -638,7 +873,7 @@ def test_cleanup_recovery_classifies_final_posters1_after_acceptance_write_failu
     original_write_all = cleanup._write_all
     writes = 0
 
-    def fail_final_provisional_acceptance(
+    def fail_final_event_checkpoint(
         descriptor: int,
         content: bytes,
     ) -> None:
@@ -646,10 +881,10 @@ def test_cleanup_recovery_classifies_final_posters1_after_acceptance_write_failu
         writes += 1
         if writes == 12:
             cleanup.os.write(descriptor, content[: max(1, len(content) // 3)])
-            raise OSError("simulated final acceptance write failure")
+            raise OSError("simulated final event write failure")
         original_write_all(descriptor, content)
 
-    monkeypatch.setattr(cleanup, "_write_all", fail_final_provisional_acceptance)
+    monkeypatch.setattr(cleanup, "_write_all", fail_final_event_checkpoint)
 
     with pytest.raises(CleanupError, match="publish cleanup report"):
         _execute(plan, cleanup_inputs)
@@ -669,15 +904,15 @@ def test_cleanup_recovery_classifies_final_posters1_after_acceptance_write_failu
         protected_roots=cleanup_inputs.roots,
     )
     assert recovered["intent"]["source_relative_path"] == "posters1"
-    assert recovery.state == "quarantined"
+    assert recovery.state == "detached"
+    assert recovery.detach_events[-1].evidence_origin == "recovery_inference"
 
 
-def test_cleanup_recovery_rejects_missing_non_target_source_root_after_journal_read(
+def test_cleanup_recovery_observes_missing_non_target_source_root_after_journal_read(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    target = plan.targets[-1]
-    assert target.relative_path == "posters1"
+    target = plan.targets[0]
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
     slot.parent.mkdir(parents=True)
     quarantine_stat = cleanup_inputs.quarantine_root.lstat()
@@ -712,7 +947,7 @@ def test_cleanup_recovery_rejects_missing_non_target_source_root_after_journal_r
                 active_target=target.relative_path,
             )
         )
-    (cleanup_inputs.root / "posters1").rename(slot)
+    (cleanup_inputs.root / PurePosixPath(target.relative_path)).rename(slot)
     missing_root = cleanup_inputs.root / "FinalDelivery_2026-07-16"
     missing_root.rename(cleanup_inputs.root.parent / "held-non-target-root")
 
@@ -722,23 +957,21 @@ def test_cleanup_recovery_rejects_missing_non_target_source_root_after_journal_r
         protected_roots=cleanup_inputs.roots,
     )
     assert recovered["status"] == "in_progress"
-    with pytest.raises(
-        CleanupError,
-        match="recovery non-target source root is missing",
-    ):
-        cleanup.assess_cleanup_recovery(
-            report_path,
-            repo_root=cleanup_inputs.root,
-            protected_roots=cleanup_inputs.roots,
-        )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    assert recovery.state == "detached_with_drift"
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.source_roots[0].state == "missing"
 
 
-def test_cleanup_recovery_allows_exact_active_target_root_to_be_absent(
+def test_cleanup_recovery_allows_exact_active_target_to_be_absent(
     cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
-    target = plan.targets[-1]
-    assert target.relative_path == "posters1"
+    target = plan.targets[0]
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
     slot.parent.mkdir(parents=True)
     quarantine_stat = cleanup_inputs.quarantine_root.lstat()
@@ -773,7 +1006,7 @@ def test_cleanup_recovery_allows_exact_active_target_root_to_be_absent(
                 active_target=target.relative_path,
             )
         )
-    (cleanup_inputs.root / "posters1").rename(slot)
+    (cleanup_inputs.root / PurePosixPath(target.relative_path)).rename(slot)
 
     recovered = cleanup.recover_cleanup_report_checkpoint(
         report_path,
@@ -787,7 +1020,7 @@ def test_cleanup_recovery_allows_exact_active_target_root_to_be_absent(
     )
 
     assert recovered["status"] == "in_progress"
-    assert recovery.state == "quarantined"
+    assert recovery.state == "detached"
 
 
 def test_cleanup_crash_after_move_recovers_from_durable_intent(
@@ -798,7 +1031,7 @@ def test_cleanup_crash_after_move_recovers_from_durable_intent(
     original_write_all = cleanup._write_all
     writes = 0
 
-    def fail_acceptance_checkpoint(descriptor: int, content: bytes) -> None:
+    def fail_event_checkpoint(descriptor: int, content: bytes) -> None:
         nonlocal writes
         writes += 1
         if writes == 3:
@@ -806,7 +1039,7 @@ def test_cleanup_crash_after_move_recovers_from_durable_intent(
             raise OSError("simulated crash after atomic quarantine move")
         original_write_all(descriptor, content)
 
-    monkeypatch.setattr(cleanup, "_write_all", fail_acceptance_checkpoint)
+    monkeypatch.setattr(cleanup, "_write_all", fail_event_checkpoint)
 
     with pytest.raises(CleanupError, match="publish cleanup report"):
         _execute(plan, cleanup_inputs)
@@ -830,10 +1063,11 @@ def test_cleanup_crash_after_move_recovers_from_durable_intent(
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "quarantined"
+    assert recovery.state == "detached"
+    assert recovery.detach_events[0].evidence_origin == "recovery_inference"
 
 
-def test_cleanup_quarantine_proof_failure_preserves_slot_and_reports_unaccepted_intent(
+def test_cleanup_content_drift_after_detach_preserves_event_and_reports_drift(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -841,19 +1075,24 @@ def test_cleanup_quarantine_proof_failure_preserves_slot_and_reports_unaccepted_
     original_detach = cleanup._detach_target_to_quarantine
 
     def mutate_after_move(
-        source: Path, destination: Path, target: cleanup.CleanupTarget
-    ) -> None:
-        original_detach(source, destination, target)
+        source: Path,
+        destination: Path,
+        target: cleanup.CleanupTarget,
+        **kwargs: object,
+    ) -> cleanup.DetachEvent:
+        event = original_detach(source, destination, target, **kwargs)  # type: ignore[arg-type]
         (destination / "a.jpg").write_bytes(b"mutated-in-quarantine")
+        return event
 
     monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", mutate_after_move)
 
     report = _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    assert report.failure_reason == "quarantine transaction failed"
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    assert report.intent is None
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].slot_state == "content_drift"
     source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
     slot = cleanup_inputs.quarantine_root / PurePosixPath(
         plan.targets[0].quarantine_slot
@@ -865,10 +1104,10 @@ def test_cleanup_quarantine_proof_failure_preserves_slot_and_reports_unaccepted_
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "conflict"
+    assert recovery.state == "detached_with_drift"
 
 
-def test_cleanup_mutation_after_initial_quarantine_proof_is_never_accepted(
+def test_cleanup_mutation_during_current_observation_is_reported_as_drift(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -901,17 +1140,17 @@ def test_cleanup_mutation_after_initial_quarantine_proof_is_never_accepted(
 
     report = _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    assert report.failure_reason == "quarantine transaction failed"
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].slot_state == "content_drift"
     slot = cleanup_inputs.quarantine_root / PurePosixPath(
         plan.targets[0].quarantine_slot
     )
     assert (slot / "a.jpg").read_bytes() == b"mutated-after-initial-proof"
 
 
-def test_cleanup_mutation_before_acceptance_checkpoint_is_never_accepted(
+def test_cleanup_mutation_during_non_atomic_sample_is_reported_as_drift(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -946,7 +1185,7 @@ def test_cleanup_mutation_before_acceptance_checkpoint_is_never_accepted(
             and slot.exists()
         ):
             mutated = True
-            (slot / "a.jpg").write_bytes(b"mutated-before-acceptance")
+            (slot / "a.jpg").write_bytes(b"mutated-during-observation")
             raise FileNotFoundError(str(path))
         return original_lstat(path)
 
@@ -955,14 +1194,14 @@ def test_cleanup_mutation_before_acceptance_checkpoint_is_never_accepted(
 
     report = _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    assert report.failure_reason == "quarantine acceptance proof failed"
-    assert (slot / "a.jpg").read_bytes() == b"mutated-before-acceptance"
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) >= 1
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].slot_state == "content_drift"
+    assert (slot / "a.jpg").read_bytes() == b"mutated-during-observation"
 
 
-def test_cleanup_slot_rewrite_after_final_proof_before_acceptance_is_overridden(
+def test_cleanup_slot_rewrite_after_event_checkpoint_is_observed_as_drift(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -972,12 +1211,18 @@ def test_cleanup_slot_rewrite_after_final_proof_before_acceptance_is_overridden(
     original_publish = cleanup._ReportReservation.publish
     scheduled = False
 
-    def rewrite_before_acceptance_append(
+    def rewrite_after_event_append(
         reservation: cleanup._ReportReservation,
         report: cleanup.CleanupReport,
     ) -> None:
         nonlocal scheduled
-        if not scheduled and target.relative_path in report.quarantined_targets:
+        if (
+            not scheduled
+            and report.intent is None
+            and report.current_observation is None
+            and tuple(event.source_relative_path for event in report.detach_events)
+            == (target.relative_path,)
+        ):
             scheduled = True
             (slot / "a.jpg").write_bytes(b"rewrite-in-final-append-gap")
         original_publish(reservation, report)
@@ -985,66 +1230,412 @@ def test_cleanup_slot_rewrite_after_final_proof_before_acceptance_is_overridden(
     monkeypatch.setattr(
         cleanup._ReportReservation,
         "publish",
-        rewrite_before_acceptance_append,
+        rewrite_after_event_append,
     )
 
     report = _execute(plan, cleanup_inputs)
 
     assert scheduled is True
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].slot_state == "content_drift"
     records = _checkpoint_records(
         cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
     )
-    assert records[-1]["status"] == "failed"
-    assert records[-1]["quarantined_targets"] == []
-    assert records[-1]["intent"]["source_relative_path"] == target.relative_path
+    assert records[-1]["status"] == "detached_with_drift"
+    assert len(records[-1]["detach_events"]) == 1
+    assert records[-1]["intent"] is None
 
 
-def test_cleanup_directory_add_after_final_held_proof_before_stable_is_overridden(
+def test_cleanup_recovery_conflicts_when_original_file_identity_exists_in_both_namespaces(
     cleanup_inputs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[2]
+    assert target.kind == "file"
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    cleanup_inputs.quarantine_root.mkdir()
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    quarantine_identity = (quarantine_stat.st_dev, quarantine_stat.st_ino)
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        events: list[cleanup.DetachEvent] = []
+        for prior in plan.targets[:2]:
+            _, prior_slot = cleanup._prepare_quarantine_slot(
+                cleanup_inputs.quarantine_root, prior
+            )
+            prior_intent = cleanup.QuarantineIntent(
+                source_relative_path=prior.relative_path,
+                quarantine_slot=prior.quarantine_slot,
+                quarantine_root_device=quarantine_identity[0],
+                quarantine_root_inode=quarantine_identity[1],
+                device=prior.device,
+                inode=prior.inode,
+                content_digest=prior.content_digest,
+            )
+            reservation.publish(
+                cleanup._report_for(
+                    plan,
+                    "in_progress",
+                    events,
+                    quarantine_root_identity=quarantine_identity,
+                    source_root_identities=cleanup_inputs.source_root_identities,
+                    intent=prior_intent,
+                    active_target=prior.relative_path,
+                )
+            )
+            events.append(
+                cleanup._detach_target_to_quarantine(
+                    cleanup_inputs.root / PurePosixPath(prior.relative_path),
+                    prior_slot,
+                    prior,
+                    plan_sha256=plan.plan_sha256,
+                    quarantine_root_identity=quarantine_identity,
+                )
+            )
+            reservation.publish(
+                cleanup._report_for(
+                    plan,
+                    "in_progress",
+                    events,
+                    quarantine_root_identity=quarantine_identity,
+                    source_root_identities=cleanup_inputs.source_root_identities,
+                )
+            )
+        _, slot = cleanup._prepare_quarantine_slot(cleanup_inputs.quarantine_root, target)
+        intent = cleanup.QuarantineIntent(
+            source_relative_path=target.relative_path,
+            quarantine_slot=target.quarantine_slot,
+            quarantine_root_device=quarantine_identity[0],
+            quarantine_root_inode=quarantine_identity[1],
+            device=target.device,
+            inode=target.inode,
+            content_digest=target.content_digest,
+        )
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                events,
+                quarantine_root_identity=quarantine_identity,
+                source_root_identities=cleanup_inputs.source_root_identities,
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    source.rename(slot)
+    os.link(slot, source)
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "conflict"
+    assert len(recovery.detach_events) == 2
+
+
+def test_cleanup_journal_rejects_incomplete_detached_terminal_claim(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    quarantine_identity = (quarantine_stat.st_dev, quarantine_stat.st_ino)
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_identity[0],
+        quarantine_root_inode=quarantine_identity[1],
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    relative_report = Path("artifacts/cleanup/v1.2/report.json")
+    report_path = cleanup_inputs.root / relative_report
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        relative_report,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                quarantine_root_identity=quarantine_identity,
+                source_root_identities=cleanup_inputs.source_root_identities,
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+        event = cleanup._detach_target_to_quarantine(
+            source,
+            slot,
+            target,
+            plan_sha256=plan.plan_sha256,
+            quarantine_root_identity=quarantine_identity,
+        )
+        event_checkpoint = cleanup._report_for(
+            plan,
+            "in_progress",
+            (event,),
+            quarantine_root_identity=quarantine_identity,
+            source_root_identities=cleanup_inputs.source_root_identities,
+        )
+        reservation.publish(event_checkpoint)
+    forged = json.loads(cleanup.report_to_json(event_checkpoint))
+    forged["status"] = "detached"
+    with report_path.open("ab") as stream:
+        stream.write(_json_bytes(forged))
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovered["status"] == "in_progress"
+    assert len(recovered["detach_events"]) == 1
+
+
+def test_cleanup_later_source_drift_requires_fresh_recovery_observation(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    report_path = (
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    report = _execute(plan, cleanup_inputs)
+    original_events = report.detach_events
+    source.mkdir(parents=True)
+    (source / "new.txt").write_text("later-drift", encoding="utf-8")
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path.relative_to(cleanup_inputs.root),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert report.status == "detached"
+    assert report.detach_events == original_events
+    assert recovery.state == "detached_with_drift"
+    assert recovery.detach_events == original_events
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.targets[0].source_state == "recreated"
+
+
+def test_cleanup_later_quarantine_root_drift_does_not_erase_detach_events(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    report = _execute(plan, cleanup_inputs)
+    moved_root = cleanup_inputs.quarantine_root.with_name("moved-after-cleanup")
+    cleanup_inputs.quarantine_root.rename(moved_root)
+
+    recovery = cleanup.assess_cleanup_recovery(
+        Path("artifacts/cleanup/v1.2/report.json"),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovery.state == "detached_with_drift"
+    assert recovery.detach_events == report.detach_events
+    assert recovery.current_observation is not None
+    assert all(
+        target.slot_state == "root_identity_changed"
+        for target in recovery.current_observation.targets
+    )
+
+
+def test_cleanup_journal_cannot_erase_durable_detach_event_history(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    report = _execute(plan, cleanup_inputs)
+    report_path = (
+        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    )
+    forged = json.loads(cleanup.report_to_json(report))
+    forged["status"] = "in_progress"
+    forged["detach_events"] = []
+    forged["current_observation"] = None
+    with report_path.open("ab") as stream:
+        stream.write(_json_bytes(forged))
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        report_path.relative_to(cleanup_inputs.root),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path.relative_to(cleanup_inputs.root),
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert len(recovered["detach_events"]) == len(plan.targets)
+    assert recovery.detach_events == report.detach_events
+
+
+def test_cleanup_journal_cannot_erase_durable_active_intent(
+    cleanup_inputs: SimpleNamespace,
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
     target = plan.targets[0]
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
-    original_close = cleanup.os.close
-    scheduled = False
-
-    def add_child_before_held_directory_close(descriptor: int) -> None:
-        nonlocal scheduled
-        try:
-            opened = cleanup.os.fstat(descriptor)
-        except OSError:
-            opened = None
-        if (
-            not scheduled
-            and opened is not None
-            and slot.exists()
-            and (opened.st_dev, opened.st_ino) == (target.device, target.inode)
-        ):
-            scheduled = True
-            (slot / "late-unbound-file.jpg").write_bytes(b"held-directory-add")
-        original_close(descriptor)
-
-    monkeypatch.setattr(cleanup.os, "close", add_child_before_held_directory_close)
-
-    report = _execute(plan, cleanup_inputs)
-
-    assert scheduled is True
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    assert (slot / "late-unbound-file.jpg").read_bytes() == b"held-directory-add"
-    records = _checkpoint_records(
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
     )
-    assert records[-1]["status"] == "failed"
-    assert records[-1]["quarantined_targets"] == []
+    relative_report = Path("artifacts/cleanup/v1.2/report.json")
+    report_path = cleanup_inputs.root / relative_report
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        relative_report,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        active = cleanup._report_for(
+            plan,
+            "in_progress",
+            (),
+            quarantine_root_identity=(quarantine_stat.st_dev, quarantine_stat.st_ino),
+            source_root_identities=cleanup_inputs.source_root_identities,
+            intent=intent,
+            active_target=target.relative_path,
+        )
+        reservation.publish(active)
+    forged = json.loads(cleanup.report_to_json(active))
+    forged["intent"] = None
+    forged["active_target"] = None
+    with report_path.open("ab") as stream:
+        stream.write(_json_bytes(forged))
+    (cleanup_inputs.root / PurePosixPath(target.relative_path)).rename(slot)
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+    recovery = cleanup.assess_cleanup_recovery(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovered["intent"] is not None
+    assert recovery.state == "detached"
+    assert recovery.detach_events[0].evidence_origin == "recovery_inference"
 
 
-def test_cleanup_source_recreation_after_true_final_absence_is_overridden(
+def test_cleanup_journal_rejects_event_not_fully_bound_to_intent_and_plan(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    source = cleanup_inputs.root / PurePosixPath(target.relative_path)
+    slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    quarantine_identity = (quarantine_stat.st_dev, quarantine_stat.st_ino)
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_identity[0],
+        quarantine_root_inode=quarantine_identity[1],
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    relative_report = Path("artifacts/cleanup/v1.2/report.json")
+    report_path = cleanup_inputs.root / relative_report
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        relative_report,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                quarantine_root_identity=quarantine_identity,
+                source_root_identities=cleanup_inputs.source_root_identities,
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    event = cleanup._detach_target_to_quarantine(
+        source,
+        slot,
+        target,
+        plan_sha256=plan.plan_sha256,
+        quarantine_root_identity=quarantine_identity,
+    )
+    contradictory = replace(event, plan_sha256="0" * 64)
+    forged = cleanup._report_for(
+        plan,
+        "in_progress",
+        (contradictory,),
+        quarantine_root_identity=quarantine_identity,
+        source_root_identities=cleanup_inputs.source_root_identities,
+    )
+    with report_path.open("ab") as stream:
+        stream.write(cleanup.report_to_json(forged).encode())
+
+    recovered = cleanup.recover_cleanup_report_checkpoint(
+        relative_report,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
+    )
+
+    assert recovered["intent"] is not None
+    assert recovered["detach_events"] == []
+
+
+def test_cleanup_recovery_unreadable_source_identity_cannot_infer_event(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1052,54 +1643,119 @@ def test_cleanup_source_recreation_after_true_final_absence_is_overridden(
     target = plan.targets[0]
     source = cleanup_inputs.root / PurePosixPath(target.relative_path)
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
-    report_path = (
-        cleanup_inputs.root / "artifacts" / "cleanup" / "v1.2" / "report.json"
+    slot.parent.mkdir(parents=True)
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=target.quarantine_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
     )
-    original_require_absent = cleanup._require_source_namespace_absent
-    scheduled = False
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                plan,
+                "in_progress",
+                (),
+                quarantine_root_identity=(quarantine_stat.st_dev, quarantine_stat.st_ino),
+                source_root_identities=cleanup_inputs.source_root_identities,
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    source.rename(slot)
+    original_lstat = Path.lstat
 
-    def recreate_after_final_source_absence(path: Path) -> None:
-        nonlocal scheduled
-        original_require_absent(path)
-        if scheduled or path != source or not slot.exists() or not report_path.exists():
-            return
-        records = _checkpoint_records(report_path)
-        last = records[-1]
-        intent = last.get("intent")
-        if (
-            target.relative_path in last["quarantined_targets"]
-            and isinstance(intent, dict)
-            and intent.get("source_relative_path") == target.relative_path
-        ):
-            scheduled = True
-            source.mkdir(parents=True)
-            (source / "new.txt").write_text("gap-content", encoding="utf-8")
+    def unreadable_original(path: Path) -> os.stat_result:
+        if path == source:
+            raise PermissionError(str(path))
+        return original_lstat(path)
 
-    monkeypatch.setattr(
-        cleanup,
-        "_require_source_namespace_absent",
-        recreate_after_final_source_absence,
+    monkeypatch.setattr(Path, "lstat", unreadable_original)
+
+    recovery = cleanup.assess_cleanup_recovery(
+        report_path,
+        repo_root=cleanup_inputs.root,
+        protected_roots=cleanup_inputs.roots,
     )
 
-    report = _execute(plan, cleanup_inputs)
+    assert recovery.state == "conflict"
+    assert recovery.detach_events == ()
 
-    assert scheduled is True
-    assert (source / "new.txt").read_text(encoding="utf-8") == "gap-content"
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    records = _checkpoint_records(report_path)
-    assert any(
-        record["status"] == "in_progress"
-        and record["quarantined_targets"] == [target.relative_path]
-        and record["intent"]["source_relative_path"] == target.relative_path
-        for record in records
+
+def test_cleanup_recovery_rejects_escaped_slot_before_identity_lookup(
+    cleanup_inputs: SimpleNamespace,
+) -> None:
+    plan = build_cleanup_plan(**cleanup_inputs.kwargs)
+    target = plan.targets[0]
+    escaped_slot = "../../held-original-root"
+    forged_target = replace(target, quarantine_slot=escaped_slot)
+    forged_plan = replace(
+        plan,
+        targets=(forged_target, *plan.targets[1:]),
     )
-    assert records[-1]["status"] == "failed"
-    assert records[-1]["quarantined_targets"] == []
+    cleanup_inputs.quarantine_root.mkdir()
+    quarantine_stat = cleanup_inputs.quarantine_root.lstat()
+    intent = cleanup.QuarantineIntent(
+        source_relative_path=target.relative_path,
+        quarantine_slot=escaped_slot,
+        quarantine_root_device=quarantine_stat.st_dev,
+        quarantine_root_inode=quarantine_stat.st_ino,
+        device=target.device,
+        inode=target.inode,
+        content_digest=target.content_digest,
+    )
+    report_path = Path("artifacts/cleanup/v1.2/report.json")
+    with cleanup._reserve_cleanup_report(
+        cleanup_inputs.root,
+        report_path,
+        protected_roots=cleanup_inputs.roots,
+        initial=cleanup._report_for(
+            forged_plan,
+            "prepared",
+            (),
+            source_root_identities=cleanup_inputs.source_root_identities,
+        ),
+    ) as reservation:
+        reservation.publish(
+            cleanup._report_for(
+                forged_plan,
+                "in_progress",
+                (),
+                quarantine_root_identity=(quarantine_stat.st_dev, quarantine_stat.st_ino),
+                source_root_identities=cleanup_inputs.source_root_identities,
+                intent=intent,
+                active_target=target.relative_path,
+            )
+        )
+    escaped_destination = cleanup_inputs.quarantine_root / PurePosixPath(escaped_slot)
+    (cleanup_inputs.root / PurePosixPath(target.relative_path)).rename(
+        escaped_destination
+    )
+
+    with pytest.raises(CleanupError, match="slot binding"):
+        cleanup.assess_cleanup_recovery(
+            report_path,
+            repo_root=cleanup_inputs.root,
+            protected_roots=cleanup_inputs.roots,
+        )
 
 
-def test_cleanup_recovery_reproves_stable_record_after_process_interruption(
+def test_cleanup_recovery_observes_drift_after_event_process_interruption(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1110,44 +1766,48 @@ def test_cleanup_recovery_reproves_stable_record_after_process_interruption(
     target = plan.targets[0]
     slot = cleanup_inputs.quarantine_root / PurePosixPath(target.quarantine_slot)
     original_publish = cleanup._ReportReservation.publish
-    stable_appended = False
+    event_appended = False
 
-    def interrupt_after_stable_append(
+    def interrupt_after_event_append(
         reservation: cleanup._ReportReservation,
         report: cleanup.CleanupReport,
     ) -> None:
-        nonlocal stable_appended
+        nonlocal event_appended
         original_publish(reservation, report)
         if (
-            not stable_appended
+            not event_appended
             and report.status == "in_progress"
             and report.intent is None
-            and report.quarantined_targets == (target.relative_path,)
+            and tuple(event.source_relative_path for event in report.detach_events)
+            == (target.relative_path,)
+            and report.current_observation is None
         ):
-            stable_appended = True
+            event_appended = True
             raise SimulatedProcessInterruption
 
     monkeypatch.setattr(
         cleanup._ReportReservation,
         "publish",
-        interrupt_after_stable_append,
+        interrupt_after_event_append,
     )
 
     with pytest.raises(SimulatedProcessInterruption):
         _execute(plan, cleanup_inputs)
 
-    assert stable_appended is True
+    assert event_appended is True
     (slot / "late-unbound-file.jpg").write_bytes(b"post-crash-drift")
     recovery = cleanup.assess_cleanup_recovery(
         Path("artifacts/cleanup/v1.2/report.json"),
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "conflict"
-    assert recovery.target == target.relative_path
+    assert recovery.state == "detached_with_drift"
+    assert recovery.target is None
+    assert recovery.current_observation is not None
+    assert recovery.current_observation.targets[0].slot_state == "content_drift"
 
 
-def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
+def test_cleanup_source_recreation_during_detach_is_preserved_as_current_drift(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1155,20 +1815,24 @@ def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
     original_detach = cleanup._detach_target_to_quarantine
 
     def recreate_after_move(
-        source: Path, destination: Path, target: cleanup.CleanupTarget
-    ) -> None:
-        original_detach(source, destination, target)
+        source: Path,
+        destination: Path,
+        target: cleanup.CleanupTarget,
+        **kwargs: object,
+    ) -> cleanup.DetachEvent:
+        event = original_detach(source, destination, target, **kwargs)  # type: ignore[arg-type]
         source.mkdir(parents=True)
         (source / "unauthorized.txt").write_text("new", encoding="utf-8")
+        return event
 
     monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", recreate_after_move)
 
     report = _execute(plan, cleanup_inputs)
 
-    assert report.status == "failed"
-    assert report.quarantined_targets == ()
-    assert report.intent is not None
-    assert report.failure_reason == "original target recreated before quarantine acceptance"
+    assert report.status == "detached_with_drift"
+    assert len(report.detach_events) == 1
+    assert report.current_observation is not None
+    assert report.current_observation.targets[0].source_state == "recreated"
     source = cleanup_inputs.root / PurePosixPath(plan.targets[0].relative_path)
     assert (source / "unauthorized.txt").read_text(encoding="utf-8") == "new"
     slot = cleanup_inputs.quarantine_root / PurePosixPath(
@@ -1177,7 +1841,7 @@ def test_cleanup_old_namespace_recreation_is_preserved_after_quarantine(
     assert (slot / "a.jpg").read_bytes() == b"outer"
 
 
-def test_cleanup_multi_target_partial_failure_reports_only_accepted_quarantines(
+def test_cleanup_multi_target_partial_failure_preserves_prior_detach_events(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1186,20 +1850,25 @@ def test_cleanup_multi_target_partial_failure_reports_only_accepted_quarantines(
     calls = 0
 
     def fail_second(
-        source: Path, destination: Path, target: cleanup.CleanupTarget
-    ) -> None:
+        source: Path,
+        destination: Path,
+        target: cleanup.CleanupTarget,
+        **kwargs: object,
+    ) -> cleanup.DetachEvent:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("simulated second quarantine failure")
-        original_detach(source, destination, target)
+        return original_detach(source, destination, target, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", fail_second)
 
     report = _execute(plan, cleanup_inputs)
 
     assert report.status == "failed"
-    assert report.quarantined_targets == (plan.targets[0].relative_path,)
+    assert tuple(event.source_relative_path for event in report.detach_events) == (
+        plan.targets[0].relative_path,
+    )
     assert report.intent is not None
     assert report.intent.source_relative_path == plan.targets[1].relative_path
     first_slot = cleanup_inputs.quarantine_root / PurePosixPath(
@@ -1213,7 +1882,8 @@ def test_cleanup_multi_target_partial_failure_reports_only_accepted_quarantines(
         repo_root=cleanup_inputs.root,
         protected_roots=cleanup_inputs.roots,
     )
-    assert recovery.state == "not_moved"
+    assert recovery.state == "not_detached"
+    assert recovery.detach_events == report.detach_events
 
 
 def test_cleanup_revalidates_realistic_1631_file_nested_target(
@@ -1947,7 +2617,7 @@ def test_cleanup_checkpoint_fault_preserves_prior_parseable_record(
     assert recovered["status"] == records[-1]["status"]
 
 
-def test_cleanup_release_guard_exit_failure_preserves_all_quarantined_targets(
+def test_cleanup_release_guard_exit_failure_preserves_all_detach_events(
     cleanup_inputs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan = build_cleanup_plan(**cleanup_inputs.kwargs)
@@ -1961,7 +2631,7 @@ def test_cleanup_release_guard_exit_failure_preserves_all_quarantined_targets(
     report = _execute(plan, cleanup_inputs)
 
     assert report.status == "failed"
-    assert report.quarantined_targets == tuple(
+    assert tuple(event.source_relative_path for event in report.detach_events) == tuple(
         target.relative_path for target in plan.targets
     )
     assert report.failed_target is None
@@ -2048,7 +2718,7 @@ def test_cleanup_plan_cli_binds_caller_approved_external_quarantine_root(
     )
 
 
-def test_cleanup_execute_cli_accepts_only_proof_verified_quarantine_completion(
+def test_cleanup_execute_cli_accepts_only_drift_free_detach_completion(
     cleanup_inputs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -2088,8 +2758,9 @@ def test_cleanup_execute_cli_accepts_only_proof_verified_quarantine_completion(
     cli.main()
 
     emitted = json.loads(capsys.readouterr().out)
-    assert emitted["schema_version"] == "cleanup-report/v3"
-    assert emitted["status"] == "quarantined"
+    assert emitted["schema_version"] == "cleanup-report/v4"
+    assert emitted["status"] == "detached"
+    assert emitted["rag_readiness"] == "not_authorized"
 
 
 def test_cleanup_cli_emits_json_without_traceback_on_confirmation_failure(
@@ -2172,12 +2843,13 @@ def test_cleanup_cli_persists_partial_failure_before_nonzero_exit(
         source: Path,
         destination: Path,
         target: cleanup.CleanupTarget,
-    ) -> None:
+        **kwargs: object,
+    ) -> cleanup.DetachEvent:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("simulated quarantine failure")
-        original_detach(source, destination, target)
+        return original_detach(source, destination, target, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cleanup, "_detach_target_to_quarantine", fail_second)
     monkeypatch.setattr(
@@ -2207,7 +2879,9 @@ def test_cleanup_cli_persists_partial_failure_before_nonzero_exit(
     )[-1]
     assert emitted == durable
     assert durable["status"] == "failed"
-    assert durable["quarantined_targets"] == [plan.targets[0].relative_path]
+    assert [
+        event["source_relative_path"] for event in durable["detach_events"]
+    ] == [plan.targets[0].relative_path]
     assert durable["failed_target"] == plan.targets[1].relative_path
     assert "Traceback" not in captured.out
 
@@ -2279,7 +2953,7 @@ def test_cleanup_cli_checkpoint_failure_after_move_is_nonzero_and_prior_record_r
     records = _checkpoint_records(report_path)
     assert [record["status"] for record in records] == ["prepared", "in_progress"]
     assert records[-1]["active_target"] == plan.targets[0].relative_path
-    assert records[-1]["quarantined_targets"] == []
+    assert records[-1]["detach_events"] == []
     recovered = cleanup.recover_cleanup_report_checkpoint(
         Path("artifacts/cleanup/v1.2/report.json"),
         repo_root=cleanup_inputs.root,
