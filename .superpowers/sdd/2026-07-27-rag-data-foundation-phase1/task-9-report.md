@@ -40,8 +40,8 @@ At HEAD `0b452c1`, full authority ran for 132.3 seconds, passed the output and s
 
 - Focused archive suite after the canonical IAM-reference regressions: `76 passed in 1.29s`.
 - Full suite: `546 passed, 4 skipped in 489.93s (0:08:09)`. Full Ruff and `git diff --check` passed. Offline `uv run --offline --with mypy mypy src/hk_movie_rag/gcs_archive.py` found zero issues. During the earlier implementation, `uv run mypy` was unavailable in the locked development environment because `mypy` was not installed or declared; this implementer did not download tooling because the task excludes network activity. Superseding controller post-commit evidence: `uv run --with mypy mypy src/hk_movie_rag/gcs_archive.py src/hk_movie_rag/cli.py src/hk_movie_rag/gcp_preflight.py` succeeded with zero issues in those three touched source files.
-- The local repair remains live-unverified until an authorized controller re-probes.
+- Live archive and verify are operationally approved; cleanup execution remains separately unauthorized.
 
-## Live-unverified operator boundary
+## Post-verification operator boundary
 
-A separately authorized operator may invoke the archive CLI only with the configured bucket. Passing local checks is not authorization for a live archive action; the CLI must first establish current remote Terraform and bucket authority using the configured account.
+An authorized operator may invoke archive or verify only with the configured bucket and current remote Terraform/bucket authority. Cleanup execution remains separately unauthorized despite the successful archive and verification evidence above.
