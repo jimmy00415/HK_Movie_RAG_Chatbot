@@ -397,12 +397,21 @@ class RagRepository:
             )
 
     def search(
-        self, release_id: str, embedding: Sequence[float], limit: int = 5
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        limit: int = 5,
+        *,
+        question: str | None = None,
     ) -> list[dict[str, object]]:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         if limit < 1:
             raise RagDatabaseError("limit must be positive")
+        if question is not None:
+            if not question.strip():
+                raise RagDatabaseError("search question must be non-empty")
+            return self._search_for_question(release_id, embedding, question, limit)
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -428,6 +437,97 @@ class RagRepository:
             }
             for row in rows
         ]
+
+    def _search_for_question(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        question: str,
+        limit: int,
+    ) -> list[dict[str, object]]:
+        """Rank exact ID/title movies before vector distance and return grounding records."""
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                WITH query_input AS (
+                    SELECT %s::text AS question, %s::vector AS query_embedding
+                ), scored AS (
+                    SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
+                           chunk.page_number, chunk.document_id, document.source_filename,
+                           movie.payload,
+                           EXISTS (
+                               SELECT 1
+                               FROM media_assets AS asset
+                               WHERE asset.release_id = chunk.release_id
+                                 AND asset.movie_id = chunk.movie_id
+                                 AND asset.asset_type = 'poster'
+                                 AND asset.derived_object_uri <> ''
+                                 AND asset.payload ->> 'quality_status'
+                                     IN ('machine_passed', 'manual_approved')
+                           ) AS poster_available,
+                           exact_match.exact_position,
+                           chunk.embedding <=> query_input.query_embedding AS distance
+                    FROM document_chunks AS chunk
+                    JOIN rag_releases AS release
+                      ON release.release_id = chunk.release_id AND release.status = 'active'
+                    JOIN movies AS movie
+                      ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                    LEFT JOIN movie_documents AS document
+                      ON document.release_id = chunk.release_id
+                     AND document.document_id = chunk.document_id
+                    CROSS JOIN query_input
+                    CROSS JOIN LATERAL (
+                        SELECT MIN(term.position) AS exact_position
+                        FROM (VALUES
+                            (NULLIF(strpos(lower(query_input.question),
+                                           lower(movie.movie_id)), 0)),
+                            (CASE
+                                WHEN COALESCE(movie.payload ->> 'chinese_title', '') <> ''
+                                THEN NULLIF(strpos(lower(query_input.question),
+                                                   lower(movie.payload ->> 'chinese_title')), 0)
+                             END),
+                            (CASE
+                                WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
+                                THEN NULLIF(strpos(lower(query_input.question),
+                                                   lower(movie.payload ->> 'english_title')), 0)
+                             END)
+                        ) AS term(position)
+                    ) AS exact_match
+                    WHERE chunk.release_id = %s AND chunk.embedding IS NOT NULL
+                )
+                SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
+                       source_filename, payload, poster_available, distance
+                FROM scored
+                ORDER BY CASE WHEN exact_position IS NULL THEN 1 ELSE 0 END,
+                         exact_position NULLS LAST,
+                         CASE WHEN exact_position IS NOT NULL AND passage_kind = 'metadata'
+                              THEN 0 ELSE 1 END,
+                         distance,
+                         passage_id
+                LIMIT %s
+                """,
+                (question, self._vector(embedding), release_id, limit),
+            )
+            rows = cursor.fetchall()
+        results: list[dict[str, object]] = []
+        for row in rows:
+            if len(row) != 10 or not isinstance(row[7], Mapping):
+                raise RagDatabaseError("search result is invalid")
+            results.append(
+                {
+                    "passage_id": row[0],
+                    "movie_id": row[1],
+                    "passage_kind": row[2],
+                    "body": row[3],
+                    "page_number": row[4],
+                    "document_id": row[5],
+                    "source_filename": row[6],
+                    "movie": dict(row[7]),
+                    "poster_available": row[8],
+                    "distance": row[9],
+                }
+            )
+        return results
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
         with self._cursor() as cursor:

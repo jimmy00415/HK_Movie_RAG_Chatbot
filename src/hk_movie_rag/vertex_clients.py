@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
-from collections.abc import Sequence
-from typing import Any, Protocol
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol
 
 from google import genai
 from google.auth.credentials import Credentials
 from google.genai import types
+
+if TYPE_CHECKING:
+    from .rag_query import EvidencePassage, GeneratedAnswer
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _MAX_ATTEMPTS = 5
@@ -18,6 +22,10 @@ _MAX_ATTEMPTS = 5
 
 class VertexEmbeddingError(RuntimeError):
     """Raised when Vertex cannot return one safe embedding vector."""
+
+
+class VertexGenerationError(RuntimeError):
+    """Raised when Vertex cannot return the strict grounded JSON contract."""
 
 
 class EmbeddingClient(Protocol):
@@ -97,6 +105,124 @@ class VertexEmbeddingClient:
         if response is None:  # pragma: no cover - the bounded loop always returns or raises
             raise VertexEmbeddingError("embedding request failed")
         return _validated_vector(response, self.dimension)
+
+
+_GENERATION_MODEL = "gemini-3.5-flash-lite"
+_GROUNDING_SYSTEM_PROMPT = """你是香港電影資料庫的受控回答器。
+只可使用使用者訊息內 supplied_evidence 的內容，不可使用模型記憶、常識或外部資料。
+每個事實性輸出行都必須包含至少一個完全相同的 [citation_id]；不可創造引用 ID。
+只輸出簡潔的繁體中文段落，不要輸出標題、Markdown 連結、URL 或未引用的補充。
+若問題要求美學、敘事、主題或其他深度分析，而證據只有 movie_metadata，必須回答
+「目前只有結構化電影資料，不能提供沒有深度文檔支持的分析。」並引用該 metadata。
+若證據不足，必須明確說明證據不足，且不得猜測。
+輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"""
+_GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "answer_markdown": {"type": "string"},
+        "citation_ids": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["answer_markdown", "citation_ids"],
+    "additionalProperties": False,
+}
+
+
+class VertexGenerationClient:
+    """Vertex adapter with a fixed model, JSON schema, and grounding prompt."""
+
+    def __init__(
+        self,
+        project_id: str,
+        location: str,
+        model: str = _GENERATION_MODEL,
+        *,
+        credentials: Credentials | None = None,
+    ) -> None:
+        if not project_id.strip():
+            raise VertexGenerationError("project_id must be non-empty")
+        if location != "global":
+            raise VertexGenerationError("Vertex generation location must be global")
+        if model != _GENERATION_MODEL:
+            raise VertexGenerationError(f"generation model must be {_GENERATION_MODEL}")
+        self.project_id = project_id
+        self.location = location
+        self.model = model
+        self._client = genai.Client(
+            vertexai=True,
+            project=project_id,
+            location=location,
+            credentials=credentials,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1)
+            ),
+        )
+
+    def generate_grounded(
+        self, question: str, passages: Sequence[EvidencePassage]
+    ) -> GeneratedAnswer:
+        """Generate strict JSON from only the supplied repository evidence."""
+        if not question.strip() or not passages:
+            raise VertexGenerationError("grounded generation requires a question and evidence")
+        contents = json.dumps(
+            {
+                "question": question,
+                "supplied_evidence": [
+                    {
+                        "citation_id": passage.passage_id,
+                        "movie_id": passage.movie_id,
+                        "source_kind": passage.source_kind,
+                        "page_number": passage.page_number,
+                        "source_filename": passage.source_filename,
+                        "body": passage.body,
+                    }
+                    for passage in passages
+                ],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        try:
+            response = self._client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=_GROUNDING_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_json_schema=_GENERATION_RESPONSE_SCHEMA,
+                    max_output_tokens=1024,
+                ),
+            )
+        except Exception as exc:
+            raise VertexGenerationError("grounded generation request failed") from exc
+        payload = _generation_payload(response)
+        answer = payload.get("answer_markdown")
+        citation_ids = payload.get("citation_ids")
+        if not isinstance(answer, str) or not answer.strip():
+            raise VertexGenerationError("generation response has invalid answer_markdown")
+        if not isinstance(citation_ids, list) or not all(
+            isinstance(citation_id, str) and citation_id for citation_id in citation_ids
+        ):
+            raise VertexGenerationError("generation response has invalid citation_ids")
+        from .rag_query import GeneratedAnswer
+
+        return GeneratedAnswer(answer_markdown=answer, citation_ids=tuple(citation_ids))
+
+
+def _generation_payload(response: object) -> Mapping[str, object]:
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, Mapping):
+        return parsed
+    text = getattr(response, "text", None)
+    if not isinstance(text, str):
+        raise VertexGenerationError("generation response is not JSON")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise VertexGenerationError("generation response is not JSON") from exc
+    if not isinstance(payload, dict):
+        raise VertexGenerationError("generation response is not a JSON object")
+    return payload
 
 
 def _status_code(exc: Exception) -> int | None:
