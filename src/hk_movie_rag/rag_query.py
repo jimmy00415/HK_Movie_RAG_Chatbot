@@ -8,20 +8,41 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 from urllib.parse import quote
 
-from .vertex_clients import EmbeddingClient
-
 _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
+# This conservative lexical gate is deliberately explicit and bilingual. A deep answer is
+# permitted only when every exactly named target movie has its own retrieved PDF passage.
 _DEEP_ANALYSIS_MARKERS = (
     "分析",
     "美學",
+    "美学",
     "風格",
+    "风格",
     "鏡頭",
+    "镜头",
+    "燈光",
+    "灯光",
+    "攝影",
+    "摄影",
     "敘事",
+    "叙事",
     "主題",
+    "主题",
     "評論",
+    "评论",
     "解讀",
+    "解读",
     "深度",
+    "角色塑造",
+    "人物塑造",
+    "表現手法",
+    "表现手法",
+    "如何呈現",
+    "如何呈现",
+    "視覺",
+    "视觉",
+    "場面調度",
+    "场面调度",
     "aesthetic",
     "analysis",
     "cinematography",
@@ -30,6 +51,12 @@ _DEEP_ANALYSIS_MARKERS = (
     "theme",
 )
 _BRACKETED_TOKEN = re.compile(r"\[([^\[\]\r\n]+)\]")
+_MARKDOWN_LINK = re.compile(r"\[[^\[\]\r\n]+\]\([^\r\n)]+\)")
+_URL = re.compile(
+    r"(?i)(?:\b[a-z][a-z0-9+.-]*://|\bwww\.|"
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z]{2,63}(?:[/?:#][^\s\]]*)?|"
+    r"(?<!\S)/(?:[a-z0-9._~-]+/?)+)"
+)
 
 
 class QueryValidationError(ValueError):
@@ -101,6 +128,8 @@ class ChatAnswer:
 class QueryRepository(Protocol):
     """Read boundary required by :class:`QueryService`."""
 
+    def release_state(self, release_id: str) -> QueryReleaseState: ...
+
     def search(
         self,
         release_id: str,
@@ -108,7 +137,26 @@ class QueryRepository(Protocol):
         limit: int = _MAX_PASSAGES,
         *,
         question: str | None = None,
+        embedding_model: str | None = None,
+        embedding_dimension: int | None = None,
     ) -> list[dict[str, object]]: ...
+
+
+class QueryReleaseState(Protocol):
+    """Minimum active-release contract needed before query embedding."""
+
+    status: str
+    embedding_model: str
+    embedding_dimension: int
+
+
+class QueryEmbeddingClient(Protocol):
+    """Query client identity must match the active stored-vector contract."""
+
+    model: str
+    dimension: int
+
+    def embed_query(self, text: str) -> list[float]: ...
 
 
 class GenerationClient(Protocol):
@@ -126,7 +174,7 @@ class QueryService:
         self,
         release_id: str,
         repository: QueryRepository,
-        embedding_client: EmbeddingClient,
+        embedding_client: QueryEmbeddingClient,
         generator: GenerationClient,
     ) -> None:
         if not release_id.strip():
@@ -139,6 +187,16 @@ class QueryService:
     def answer(self, question: str) -> ChatAnswer:
         """Retrieve at most eight unique passages and return a cited answer."""
         normalized = _validated_question(question)
+        embedding_model, embedding_dimension = _validated_query_contract(
+            self.embedding_client
+        )
+        release_state = self.repository.release_state(self.release_id)
+        if (
+            release_state.status != "active"
+            or release_state.embedding_model != embedding_model
+            or release_state.embedding_dimension != embedding_dimension
+        ):
+            raise GroundingError("active release does not match query embedding contract")
         query_text = f"task: search result | query: {normalized}"
         query_embedding = self.embedding_client.embed_query(query_text)
         records = self.repository.search(
@@ -146,6 +204,8 @@ class QueryService:
             query_embedding,
             limit=_MAX_PASSAGES,
             question=normalized,
+            embedding_model=embedding_model,
+            embedding_dimension=embedding_dimension,
         )
         evidence = _ordered_unique_evidence(normalized, records)
         if not evidence:
@@ -155,11 +215,10 @@ class QueryService:
                 movies=(),
             )
 
-        if _requires_deep_evidence(normalized) and all(
-            passage.source_kind == "movie_metadata" for passage in evidence
-        ):
-            citation_ids = tuple(passage.passage_id for passage in evidence)
-            citations = _build_citations(citation_ids, evidence)
+        blocked_evidence = _metadata_only_deep_targets(normalized, evidence)
+        if blocked_evidence:
+            citation_ids = tuple(passage.passage_id for passage in blocked_evidence)
+            citations = _build_citations(citation_ids, blocked_evidence)
             markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
             return ChatAnswer(
                 answer_markdown=(
@@ -167,7 +226,7 @@ class QueryService:
                     f"{markers}"
                 ),
                 citations=citations,
-                movies=_build_movie_cards(citations, evidence),
+                movies=_build_movie_cards(citations, blocked_evidence),
             )
 
         generated = self.generator.generate_grounded(normalized, evidence)
@@ -189,6 +248,20 @@ def _validated_question(question: str) -> str:
     if len(normalized) > _MAX_QUESTION_CHARACTERS:
         raise QueryValidationError("question must contain at most 1000 characters")
     return normalized
+
+
+def _validated_query_contract(client: QueryEmbeddingClient) -> tuple[str, int]:
+    model = getattr(client, "model", None)
+    dimension = getattr(client, "dimension", None)
+    if (
+        not isinstance(model, str)
+        or not model.strip()
+        or not isinstance(dimension, int)
+        or isinstance(dimension, bool)
+        or dimension != 768
+    ):
+        raise GroundingError("query embedding contract is invalid")
+    return model, dimension
 
 
 def _ordered_unique_evidence(
@@ -295,12 +368,17 @@ def _validated_generated_answer(
     if not citation_ids:
         raise GroundingError("uncited generated claim")
 
+    if _URL.search(answer_markdown) or _MARKDOWN_LINK.search(answer_markdown):
+        raise GroundingError("generated answer contains a URL or Markdown link")
     markers = {f"[{citation_id}]" for citation_id in citation_ids}
-    bracketed = set(_BRACKETED_TOKEN.findall(answer_markdown))
-    if any(token not in known for token in bracketed):
+    inline_ids = _BRACKETED_TOKEN.findall(answer_markdown)
+    if any(token not in known for token in inline_ids):
         raise GroundingError("unknown citation ID")
-    if any(marker not in answer_markdown for marker in markers):
-        raise GroundingError("declared citation is missing from answer")
+    if set(inline_ids) != set(citation_ids):
+        raise GroundingError("inline citations do not exactly match declared citation IDs")
+    without_citations = _BRACKETED_TOKEN.sub("", answer_markdown)
+    if not any(character.isalnum() for character in without_citations):
+        raise GroundingError("generated answer has no substantive text")
     for line in answer_markdown.splitlines():
         if line.strip() and not any(marker in line for marker in markers):
             raise GroundingError("uncited generated claim")
@@ -381,3 +459,49 @@ def _excerpt(body: str, limit: int = 360) -> str:
 def _requires_deep_evidence(question: str) -> bool:
     folded = question.casefold()
     return any(marker in folded for marker in _DEEP_ANALYSIS_MARKERS)
+
+
+def _metadata_only_deep_targets(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[EvidencePassage, ...]:
+    if not _requires_deep_evidence(question):
+        return ()
+    exact_targets = _exact_target_movie_ids(question, evidence)
+    if exact_targets:
+        metadata_only = {
+            movie_id
+            for movie_id in exact_targets
+            if not any(
+                passage.movie_id == movie_id and passage.source_kind == "pdf_page"
+                for passage in evidence
+            )
+        }
+        return tuple(
+            passage
+            for passage in evidence
+            if passage.movie_id in metadata_only
+            and passage.source_kind == "movie_metadata"
+        )
+    if all(passage.source_kind == "movie_metadata" for passage in evidence):
+        return tuple(evidence)
+    return ()
+
+
+def _exact_target_movie_ids(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[str, ...]:
+    folded_question = question.casefold()
+    targets: dict[str, int] = {}
+    for passage in evidence:
+        positions = [
+            position
+            for term in (
+                passage.movie_id,
+                _movie_text(passage.movie, "chinese_title"),
+                _movie_text(passage.movie, "english_title"),
+            )
+            if term.strip() and (position := folded_question.find(term.casefold())) >= 0
+        ]
+        if positions:
+            targets[passage.movie_id] = min(targets.get(passage.movie_id, len(question)), *positions)
+    return tuple(movie_id for movie_id, _ in sorted(targets.items(), key=lambda item: item[1]))

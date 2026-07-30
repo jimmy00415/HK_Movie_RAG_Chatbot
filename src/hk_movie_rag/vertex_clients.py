@@ -196,6 +196,8 @@ class VertexGenerationClient:
         except Exception as exc:
             raise VertexGenerationError("grounded generation request failed") from exc
         payload = _generation_payload(response)
+        if set(payload) != {"answer_markdown", "citation_ids"}:
+            raise VertexGenerationError("generation response has unexpected JSON keys")
         answer = payload.get("answer_markdown")
         citation_ids = payload.get("citation_ids")
         if not isinstance(answer, str) or not answer.strip():

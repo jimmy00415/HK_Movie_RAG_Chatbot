@@ -403,6 +403,8 @@ class RagRepository:
         limit: int = 5,
         *,
         question: str | None = None,
+        embedding_model: str | None = None,
+        embedding_dimension: int | None = None,
     ) -> list[dict[str, object]]:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
@@ -411,7 +413,20 @@ class RagRepository:
         if question is not None:
             if not question.strip():
                 raise RagDatabaseError("search question must be non-empty")
-            return self._search_for_question(release_id, embedding, question, limit)
+            if (
+                not isinstance(embedding_model, str)
+                or not embedding_model
+                or embedding_dimension != 768
+            ):
+                raise RagDatabaseError("query embedding contract is invalid")
+            return self._search_for_question(
+                release_id,
+                embedding,
+                question,
+                limit,
+                embedding_model,
+                embedding_dimension,
+            )
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -444,9 +459,23 @@ class RagRepository:
         embedding: Sequence[float],
         question: str,
         limit: int,
+        embedding_model: str,
+        embedding_dimension: int,
     ) -> list[dict[str, object]]:
         """Rank exact ID/title movies before vector distance and return grounding records."""
         with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT release_id
+                FROM rag_releases
+                WHERE release_id = %s AND status = 'active'
+                      AND embedding_model = %s AND embedding_dimension = %s
+                FOR SHARE
+                """,
+                (release_id, embedding_model, embedding_dimension),
+            )
+            if cursor.fetchone() is None:
+                raise RagDatabaseError("active release query embedding contract changed")
             cursor.execute(
                 """
                 WITH query_input AS (
@@ -470,6 +499,7 @@ class RagRepository:
                     FROM document_chunks AS chunk
                     JOIN rag_releases AS release
                       ON release.release_id = chunk.release_id AND release.status = 'active'
+                     AND release.embedding_model = %s AND release.embedding_dimension = %s
                     JOIN movies AS movie
                       ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
                     LEFT JOIN movie_documents AS document
@@ -506,7 +536,14 @@ class RagRepository:
                          passage_id
                 LIMIT %s
                 """,
-                (question, self._vector(embedding), release_id, limit),
+                (
+                    question,
+                    self._vector(embedding),
+                    embedding_model,
+                    embedding_dimension,
+                    release_id,
+                    limit,
+                ),
             )
             rows = cursor.fetchall()
         results: list[dict[str, object]] = []

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hk_movie_rag.rag_db import RagRepository
+from hk_movie_rag.rag_db import RagDatabaseError, RagRepository, ReleaseState
 from hk_movie_rag.rag_query import (
     EvidencePassage,
     GeneratedAnswer,
@@ -17,7 +17,7 @@ from hk_movie_rag.rag_query import (
     QueryService,
     QueryValidationError,
 )
-from hk_movie_rag.vertex_clients import VertexGenerationClient
+from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
 RELEASE_ID = "v1.2-demo"
 
@@ -59,7 +59,20 @@ def _passage(
 @dataclass
 class FakeRepository:
     passages: list[dict[str, object]]
+    status: str = "active"
+    embedding_model: str = "gemini-embedding-2"
+    embedding_dimension: int = 768
     calls: list[dict[str, object]] = field(default_factory=list)
+    state_calls: list[str] = field(default_factory=list)
+
+    def release_state(self, release_id: str) -> ReleaseState:
+        self.state_calls.append(release_id)
+        return ReleaseState(
+            self.status,
+            self.embedding_model,
+            self.embedding_dimension,
+            len(self.passages),
+        )
 
     def search(
         self,
@@ -68,6 +81,8 @@ class FakeRepository:
         limit: int = 8,
         *,
         question: str | None = None,
+        embedding_model: str | None = None,
+        embedding_dimension: int | None = None,
     ) -> list[dict[str, object]]:
         self.calls.append(
             {
@@ -75,6 +90,8 @@ class FakeRepository:
                 "embedding": embedding,
                 "limit": limit,
                 "question": question,
+                "embedding_model": embedding_model,
+                "embedding_dimension": embedding_dimension,
             }
         )
         return self.passages
@@ -82,6 +99,8 @@ class FakeRepository:
 
 @dataclass
 class FakeEmbeddingClient:
+    model: str = "gemini-embedding-2"
+    dimension: int = 768
     calls: list[str] = field(default_factory=list)
 
     def embed_query(self, text: str) -> list[float]:
@@ -146,7 +165,56 @@ def test_mixed_language_question_uses_exact_query_envelope_and_trimmed_question(
     ]
     assert repository.calls[0]["question"] == "醉拳 / Drunken Master 是誰主演？"
     assert repository.calls[0]["limit"] == 8
+    assert repository.calls[0]["embedding_model"] == "gemini-embedding-2"
+    assert repository.calls[0]["embedding_dimension"] == 768
+    assert repository.state_calls == [RELEASE_ID]
     assert generator.calls[0][0] == "醉拳 / Drunken Master 是誰主演？"
+
+
+def test_query_rejects_active_fallback_release_with_primary_embedding_client() -> None:
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, repository, embedder, generator = _service(
+        [passage],
+        "不得使用。[metadata:1978_ZQ_001]",
+        ("metadata:1978_ZQ_001",),
+    )
+    repository.embedding_model = "gemini-embedding-001"
+
+    with pytest.raises(GroundingError, match="query embedding contract"):
+        service.answer("醉拳是誰主演？")
+
+    assert repository.state_calls == [RELEASE_ID]
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("status", "model", "dimension"),
+    [
+        ("loading", "gemini-embedding-2", 768),
+        ("active", "gemini-embedding-2", 1536),
+    ],
+)
+def test_query_requires_active_release_with_exact_client_dimension(
+    status: str, model: str, dimension: int
+) -> None:
+    service, repository, embedder, generator = _service([], "", ())
+    repository.status = status
+    repository.embedding_model = model
+    repository.embedding_dimension = dimension
+
+    with pytest.raises(GroundingError, match="query embedding contract"):
+        service.answer("問題")
+
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
 
 
 def test_exact_title_precedes_a_closer_vector_result() -> None:
@@ -249,6 +317,69 @@ def test_answer_rejects_uncited_generated_claim_line() -> None:
         service.answer("問題")
 
 
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        "更多資料見 https://example.com。[metadata:1978_ZQ_001]",
+        "[更多資料](https://example.com)。[metadata:1978_ZQ_001]",
+        "圖片位於 gs://private-bucket/poster.webp。[metadata:1978_ZQ_001]",
+        "更多資料見 example.com/path。[metadata:1978_ZQ_001]",
+        "圖片路徑 /api/posters/movie。[metadata:1978_ZQ_001]",
+    ],
+)
+def test_answer_rejects_urls_and_markdown_links(answer_markdown: str) -> None:
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, *_ = _service(
+        [passage], answer_markdown, ("metadata:1978_ZQ_001",)
+    )
+
+    with pytest.raises(GroundingError, match="URL or Markdown link"):
+        service.answer("問題")
+
+
+def test_answer_rejects_citation_markers_without_substantive_text() -> None:
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, *_ = _service(
+        [passage], "。[metadata:1978_ZQ_001]", ("metadata:1978_ZQ_001",)
+    )
+
+    with pytest.raises(GroundingError, match="substantive"):
+        service.answer("問題")
+
+
+def test_inline_citations_must_exactly_match_declared_citation_ids() -> None:
+    first = _passage(
+        "metadata:first",
+        "first",
+        chinese_title="第一部",
+        english_title="First",
+    )
+    second = _passage(
+        "metadata:second",
+        "second",
+        chinese_title="第二部",
+        english_title="Second",
+    )
+    service, *_ = _service(
+        [first, second],
+        "兩部都有資料。[metadata:first][metadata:second]",
+        ("metadata:first",),
+    )
+
+    with pytest.raises(GroundingError, match="inline citations"):
+        service.answer("比較兩部電影")
+
+
 def test_pdf_page_citation_is_preserved_from_repository_record() -> None:
     page = _passage(
         "pdf:drunken-master:p2",
@@ -337,6 +468,50 @@ def test_metadata_only_movie_does_not_gain_deep_analysis() -> None:
     assert all(citation.source_kind == "movie_metadata" for citation in result.citations)
 
 
+@pytest.mark.parametrize(
+    "deep_wording",
+    [
+        "燈光手法",
+        "灯光手法",
+        "角色塑造",
+        "如何呈現",
+        "如何呈现",
+        "摄影风格",
+    ],
+)
+def test_exact_metadata_only_target_is_not_upgraded_by_unrelated_pdf(
+    deep_wording: str,
+) -> None:
+    target_metadata = _passage(
+        "metadata:no-deep",
+        "no-deep",
+        chinese_title="沒有深度文檔",
+        english_title="Metadata Only",
+    )
+    unrelated_pdf = _passage(
+        "pdf:unrelated:p1",
+        "unrelated",
+        chinese_title="其他深度電影",
+        english_title="Unrelated Deep Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="unrelated.pdf",
+        distance=0.001,
+    )
+    service, _, _, generator = _service(
+        [unrelated_pdf, target_metadata],
+        "錯誤地借用了別片分析。[pdf:unrelated:p1]",
+        ("pdf:unrelated:p1",),
+    )
+
+    result = service.answer(f"沒有深度文檔的{deep_wording}是怎樣的？")
+
+    assert "目前只有結構化電影資料" in result.answer_markdown
+    assert [citation.citation_id for citation in result.citations] == ["metadata:no-deep"]
+    assert [movie.movie_id for movie in result.movies] == ["no-deep"]
+    assert generator.calls == []
+
+
 def test_no_retrieved_evidence_returns_deterministic_insufficient_answer() -> None:
     service, _, _, generator = _service([], "must not be used", ())
 
@@ -349,18 +524,34 @@ def test_no_retrieved_evidence_returns_deterministic_insufficient_answer() -> No
 
 
 class _GenerationModels:
-    def __init__(self) -> None:
+    def __init__(self, response: object | None = None) -> None:
         self.calls: list[dict[str, object]] = []
-
-    def generate_content(self, **kwargs: object) -> object:
-        self.calls.append(kwargs)
-        return SimpleNamespace(
+        self.response = response or SimpleNamespace(
             parsed={
                 "answer_markdown": "有證據。[metadata:movie]",
                 "citation_ids": ["metadata:movie"],
             },
             text=None,
         )
+
+    def generate_content(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        return self.response
+
+
+def _vertex_evidence() -> tuple[EvidencePassage, ...]:
+    return (
+        EvidencePassage(
+            passage_id="metadata:movie",
+            movie_id="movie",
+            source_kind="movie_metadata",
+            body="受控資料",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "movie", "chinese_title": "電影"},
+            poster_available=False,
+        ),
+    )
 
 
 def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
@@ -377,18 +568,7 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     client = VertexGenerationClient(
         "motionexpaiweb", "global", "gemini-3.5-flash-lite"
     )
-    evidence = (
-        EvidencePassage(
-            passage_id="metadata:movie",
-            movie_id="movie",
-            source_kind="movie_metadata",
-            body="受控資料",
-            page_number=None,
-            source_filename=None,
-            movie={"movie_id": "movie", "chinese_title": "電影"},
-            poster_available=False,
-        ),
-    )
+    evidence = _vertex_evidence()
 
     result = client.generate_grounded("電影是甚麼？", evidence)
 
@@ -410,6 +590,36 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     assert "metadata:movie" in str(call["contents"])
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(parsed=None, text="{not-json"),
+        SimpleNamespace(
+            parsed={
+                "answer_markdown": "有證據。[metadata:movie]",
+                "citation_ids": ["metadata:movie"],
+                "poster_url": "https://model-controlled.invalid/poster",
+            },
+            text=None,
+        ),
+    ],
+)
+def test_vertex_generation_rejects_malformed_json_and_extra_keys(
+    monkeypatch: pytest.MonkeyPatch, response: object
+) -> None:
+    models = _GenerationModels(response)
+    monkeypatch.setattr(
+        "hk_movie_rag.vertex_clients.genai.Client",
+        lambda **_kwargs: SimpleNamespace(models=models),
+    )
+    client = VertexGenerationClient(
+        "motionexpaiweb", "global", "gemini-3.5-flash-lite"
+    )
+
+    with pytest.raises(VertexGenerationError, match="generation response"):
+        client.generate_grounded("問題", _vertex_evidence())
+
+
 @dataclass(frozen=True)
 class _SqlCall:
     sql: str
@@ -419,6 +629,7 @@ class _SqlCall:
 @dataclass
 class _SearchConnection:
     calls: list[_SqlCall] = field(default_factory=list)
+    contract_matches: bool = True
 
     @contextmanager
     def transaction(self) -> Iterator[_SearchConnection]:
@@ -435,6 +646,9 @@ class _SearchCursor:
 
     def execute(self, sql: str, params: tuple[object, ...] | None = None) -> None:
         self.connection.calls.append(_SqlCall(sql, params or ()))
+
+    def fetchone(self) -> tuple[object, ...] | None:
+        return (RELEASE_ID,) if self.connection.contract_matches else None
 
     def fetchall(self) -> list[tuple[object, ...]]:
         return [
@@ -462,6 +676,8 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
         [0.1] * 768,
         limit=8,
         question="比較醉拳與其他電影",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
     )
 
     assert result[0]["page_number"] == 1
@@ -470,9 +686,30 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
         "chinese_title": "醉拳",
     }
     assert result[0]["poster_available"] is True
-    call = connection.calls[0]
+    contract_call = connection.calls[0]
+    assert "FOR SHARE" in contract_call.sql
+    assert contract_call.params == (RELEASE_ID, "gemini-embedding-2", 768)
+    call = connection.calls[1]
     assert "exact_position" in call.sql
     assert "payload ->> 'chinese_title'" in call.sql
     assert "quality_status" in call.sql
     assert call.params[-1] == 8
     assert "比較醉拳與其他電影" in call.params
+
+
+def test_repository_question_search_fails_if_active_contract_changes_before_search() -> None:
+    connection = _SearchConnection(contract_matches=False)
+    repository = RagRepository(connection)
+
+    with pytest.raises(RagDatabaseError, match="query embedding contract"):
+        repository.search(
+            RELEASE_ID,
+            [0.1] * 768,
+            limit=8,
+            question="醉拳",
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
+
+    assert len(connection.calls) == 1
+    assert "FOR SHARE" in connection.calls[0].sql
