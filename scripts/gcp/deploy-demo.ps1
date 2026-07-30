@@ -800,7 +800,7 @@ try {
     Assert-CommittedBuildContext -ContextPath $buildContext
     $null = Invoke-Gcloud -Arguments @(
         'builds', 'submit', $buildContext,
-        "--tag=$image",
+        '--tag', $image,
         "--project=$ProjectId",
         '--quiet'
     )
@@ -838,14 +838,14 @@ $jobEnvironment = @(
 $manifestUri = "gs://$bucket/$manifestObject"
 $null = Invoke-Gcloud -Arguments @(
     'run', 'jobs', 'deploy', $job,
-    "--image=$image",
+    '--image', $image,
     "--region=$Region",
     "--service-account=$serviceAccount",
-    "--set-cloudsql-instances=$instanceConnection",
-    "--set-env-vars=$jobEnvironment",
-    "--set-secrets=DB_PASSWORD=$dbSecret`:latest",
+    '--set-cloudsql-instances', $instanceConnection,
+    '--set-env-vars', $jobEnvironment,
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest",
     '--command=hk-movie-rag',
-    "--args=ingest-rag-bundle,$manifestUri",
+    '--args', "ingest-rag-bundle,$manifestUri",
     '--tasks=1',
     '--max-retries=1',
     '--task-timeout=86400s',
@@ -878,12 +878,12 @@ $serviceEnvironment = @(
 ) -join ','
 $null = Invoke-Gcloud -Arguments @(
     'run', 'deploy', $service,
-    "--image=$image",
+    '--image', $image,
     "--region=$Region",
     "--service-account=$serviceAccount",
-    "--set-cloudsql-instances=$instanceConnection",
-    "--set-env-vars=$serviceEnvironment",
-    "--set-secrets=DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:latest",
+    '--set-cloudsql-instances', $instanceConnection,
+    '--set-env-vars', $serviceEnvironment,
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:latest",
     '--no-invoker-iam-check',
     '--port=8080',
     '--cpu=1',

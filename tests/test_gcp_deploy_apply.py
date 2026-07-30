@@ -170,6 +170,15 @@ def object_value(uri):
         value["cache_control"] = "public,max-age=3600"
     return value
 
+def require_separate_argv(flag):
+    if any(item.startswith(flag + "=") for item in args):
+        print(f"{flag} was passed in equals form", file=sys.stderr)
+        raise SystemExit(9)
+    if flag not in args or args.index(flag) + 1 >= len(args):
+        print(f"{flag} value was not passed as separate argv", file=sys.stderr)
+        raise SystemExit(9)
+    return args[args.index(flag) + 1]
+
 if key[:4] == ("artifacts", "docker", "images", "describe") and any(
     item.startswith("--location") for item in args
 ):
@@ -218,6 +227,8 @@ elif key[:2] == ("storage", "ls"):
         print(f"gs://{bucket}/assets/posters/derived/rogue.txt")
     raise SystemExit(0)
 elif key[:2] == ("builds", "submit"):
+    if scenario == "windows-colon-argv":
+        require_separate_argv("--tag")
     context = pathlib.Path(key[2]).resolve()
     repo = pathlib.Path(os.environ["FAKE_REPO_ROOT"]).resolve()
     forbidden = [
@@ -246,6 +257,15 @@ elif key[:4] == ("run", "jobs", "executions", "list"):
     else:
         value = []
 elif key[:3] == ("run", "jobs", "deploy"):
+    if scenario == "windows-colon-argv":
+        for flag in (
+            "--image",
+            "--set-cloudsql-instances",
+            "--set-env-vars",
+            "--set-secrets",
+            "--args",
+        ):
+            require_separate_argv(flag)
     value = {}
 elif key[:3] == ("run", "jobs", "execute"):
     execution_id = "hk-movie-rag-ingest-abcde"
@@ -287,6 +307,14 @@ elif key[:4] == ("run", "jobs", "executions", "describe"):
             "status": {"conditions": [{"type": "Completed", "status": status}]},
         }
 elif key[:2] == ("run", "deploy"):
+    if scenario == "windows-colon-argv":
+        for flag in (
+            "--image",
+            "--set-cloudsql-instances",
+            "--set-env-vars",
+            "--set-secrets",
+        ):
+            require_separate_argv(flag)
     value = {}
 elif key[:3] == ("run", "services", "describe"):
     annotations = {"run.googleapis.com/invoker-iam-disabled": "true"}
@@ -636,6 +664,74 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert prefixes.index(("run", "deploy", "hk-movie-rag-demo")) < prefixes.index(
         ("run", "services", "describe")
     )
+
+
+def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_argv(
+    deploy_fixture: dict[str, object],
+) -> None:
+    result, events = _run_apply(deploy_fixture, "windows-colon-argv")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    repo = Path(deploy_fixture["script"]).parents[2]
+    commit = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    ).stdout.strip()
+    expected_image = "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo:" + commit[:12]
+    gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
+    job_call = next(call for call in gcloud_calls if call[:3] == ["run", "jobs", "deploy"])
+    service_call = next(
+        call for call in gcloud_calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    connection = "motionexpaiweb:us-central1:hk-movie-rag-pg"
+    expected_job_values = {
+        "--image": expected_image,
+        "--set-cloudsql-instances": connection,
+        "--set-env-vars": (
+            "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
+            f"INSTANCE_CONNECTION_NAME={connection},"
+            "RAG_GCP_PROJECT_ID=motionexpaiweb,RAG_VERTEX_LOCATION=global"
+        ),
+        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:latest",
+        "--args": (
+            "ingest-rag-bundle,gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+            "rag/v1.2-demo/rag_release_manifest.json"
+        ),
+    }
+    expected_service_values = {
+        "--image": expected_image,
+        "--set-cloudsql-instances": connection,
+        "--set-env-vars": (
+            "GOOGLE_CLOUD_PROJECT=motionexpaiweb,VERTEX_LOCATION=global,"
+            "RAG_RELEASE_ID=v1.2-demo,RAG_EMBEDDING_MODEL=gemini-embedding-2,"
+            "RAG_EMBEDDING_DIMENSION=768,RAG_GENERATION_MODEL=gemini-3.5-flash-lite,"
+            "RAG_RELEASE_BUCKET=motionexpaiweb-880586285913-hk-movie-rag-release,"
+            "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
+            f"INSTANCE_CONNECTION_NAME={connection}"
+        ),
+        "--set-secrets": (
+            "DB_PASSWORD=hk-rag-db-password:latest,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:latest"
+        ),
+    }
+
+    def assert_separate_values(call: list[str], expected: dict[str, str]) -> None:
+        for flag, value in expected.items():
+            index = call.index(flag)
+            assert call[index + 1] == value
+            assert not any(argument.startswith(flag + "=") for argument in call)
+
+    assert_separate_values(build_call, {"--tag": expected_image})
+    assert_separate_values(job_call, expected_job_values)
+    assert_separate_values(service_call, expected_service_values)
+    assert "--project=motionexpaiweb" in build_call
+    assert "--project=motionexpaiweb" in job_call
+    assert "--project=motionexpaiweb" in service_call
 
 
 @pytest.mark.parametrize("scenario", ["drift", "prefix-extra"])
