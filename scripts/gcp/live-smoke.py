@@ -1,0 +1,341 @@
+"""Fail-closed deployed demo smoke with secret-safe JSON output."""
+
+from __future__ import annotations
+
+import argparse
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_EXPECTED_COUNTS = {
+    "movies": 4658,
+    "media_assets": 4658,
+    "metadata_passages": 4658,
+    "movie_documents": 2,
+    "pdf_passages": 6,
+    "embeddings": 4664,
+}
+
+
+class SmokeFailure(RuntimeError):
+    """Raised when any live release contract is not proven."""
+
+
+@dataclass(frozen=True)
+class HttpResult:
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+    def json(self) -> Mapping[str, Any]:
+        try:
+            value = json.loads(self.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SmokeFailure("response is not valid UTF-8 JSON") from exc
+        if not isinstance(value, dict):
+            raise SmokeFailure("response JSON is not an object")
+        return value
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
+    parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    args = parser.parse_args()
+
+    checks = _empty_checks()
+    report: dict[str, object] = {
+        "access_code": "[REDACTED]",
+        "base_url": _validated_base_url(args.base_url),
+        "checks": checks,
+        "passed": False,
+        "schema_version": "rag-demo-live-smoke/v1",
+    }
+    try:
+        if not _ENV_NAME.fullmatch(args.access_code_env):
+            raise SmokeFailure("access-code environment variable name is invalid")
+        access_code = os.environ.get(args.access_code_env)
+        if not access_code:
+            raise SmokeFailure("access-code environment variable is missing")
+        if not 0 < args.timeout_seconds <= 120:
+            raise SmokeFailure("timeout must be between 0 and 120 seconds")
+        _execute(report["base_url"], access_code, args.timeout_seconds, checks)
+        report["passed"] = True
+    except SmokeFailure as exc:
+        report["error"] = str(exc)
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        return 1
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+def _execute(base_url: object, access_code: str, timeout: float, checks: dict[str, bool]) -> None:
+    if not isinstance(base_url, str):  # pragma: no cover - constructed locally
+        raise SmokeFailure("base URL is invalid")
+    public = urllib.request.build_opener()
+    health = _request(public, base_url, "GET", "/healthz", timeout=timeout)
+    if health.status != 200 or health.json() != {"status": "ok"}:
+        raise SmokeFailure("public health check failed")
+    checks["public_health"] = True
+
+    rejected_chat = _request(
+        public,
+        base_url,
+        "POST",
+        "/api/chat",
+        payload={"question": "醉拳是哪一年上映？"},
+        timeout=timeout,
+    )
+    if rejected_chat.status != 401:
+        raise SmokeFailure("unauthenticated chat was not rejected")
+    checks["unauthenticated_chat_rejected"] = True
+
+    rejected_poster = _request(
+        public,
+        base_url,
+        "GET",
+        "/api/posters/1978_ZQ_001",
+        timeout=timeout,
+    )
+    if rejected_poster.status != 401:
+        raise SmokeFailure("unauthenticated poster was not rejected")
+    checks["unauthenticated_poster_rejected"] = True
+
+    cookies = http.cookiejar.CookieJar()
+    authenticated = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    login = _request(
+        authenticated,
+        base_url,
+        "POST",
+        "/api/session",
+        payload={"access_code": access_code},
+        timeout=timeout,
+    )
+    if login.status != 204 or not list(cookies):
+        raise SmokeFailure("demo login failed")
+    checks["login"] = True
+
+    config = _request(authenticated, base_url, "GET", "/api/config", timeout=timeout)
+    _assert_config(config)
+    checks["authenticated_config"] = True
+
+    metadata = _chat(authenticated, base_url, "醉拳是哪一年上映，導演是誰？", timeout)
+    _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
+    checks["metadata_answer"] = True
+
+    drunken = _chat(
+        authenticated,
+        base_url,
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        timeout,
+    )
+    _assert_citation_prefix(
+        drunken,
+        "pdf:drunken-master-deep-analysis-v1:p",
+        "1978_ZQ_001",
+    )
+    checks["deep_drunken_master"] = True
+
+    aces = _chat(
+        authenticated,
+        base_url,
+        "《最佳拍檔》的都市動作與喜劇風格有何特色？",
+        timeout,
+    )
+    _assert_citation_prefix(
+        aces,
+        "pdf:aces-go-places-deep-analysis-v1:p",
+        "1982_ZJPD_001",
+    )
+    checks["deep_aces_go_places"] = True
+
+    _assert_poster(authenticated, base_url, "1978_ZQ_001", timeout)
+    checks["poster_drunken_master"] = True
+    _assert_poster(authenticated, base_url, "1982_ZJPD_001", timeout)
+    checks["poster_aces_go_places"] = True
+
+    logout = _request(authenticated, base_url, "DELETE", "/api/session", timeout=timeout)
+    if logout.status != 204:
+        raise SmokeFailure("demo logout failed")
+    checks["logout"] = True
+
+
+def _request(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    payload: Mapping[str, object] | None = None,
+    timeout: float,
+) -> HttpResult:
+    body = None
+    headers = {"Accept": "application/json", "User-Agent": "hk-rag-live-smoke/1"}
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        urllib.parse.urljoin(f"{base_url}/", path.lstrip("/")),
+        data=body,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return HttpResult(response.status, dict(response.headers.items()), response.read())
+    except urllib.error.HTTPError as exc:
+        return HttpResult(exc.code, dict(exc.headers.items()), exc.read())
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SmokeFailure(f"HTTP request failed: {method} {path}") from exc
+
+
+def _assert_config(result: HttpResult) -> None:
+    if result.status != 200:
+        raise SmokeFailure("authenticated config request failed")
+    value = result.json()
+    if (
+        value.get("access_mode") != "restricted_demo"
+        or value.get("rag_release_id") != "v1.2-demo"
+        or value.get("status") != "active"
+        or value.get("embedding_model") != "gemini-embedding-2"
+        or value.get("embedding_dimension") != 768
+        or value.get("generation_model") != "gemini-3.5-flash-lite"
+        or value.get("counts") != _EXPECTED_COUNTS
+    ):
+        raise SmokeFailure("deployed config does not match the release contract")
+
+
+def _chat(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    question: str,
+    timeout: float,
+) -> Mapping[str, Any]:
+    result = _request(
+        opener,
+        base_url,
+        "POST",
+        "/api/chat",
+        payload={"question": question},
+        timeout=timeout,
+    )
+    if result.status != 200:
+        raise SmokeFailure("authenticated chat request failed")
+    value = result.json()
+    if not isinstance(value.get("answer_markdown"), str) or not value["answer_markdown"].strip():
+        raise SmokeFailure("chat answer is empty")
+    return value
+
+
+def _assert_citation(
+    answer: Mapping[str, Any], citation_id: str, movie_id: str, source_kind: str
+) -> None:
+    citations = answer.get("citations")
+    if not isinstance(citations, list):
+        raise SmokeFailure("chat citations are missing")
+    match = next(
+        (
+            item
+            for item in citations
+            if isinstance(item, dict) and item.get("citation_id") == citation_id
+        ),
+        None,
+    )
+    if (
+        match is None
+        or match.get("movie_id") != movie_id
+        or match.get("source_kind") != source_kind
+        or (source_kind == "movie_metadata" and match.get("page_number") is not None)
+    ):
+        raise SmokeFailure("expected citation was not returned")
+
+
+def _assert_citation_prefix(answer: Mapping[str, Any], prefix: str, movie_id: str) -> None:
+    citations = answer.get("citations")
+    if not isinstance(citations, list):
+        raise SmokeFailure("chat citations are missing")
+    matches = [
+        item
+        for item in citations
+        if isinstance(item, dict)
+        and isinstance(item.get("citation_id"), str)
+        and item["citation_id"].startswith(prefix)
+        and item.get("movie_id") == movie_id
+        and item.get("source_kind") == "pdf_page"
+        and isinstance(item.get("page_number"), int)
+        and not isinstance(item.get("page_number"), bool)
+        and item["page_number"] > 0
+    ]
+    if not matches:
+        raise SmokeFailure("expected page-addressed PDF citation was not returned")
+
+
+def _assert_poster(
+    opener: urllib.request.OpenerDirector, base_url: str, movie_id: str, timeout: float
+) -> None:
+    result = _request(
+        opener,
+        base_url,
+        "GET",
+        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}",
+        timeout=timeout,
+    )
+    content_type = result.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    cache_control = result.headers.get("Cache-Control", "").lower()
+    if (
+        result.status != 200
+        or content_type != "image/webp"
+        or len(result.body) < 12
+        or result.body[:4] != b"RIFF"
+        or result.body[8:12] != b"WEBP"
+        or "private" not in cache_control
+        or "no-store" not in cache_control
+    ):
+        raise SmokeFailure("poster proxy contract failed")
+
+
+def _validated_base_url(raw: str) -> str:
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise SmokeFailure("base URL must be an origin without credentials, path, query, or fragment")
+    if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise SmokeFailure("non-local live smoke requires HTTPS")
+    return raw.strip().rstrip("/")
+
+
+def _empty_checks() -> dict[str, bool]:
+    return {
+        "authenticated_config": False,
+        "deep_aces_go_places": False,
+        "deep_drunken_master": False,
+        "login": False,
+        "logout": False,
+        "metadata_answer": False,
+        "poster_aces_go_places": False,
+        "poster_drunken_master": False,
+        "public_health": False,
+        "unauthenticated_chat_rejected": False,
+        "unauthenticated_poster_rejected": False,
+    }
+
+
+if __name__ == "__main__":
+    sys.exit(main())

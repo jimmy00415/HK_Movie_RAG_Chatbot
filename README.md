@@ -1,9 +1,124 @@
-# Hong Kong Movie RAG data foundation
+# Hong Kong Movie minimum verifiable RAG demo
 
-This repository governs Release v1.2 of the Hong Kong movie data foundation. The only
-authorized production-ingestion entrypoint is
-`data/release/v1.2/release_manifest.json`. Recursive discovery of raw folders, staging
-submissions, Quarantine rows, or issue-ledger rows is not a production input.
+This branch adds one access-controlled Vertex AI chatbot vertical slice on top of the governed
+Release v1.2 data foundation. It is intentionally separate from any pre-existing movie product:
+one deterministic RAG bundle, Cloud SQL PostgreSQL/pgvector, one Cloud Run ingestion Job, and one
+Cloud Run API/UI service.
+
+The slice proves these exact boundaries:
+
+- All 4,658 formal movies have one deterministic metadata passage and 768-dimensional embedding.
+- The unchanged 24-movie pilot remains a validation cohort, not a query restriction.
+- Exactly two supplied PDFs add six non-empty page passages: `醉拳` (`1978_ZQ_001`) and
+  `最佳拍檔` (`1982_ZJPD_001`). Every PDF answer must return a page citation.
+- All 4,658 RAG poster-state rows are derived as `is_primary=true`; the original source value is
+  retained as `source_is_primary` for audit. Exactly 4,545 canonical WebPs are available and 113
+  rows deliberately have no object.
+- The operator has confirmed poster-use permission for this demo. Objects still remain in private
+  GCS and are returned only through the authenticated same-origin proxy; no raw GCS URL is exposed.
+- Generation uses `gemini-3.5-flash-lite`; embeddings use `gemini-embedding-2` at 768 dimensions.
+
+This is a minimum verifiable product slice, not a production-readiness, public-CDN, end-user auth,
+or 768-vs-1,536 evaluation claim.
+
+## Build and verify the RAG bundle
+
+The source workspace must contain the immutable Release artifacts, the two hash-bound PDFs, and
+the 4,545 derived WebPs. The bundle builder reads only explicit authorities; it does not recursively
+discover additional PDFs or movies.
+
+```powershell
+uv sync --frozen
+uv run hk-movie-rag build-rag-bundle `
+  --source-root 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' `
+  --config config/rag_demo.yaml `
+  --output 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo'
+uv run hk-movie-rag verify-rag-bundle `
+  'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo\rag_release_manifest.json'
+```
+
+Expected counts are 4,658 movies, 4,658 metadata passages, 4,658 primary poster-state rows,
+4,545 private poster objects, two documents, six PDF passages, and 4,664 total embeddings.
+
+## Reproducible GCP deployment
+
+First inspect deterministic, non-mutating plans:
+
+```powershell
+pwsh scripts/gcp/provision-demo.ps1 `
+  -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
+pwsh scripts/gcp/deploy-demo.ps1 `
+  -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
+```
+
+Then apply provisioning and deployment from a clean tracked worktree:
+
+```powershell
+pwsh scripts/gcp/provision-demo.ps1 `
+  -ProjectId motionexpaiweb -Region us-central1 -Apply
+pwsh scripts/gcp/deploy-demo.ps1 `
+  -ProjectId motionexpaiweb -Region us-central1 `
+  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' -Apply
+```
+
+Provisioning is create-if-absent and fails on incompatible drift. It generates the database and
+demo secrets cryptographically, sends secret versions through stdin, creates no service-account
+key file, and prints no secret value. Deployment rebuilds and verifies the bundle, hashes the exact
+poster allowlist, uploads only private release objects, builds a commit-addressed image, waits for
+ingestion, and emits redacted JSON containing the URL, revision, image digest, and Job execution.
+Neither script deletes resources or makes GCS public.
+
+The exact resources are:
+
+- Project/region: `motionexpaiweb` / `us-central1` (Vertex uses the global endpoint).
+- Cloud SQL: `hk-movie-rag-pg`, PostgreSQL 16, `db-g1-small`, 10 GB SSD, zonal;
+  database/user `hk_movie_rag` / `hk_rag_app`.
+- Private bucket: `motionexpaiweb-880586285913-hk-movie-rag-release`.
+- Artifact Registry repository: `hk-movie-rag`.
+- Runtime identity: `hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com`.
+- Secrets: `hk-rag-db-password`, `hk-rag-demo-key`.
+- Cloud Run Job/service: `hk-movie-rag-ingest`, `hk-movie-rag-demo`.
+
+The service is public only at the Cloud Run invoker layer so the link is reachable. Chat, config,
+and poster routes remain protected by the Secret Manager access code and a short-lived signed
+HTTP-only cookie. This is an operational demo gate, not end-user authentication/authorization.
+
+## Live acceptance
+
+Load the access code into an environment variable without printing it, then run the fail-closed
+smoke against the deployment result URL:
+
+```powershell
+$env:RAG_DEMO_ACCESS_KEY = gcloud secrets versions access latest `
+  --secret=hk-rag-demo-key --project=motionexpaiweb
+uv run python scripts/gcp/live-smoke.py `
+  --base-url 'https://SERVICE-URL.run.app' `
+  --access-code-env RAG_DEMO_ACCESS_KEY
+Remove-Item Env:RAG_DEMO_ACCESS_KEY
+```
+
+The smoke reports redacted JSON and verifies public health, unauthenticated rejection, login,
+active counts/models, one metadata answer, one page-cited answer per PDF, both known WebP posters,
+and logout. The URL is deliverable only after this live smoke passes and a second ingestion run
+proves the active release is idempotent.
+
+## Cost and cleanup boundary
+
+Cloud SQL is the main persistent cost even when Cloud Run scales to zero. GCS, Artifact Registry,
+Vertex embedding/generation, Cloud Build, and Cloud Run add storage or usage-based charges.
+Provisioning therefore requires billing awareness before `-Apply`.
+
+No automated cleanup is included: deletion could remove the only demo database or verified release
+objects. When the demo is no longer needed, separately review the exact Cloud Run service/Job,
+Cloud SQL instance, Artifact Registry repository, release bucket, runtime service account, and two
+secrets before deleting anything. The source archive and Terraform-state buckets are never demo
+cleanup targets.
+
+## Governed Release v1.2 foundation
+
+The only authorized base-data entrypoint is `data/release/v1.2/release_manifest.json`. Recursive
+discovery of raw folders, staging submissions, Quarantine rows, or issue-ledger rows is not a
+production input.
 
 ## Release v1.2 contract
 
@@ -13,8 +128,8 @@ submissions, Quarantine rows, or issue-ledger rows is not a production input.
 - 1,264 Quarantine records and 769 excluded issue rows remain outside production.
 - Poster reconciliation: 4,545 `machine_passed`, 73 `content_conflict`, 9
   `placeholder`, and 31 `missing`.
-- Poster publication remains blocked when rights are unknown, even when technical image
-  checks pass.
+- The parent Release preserves its historical poster-rights field. The RAG demo's confirmed-use
+  decision is additive and does not rewrite that immutable six-artifact Release manifest.
 
 Build and verify the deterministic local Release with:
 
@@ -149,5 +264,6 @@ on-disk `report.json` is the durable JSONL history.
 
 ## Phase boundary
 
-Phase 1 does not implement Cloud SQL, PostgreSQL/pgvector migrations, embeddings, retrieval
-evaluation, a query API, or Cloud Run serving. Those require a separate reviewed plan.
+The original Phase 1 manifest still governs data eligibility and remains unchanged. The minimum
+RAG demo is the separately reviewed consumer implemented here; it does not authorize cleanup,
+public object publication, production SLOs, or integration with another frontend/backend.

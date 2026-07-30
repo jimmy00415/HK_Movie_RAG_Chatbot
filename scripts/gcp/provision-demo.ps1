@@ -1,0 +1,451 @@
+#Requires -Version 7.0
+[CmdletBinding(DefaultParameterSetName = 'Plan')]
+param(
+    [Parameter()]
+    [ValidateSet('motionexpaiweb')]
+    [string]$ProjectId = 'motionexpaiweb',
+
+    [Parameter()]
+    [ValidateSet('us-central1')]
+    [string]$Region = 'us-central1',
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Plan')]
+    [switch]$PlanOnly,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Apply')]
+    [switch]$Apply
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$projectNumber = '880586285913'
+$instance = 'hk-movie-rag-pg'
+$database = 'hk_movie_rag'
+$databaseUser = 'hk_rag_app'
+$bucket = "$ProjectId-$projectNumber-hk-movie-rag-release"
+$repository = 'hk-movie-rag'
+$serviceAccountName = 'hk-rag-runtime'
+$serviceAccount = "$serviceAccountName@$ProjectId.iam.gserviceaccount.com"
+$dbSecret = 'hk-rag-db-password'
+$demoSecret = 'hk-rag-demo-key'
+$job = 'hk-movie-rag-ingest'
+$service = 'hk-movie-rag-demo'
+$apis = @(
+    'run.googleapis.com',
+    'cloudbuild.googleapis.com',
+    'artifactregistry.googleapis.com',
+    'secretmanager.googleapis.com',
+    'sqladmin.googleapis.com',
+    'aiplatform.googleapis.com',
+    'storage.googleapis.com'
+)
+
+$commands = @(
+    "gcloud services enable $($apis -join ' ') --project=$ProjectId",
+    "gcloud iam service-accounts create $serviceAccountName --project=$ProjectId",
+    "gcloud artifacts repositories create $repository --repository-format=docker --location=$Region --project=$ProjectId",
+    "gcloud storage buckets create gs://$bucket --location=$Region --uniform-bucket-level-access --public-access-prevention --project=$ProjectId",
+    "gcloud sql instances create $instance --database-version=POSTGRES_16 --tier=db-g1-small --storage-size=10 --storage-type=SSD --availability-type=zonal --region=$Region --project=$ProjectId",
+    "gcloud secrets create $dbSecret --replication-policy=automatic --project=$ProjectId",
+    "gcloud secrets versions add $dbSecret --data-file=- --project=$ProjectId",
+    "gcloud secrets create $demoSecret --replication-policy=automatic --project=$ProjectId",
+    "gcloud secrets versions add $demoSecret --data-file=- --project=$ProjectId",
+    "gcloud sql databases create $database --instance=$instance --project=$ProjectId",
+    "gcloud sql users create $databaseUser --instance=$instance <secret-from-memory> --project=$ProjectId",
+    "gcloud projects add-iam-policy-binding $ProjectId --member=serviceAccount:$serviceAccount --role=roles/aiplatform.user --project=$ProjectId",
+    "gcloud projects add-iam-policy-binding $ProjectId --member=serviceAccount:$serviceAccount --role=roles/cloudsql.client --project=$ProjectId",
+    "gcloud storage buckets add-iam-policy-binding gs://$bucket --member=serviceAccount:$serviceAccount --role=roles/storage.objectViewer --project=$ProjectId",
+    "gcloud secrets add-iam-policy-binding $dbSecret --member=serviceAccount:$serviceAccount --role=roles/secretmanager.secretAccessor --project=$ProjectId",
+    "gcloud secrets add-iam-policy-binding $demoSecret --member=serviceAccount:$serviceAccount --role=roles/secretmanager.secretAccessor --project=$ProjectId"
+)
+
+function New-ProvisionPlan {
+    param([string]$Mode)
+    [ordered]@{
+        schema_version = 'rag-demo-provision/v1'
+        mode = $Mode
+        project_id = $ProjectId
+        region = $Region
+        apis = $apis
+        cloud_sql_instance = $instance
+        cloud_sql = [ordered]@{
+            database_version = 'POSTGRES_16'
+            tier = 'db-g1-small'
+            storage_gb = 10
+            storage_type = 'SSD'
+            availability_type = 'ZONAL'
+        }
+        database = $database
+        database_user = $databaseUser
+        release_bucket = $bucket
+        artifact_registry = $repository
+        runtime_service_account = $serviceAccount
+        secrets = @($dbSecret, $demoSecret)
+        cloud_run_job = $job
+        cloud_run_service = $service
+        commands = $commands
+    }
+}
+
+if ($PlanOnly) {
+    New-ProvisionPlan -Mode 'plan' | ConvertTo-Json -Depth 8 -Compress
+    exit 0
+}
+
+$gcloudCommand = Get-Command gcloud -ErrorAction Stop
+$script:Gcloud = $gcloudCommand.Source
+
+function New-GcloudStartInfo {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [bool]$RedirectInput = $false
+    )
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    if ([System.IO.Path]::GetExtension($script:Gcloud) -eq '.ps1') {
+        $startInfo.FileName = (Get-Process -Id $PID).Path
+        foreach ($hostArgument in @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Gcloud
+        )) {
+            $startInfo.ArgumentList.Add($hostArgument)
+        }
+    }
+    else {
+        $startInfo.FileName = $script:Gcloud
+    }
+    foreach ($gcloudArgument in $Arguments) {
+        $startInfo.ArgumentList.Add($gcloudArgument)
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardInput = $RedirectInput
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    return $startInfo
+}
+
+function Invoke-Gcloud {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments,
+        [switch]$AllowFailure
+    )
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = New-GcloudStartInfo -Arguments $Arguments
+    try {
+        if (-not $process.Start()) {
+            throw 'gcloud process did not start'
+        }
+        $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        $standardError = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $output = $standardOutput.GetAwaiter().GetResult()
+        $errorOutput = $standardError.GetAwaiter().GetResult()
+        $exitCode = $process.ExitCode
+    }
+    finally {
+        $standardOutput = $null
+        $standardError = $null
+        $errorOutput = $null
+        $process.Dispose()
+    }
+    if ($exitCode -ne 0 -and -not $AllowFailure) {
+        throw "gcloud command failed without exposing command output (exit $exitCode)"
+    }
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $output
+    }
+}
+
+function Invoke-GcloudJson {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $result = Invoke-Gcloud -Arguments ($Arguments + '--format=json')
+    if ([string]::IsNullOrWhiteSpace($result.Output)) {
+        return @()
+    }
+    return @($result.Output | ConvertFrom-Json)
+}
+
+function Invoke-GcloudWithStdin {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$SecretValue
+    )
+    $startInfo = New-GcloudStartInfo -Arguments $Arguments -RedirectInput $true
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) {
+            throw 'gcloud secret-input process did not start'
+        }
+        $process.StandardInput.Write($SecretValue)
+        $process.StandardInput.Close()
+        $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        $standardError = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $null = $standardOutput.GetAwaiter().GetResult()
+        $null = $standardError.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw "gcloud secret-input command failed without exposing command output (exit $($process.ExitCode))"
+        }
+    }
+    finally {
+        $standardOutput = $null
+        $standardError = $null
+        $process.Dispose()
+    }
+}
+
+function New-RandomSecret {
+    $bytes = [byte[]]::new(32)
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Ensure-Secret {
+    param([string]$Name, [object[]]$ExistingSecrets)
+    $exists = $ExistingSecrets | Where-Object {
+        ($_.name -split '/')[-1] -eq $Name
+    }
+    if (-not $exists) {
+        $null = Invoke-Gcloud -Arguments @(
+            'secrets', 'create', $Name,
+            '--replication-policy=automatic',
+            "--project=$ProjectId",
+            '--quiet'
+        )
+    }
+    $versions = Invoke-GcloudJson -Arguments @(
+        'secrets', 'versions', 'list',
+        "--secret=$Name",
+        '--filter=state=ENABLED',
+        "--project=$ProjectId"
+    )
+    if (-not ($versions | Where-Object { $_.state -eq 'ENABLED' })) {
+        $secretValue = New-RandomSecret
+        try {
+            Invoke-GcloudWithStdin -Arguments @(
+                'secrets', 'versions', 'add', $Name,
+                '--data-file=-',
+                "--project=$ProjectId",
+                '--quiet'
+            ) -SecretValue $secretValue
+        }
+        finally {
+            $secretValue = $null
+        }
+    }
+}
+
+function Ensure-ProjectRole {
+    param([string]$Role)
+    $policy = Invoke-GcloudJson -Arguments @(
+        'projects', 'get-iam-policy', $ProjectId,
+        "--project=$ProjectId"
+    )
+    $binding = $policy.bindings | Where-Object { $_.role -eq $Role }
+    if (-not $binding -or $binding.members -notcontains "serviceAccount:$serviceAccount") {
+        $null = Invoke-Gcloud -Arguments @(
+            'projects', 'add-iam-policy-binding', $ProjectId,
+            "--member=serviceAccount:$serviceAccount",
+            "--role=$Role",
+            '--condition=None',
+            "--project=$ProjectId",
+            '--quiet'
+        )
+    }
+}
+
+function Ensure-SecretRole {
+    param([string]$Name)
+    $policy = Invoke-GcloudJson -Arguments @(
+        'secrets', 'get-iam-policy', $Name,
+        "--project=$ProjectId"
+    )
+    $binding = $policy.bindings | Where-Object { $_.role -eq 'roles/secretmanager.secretAccessor' }
+    if (-not $binding -or $binding.members -notcontains "serviceAccount:$serviceAccount") {
+        $null = Invoke-Gcloud -Arguments @(
+            'secrets', 'add-iam-policy-binding', $Name,
+            "--member=serviceAccount:$serviceAccount",
+            '--role=roles/secretmanager.secretAccessor',
+            '--condition=None',
+            "--project=$ProjectId",
+            '--quiet'
+        )
+    }
+}
+
+function Ensure-BucketRole {
+    $policy = Invoke-GcloudJson -Arguments @(
+        'storage', 'buckets', 'get-iam-policy', "gs://$bucket",
+        "--project=$ProjectId"
+    )
+    $binding = $policy.bindings | Where-Object { $_.role -eq 'roles/storage.objectViewer' }
+    if (-not $binding -or $binding.members -notcontains "serviceAccount:$serviceAccount") {
+        $null = Invoke-Gcloud -Arguments @(
+            'storage', 'buckets', 'add-iam-policy-binding', "gs://$bucket",
+            "--member=serviceAccount:$serviceAccount",
+            '--role=roles/storage.objectViewer',
+            "--project=$ProjectId",
+            '--quiet'
+        )
+    }
+}
+
+# Enable only the APIs declared by the approved demo design.
+$enabled = Invoke-GcloudJson -Arguments @(
+    'services', 'list', '--enabled', "--project=$ProjectId"
+)
+$enabledNames = @($enabled | ForEach-Object { $_.config.name })
+$missingApis = @($apis | Where-Object { $_ -notin $enabledNames })
+if ($missingApis.Count -gt 0) {
+    $enableArguments = @('services', 'enable') + $missingApis + @(
+        "--project=$ProjectId", '--quiet'
+    )
+    $null = Invoke-Gcloud -Arguments $enableArguments
+}
+
+$serviceAccounts = Invoke-GcloudJson -Arguments @(
+    'iam', 'service-accounts', 'list', "--project=$ProjectId"
+)
+if (-not ($serviceAccounts | Where-Object { $_.email -eq $serviceAccount })) {
+    $null = Invoke-Gcloud -Arguments @(
+        'iam', 'service-accounts', 'create', $serviceAccountName,
+        '--display-name=HK Movie RAG demo runtime',
+        "--project=$ProjectId",
+        '--quiet'
+    )
+}
+
+$repositories = Invoke-GcloudJson -Arguments @(
+    'artifacts', 'repositories', 'list', "--location=$Region", "--project=$ProjectId"
+)
+$existingRepository = $repositories | Where-Object { $_.name -match "/repositories/$repository$" }
+if (-not $existingRepository) {
+    $null = Invoke-Gcloud -Arguments @(
+        'artifacts', 'repositories', 'create', $repository,
+        '--repository-format=docker',
+        "--location=$Region",
+        '--description=HK Movie minimum RAG demo images',
+        "--project=$ProjectId",
+        '--quiet'
+    )
+}
+elseif ($existingRepository.format -ne 'DOCKER' -or $existingRepository.name -notmatch "/locations/$Region/") {
+    throw 'Artifact Registry repository exists with incompatible configuration'
+}
+
+$buckets = Invoke-GcloudJson -Arguments @('storage', 'buckets', 'list', "--project=$ProjectId")
+$existingBucket = $buckets | Where-Object { $_.name -eq $bucket }
+if (-not $existingBucket) {
+    $null = Invoke-Gcloud -Arguments @(
+        'storage', 'buckets', 'create', "gs://$bucket",
+        "--location=$Region",
+        '--uniform-bucket-level-access',
+        '--public-access-prevention',
+        "--project=$ProjectId",
+        '--quiet'
+    )
+    $existingBucket = (Invoke-GcloudJson -Arguments @(
+        'storage', 'buckets', 'describe', "gs://$bucket", "--project=$ProjectId"
+    ))[0]
+}
+$uniformEnabled = $existingBucket.uniform_bucket_level_access
+$publicPrevention = $existingBucket.public_access_prevention
+if (
+    $existingBucket.location -ne 'US-CENTRAL1' -or
+    $uniformEnabled -ne $true -or
+    $publicPrevention -ne 'enforced'
+) {
+    throw 'release bucket exists with incompatible location or access controls'
+}
+
+$instances = Invoke-GcloudJson -Arguments @('sql', 'instances', 'list', "--project=$ProjectId")
+$existingInstance = $instances | Where-Object { $_.name -eq $instance }
+if (-not $existingInstance) {
+    $null = Invoke-Gcloud -Arguments @(
+        'sql', 'instances', 'create', $instance,
+        '--database-version=POSTGRES_16',
+        '--tier=db-g1-small',
+        '--storage-size=10',
+        '--storage-type=SSD',
+        '--availability-type=zonal',
+        '--no-storage-auto-increase',
+        "--region=$Region",
+        "--project=$ProjectId",
+        '--quiet'
+    )
+    $existingInstance = (Invoke-GcloudJson -Arguments @(
+        'sql', 'instances', 'describe', $instance, "--project=$ProjectId"
+    ))[0]
+}
+$instanceSettings = $existingInstance.settings
+if (
+    $existingInstance.databaseVersion -ne 'POSTGRES_16' -or
+    $existingInstance.region -ne $Region -or
+    $instanceSettings.tier -ne 'db-g1-small' -or
+    [int]$instanceSettings.dataDiskSizeGb -ne 10 -or
+    $instanceSettings.dataDiskType -ne 'PD_SSD' -or
+    $instanceSettings.availabilityType -ne 'ZONAL'
+) {
+    throw 'Cloud SQL instance exists with incompatible immutable demo configuration'
+}
+
+$existingSecrets = Invoke-GcloudJson -Arguments @('secrets', 'list', "--project=$ProjectId")
+Ensure-Secret -Name $dbSecret -ExistingSecrets $existingSecrets
+Ensure-Secret -Name $demoSecret -ExistingSecrets $existingSecrets
+
+$databases = Invoke-GcloudJson -Arguments @(
+    'sql', 'databases', 'list', "--instance=$instance", "--project=$ProjectId"
+)
+if (-not ($databases | Where-Object { $_.name -eq $database })) {
+    $null = Invoke-Gcloud -Arguments @(
+        'sql', 'databases', 'create', $database,
+        "--instance=$instance",
+        "--project=$ProjectId",
+        '--quiet'
+    )
+}
+
+$users = Invoke-GcloudJson -Arguments @(
+    'sql', 'users', 'list', "--instance=$instance", "--project=$ProjectId"
+)
+if (-not ($users | Where-Object { $_.name -eq $databaseUser -and $_.type -eq 'BUILT_IN' })) {
+    $passwordResult = Invoke-Gcloud -Arguments @(
+        'secrets', 'versions', 'access', 'latest',
+        "--secret=$dbSecret",
+        "--project=$ProjectId"
+    )
+    $databasePassword = $passwordResult.Output.Trim()
+    try {
+        if ([string]::IsNullOrWhiteSpace($databasePassword)) {
+            throw 'database password secret has no usable value'
+        }
+        # gcloud SQL user creation has no stdin/password-file option; keep the value in memory,
+        # suppress command output, and never serialize the invocation.
+        $null = Invoke-Gcloud -Arguments @(
+            'sql', 'users', 'create', $databaseUser,
+            "--instance=$instance",
+            "--password=$databasePassword",
+            "--project=$ProjectId",
+            '--quiet'
+        )
+    }
+    finally {
+        $databasePassword = $null
+        $passwordResult = $null
+    }
+}
+
+Ensure-ProjectRole -Role 'roles/aiplatform.user'
+Ensure-ProjectRole -Role 'roles/cloudsql.client'
+Ensure-BucketRole
+Ensure-SecretRole -Name $dbSecret
+Ensure-SecretRole -Name $demoSecret
+
+$result = New-ProvisionPlan -Mode 'apply'
+$result.Remove('commands')
+$result['status'] = 'applied'
+$result | ConvertTo-Json -Depth 8 -Compress
