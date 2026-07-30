@@ -14,7 +14,7 @@ import yaml
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle
+from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
 
 
 @dataclass(frozen=True)
@@ -151,6 +151,31 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     assert first.pdf_passage_count == 2
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
+
+
+def test_bundle_derives_one_primary_rag_poster_per_movie_and_preserves_source_state(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if Phase 1's non-primary state is copied into the one-row-per-movie RAG join."""
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    records = [json.loads(line) for line in result.bundle_path.read_text(encoding="utf-8").splitlines()]
+    posters = [record for record in records if record["record_kind"] == "poster"]
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+
+    assert len(posters) == 3
+    assert all(record["is_primary"] is True for record in posters)
+    assert all(record["source_is_primary"] is False for record in posters)
+    assert all(record["rag_primary_policy"] == "one_state_row_per_movie" for record in posters)
+    assert manifest["counts"]["primary_poster_rows"] == 3
+    assert manifest["poster_derivation"] == {
+        "derived_is_primary": True,
+        "mode": "one_state_row_per_movie",
+        "source_is_primary_field": "source_is_primary",
+    }
+
+    verified = verify_rag_bundle(result.manifest_path)
+    assert verified.poster_row_count == 3
+    assert verified.primary_poster_row_count == 3
 
 
 def test_bundle_rejects_changed_pdf_before_extraction(

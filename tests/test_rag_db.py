@@ -427,7 +427,8 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
     ]
     repository.connection.poster_row = (
         "poster:1978_ZQ_001:v1",
-        "gs://demo/poster.webp",
+        "1978_ZQ_001",
+        "assets/posters/derived/1978_ZQ_001.webp",
         "a" * 64,
         "machine_passed",
         "unknown",
@@ -462,7 +463,8 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
     ]
     assert repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001") == {
         "asset_id": "poster:1978_ZQ_001:v1",
-        "derived_object_uri": "gs://demo/poster.webp",
+        "movie_id": "1978_ZQ_001",
+        "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
         "content_sha256": "a" * 64,
         "quality_status": "machine_passed",
         "rights_status": "unknown",
@@ -512,7 +514,8 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     """Breaks if the proxy cannot verify exact object hash, quality, and rights from the DB."""
     connection.poster_row = (
         "poster:1978_ZQ_001:v1",
-        "gs://private-demo/posters/1978_ZQ_001.webp",
+        "1978_ZQ_001",
+        "assets/posters/derived/1978_ZQ_001.webp",
         "a" * 64,
         "machine_passed",
         "unknown",
@@ -522,7 +525,8 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
 
     assert poster == {
         "asset_id": "poster:1978_ZQ_001:v1",
-        "derived_object_uri": "gs://private-demo/posters/1978_ZQ_001.webp",
+        "movie_id": "1978_ZQ_001",
+        "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
         "content_sha256": "a" * 64,
         "quality_status": "machine_passed",
         "rights_status": "unknown",

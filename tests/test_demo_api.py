@@ -28,6 +28,28 @@ _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 
 
+def _poster_asset(
+    movie_id: str,
+    *,
+    quality_status: str = "machine_passed",
+    derived_object_uri: str | None = None,
+    content_sha256: str = _POSTER_SHA256,
+    rights_status: str = "unknown",
+) -> dict[str, object]:
+    return {
+        "asset_id": f"poster:{movie_id}:v1",
+        "movie_id": movie_id,
+        "derived_object_uri": (
+            f"assets/posters/derived/{movie_id}.webp"
+            if derived_object_uri is None
+            else derived_object_uri
+        ),
+        "content_sha256": content_sha256,
+        "quality_status": quality_status,
+        "rights_status": rights_status,
+    }
+
+
 @dataclass
 class FakeQueryService:
     """External query work is replaced; route validation and serialization stay real."""
@@ -125,41 +147,55 @@ def settings() -> DemoSettings:
 def repository() -> FakeRepository:
     return FakeRepository(
         assets={
-            "1978_ZQ_001": {
-                "asset_id": "poster:1978_ZQ_001:v1",
-                "derived_object_uri": "gs://private-demo-bucket/posters/1978_ZQ_001.webp",
-                "content_sha256": _POSTER_SHA256,
-                "quality_status": "machine_passed",
-                "rights_status": "unknown",
-            },
-            "manual_movie": {
-                "asset_id": "poster:manual_movie:v1",
-                "derived_object_uri": "gs://private-demo-bucket/posters/manual_movie.webp",
-                "content_sha256": _POSTER_SHA256,
-                "quality_status": "manual_approved",
-                "rights_status": "restricted",
-            },
-            "conflicted_movie": {
-                "asset_id": "poster:conflicted_movie:v1",
-                "derived_object_uri": "gs://private-demo-bucket/posters/conflicted.webp",
-                "content_sha256": _POSTER_SHA256,
-                "quality_status": "conflicted",
-                "rights_status": "unknown",
-            },
-            "wrong_bucket": {
-                "asset_id": "poster:wrong_bucket:v1",
-                "derived_object_uri": "gs://attacker-controlled/poster.webp",
-                "content_sha256": _POSTER_SHA256,
-                "quality_status": "machine_passed",
-                "rights_status": "unknown",
-            },
-            "wrong_hash": {
-                "asset_id": "poster:wrong_hash:v1",
-                "derived_object_uri": "gs://private-demo-bucket/posters/wrong.webp",
-                "content_sha256": "0" * 64,
-                "quality_status": "machine_passed",
-                "rights_status": "unknown",
-            },
+            "1978_ZQ_001": _poster_asset("1978_ZQ_001"),
+            "1982_ZJPD_001": _poster_asset("1982_ZJPD_001"),
+            "manual_movie": _poster_asset(
+                "manual_movie",
+                quality_status="manual_approved",
+                rights_status="restricted",
+            ),
+            "conflicted_movie": _poster_asset(
+                "conflicted_movie", quality_status="content_conflict"
+            ),
+            "wrong_hash": _poster_asset("wrong_hash", content_sha256="0" * 64),
+            "absolute_gs": _poster_asset(
+                "absolute_gs",
+                derived_object_uri=(
+                    "gs://private-demo-bucket/assets/posters/derived/absolute_gs.webp"
+                ),
+            ),
+            "absolute_path": _poster_asset(
+                "absolute_path",
+                derived_object_uri="/assets/posters/derived/absolute_path.webp",
+            ),
+            "parent_path": _poster_asset(
+                "parent_path",
+                derived_object_uri="assets/posters/derived/../parent_path.webp",
+            ),
+            "alternate_prefix": _poster_asset(
+                "alternate_prefix",
+                derived_object_uri="posters/alternate_prefix.webp",
+            ),
+            "wrong_movie": _poster_asset(
+                "wrong_movie",
+                derived_object_uri="assets/posters/derived/1978_ZQ_001.webp",
+            ),
+            "wrong_extension": _poster_asset(
+                "wrong_extension",
+                derived_object_uri="assets/posters/derived/wrong_extension.png",
+            ),
+            "query_key": _poster_asset(
+                "query_key",
+                derived_object_uri="assets/posters/derived/query_key.webp?download=1",
+            ),
+            "fragment_key": _poster_asset(
+                "fragment_key",
+                derived_object_uri="assets/posters/derived/fragment_key.webp#other",
+            ),
+            "redirect_uri": _poster_asset(
+                "redirect_uri",
+                derived_object_uri="https://example.invalid/redirect_uri.webp",
+            ),
         }
     )
 
@@ -474,7 +510,7 @@ def test_chat_rejects_non_same_origin_movie_media_even_if_a_dependency_regresses
     assert "untrusted.invalid" not in response.text
 
 
-@pytest.mark.parametrize("movie_id", ["1978_ZQ_001", "manual_movie"])
+@pytest.mark.parametrize("movie_id", ["1978_ZQ_001", "1982_ZJPD_001", "manual_movie"])
 def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers(
     client: TestClient,
     login: Any,
@@ -492,7 +528,7 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     assert response.headers["etag"] == '"poster-etag"'
     assert response.headers["cache-control"] == "private, no-store"
     assert response.headers["x-rag-rights-status"] in {"unknown", "restricted"}
-    expected_name = f"posters/{movie_id}.webp"
+    expected_name = f"assets/posters/derived/{movie_id}.webp"
     assert storage.calls[-1][:3] == ("private-demo-bucket", expected_name, _POSTER_SHA256)
     assert "gs://" not in str(response.headers)
 
@@ -502,8 +538,16 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     [
         "/api/posters/conflicted_movie",
         "/api/posters/missing_movie",
-        "/api/posters/wrong_bucket",
         "/api/posters/wrong_hash",
+        "/api/posters/absolute_gs",
+        "/api/posters/absolute_path",
+        "/api/posters/parent_path",
+        "/api/posters/alternate_prefix",
+        "/api/posters/wrong_movie",
+        "/api/posters/wrong_extension",
+        "/api/posters/query_key",
+        "/api/posters/fragment_key",
+        "/api/posters/redirect_uri",
         "/api/posters/%2E%2E%2Fsecret",
         "/api/posters/bad%00id",
     ],
@@ -518,6 +562,35 @@ def test_poster_proxy_rejects_conflict_missing_tampering_and_never_accepts_objec
 
     assert response.status_code in {404, 422}
     assert "gs://" not in response.text
+
+
+def test_all_113_nonapproved_release_rows_are_unavailable_without_storage_reads(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    storage: FakePosterStorage,
+) -> None:
+    """Breaks if missing/conflict/placeholder rows enter the 4,545-object allowlist."""
+    statuses = ("content_conflict", "missing", "placeholder")
+    assets = {
+        f"unavailable_{index:03d}": _poster_asset(
+            f"unavailable_{index:03d}", quality_status=statuses[index % len(statuses)]
+        )
+        for index in range(113)
+    }
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=FakeRepository(assets=assets),
+        poster_storage=storage,
+    )
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        statuses_seen = [
+            test_client.get(f"/api/posters/{movie_id}").status_code for movie_id in assets
+        ]
+
+    assert statuses_seen == [404] * 113
+    assert storage.calls == []
 
 
 def test_logout_deletes_session_and_relocks_data_routes(client: TestClient, login: Any) -> None:
@@ -544,12 +617,17 @@ def test_explicit_offline_factory_runs_same_auth_chat_and_poster_contract_withou
             == 204
         )
         answer = test_client.post("/api/chat", json={"question": "醉拳的視覺美學？"})
-        poster = test_client.get("/api/posters/1978_ZQ_001")
+        drunken_poster = test_client.get("/api/posters/1978_ZQ_001")
+        aces_poster = test_client.get("/api/posters/1982_ZJPD_001")
+        unavailable = test_client.get("/api/posters/unavailable_movie")
 
     assert answer.status_code == 200
     assert answer.json()["citations"][0]["page_number"] == 2
-    assert poster.status_code == 200
-    assert poster.headers["content-type"].startswith("image/")
+    assert drunken_poster.status_code == 200
+    assert aces_poster.status_code == 200
+    assert drunken_poster.headers["content-type"].startswith("image/")
+    assert aces_poster.headers["content-type"].startswith("image/")
+    assert unavailable.status_code == 404
 
 
 def test_offline_factory_refuses_cloud_run_environment() -> None:

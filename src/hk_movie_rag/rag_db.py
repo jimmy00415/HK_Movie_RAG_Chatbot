@@ -572,7 +572,7 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT asset_id, derived_object_uri, content_sha256,
+                SELECT asset_id, movie_id, derived_object_uri, content_sha256,
                        payload ->> 'quality_status' AS quality_status,
                        COALESCE(NULLIF(payload ->> 'rights_status', ''), 'unknown')
                            AS rights_status
@@ -588,14 +588,15 @@ class RagRepository:
             row = cursor.fetchone()
         if row is None:
             return None
-        if len(row) != 5:
+        if len(row) != 6:
             raise RagDatabaseError("poster asset record is invalid")
         return {
             "asset_id": row[0],
-            "derived_object_uri": row[1],
-            "content_sha256": row[2],
-            "quality_status": row[3],
-            "rights_status": row[4],
+            "movie_id": row[1],
+            "derived_object_uri": row[2],
+            "content_sha256": row[3],
+            "quality_status": row[4],
+            "rights_status": row[5],
         }
 
     def release_stats(self, release_id: str) -> ReleaseStats:

@@ -32,6 +32,12 @@ _MOVIE_FIELDS = (
     "data_source",
 )
 _KIND_ORDER = {"movie": 0, "poster": 1, "document": 2, "passage": 3}
+_RAG_PRIMARY_POLICY = "one_state_row_per_movie"
+_POSTER_DERIVATION = {
+    "derived_is_primary": True,
+    "mode": _RAG_PRIMARY_POLICY,
+    "source_is_primary_field": "source_is_primary",
+}
 
 
 class RagBundleError(ValueError):
@@ -44,6 +50,7 @@ class RagBundleResult:
     bundle_path: Path
     movie_count: int
     poster_row_count: int
+    primary_poster_row_count: int
     metadata_passage_count: int
     document_count: int
     pdf_passage_count: int
@@ -58,6 +65,7 @@ class VerifiedRagBundle:
     rag_release_id: str
     movie_count: int
     poster_row_count: int
+    primary_poster_row_count: int
     metadata_passage_count: int
     document_count: int
     pdf_passage_count: int
@@ -126,6 +134,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
             "size_bytes": len(bundle_bytes),
         },
         "counts": counts,
+        "poster_derivation": _POSTER_DERIVATION,
         "models": {
             "embedding_model": _required_text(config, "embedding_model"),
             "embedding_dimension": _required_int(config, "embedding_dimension"),
@@ -143,6 +152,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         bundle_path=bundle_path,
         movie_count=counts["movies"],
         poster_row_count=counts["poster_rows"],
+        primary_poster_row_count=counts["primary_poster_rows"],
         metadata_passage_count=counts["metadata_passages"],
         document_count=counts["documents"],
         pdf_passage_count=counts["pdf_passages"],
@@ -166,6 +176,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         raise RagBundleError("bundle SHA-256 mismatch")
     records = list(_iter_records(bundle_path))
     _require_order(records)
+    _require_poster_derivation(records)
     observed = _record_counts(records)
     counts = _mapping(manifest, "counts")
     if observed != {key: _required_int(counts, key) for key in observed}:
@@ -177,6 +188,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         rag_release_id=_required_text(manifest, "rag_release_id"),
         movie_count=observed["movies"],
         poster_row_count=observed["poster_rows"],
+        primary_poster_row_count=observed["primary_poster_rows"],
         metadata_passage_count=observed["metadata_passages"],
         document_count=observed["documents"],
         pdf_passage_count=observed["pdf_passages"],
@@ -259,7 +271,19 @@ def _records(
     records: list[dict[str, object]] = []
     for movie_id, movie in movies.items():
         records.append({"record_kind": "movie", **movie})
-        records.append({"record_kind": "poster", **posters[movie_id]})
+        source_poster = dict(posters[movie_id])
+        source_is_primary = source_poster.get("is_primary")
+        if not isinstance(source_is_primary, bool):
+            raise RagBundleError("parent poster is_primary must be boolean")
+        records.append(
+            {
+                "record_kind": "poster",
+                **source_poster,
+                "source_is_primary": source_is_primary,
+                "is_primary": True,
+                "rag_primary_policy": _RAG_PRIMARY_POLICY,
+            }
+        )
         body = "\n".join(f"{field}: {movie[field]}" for field in _MOVIE_FIELDS)
         records.append(
             {
@@ -308,10 +332,25 @@ def _record_counts(records: Sequence[Mapping[str, object]]) -> dict[str, int]:
     return {
         "movies": sum(record["record_kind"] == "movie" for record in records),
         "poster_rows": sum(record["record_kind"] == "poster" for record in records),
+        "primary_poster_rows": sum(
+            record["record_kind"] == "poster" and record.get("is_primary") is True
+            for record in records
+        ),
         "metadata_passages": sum(record.get("passage_kind") == "metadata" for record in records),
         "documents": sum(record["record_kind"] == "document" for record in records),
         "pdf_passages": sum(record.get("passage_kind") == "pdf" for record in records),
     }
+
+
+def _require_poster_derivation(records: Sequence[Mapping[str, object]]) -> None:
+    posters = [record for record in records if record.get("record_kind") == "poster"]
+    if not posters or any(
+        record.get("is_primary") is not True
+        or not isinstance(record.get("source_is_primary"), bool)
+        or record.get("rag_primary_policy") != _RAG_PRIMARY_POLICY
+        for record in posters
+    ):
+        raise RagBundleError("bundle poster primary derivation is invalid")
 
 
 def _declared_path(

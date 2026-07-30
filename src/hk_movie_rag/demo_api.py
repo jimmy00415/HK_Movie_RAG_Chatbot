@@ -12,7 +12,6 @@ from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from io import BytesIO
 from typing import IO, Protocol, cast
-from urllib.parse import urlsplit
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -435,7 +434,7 @@ def create_app(
             asset = services.repository.get_poster_asset(services.settings.release_id, movie_id)
         except Exception as exc:
             raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
-        identity = _approved_poster_identity(asset, services.settings.poster_bucket)
+        identity = _approved_poster_identity(asset, movie_id)
         if identity is None:
             raise HTTPException(status_code=404, detail="poster not found")
         object_name, expected_sha256, rights_status = identity
@@ -575,7 +574,7 @@ def _valid_movie_card(movie: object) -> bool:
 
 def _approved_poster_identity(
     asset: Mapping[str, object] | None,
-    expected_bucket: str,
+    requested_movie_id: str,
 ) -> tuple[str, str, str] | None:
     if not isinstance(asset, Mapping):
         return None
@@ -583,29 +582,20 @@ def _approved_poster_identity(
     rights_status = asset.get("rights_status")
     content_sha256 = asset.get("content_sha256")
     object_uri = asset.get("derived_object_uri")
+    asset_movie_id = asset.get("movie_id")
+    canonical_object_name = f"assets/posters/derived/{requested_movie_id}.webp"
     if (
-        quality_status not in _APPROVED_POSTER_STATES
+        asset_movie_id != requested_movie_id
+        or quality_status not in _APPROVED_POSTER_STATES
         or not isinstance(rights_status, str)
         or _SAFE_HEADER_VALUE.fullmatch(rights_status) is None
         or not isinstance(content_sha256, str)
         or _SHA256.fullmatch(content_sha256) is None
         or not isinstance(object_uri, str)
+        or object_uri != canonical_object_name
     ):
         return None
-    parsed = urlsplit(object_uri)
-    if (
-        parsed.scheme != "gs"
-        or parsed.netloc != expected_bucket
-        or parsed.query
-        or parsed.fragment
-        or not parsed.path.startswith("/")
-        or parsed.path.startswith("//")
-    ):
-        return None
-    object_name = parsed.path[1:]
-    if not object_name or "\x00" in object_name:
-        return None
-    return object_name, content_sha256, rights_status
+    return canonical_object_name, content_sha256, rights_status
 
 
 def _valid_poster_content(content: object, expected_sha256: str) -> bool:
@@ -706,11 +696,12 @@ class _OfflineRepository:
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
         del release_id
-        if movie_id != "1978_ZQ_001":
+        if movie_id not in {"1978_ZQ_001", "1982_ZJPD_001"}:
             return None
         return {
-            "asset_id": "poster:1978_ZQ_001:offline",
-            "derived_object_uri": "gs://offline-private-bucket/posters/1978_ZQ_001.png",
+            "asset_id": f"poster:{movie_id}:offline",
+            "movie_id": movie_id,
+            "derived_object_uri": f"assets/posters/derived/{movie_id}.webp",
             "content_sha256": hashlib.sha256(_OFFLINE_POSTER).hexdigest(),
             "quality_status": "machine_passed",
             "rights_status": "unknown",
@@ -728,7 +719,11 @@ class _OfflinePosterStorage:
     ) -> PosterContent:
         if (
             bucket_name != "offline-private-bucket"
-            or object_name != "posters/1978_ZQ_001.png"
+            or object_name
+            not in {
+                "assets/posters/derived/1978_ZQ_001.webp",
+                "assets/posters/derived/1982_ZJPD_001.webp",
+            }
             or expected_sha256 != hashlib.sha256(_OFFLINE_POSTER).hexdigest()
             or len(_OFFLINE_POSTER) > max_bytes
         ):

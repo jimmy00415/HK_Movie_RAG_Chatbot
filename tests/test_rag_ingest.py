@@ -559,7 +559,13 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
 ) -> None:
     records = [
         {"record_kind": "movie", "movie_id": "movie-1"},
-        {"record_kind": "poster", "movie_id": "movie-1"},
+        {
+            "record_kind": "poster",
+            "movie_id": "movie-1",
+            "is_primary": True,
+            "source_is_primary": False,
+            "rag_primary_policy": "one_state_row_per_movie",
+        },
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-1"},
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-2"},
         {
@@ -599,9 +605,15 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
         "counts": {
             "movies": 1,
             "poster_rows": 1,
+            "primary_poster_rows": 1,
             "metadata_passages": 1,
             "documents": 2,
             "pdf_passages": 2,
+        },
+        "poster_derivation": {
+            "derived_is_primary": True,
+            "mode": "one_state_row_per_movie",
+            "source_is_primary_field": "source_is_primary",
         },
         "models": {
             "embedding_model": "gemini-embedding-2",

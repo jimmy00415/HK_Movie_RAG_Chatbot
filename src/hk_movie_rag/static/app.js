@@ -72,12 +72,17 @@ accessForm.addEventListener("submit", async (event) => {
 });
 
 logoutButton.addEventListener("click", async () => {
+  logoutButton.disabled = true;
+  chatError.textContent = "";
   try {
     await requestJson("/api/session", { method: "DELETE" });
-  } finally {
     conversation.replaceChildren(paragraph("答案會在這裡顯示，並附上資料庫引用。", "empty-state"));
     releaseSummary.textContent = "";
     showAuthenticated(false);
+  } catch (error) {
+    chatError.textContent = "暫時無法登出，請再試一次。";
+  } finally {
+    logoutButton.disabled = false;
   }
 });
 
@@ -108,7 +113,7 @@ questionForm.addEventListener("submit", async (event) => {
   } catch (error) {
     if (error.status === 401) {
       showAuthenticated(false);
-      chatError.textContent = "工作階段已結束，請重新登入。";
+      accessError.textContent = "工作階段已結束，請重新登入。";
     } else if (error.status === 422) {
       chatError.textContent = "問題格式不正確，請縮短後再試。";
     } else {
@@ -168,6 +173,15 @@ function renderMovie(movie) {
     image.src = movie.poster_url;
     image.alt = `${movie.chinese_title || movie.movie_id} 海報（受限演示）`;
     image.loading = "lazy";
+    image.addEventListener("error", () => {
+      const unavailable = document.createElement("div");
+      const title = movie.chinese_title || movie.english_title || movie.movie_id;
+      unavailable.className = "poster-unavailable";
+      unavailable.setAttribute("role", "status");
+      unavailable.setAttribute("aria-label", `${title}海報暫不可用`);
+      unavailable.textContent = "海報暫不可用";
+      image.replaceWith(unavailable);
+    });
     card.append(image);
   }
   const details = document.createElement("div");
