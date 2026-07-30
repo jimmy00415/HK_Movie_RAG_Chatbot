@@ -87,10 +87,7 @@ responses = {
     ],
     ("secrets", "versions", "access", "latest"): os.environ["FAKE_DB_PASSWORD"],
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
-    ("sql", "users", "list"): (
-        [{"name": "hk_rag_app", "type": "BUILT_IN"}]
-        if os.environ["FAKE_USER_EXISTS"] == "1" else []
-    ),
+    ("sql", "users", "list"): json.loads(os.environ["FAKE_SQL_USERS_JSON"]),
     ("auth", "print-access-token"): os.environ["FAKE_ACCESS_TOKEN"],
     ("projects", "get-iam-policy", project): {"bindings": [
         {"role": "roles/aiplatform.user", "members": [member]},
@@ -213,6 +210,7 @@ def _run_apply(
     *,
     user_exists: bool,
     endpoint: str,
+    sql_users: list[dict[str, Any]] | None = None,
     allow_test_endpoint: bool = True,
     process_timeout_seconds: int | None = None,
     pytest_context: bool = True,
@@ -223,7 +221,9 @@ def _run_apply(
     env["FAKE_GCLOUD_LOG"] = str(log)
     env["FAKE_DB_PASSWORD"] = _PASSWORD
     env["FAKE_ACCESS_TOKEN"] = _TOKEN
-    env["FAKE_USER_EXISTS"] = "1" if user_exists else "0"
+    if sql_users is None:
+        sql_users = [{"name": "hk_rag_app", "type": "BUILT_IN"}] if user_exists else []
+    env["FAKE_SQL_USERS_JSON"] = json.dumps(sql_users)
     if allow_test_endpoint:
         env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
     else:
@@ -294,6 +294,126 @@ def test_existing_user_password_uses_admin_api_put_and_waits_for_operation(
         "/sql/v1beta4/projects/motionexpaiweb/operations/operation-user-1",
     ]
     assert all(call["authorization"] == f"Bearer {_TOKEN}" for call in api_calls)
+
+
+def test_existing_user_without_type_uses_exact_live_identity_shape(tmp_path: Path) -> None:
+    live_user = {
+        "etag": "fixture-etag",
+        "host": "",
+        "instance": "hk-movie-rag-pg",
+        "kind": "sql#user",
+        "name": "hk_rag_app",
+        "project": "motionexpaiweb",
+    }
+    with _sql_admin_server() as (endpoint, api_calls):
+        result, _ = _run_apply(
+            tmp_path,
+            user_exists=True,
+            endpoint=endpoint,
+            sql_users=[live_user],
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["method"] for call in api_calls] == ["PUT", "GET", "GET"]
+
+
+def test_non_target_user_preserves_fresh_create_path(tmp_path: Path) -> None:
+    other_user = {
+        "etag": "fixture-etag",
+        "host": "",
+        "instance": "hk-movie-rag-pg",
+        "kind": "sql#user",
+        "name": "postgres",
+        "project": "motionexpaiweb",
+    }
+    with _sql_admin_server() as (endpoint, api_calls):
+        result, _ = _run_apply(
+            tmp_path,
+            user_exists=False,
+            endpoint=endpoint,
+            sql_users=[other_user],
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [call["method"] for call in api_calls] == ["POST", "GET", "GET"]
+
+
+@pytest.mark.parametrize(
+    "sql_users",
+    [
+        [{"name": "hk_rag_app", "type": "CLOUD_IAM_USER"}],
+        [
+            {"name": "hk_rag_app", "type": "BUILT_IN"},
+            {"name": "hk_rag_app", "type": "BUILT_IN"},
+        ],
+        [
+            {
+                "etag": "fixture-etag",
+                "host": "%",
+                "instance": "hk-movie-rag-pg",
+                "kind": "sql#user",
+                "name": "hk_rag_app",
+                "project": "motionexpaiweb",
+            }
+        ],
+        [
+            {
+                "etag": "fixture-etag",
+                "host": "",
+                "instance": "hk-movie-rag-pg",
+                "kind": "unexpected-kind",
+                "name": "hk_rag_app",
+                "project": "motionexpaiweb",
+            }
+        ],
+        [
+            {
+                "etag": "fixture-etag",
+                "host": "",
+                "instance": "other-instance",
+                "kind": "sql#user",
+                "name": "hk_rag_app",
+                "project": "motionexpaiweb",
+            }
+        ],
+        [
+            {
+                "etag": "fixture-etag",
+                "host": "",
+                "instance": "hk-movie-rag-pg",
+                "kind": "sql#user",
+                "name": "hk_rag_app",
+                "project": "other-project",
+            }
+        ],
+    ],
+    ids=[
+        "explicit-non-built-in",
+        "duplicate-target",
+        "wrong-host",
+        "wrong-kind",
+        "wrong-instance",
+        "wrong-project",
+    ],
+)
+def test_incompatible_or_ambiguous_target_user_is_rejected_before_password_access(
+    tmp_path: Path,
+    sql_users: list[dict[str, Any]],
+) -> None:
+    with _sql_admin_server() as (endpoint, api_calls):
+        result, gcloud_calls = _run_apply(
+            tmp_path,
+            user_exists=True,
+            endpoint=endpoint,
+            sql_users=sql_users,
+        )
+
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "Cloud SQL user exists with incompatible or ambiguous identity" in combined
+    assert _PASSWORD not in combined
+    assert not any(call[:4] == ["secrets", "versions", "access", "latest"] for call in gcloud_calls)
+    assert api_calls == []
 
 
 def test_missing_user_is_created_atomically_with_admin_api_post(tmp_path: Path) -> None:

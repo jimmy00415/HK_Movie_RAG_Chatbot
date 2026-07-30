@@ -715,9 +715,46 @@ if (-not ($databases | Where-Object { $_.name -eq $database })) {
 $users = @(Invoke-GcloudJson -Arguments @(
     'sql', 'users', 'list', "--instance=$instance", "--project=$ProjectId"
 ))
-$databaseUserExists = $null -ne ($users | Where-Object {
-    $_.name -eq $databaseUser -and $_.type -eq 'BUILT_IN'
+$targetUsers = @($users | Where-Object {
+    $null -ne $_ -and
+    $null -ne $_.PSObject.Properties['name'] -and
+    [string]$_.PSObject.Properties['name'].Value -ceq $databaseUser
 })
+$databaseUserExists = $false
+if ($targetUsers.Count -gt 1) {
+    throw 'Cloud SQL user exists with incompatible or ambiguous identity'
+}
+if ($targetUsers.Count -eq 1) {
+    $targetUser = $targetUsers[0]
+    $typeProperty = $targetUser.PSObject.Properties['type']
+    if ($null -ne $typeProperty) {
+        if ([string]$typeProperty.Value -cne 'BUILT_IN') {
+            throw 'Cloud SQL user exists with incompatible or ambiguous identity'
+        }
+    }
+    else {
+        $etagProperty = $targetUser.PSObject.Properties['etag']
+        $hostProperty = $targetUser.PSObject.Properties['host']
+        $instanceProperty = $targetUser.PSObject.Properties['instance']
+        $kindProperty = $targetUser.PSObject.Properties['kind']
+        $projectProperty = $targetUser.PSObject.Properties['project']
+        if (
+            $null -eq $etagProperty -or
+            [string]::IsNullOrWhiteSpace([string]$etagProperty.Value) -or
+            $null -eq $hostProperty -or
+            [string]$hostProperty.Value -cne '' -or
+            $null -eq $instanceProperty -or
+            [string]$instanceProperty.Value -cne $instance -or
+            $null -eq $kindProperty -or
+            [string]$kindProperty.Value -cne 'sql#user' -or
+            $null -eq $projectProperty -or
+            [string]$projectProperty.Value -cne $ProjectId
+        ) {
+            throw 'Cloud SQL user exists with incompatible or ambiguous identity'
+        }
+    }
+    $databaseUserExists = $true
+}
 $passwordResult = Invoke-Gcloud -Arguments @(
     'secrets', 'versions', 'access', 'latest',
     "--secret=$dbSecret",
