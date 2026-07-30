@@ -57,8 +57,8 @@ $commands = @(
     "gcloud secrets create $demoSecret --replication-policy=automatic --project=$ProjectId",
     "gcloud secrets versions add $demoSecret --data-file=- --project=$ProjectId",
     "gcloud sql databases create $database --instance=$instance --project=$ProjectId",
-    "gcloud sql users create $databaseUser --instance=$instance --project=$ProjectId",
-    "gcloud sql users set-password $databaseUser --instance=$instance --prompt-for-password --project=$ProjectId",
+    "gcloud auth print-access-token --project=$ProjectId",
+    "Cloud SQL Admin v1beta4 users.insert/users.update over HTTPS for $databaseUser --project=$ProjectId",
     "gcloud projects add-iam-policy-binding $ProjectId --member=serviceAccount:$serviceAccount --role=roles/aiplatform.user --project=$ProjectId",
     "gcloud projects add-iam-policy-binding $ProjectId --member=serviceAccount:$serviceAccount --role=roles/cloudsql.client --project=$ProjectId",
     "gcloud storage buckets add-iam-policy-binding gs://$bucket --member=serviceAccount:$serviceAccount --role=roles/storage.objectViewer --project=$ProjectId",
@@ -103,6 +103,40 @@ if ($PlanOnly) {
 
 $gcloudCommand = Get-Command gcloud -ErrorAction Stop
 $script:Gcloud = $gcloudCommand.Source
+
+function Get-SqlAdminApiBaseUri {
+    $productionUri = [System.Uri]::new('https://sqladmin.googleapis.com')
+    $testUriValue = $env:RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI
+    if ([string]::IsNullOrWhiteSpace($testUriValue)) {
+        return $productionUri
+    }
+    if ($env:RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API -cne '1') {
+        throw 'test Cloud SQL Admin API endpoint requires explicit opt-in'
+    }
+    if ([string]::IsNullOrWhiteSpace($env:PYTEST_CURRENT_TEST)) {
+        throw 'test Cloud SQL Admin API endpoint requires active pytest context'
+    }
+    try {
+        $testUri = [System.Uri]::new($testUriValue)
+    }
+    catch {
+        throw 'test Cloud SQL Admin API endpoint is invalid'
+    }
+    if (
+        -not $testUri.IsAbsoluteUri -or
+        $testUri.Scheme -cne 'http' -or
+        -not $testUri.IsLoopback -or
+        -not [string]::IsNullOrEmpty($testUri.UserInfo) -or
+        -not [string]::IsNullOrEmpty($testUri.Query) -or
+        -not [string]::IsNullOrEmpty($testUri.Fragment) -or
+        $testUri.AbsolutePath -ne '/'
+    ) {
+        throw 'test Cloud SQL Admin API endpoint must be an unqualified HTTP loopback origin'
+    }
+    return $testUri
+}
+
+$script:SqlAdminApiBaseUri = (Get-SqlAdminApiBaseUri).AbsoluteUri.TrimEnd('/')
 
 function New-GcloudStartInfo {
     param(
@@ -231,6 +265,151 @@ function Invoke-GcloudJson {
         return @()
     }
     return ($result.Output | ConvertFrom-Json)
+}
+
+function Invoke-SqlAdminRequest {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('GET', 'POST', 'PUT')][string]$Method,
+        [Parameter(Mandatory = $true)][System.Uri]$Uri,
+        [Parameter(Mandatory = $true)][string]$AccessToken,
+        [Parameter()][System.Collections.IDictionary]$Body,
+        [Parameter(Mandatory = $true)][ValidateRange(1, 3600)][int]$TimeoutSeconds
+    )
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [System.TimeSpan]::FromSeconds($TimeoutSeconds)
+    $request = [System.Net.Http.HttpRequestMessage]::new(
+        [System.Net.Http.HttpMethod]::new($Method),
+        $Uri
+    )
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
+        'Bearer', $AccessToken
+    )
+    $jsonBody = $null
+    if ($null -ne $Body) {
+        $jsonBody = $Body | ConvertTo-Json -Depth 4 -Compress
+        $request.Content = [System.Net.Http.StringContent]::new(
+            $jsonBody,
+            [System.Text.Encoding]::UTF8,
+            'application/json'
+        )
+    }
+    try {
+        try {
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        }
+        catch {
+            throw 'Cloud SQL Admin API request failed without exposing request or response content'
+        }
+        try {
+            if (-not $response.IsSuccessStatusCode) {
+                $statusCode = [int]$response.StatusCode
+                throw "Cloud SQL Admin API request failed without exposing request or response content (HTTP $statusCode)"
+            }
+            try {
+                $responseText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $parsed = $responseText | ConvertFrom-Json
+            }
+            catch {
+                throw 'Cloud SQL Admin API returned an invalid response without exposing its content'
+            }
+            if ($null -eq $parsed) {
+                throw 'Cloud SQL Admin API returned an invalid response without exposing its content'
+            }
+            return $parsed
+        }
+        finally {
+            $responseText = $null
+            $response.Dispose()
+        }
+    }
+    finally {
+        $jsonBody = $null
+        $request.Dispose()
+        $client.Dispose()
+    }
+}
+
+function Wait-SqlAdminOperation {
+    param(
+        [Parameter(Mandatory = $true)][object]$Operation,
+        [Parameter(Mandatory = $true)][string]$AccessToken
+    )
+    $operationName = [string]$Operation.name
+    if ([string]::IsNullOrWhiteSpace($operationName)) {
+        throw 'Cloud SQL Admin API returned an operation without a usable name'
+    }
+    $deadline = [System.DateTimeOffset]::UtcNow.AddSeconds($ProcessTimeoutSeconds)
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $operationSegment = [System.Uri]::EscapeDataString($operationName)
+    $operationUri = [System.Uri]::new(
+        "$script:SqlAdminApiBaseUri/sql/v1beta4/projects/$projectSegment/operations/$operationSegment"
+    )
+    while ([string]$Operation.status -ne 'DONE') {
+        $remaining = $deadline - [System.DateTimeOffset]::UtcNow
+        if ($remaining.TotalSeconds -le 0) {
+            throw "Cloud SQL Admin API operation timed out after $ProcessTimeoutSeconds seconds"
+        }
+        if ([string]$Operation.status -notin @('PENDING', 'RUNNING')) {
+            throw 'Cloud SQL Admin API operation returned an invalid status'
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(1000, [int]$remaining.TotalMilliseconds))
+        $remaining = $deadline - [System.DateTimeOffset]::UtcNow
+        if ($remaining.TotalSeconds -le 0) {
+            throw "Cloud SQL Admin API operation timed out after $ProcessTimeoutSeconds seconds"
+        }
+        $requestTimeout = [Math]::Max(1, [Math]::Min(
+            $ProcessTimeoutSeconds,
+            [int][Math]::Ceiling($remaining.TotalSeconds)
+        ))
+        $Operation = Invoke-SqlAdminRequest -Method 'GET' -Uri $operationUri `
+            -AccessToken $AccessToken -TimeoutSeconds $requestTimeout
+    }
+    if (
+        $null -ne $Operation.PSObject.Properties['error'] -and
+        $null -ne $Operation.error -and
+        @($Operation.error.errors).Count -gt 0
+    ) {
+        throw 'Cloud SQL Admin API operation failed without exposing error details'
+    }
+}
+
+function Set-CloudSqlBuiltInUserPassword {
+    param(
+        [Parameter(Mandatory = $true)][string]$Password,
+        [Parameter(Mandatory = $true)][bool]$UserExists
+    )
+    $tokenResult = Invoke-Gcloud -Arguments @(
+        'auth', 'print-access-token', "--project=$ProjectId"
+    )
+    $accessToken = $tokenResult.Output.Trim()
+    if ([string]::IsNullOrWhiteSpace($accessToken)) {
+        throw 'gcloud auth returned no usable access token'
+    }
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $instanceSegment = [System.Uri]::EscapeDataString($instance)
+    $userSegment = [System.Uri]::EscapeDataString($databaseUser)
+    $userUriValue = "$script:SqlAdminApiBaseUri/sql/v1beta4/projects/$projectSegment/instances/$instanceSegment/users"
+    $method = 'POST'
+    if ($UserExists) {
+        $method = 'PUT'
+        $userUriValue = "$userUriValue`?name=$userSegment"
+    }
+    $body = [ordered]@{
+        name = $databaseUser
+        password = $Password
+        type = 'BUILT_IN'
+    }
+    try {
+        $operation = Invoke-SqlAdminRequest -Method $method -Uri ([System.Uri]::new($userUriValue)) `
+            -AccessToken $accessToken -Body $body -TimeoutSeconds $ProcessTimeoutSeconds
+        Wait-SqlAdminOperation -Operation $operation -AccessToken $accessToken
+    }
+    finally {
+        $body = $null
+        $operation = $null
+        $accessToken = $null
+        $tokenResult = $null
+    }
 }
 
 function Invoke-GcloudWithStdin {
@@ -531,16 +710,9 @@ if (-not ($databases | Where-Object { $_.name -eq $database })) {
 $users = @(Invoke-GcloudJson -Arguments @(
     'sql', 'users', 'list', "--instance=$instance", "--project=$ProjectId"
 ))
-if (-not ($users | Where-Object { $_.name -eq $databaseUser -and $_.type -eq 'BUILT_IN' })) {
-    # The installed SDK supports prompt input only for set-password. Create an unusable interim
-    # user, then converge both fresh and partial states through the same stdin-only password path.
-    $null = Invoke-Gcloud -Arguments @(
-        'sql', 'users', 'create', $databaseUser,
-        "--instance=$instance",
-        "--project=$ProjectId",
-        '--quiet'
-    )
-}
+$databaseUserExists = $null -ne ($users | Where-Object {
+    $_.name -eq $databaseUser -and $_.type -eq 'BUILT_IN'
+})
 $passwordResult = Invoke-Gcloud -Arguments @(
     'secrets', 'versions', 'access', 'latest',
     "--secret=$dbSecret",
@@ -551,13 +723,8 @@ try {
     if ([string]::IsNullOrWhiteSpace($databasePassword)) {
         throw 'database password secret has no usable value'
     }
-    Invoke-GcloudWithStdin -Arguments @(
-        'sql', 'users', 'set-password', $databaseUser,
-        "--instance=$instance",
-        '--prompt-for-password',
-        "--project=$ProjectId",
-        '--quiet'
-    ) -SecretValue $databasePassword -AppendNewline
+    Set-CloudSqlBuiltInUserPassword -Password $databasePassword `
+        -UserExists $databaseUserExists
 }
 finally {
     $databasePassword = $null

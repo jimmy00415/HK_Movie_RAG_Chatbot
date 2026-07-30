@@ -31,6 +31,42 @@ def _powershell() -> str:
     return executable
 
 
+@contextmanager
+def _provision_sql_admin_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    calls: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self._mutation("POST")
+
+        def do_PUT(self) -> None:
+            self._mutation("PUT")
+
+        def _mutation(self, method: str) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            calls.append({"method": method, "path": self.path, "body": json.loads(raw)})
+            body = json.dumps({"name": "fixture-operation", "status": "DONE"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}", calls
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 def _run_plan(script: Path, tmp_path: Path) -> dict[str, Any]:
     before = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*"))
     result = subprocess.run(
@@ -158,7 +194,7 @@ responses = {
     ("secrets", "describe", "hk-rag-demo-key"): {"replication": {"automatic": {}}},
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
     ("sql", "users", "list"): [{"name": "hk_rag_app", "type": "BUILT_IN"}],
-    ("sql", "users", "set-password", "hk_rag_app"): {},
+    ("auth", "print-access-token"): "fake-access-token",
     ("projects", "get-iam-policy", project): {"bindings": [
         {"role": "roles/aiplatform.user", "members": [member]},
         {"role": "roles/cloudsql.client", "members": [member]},
@@ -177,8 +213,6 @@ if key not in responses:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
     raise SystemExit(9)
 print("gcloud informational stderr", file=sys.stderr)
-if key == ("sql", "users", "set-password", "hk_rag_app"):
-    assert sys.stdin.readline().rstrip("\\r\\n") == "db-secret-value"
 value = responses[key]
 print(value if isinstance(value, str) else json.dumps(value))
 """.strip()
@@ -197,27 +231,29 @@ print(value if isinstance(value, str) else json.dumps(value))
     env = os.environ.copy()
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_GCLOUD_LOG"] = str(log)
-
-    result = subprocess.run(
-        [
-            _powershell(),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(PROVISION),
-            "-ProjectId",
-            "motionexpaiweb",
-            "-Region",
-            "us-central1",
-            "-Apply",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-    )
+    with _provision_sql_admin_server() as (endpoint, api_calls):
+        env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
+        env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        result = subprocess.run(
+            [
+                _powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(PROVISION),
+                "-ProjectId",
+                "motionexpaiweb",
+                "-Region",
+                "us-central1",
+                "-Apply",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "db-secret-value" not in result.stdout + result.stderr
@@ -235,9 +271,10 @@ print(value if isinstance(value, str) else json.dumps(value))
     assert not any(
         tuple(call[: len(prefix)]) == prefix for call in calls for prefix in forbidden_mutating
     )
-    password_calls = [call for call in calls if call[:3] == ["sql", "users", "set-password"]]
-    assert len(password_calls) == 1
-    assert "--prompt-for-password" in password_calls[0]
+    assert not any(call[:3] == ["sql", "users", "create"] for call in calls)
+    assert not any(call[:3] == ["sql", "users", "set-password"] for call in calls)
+    assert [call["method"] for call in api_calls] == ["PUT"]
+    assert api_calls[0]["body"]["password"] == "db-secret-value"
     assert all(not argument.startswith("--password") for call in calls for argument in call)
     assert all("db-secret-value" not in argument for call in calls for argument in call)
 
@@ -311,6 +348,7 @@ responses = {
     ("secrets", "versions", "access", "latest"): "db-secret-value",
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}] if partial else [],
     ("sql", "users", "list"): [],
+    ("auth", "print-access-token"): "fake-access-token",
     ("projects", "get-iam-policy", project): unconditional_project if partial else {"bindings": []},
     ("storage", "buckets", "get-iam-policy", f"gs://{bucket}"): (
         unconditional_bucket if partial else {"bindings": []}
@@ -327,7 +365,6 @@ mutating = {
     ("artifacts", "repositories", "create"), ("storage", "buckets", "create"),
     ("sql", "instances", "create"), ("secrets", "create"),
     ("secrets", "versions", "add"), ("sql", "databases", "create"),
-    ("sql", "users", "create"), ("sql", "users", "set-password"),
     ("projects", "add-iam-policy-binding"),
     ("storage", "buckets", "add-iam-policy-binding"),
     ("secrets", "add-iam-policy-binding"),
@@ -337,10 +374,6 @@ if key[:3] == ("secrets", "versions", "add"):
     value = sys.stdin.read()
     assert value and "\n" not in value and "\r" not in value
     stdin_kind = "secret-version"
-elif key[:3] == ("sql", "users", "set-password"):
-    value = sys.stdin.readline().rstrip("\r\n")
-    assert value == "db-secret-value"
-    stdin_kind = "sql-password"
 with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps({"args": args, "stdin_kind": stdin_kind}) + "\n")
 if key in responses:
@@ -363,43 +396,46 @@ else:
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_GCLOUD_LOG"] = str(log)
     env["FAKE_SCENARIO"] = scenario
-    result = subprocess.run(
-        [
-            _powershell(),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(PROVISION),
-            "-ProjectId",
-            "motionexpaiweb",
-            "-Region",
-            "us-central1",
-            "-Apply",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=60,
-    )
+    with _provision_sql_admin_server() as (endpoint, api_calls):
+        env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
+        env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        result = subprocess.run(
+            [
+                _powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(PROVISION),
+                "-ProjectId",
+                "motionexpaiweb",
+                "-Region",
+                "us-central1",
+                "-Apply",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=60,
+        )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "db-secret-value" not in result.stdout + result.stderr
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     calls = [entry["args"] for entry in entries]
     assert all(not arg.startswith("--password") for call in calls for arg in call)
     assert all("db-secret-value" not in arg for call in calls for arg in call)
-    password_calls = [call for call in calls if call[:3] == ["sql", "users", "set-password"]]
-    assert len(password_calls) == 1 and "--prompt-for-password" in password_calls[0]
-    assert [entry["stdin_kind"] for entry in entries].count("sql-password") == 1
+    assert not any(call[:3] == ["sql", "users", "create"] for call in calls)
+    assert not any(call[:3] == ["sql", "users", "set-password"] for call in calls)
+    assert [call["method"] for call in api_calls] == ["POST"]
+    assert api_calls[0]["body"]["password"] == "db-secret-value"
     if scenario == "fresh":
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 2
         assert any(call[:3] == ["sql", "instances", "create"] for call in calls)
     else:
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 0
         assert not any(call[:3] == ["sql", "instances", "create"] for call in calls)
-    assert any(call[:3] == ["sql", "users", "create"] for call in calls)
 
 
 def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: Path) -> None:

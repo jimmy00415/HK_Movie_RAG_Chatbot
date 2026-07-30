@@ -63,10 +63,15 @@ pwsh scripts/gcp/deploy-demo.ps1 `
 
 Provisioning is create-if-absent and fails on incompatible drift. It generates the database and
 demo secrets cryptographically, sends secret versions through stdin, creates no service-account
-key file, and prints no secret value. Deployment rebuilds and verifies the bundle, hashes the exact
-poster allowlist, uploads only private release objects, builds a commit-addressed image, waits for
-ingestion, and emits redacted JSON containing the URL, revision, image digest, and Job execution.
-Neither script deletes resources or makes GCS public.
+key file, and prints no secret value. The database password is written through the official Cloud
+SQL Admin HTTPS API with an in-memory request body; it is never passed to `gcloud` or a child-process
+argument. Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, uploads
+only private release objects, and submits a commit-addressed image context extracted solely from
+`git archive HEAD` into a validated temporary directory. Untracked and ignored workspace files
+cannot enter Cloud Build. Before ingestion it rejects any active execution, starts exactly one Job
+without a client-side wait, and polls that named execution read-only for up to 24 hours. It then
+emits redacted JSON containing the URL, revision, image digest, and Job execution. Neither script
+deletes resources or makes GCS public.
 
 The exact resources are:
 

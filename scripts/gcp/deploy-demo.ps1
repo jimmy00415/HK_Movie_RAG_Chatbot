@@ -15,6 +15,14 @@ param(
     [Parameter()]
     [string]$BundleDirectory = '',
 
+    [Parameter(DontShow = $true)]
+    [ValidateRange(0, 60000)]
+    [int]$TestJobPollMilliseconds = 0,
+
+    [Parameter(DontShow = $true)]
+    [ValidateRange(0, 86400)]
+    [int]$TestJobDeadlineSeconds = 0,
+
     [Parameter(Mandatory = $true, ParameterSetName = 'Plan')]
     [switch]$PlanOnly,
 
@@ -110,6 +118,21 @@ $BundleDirectory = $bundlePathCandidate
 
 $gcloudCommand = Get-Command gcloud -ErrorAction Stop
 $script:Gcloud = $gcloudCommand.Source
+$jobPollMilliseconds = 15000
+$jobDeadlineSeconds = 86400
+if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
+    if (
+        $TestJobPollMilliseconds -eq 0 -or
+        $TestJobDeadlineSeconds -eq 0 -or
+        $env:RAG_DEMO_TEST_MODE -ne 'offline-fake-gcloud' -or
+        [string]::IsNullOrWhiteSpace($env:PYTEST_CURRENT_TEST) -or
+        [System.IO.Path]::GetExtension($script:Gcloud) -ne '.ps1'
+    ) {
+        throw 'Job polling overrides are restricted to the offline pytest fake-gcloud gate'
+    }
+    $jobPollMilliseconds = $TestJobPollMilliseconds
+    $jobDeadlineSeconds = $TestJobDeadlineSeconds
+}
 
 function New-GcloudStartInfo {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
@@ -321,6 +344,196 @@ function Invoke-Local {
     return $output
 }
 
+function Assert-TemporaryBuildRoot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $temporaryBase = [System.IO.Path]::GetFullPath(
+        [System.IO.Path]::GetTempPath()
+    ).TrimEnd([System.IO.Path]::DirectorySeparatorChar)
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    $item = Get-Item -LiteralPath $resolved -Force
+    if (
+        -not $item.PSIsContainer -or
+        ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        [System.IO.Path]::GetDirectoryName($resolved) -ne $temporaryBase -or
+        [System.IO.Path]::GetFileName($resolved) -notmatch '^hk-rag-build-[0-9a-f]{32}$'
+    ) {
+        throw 'temporary Cloud Build root failed its exact safety boundary'
+    }
+    return $resolved
+}
+
+function New-TemporaryBuildRoot {
+    $temporaryBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+    $candidate = Join-Path $temporaryBase "hk-rag-build-$([Guid]::NewGuid().ToString('N'))"
+    if (Test-Path -LiteralPath $candidate) {
+        throw 'temporary Cloud Build root unexpectedly already exists'
+    }
+    $null = New-Item -ItemType Directory -Path $candidate
+    return Assert-TemporaryBuildRoot -Path $candidate
+}
+
+function Assert-CommittedBuildContext {
+    param([Parameter(Mandatory = $true)][string]$ContextPath)
+    $resolvedContext = (Resolve-Path -LiteralPath $ContextPath).Path
+    if (Test-Path -LiteralPath (Join-Path $resolvedContext '.git')) {
+        throw 'committed Cloud Build context contains Git control data'
+    }
+    foreach ($entry in Get-ChildItem -LiteralPath $resolvedContext -Recurse -Force) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'committed Cloud Build context contains a reparse entry'
+        }
+        $relative = [System.IO.Path]::GetRelativePath(
+            $resolvedContext, $entry.FullName
+        ).Replace([System.IO.Path]::DirectorySeparatorChar, '/')
+        $segments = @($relative -split '/')
+        if (
+            -not $entry.PSIsContainer -and
+            (
+                $entry.Name -eq '.env' -or
+                $entry.Extension -eq '.pem' -or
+                $entry.Name -match '^(?:key|.*_key)\.json$' -or
+                $segments -contains 'credentials'
+            )
+        ) {
+            throw 'committed Cloud Build context contains a forbidden credential path'
+        }
+    }
+    foreach ($requiredPath in @('Dockerfile', 'pyproject.toml', 'uv.lock', 'src')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $resolvedContext $requiredPath))) {
+            throw 'committed Cloud Build context is missing an image input'
+        }
+    }
+}
+
+function Remove-TemporaryBuildRoot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $validated = Assert-TemporaryBuildRoot -Path $Path
+    Remove-Item -LiteralPath $validated -Recurse -Force
+}
+
+function Get-ObjectProperty {
+    param(
+        [AllowNull()][object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ($null -eq $Object) {
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Get-ControlledExecutionName {
+    param([Parameter(Mandatory = $true)][object]$Execution)
+    $name = Get-ObjectProperty -Object $Execution -Name 'name'
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        $metadata = Get-ObjectProperty -Object $Execution -Name 'metadata'
+        $name = Get-ObjectProperty -Object $metadata -Name 'name'
+    }
+    if (
+        $name -notmatch '^[A-Za-z0-9._:/-]+$' -or
+        $name -notmatch '(?:^|/)executions/[A-Za-z0-9._-]+$'
+    ) {
+        throw 'Cloud Run Job returned an invalid execution identity'
+    }
+    return [string]$name
+}
+
+function Get-ExecutionCompletedStatus {
+    param([Parameter(Mandatory = $true)][object]$Execution)
+    $completionStatus = [string](Get-ObjectProperty -Object $Execution -Name 'completionStatus')
+    if ($completionStatus -eq 'EXECUTION_SUCCEEDED') {
+        return 'True'
+    }
+    if ($completionStatus -in @('EXECUTION_FAILED', 'EXECUTION_CANCELLED')) {
+        return 'False'
+    }
+    if ($completionStatus -in @(
+        'COMPLETION_STATUS_UNSPECIFIED', 'EXECUTION_RUNNING', 'EXECUTION_PENDING'
+    )) {
+        return 'Unknown'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($completionStatus)) {
+        throw 'Cloud Run Job execution returned an invalid completionStatus'
+    }
+    $statusObject = Get-ObjectProperty -Object $Execution -Name 'status'
+    $conditionsValue = Get-ObjectProperty -Object $statusObject -Name 'conditions'
+    if ($null -eq $conditionsValue) {
+        $conditionsValue = Get-ObjectProperty -Object $Execution -Name 'conditions'
+    }
+    $conditions = @($conditionsValue)
+    $completed = @($conditions | Where-Object {
+        (Get-ObjectProperty -Object $_ -Name 'type') -eq 'Completed'
+    })
+    if ($completed.Count -gt 1) {
+        throw 'Cloud Run Job execution returned duplicate Completed conditions'
+    }
+    if ($completed.Count -eq 0) {
+        return 'Unknown'
+    }
+    $status = [string](Get-ObjectProperty -Object $completed[0] -Name 'status')
+    if ([string]::IsNullOrWhiteSpace($status)) {
+        $state = [string](Get-ObjectProperty -Object $completed[0] -Name 'state')
+        $status = switch ($state) {
+            'CONDITION_SUCCEEDED' { 'True' }
+            'CONDITION_FAILED' { 'False' }
+            'CONDITION_PENDING' { 'Unknown' }
+            'CONDITION_RECONCILING' { 'Unknown' }
+            'STATE_UNSPECIFIED' { 'Unknown' }
+            default { throw 'Cloud Run Job execution returned an invalid Completed state' }
+        }
+    }
+    if ($status -notin @('True', 'False', 'Unknown')) {
+        throw 'Cloud Run Job execution returned an invalid Completed status'
+    }
+    return $status
+}
+
+function Assert-NoActiveJobExecution {
+    $executions = @(Invoke-GcloudJson -Arguments @(
+        'run', 'jobs', 'executions', 'list',
+        "--job=$job",
+        "--region=$Region",
+        "--project=$ProjectId"
+    ) -TimeoutSeconds 300)
+    foreach ($candidate in $executions) {
+        $candidateName = Get-ControlledExecutionName -Execution $candidate
+        if ((Get-ExecutionCompletedStatus -Execution $candidate) -eq 'Unknown') {
+            throw "Cloud Run Job already has active execution $candidateName"
+        }
+    }
+}
+
+function Wait-JobExecution {
+    param([Parameter(Mandatory = $true)][string]$ExecutionName)
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $execution = Invoke-GcloudJson -Arguments @(
+            'run', 'jobs', 'executions', 'describe', $ExecutionName,
+            "--region=$Region",
+            "--project=$ProjectId"
+        ) -TimeoutSeconds 300
+        $observedName = Get-ControlledExecutionName -Execution $execution
+        if ($observedName -ne $ExecutionName) {
+            throw "Cloud Run Job execution identity drifted from $ExecutionName"
+        }
+        $completedStatus = Get-ExecutionCompletedStatus -Execution $execution
+        if ($completedStatus -eq 'True') {
+            return $ExecutionName
+        }
+        if ($completedStatus -eq 'False') {
+            throw "Cloud Run Job execution $ExecutionName completed unsuccessfully"
+        }
+        if ($stopwatch.Elapsed.TotalSeconds -ge $jobDeadlineSeconds) {
+            throw "Cloud Run Job execution $ExecutionName exceeded the controlled polling deadline"
+        }
+        Start-Sleep -Milliseconds $jobPollMilliseconds
+    }
+}
+
 function Assert-ExactBundleContract {
     param([object]$Verification)
     if (
@@ -493,12 +706,26 @@ if (Compare-Object -ReferenceObject $expectedPosterObjects -DifferenceObject @(
 }
 
 $image = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:$gitSha"
-$null = Invoke-Gcloud -Arguments @(
-    'builds', 'submit', $repoRoot,
-    "--tag=$image",
-    "--project=$ProjectId",
-    '--quiet'
-)
+$temporaryBuildRoot = New-TemporaryBuildRoot
+try {
+    $archivePath = Join-Path $temporaryBuildRoot 'committed-source.zip'
+    $buildContext = Join-Path $temporaryBuildRoot 'context'
+    $null = Invoke-Local -Executable 'git' -Arguments @(
+        'archive', '--format=zip', "--output=$archivePath", 'HEAD'
+    ) -WorkingDirectory $repoRoot -TimeoutSeconds 300
+    $null = New-Item -ItemType Directory -Path $buildContext
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $buildContext)
+    Assert-CommittedBuildContext -ContextPath $buildContext
+    $null = Invoke-Gcloud -Arguments @(
+        'builds', 'submit', $buildContext,
+        "--tag=$image",
+        "--project=$ProjectId",
+        '--quiet'
+    )
+}
+finally {
+    Remove-TemporaryBuildRoot -Path $temporaryBuildRoot
+}
 $imageDescription = Invoke-GcloudJson -Arguments @(
     'artifacts', 'docker', 'images', 'describe', $image,
     "--project=$ProjectId"
@@ -545,17 +772,15 @@ $null = Invoke-Gcloud -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
+Assert-NoActiveJobExecution
 $execution = Invoke-GcloudJson -Arguments @(
     'run', 'jobs', 'execute', $job,
     "--region=$Region",
-    '--wait',
     "--project=$ProjectId",
     '--quiet'
 )
-$executionName = $execution.metadata.name
-if ([string]::IsNullOrWhiteSpace($executionName)) {
-    throw 'Cloud Run Job completed without an execution identity'
-}
+$executionName = Get-ControlledExecutionName -Execution $execution
+$null = Wait-JobExecution -ExecutionName $executionName
 
 $serviceEnvironment = @(
     "GOOGLE_CLOUD_PROJECT=$ProjectId",

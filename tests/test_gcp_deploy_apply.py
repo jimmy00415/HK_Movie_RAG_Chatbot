@@ -181,15 +181,65 @@ elif key[:2] == ("storage", "ls"):
         print(f"gs://{bucket}/assets/posters/derived/rogue.txt")
     raise SystemExit(0)
 elif key[:2] == ("builds", "submit"):
+    context = pathlib.Path(key[2]).resolve()
+    repo = pathlib.Path(os.environ["FAKE_REPO_ROOT"]).resolve()
+    forbidden = [
+        context / "src" / ".env",
+        context / "src" / "nested" / "private.pem",
+        context / "src" / "key.json",
+        context / "credentials" / "service-account.json",
+        context / ".git",
+    ]
+    if context == repo or not (context / "src" / "app.py").is_file() or any(
+        path.exists() for path in forbidden
+    ):
+        print("build context is not the clean committed archive", file=sys.stderr)
+        raise SystemExit(9)
     value = {}
 elif key[:4] == ("artifacts", "docker", "images", "describe"):
     value = {"image_summary": {"digest": "sha256:" + "a" * 64}}
 elif key[:3] == ("sql", "instances", "describe"):
     value = {"connectionName": f"{project}:us-central1:hk-movie-rag-pg"}
+elif key[:4] == ("run", "jobs", "executions", "list"):
+    if scenario == "job-active":
+        value = [{
+            "name": "projects/motionexpaiweb/locations/us-central1/jobs/"
+                    "hk-movie-rag-ingest/executions/already-running",
+            "completionStatus": "EXECUTION_RUNNING",
+        }]
+    else:
+        value = []
 elif key[:3] == ("run", "jobs", "deploy"):
     value = {}
 elif key[:3] == ("run", "jobs", "execute"):
-    value = {"metadata": {"name": "executions/fake-success"}}
+    execution_name = "projects/motionexpaiweb/locations/us-central1/jobs/" \
+                     "hk-movie-rag-ingest/executions/fake-execution"
+    value = {"name": execution_name} if scenario == "existing" else {
+        "metadata": {"name": execution_name}
+    }
+elif key[:4] == ("run", "jobs", "executions", "describe"):
+    prior_describes = sum(
+        event["tool"] == "gcloud"
+        and event["args"][:4] == ["run", "jobs", "executions", "describe"]
+        for event in prior
+    )
+    if scenario == "job-failure":
+        status = "False"
+    elif scenario == "job-timeout" or prior_describes == 0:
+        status = "Unknown"
+    else:
+        status = "True"
+    if scenario == "existing":
+        state = "CONDITION_SUCCEEDED" if status == "True" else "CONDITION_RECONCILING"
+        value = {
+            "name": key[4],
+            "conditions": [{"type": "Completed", "state": state}],
+        }
+    else:
+        value = {
+            "metadata": {"name": key[4]},
+            "status": {"conditions": [{"type": "Completed", "status": status}]},
+        }
 elif key[:2] == ("run", "deploy"):
     value = {}
 elif key[:3] == ("run", "services", "describe"):
@@ -224,11 +274,27 @@ def deploy_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object
     shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
     (repo / "config").mkdir()
     (repo / "config" / "rag_demo.yaml").write_text("fixture: true\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("SAFE = True\n", encoding="utf-8")
+    (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(
+        ".env\n*.pem\nkey.json\n*_key.json\ncredentials/\n", encoding="utf-8"
+    )
     _git(repo, "init")
     _git(repo, "config", "user.email", "tests@example.invalid")
     _git(repo, "config", "user.name", "tests")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "fixture")
+    (repo / "src" / ".env").write_text("SECRET=ignored\n", encoding="utf-8")
+    (repo / "src" / "nested").mkdir()
+    (repo / "src" / "nested" / "private.pem").write_text("ignored pem\n", encoding="utf-8")
+    (repo / "src" / "key.json").write_text('{"ignored":"key"}\n', encoding="utf-8")
+    (repo / "credentials").mkdir()
+    (repo / "credentials" / "service-account.json").write_text(
+        '{"ignored":"credential"}\n', encoding="utf-8"
+    )
     source = temp / "source"
     bundle_dir, movie_ids = _write_release_fixture(source)
     bin_dir = temp / "bin"
@@ -256,6 +322,8 @@ def _run_apply(
     env["FAKE_DEPLOY_SCENARIO"] = scenario
     env["FAKE_EVENT_LOG"] = str(log)
     env["FAKE_BUNDLE_DIR"] = str(fixture["bundle_dir"])
+    env["FAKE_REPO_ROOT"] = str(Path(fixture["script"]).parents[2])
+    env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
     result = subprocess.run(
         [
             _powershell(),
@@ -272,6 +340,10 @@ def _run_apply(
             str(fixture["source"]),
             "-BundleDirectory",
             str(fixture["bundle_dir"]),
+            "-TestJobPollMilliseconds",
+            "10",
+            "-TestJobDeadlineSeconds",
+            "1",
             "-Apply",
         ],
         check=False,
@@ -309,6 +381,97 @@ def test_current_sdk_accepts_immutable_storage_preconditions() -> None:
         assert "--if-generation-match" in result.stdout
 
 
+def test_current_sdk_supports_nonblocking_job_start_list_and_describe() -> None:
+    gcloud = shutil.which("gcloud")
+    if gcloud is None:
+        pytest.skip("gcloud is unavailable")
+    expectations = [
+        ([gcloud, "run", "jobs", "execute", "--help"], ["--async", "--wait"]),
+        ([gcloud, "run", "jobs", "executions", "list", "--help"], ["--job"]),
+        ([gcloud, "run", "jobs", "executions", "describe", "--help"], ["EXECUTION"]),
+    ]
+    for command, expected in expectations:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        synopsis = result.stdout.split("DESCRIPTION", 1)[0]
+        assert all(flag in synopsis for flag in expected)
+
+    source = DEPLOY.read_text(encoding="utf-8")
+    execute_block = source.split("'run', 'jobs', 'execute'", 1)[1].split(")", 1)[0]
+    assert "--wait" not in execute_block and "--async" not in execute_block
+    assert "'run', 'jobs', 'executions', 'list'" in source
+    assert "'run', 'jobs', 'executions', 'describe'" in source
+
+
+def test_deploy_rejects_tracked_and_staged_dirt_before_archive(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    script_dir = repo / "scripts" / "gcp"
+    script_dir.mkdir(parents=True)
+    shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
+    (repo / "config").mkdir()
+    config = repo / "config" / "rag_demo.yaml"
+    config.write_text("fixture: clean\n", encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "tests@example.invalid")
+    _git(repo, "config", "user.name", "tests")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fixture")
+    source = tmp_path / "source"
+    source.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    marker = tmp_path / "gcloud-called"
+    (fake_bin / "gcloud.ps1").write_text(
+        f'Set-Content -LiteralPath "{marker}" -Value called\nexit 97\n', encoding="utf-8"
+    )
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                _powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(script_dir / DEPLOY.name),
+                "-ProjectId",
+                "motionexpaiweb",
+                "-Region",
+                "us-central1",
+                "-SourceRoot",
+                str(source),
+                "-Apply",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
+
+    config.write_text("fixture: tracked-dirty\n", encoding="utf-8")
+    tracked = run()
+    assert tracked.returncode != 0
+    assert "clean worktree" in tracked.stderr
+    assert not marker.exists()
+
+    _git(repo, "add", str(config.relative_to(repo)))
+    staged = run()
+    assert staged.returncode != 0
+    assert "clean worktree" in staged.stderr
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("scenario", ["fresh", "existing"])
 def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     deploy_fixture: dict[str, object], scenario: str
@@ -329,6 +492,25 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert "--if-generation-match=0" in rsync
     assert not any(call[:3] == ["storage", "objects", "update"] for call in gcloud_calls)
     assert not any("delete" in call for call in gcloud_calls)
+    build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
+    build_context = Path(build_call[2])
+    assert build_context != Path(deploy_fixture["script"]).parents[2]
+    assert not build_context.exists()
+    execution_list_index = next(
+        index
+        for index, call in enumerate(gcloud_calls)
+        if call[:4] == ["run", "jobs", "executions", "list"]
+    )
+    execution_start_index = next(
+        index for index, call in enumerate(gcloud_calls) if call[:3] == ["run", "jobs", "execute"]
+    )
+    execute_call = gcloud_calls[execution_start_index]
+    assert execution_list_index < execution_start_index
+    assert "--wait" not in execute_call and "--async" not in execute_call
+    describe_calls = [
+        call for call in gcloud_calls if call[:4] == ["run", "jobs", "executions", "describe"]
+    ]
+    assert len(describe_calls) == 2
 
     first_gcloud = next(index for index, event in enumerate(events) if event["tool"] == "gcloud")
     assert [event["args"][2] for event in events[:first_gcloud]] == [
@@ -340,9 +522,9 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert prefixes.index(("storage", "buckets", "describe")) < prefixes.index(
         ("storage", "rsync", str(deploy_fixture["source"]) + "\\assets\\posters\\derived")
     )
-    assert prefixes.index(
-        ("builds", "submit", str(Path(deploy_fixture["script"]).parents[2]))
-    ) < prefixes.index(("run", "jobs", "deploy"))
+    assert prefixes.index(("builds", "submit", str(build_context))) < prefixes.index(
+        ("run", "jobs", "deploy")
+    )
     assert prefixes.index(("run", "jobs", "execute")) < prefixes.index(
         ("run", "deploy", "hk-movie-rag-demo")
     )
@@ -361,3 +543,19 @@ def test_deploy_fails_closed_on_immutable_or_reserved_prefix_drift(
     if scenario == "drift":
         assert not any(call[:2] in (["storage", "cp"], ["storage", "rsync"]) for call in calls)
     assert not any(call[:2] == ["builds", "submit"] for call in calls)
+
+
+@pytest.mark.parametrize("scenario", ["job-failure", "job-timeout", "job-active"])
+def test_deploy_prevents_overlapping_job_and_fails_on_terminal_or_deadline(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    execution_starts = [call for call in calls if call[:3] == ["run", "jobs", "execute"]]
+    if scenario == "job-active":
+        assert not execution_starts
+    else:
+        assert len(execution_starts) == 1
+        assert "fake-execution" in result.stderr
+    assert not any(call[:2] == ["run", "deploy"] for call in calls)

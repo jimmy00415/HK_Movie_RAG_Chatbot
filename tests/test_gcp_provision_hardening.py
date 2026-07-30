@@ -4,7 +4,11 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,44 @@ def _powershell() -> str:
     if executable is None:
         pytest.skip("PowerShell is unavailable")
     return executable
+
+
+@contextmanager
+def _sql_admin_server(scenario: str) -> Iterator[str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self._mutation()
+
+        def do_PUT(self) -> None:
+            self._mutation()
+
+        def _mutation(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if scenario == "admin_api_timeout":
+                time.sleep(5)
+            body = b'{"name":"fixture-operation","status":"DONE"}'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
 
 
 def _install_fake_gcloud(tmp_path: Path) -> None:
@@ -122,6 +164,7 @@ responses = {
     ("secrets", "versions", "access", "latest"): secret,
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
     ("sql", "users", "list"): [{"name": "hk_rag_app", "type": "BUILT_IN"}],
+    ("auth", "print-access-token"): "fake-access-token",
     ("projects", "get-iam-policy", project): {"bindings": project_bindings},
     ("storage", "buckets", "get-iam-policy", f"gs://{bucket}"): {
         "bindings": [{"role": "roles/storage.objectViewer", "members": [member]}]
@@ -138,13 +181,7 @@ responses = {
     },
 }
 
-if key == ("sql", "users", "set-password", "hk_rag_app"):
-    supplied = sys.stdin.readline().rstrip("\r\n")
-    assert supplied == secret
-    if scenario == "stdin_timeout":
-        start_survivor_and_hang()
-    print("{}")
-elif key in responses:
+if key in responses:
     value = responses[key]
     print(value if isinstance(value, str) else json.dumps(value))
 else:
@@ -186,15 +223,18 @@ def _run_apply(
     ]
     if process_timeout_seconds is not None:
         command.extend(["-ProcessTimeoutSeconds", str(process_timeout_seconds)])
-    return subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=25,
-    )
+    with _sql_admin_server(scenario) as endpoint:
+        env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
+        env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        return subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=25,
+        )
 
 
 @pytest.mark.parametrize(
@@ -237,10 +277,23 @@ def test_apply_rejects_security_and_cloud_sql_drift(
     assert _FAKE_SECRET not in combined
 
 
-@pytest.mark.parametrize("scenario", ["process_timeout", "stdin_timeout"])
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        (
+            "process_timeout",
+            "gcloud command timed out after 1 seconds without exposing command output",
+        ),
+        (
+            "admin_api_timeout",
+            "Cloud SQL Admin API request failed without exposing request or response content",
+        ),
+    ],
+)
 def test_apply_times_out_kills_the_process_tree_and_redacts_output(
     tmp_path: Path,
     scenario: str,
+    expected_error: str,
 ) -> None:
     started = time.monotonic()
     result = _run_apply(tmp_path, scenario, process_timeout_seconds=1)
@@ -249,19 +302,19 @@ def test_apply_times_out_kills_the_process_tree_and_redacts_output(
     combined = result.stdout + result.stderr
     assert result.returncode != 0
     assert elapsed < 15
-    assert "gcloud command timed out after 1 seconds without exposing command output" in combined
+    assert expected_error in combined
     assert _FAKE_SECRET not in combined
     time.sleep(2.5)
     assert not (tmp_path / "survivor.txt").exists()
 
 
-def test_current_gcloud_sdk_supports_prompted_sql_password_input() -> None:
+def test_current_gcloud_sdk_supports_access_token_command() -> None:
     gcloud = shutil.which("gcloud")
     if gcloud is None:
         pytest.skip("gcloud is unavailable")
 
     result = subprocess.run(
-        [gcloud, "sql", "users", "set-password", "--help"],
+        [gcloud, "auth", "print-access-token", "--help"],
         check=False,
         capture_output=True,
         text=True,
@@ -270,5 +323,4 @@ def test_current_gcloud_sdk_supports_prompted_sql_password_input() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    synopsis = result.stdout.split("DESCRIPTION", 1)[0]
-    assert "--prompt-for-password" in synopsis
+    assert "print-access-token" in result.stdout
