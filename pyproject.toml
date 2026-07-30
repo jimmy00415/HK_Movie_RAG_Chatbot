@@ -24,6 +24,10 @@ dependencies = [
 [project.scripts]
 hk-movie-rag = "hk_movie_rag.cli:main"
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/hk_movie_rag"]
+include = ["src/hk_movie_rag/migrations/*.sql"]
+
 [dependency-groups]
 dev = [
   "mypy>=1.17,<2",

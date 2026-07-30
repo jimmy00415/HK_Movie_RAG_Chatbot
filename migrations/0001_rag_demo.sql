@@ -28,6 +28,7 @@ CREATE TABLE ingestion_runs (
 CREATE TABLE movies (
     release_id text NOT NULL REFERENCES rag_releases(release_id) ON DELETE RESTRICT,
     movie_id text NOT NULL,
+    payload_sha256 text NOT NULL CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
     payload jsonb NOT NULL,
     PRIMARY KEY (release_id, movie_id)
 );
@@ -60,6 +61,7 @@ CREATE TABLE movie_documents (
     quality_status text NOT NULL,
     payload jsonb NOT NULL,
     PRIMARY KEY (release_id, document_id),
+    UNIQUE (release_id, document_id, movie_id),
     FOREIGN KEY (release_id, movie_id) REFERENCES movies(release_id, movie_id) ON DELETE RESTRICT
 );
 
@@ -75,7 +77,8 @@ CREATE TABLE document_chunks (
     embedding vector(768),
     PRIMARY KEY (release_id, passage_id),
     FOREIGN KEY (release_id, movie_id) REFERENCES movies(release_id, movie_id) ON DELETE RESTRICT,
-    FOREIGN KEY (release_id, document_id) REFERENCES movie_documents(release_id, document_id) ON DELETE RESTRICT,
+    FOREIGN KEY (release_id, document_id, movie_id)
+        REFERENCES movie_documents(release_id, document_id, movie_id) ON DELETE RESTRICT,
     CHECK ((passage_kind = 'metadata' AND document_id IS NULL AND page_number = 0)
         OR (passage_kind = 'pdf' AND document_id IS NOT NULL AND page_number > 0))
 );
@@ -84,23 +87,41 @@ CREATE INDEX document_chunks_embedding_hnsw
     ON document_chunks USING hnsw (embedding vector_cosine_ops)
     WHERE embedding IS NOT NULL;
 
-CREATE FUNCTION reject_content_hash_change() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION reject_payload_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.content_sha256 <> OLD.content_sha256 THEN
-        RAISE EXCEPTION 'content hash is immutable';
+    IF NEW.payload IS DISTINCT FROM OLD.payload THEN
+        RAISE EXCEPTION 'payload is immutable';
     END IF;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER media_assets_content_hash_immutable
-    BEFORE UPDATE OF content_sha256 ON media_assets
-    FOR EACH ROW EXECUTE FUNCTION reject_content_hash_change();
+CREATE FUNCTION reject_movie_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.payload_sha256 <> OLD.payload_sha256 OR NEW.payload IS DISTINCT FROM OLD.payload THEN
+        RAISE EXCEPTION 'movie identity is immutable';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
-CREATE TRIGGER movie_documents_content_hash_immutable
-    BEFORE UPDATE OF content_sha256 ON movie_documents
-    FOR EACH ROW EXECUTE FUNCTION reject_content_hash_change();
+CREATE FUNCTION reject_chunk_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.content_sha256 <> OLD.content_sha256 OR NEW.body IS DISTINCT FROM OLD.body THEN
+        RAISE EXCEPTION 'chunk content is immutable';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
-CREATE TRIGGER document_chunks_content_hash_immutable
-    BEFORE UPDATE OF content_sha256 ON document_chunks
-    FOR EACH ROW EXECUTE FUNCTION reject_content_hash_change();
+CREATE TRIGGER movies_immutable
+    BEFORE UPDATE ON movies FOR EACH ROW EXECUTE FUNCTION reject_movie_change();
+
+CREATE TRIGGER media_assets_immutable
+    BEFORE UPDATE ON media_assets FOR EACH ROW EXECUTE FUNCTION reject_payload_change();
+
+CREATE TRIGGER movie_documents_immutable
+    BEFORE UPDATE ON movie_documents FOR EACH ROW EXECUTE FUNCTION reject_payload_change();
+
+CREATE TRIGGER document_chunks_immutable
+    BEFORE UPDATE ON document_chunks FOR EACH ROW EXECUTE FUNCTION reject_chunk_change();

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from importlib.resources import files
 from typing import Any, Protocol
 
 import psycopg
 from pgvector import Vector
+
+_REQUIRED_COUNTS = (4658, 4658, 4658, 2, 6)
+_COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
 
 
 class RagDatabaseError(RuntimeError):
@@ -108,13 +112,22 @@ class RagRepository:
         self.connection = connection
 
     def migrate(self) -> None:
-        migration = Path(__file__).resolve().parents[2] / "migrations" / "0001_rag_demo.sql"
+        migration = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql")
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
     def begin_release(self, bundle: _Bundle) -> str:
         if bundle.embedding_dimension != 768:
             raise RagDatabaseError("embedding dimension must be 768")
+        self._assert_literal_counts(
+            (
+                bundle.movie_count,
+                bundle.poster_row_count,
+                bundle.metadata_passage_count,
+                bundle.document_count,
+                bundle.pdf_passage_count,
+            )
+        )
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -127,11 +140,7 @@ class RagRepository:
                 """,
                 (
                     bundle.rag_release_id,
-                    bundle.movie_count,
-                    bundle.poster_row_count,
-                    bundle.metadata_passage_count,
-                    bundle.document_count,
-                    bundle.pdf_passage_count,
+                    *_REQUIRED_COUNTS,
                     bundle.embedding_model,
                     bundle.embedding_dimension,
                     bundle.generation_model,
@@ -144,6 +153,7 @@ class RagRepository:
         self, release_id: str, records: Iterable[Mapping[str, object]]
     ) -> None:
         with self._cursor() as cursor:
+            self._lock_loading_release(cursor, release_id)
             for record in records:
                 self._upsert_record(cursor, release_id, record)
 
@@ -179,6 +189,7 @@ class RagRepository:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         with self._cursor() as cursor:
+            self._lock_loading_release(cursor, release_id)
             cursor.execute(
                 """
                 UPDATE document_chunks
@@ -189,20 +200,23 @@ class RagRepository:
             )
 
     def activate_release(self, release_id: str) -> None:
-        expected = self._expected_counts(release_id)
-        actual = self.release_stats(release_id)
-        checks = (
-            ("movies", expected[0], actual.movies),
-            ("assets", expected[1], actual.assets),
-            ("metadata passages", expected[2], actual.metadata_passages),
-            ("documents", expected[3], actual.documents),
-            ("pdf passages", expected[4], actual.pdf_passages),
-            ("embeddings", expected[2] + expected[4], actual.embeddings),
-        )
-        for label, wanted, observed in checks:
-            if wanted != observed:
-                raise RagDatabaseError(f"{label}: expected {wanted}, got {observed}")
         with self._cursor() as cursor:
+            self._lock_loading_release(cursor, release_id)
+            actual = self._release_stats(cursor, release_id)
+            self._assert_literal_counts(
+                (
+                    actual.movies,
+                    actual.assets,
+                    actual.metadata_passages,
+                    actual.documents,
+                    actual.pdf_passages,
+                )
+            )
+            expected_embeddings = _REQUIRED_COUNTS[2] + _REQUIRED_COUNTS[4]
+            if actual.embeddings != expected_embeddings:
+                raise RagDatabaseError(
+                    f"embeddings: expected {expected_embeddings}, got {actual.embeddings}"
+                )
             cursor.execute(
                 """
                 UPDATE rag_releases
@@ -262,52 +276,64 @@ class RagRepository:
 
     def release_stats(self, release_id: str) -> ReleaseStats:
         with self._cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    (SELECT COUNT(*) FROM movies WHERE release_id = %s) AS movies,
-                    (SELECT COUNT(*) FROM media_assets WHERE release_id = %s) AS assets,
-                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
-                        AND passage_kind = 'metadata') AS metadata_passages,
-                    (SELECT COUNT(*) FROM movie_documents WHERE release_id = %s) AS documents,
-                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
-                        AND passage_kind = 'pdf') AS pdf_passages,
-                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
-                        AND embedding IS NOT NULL) AS embeddings
-                """,
-                (release_id, release_id, release_id, release_id, release_id, release_id),
-            )
-            row = cursor.fetchone()
+            return self._release_stats(cursor, release_id)
+
+    def _release_stats(self, cursor: Any, release_id: str) -> ReleaseStats:
+        cursor.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM movies WHERE release_id = %s) AS movies,
+                (SELECT COUNT(*) FROM media_assets WHERE release_id = %s) AS assets,
+                (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                    AND passage_kind = 'metadata') AS metadata_passages,
+                (SELECT COUNT(*) FROM movie_documents WHERE release_id = %s) AS documents,
+                (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                    AND passage_kind = 'pdf') AS pdf_passages,
+                (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                    AND embedding IS NOT NULL) AS embeddings
+            """,
+            (release_id, release_id, release_id, release_id, release_id, release_id),
+        )
+        row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("release statistics are unavailable")
         return ReleaseStats(*(int(value) for value in row))
 
-    def _expected_counts(self, release_id: str) -> tuple[int, int, int, int, int]:
-        with self._cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT expected_movies, expected_assets, expected_metadata_passages,
-                       expected_documents, expected_pdf_passages
-                FROM rag_releases
-                WHERE release_id = %s AND status = 'loading'
-                """,
-                (release_id,),
-            )
-            row = cursor.fetchone()
+    @staticmethod
+    def _assert_literal_counts(counts: tuple[int, int, int, int, int]) -> None:
+        for label, expected, observed in zip(_COUNT_LABELS, _REQUIRED_COUNTS, counts, strict=True):
+            if observed != expected:
+                raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
+
+    @staticmethod
+    def _lock_loading_release(cursor: Any, release_id: str) -> None:
+        cursor.execute(
+            """
+            SELECT release_id
+            FROM rag_releases
+            WHERE release_id = %s AND status = 'loading'
+            FOR UPDATE
+            """,
+            (release_id,),
+        )
+        row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("release is not loading")
-        return tuple(int(value) for value in row)  # type: ignore[return-value]
 
     def _upsert_record(self, cursor: Any, release_id: str, record: Mapping[str, object]) -> None:
         kind = record.get("record_kind")
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if kind == "movie":
+            payload_sha256 = hashlib.sha256(payload.encode("utf-8")).hexdigest()
             cursor.execute(
                 """
-                INSERT INTO movies (release_id, movie_id, payload) VALUES (%s, %s, %s::jsonb)
-                ON CONFLICT (release_id, movie_id) DO UPDATE SET payload = EXCLUDED.payload
+                INSERT INTO movies (release_id, movie_id, payload_sha256, payload)
+                VALUES (%s, %s, %s, %s::jsonb)
+                ON CONFLICT (release_id, movie_id) DO UPDATE SET
+                    payload_sha256 = EXCLUDED.payload_sha256,
+                    payload = EXCLUDED.payload
                 """,
-                (release_id, self._text(record, "movie_id"), payload),
+                (release_id, self._text(record, "movie_id"), payload_sha256, payload),
             )
         elif kind == "poster":
             cursor.execute(

@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -76,6 +77,26 @@ def test_migration_enforces_release_bound_content_and_one_primary_poster(
     assert "WHERE is_primary AND asset_type = 'poster'" in migration
 
 
+def test_migration_binds_pdf_chunks_to_their_document_movie_and_immutable_payloads(
+    migration_statements: list[str],
+) -> None:
+    """Breaks if a PDF chunk can borrow another movie's document or mutate persisted content."""
+    migration = "\n".join(migration_statements)
+
+    assert "UNIQUE (release_id, document_id, movie_id)" in migration
+    assert "FOREIGN KEY (release_id, document_id, movie_id)" in migration
+    assert "BEFORE UPDATE ON movies" in migration
+    assert "NEW.body IS DISTINCT FROM OLD.body" in migration
+
+
+def test_packaged_migration_matches_the_repository_migration() -> None:
+    """Breaks if an installed wheel loses or drifts from the SQL migration it executes."""
+    packaged = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql").read_text(
+        encoding="utf-8"
+    )
+    assert packaged == MIGRATION_PATH.read_text(encoding="utf-8")
+
+
 def test_settings_use_cloud_run_socket_and_do_not_echo_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Breaks if Cloud Run loses its Unix-socket route or configuration leaks a password."""
     monkeypatch.setenv("DB_NAME", "rag")
@@ -135,6 +156,24 @@ def test_migrate_submits_the_full_ddl_as_one_transactional_operation(
     assert "CREATE TABLE document_chunks" in connection.calls[0].sql
 
 
+def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contract(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a caller can create an empty release by supplying zero expected counts."""
+    empty = replace(
+        _bundle(),
+        movie_count=0,
+        poster_row_count=0,
+        metadata_passage_count=0,
+        document_count=0,
+        pdf_passage_count=0,
+    )
+
+    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
+        repository.begin_release(empty)
+    assert connection.calls == []
+
+
 def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -175,7 +214,7 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
         ],
     )
 
-    writes = [call for call in connection.calls if call.params]
+    writes = [call for call in connection.calls if "INSERT INTO" in call.sql]
     assert len(writes) == 5
     assert all("醉拳" not in call.sql for call in writes)
     assert {call.params[0] for call in writes} == {EXPECTED_RELEASE}
@@ -191,12 +230,35 @@ def test_activate_release_requires_exact_counts(repository: RagRepository) -> No
         repository.activate_release(EXPECTED_RELEASE)
 
 
+def test_activate_release_uses_one_release_lock_transaction_for_counts_and_transition(
+    repository: RagRepository,
+) -> None:
+    """Breaks if concurrent ingestion can race the checked counts before activation commits."""
+    repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
+
+    repository.activate_release(EXPECTED_RELEASE)
+
+    assert len(repository.connection.transactions) == 1
+    statements = repository.connection.transactions[0]
+    assert any("FROM rag_releases" in call.sql and "FOR UPDATE" in call.sql for call in statements)
+    assert any("UPDATE rag_releases" in call.sql for call in statements)
+
+
+def test_activation_uses_literal_counts_even_if_a_persisted_release_is_tampered(
+    repository: RagRepository,
+) -> None:
+    """Breaks if stored expected-count fields can weaken the activation threshold."""
+    repository.connection.actual_counts = (0, 0, 0, 0, 0, 0)
+
+    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
+        repository.activate_release(EXPECTED_RELEASE)
+
+
 def test_activate_release_requires_one_embedding_per_passage(repository: RagRepository) -> None:
     """Breaks if a release becomes active while any bundle passage lacks an embedding."""
-    repository.connection.expected_counts = (2, 2, 2, 1, 3)
-    repository.connection.actual_counts = (2, 2, 2, 1, 3, 4)
+    repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4663)
 
-    with pytest.raises(RagDatabaseError, match="embeddings: expected 5, got 4"):
+    with pytest.raises(RagDatabaseError, match="embeddings: expected 4664, got 4663"):
         repository.activate_release(EXPECTED_RELEASE)
 
 
@@ -211,6 +273,23 @@ def test_sql_failure_rolls_back_and_never_exposes_connection_details(
 
     assert repository.connection.rolled_back
     assert "postgresql://rag_user:secret@localhost/rag" not in str(raised.value)
+
+
+def test_ingestion_and_embedding_writes_reject_an_active_release(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if an activated release can be mutated by a late bundle or embedding worker."""
+    connection.release_status = "active"
+
+    with pytest.raises(RagDatabaseError, match="release is not loading"):
+        repository.upsert_bundle_records(
+            EXPECTED_RELEASE,
+            [{"record_kind": "movie", "movie_id": "1978_ZQ_001", "chinese_title": "醉拳"}],
+        )
+    with pytest.raises(RagDatabaseError, match="release is not loading"):
+        repository.store_embedding(EXPECTED_RELEASE, "metadata:1978_ZQ_001", "d" * 64, [0.1] * 768)
+
+    assert not any("INSERT INTO movies" in call.sql or "UPDATE document_chunks" in call.sql for call in connection.calls)
 
 
 def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
@@ -289,14 +368,22 @@ class RecordingConnection:
     poster_row: tuple[object, ...] | None = None
     rolled_back: bool = False
     fail_next_execute: bool = False
+    release_status: str = "loading"
+    transactions: list[list[SqlCall]] = field(default_factory=list)
+    _active_transaction: list[SqlCall] | None = None
 
     @contextmanager
     def transaction(self) -> Iterator[RecordingConnection]:
+        transaction: list[SqlCall] = []
+        self.transactions.append(transaction)
+        self._active_transaction = transaction
         try:
             yield self
         except Exception:
             self.rollback()
             raise
+        finally:
+            self._active_transaction = None
 
     @contextmanager
     def cursor(self) -> Iterator[RecordingCursor]:
@@ -316,9 +403,14 @@ class RecordingCursor:
             self.connection.fail_next_execute = False
             raise RuntimeError("postgresql://rag_user:secret@localhost/rag")
         self.sql = sql
-        self.connection.calls.append(SqlCall(sql, params or ()))
+        call = SqlCall(sql, params or ())
+        self.connection.calls.append(call)
+        if self.connection._active_transaction is not None:
+            self.connection._active_transaction.append(call)
 
     def fetchone(self) -> tuple[object, ...] | None:
+        if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
+            return ("release",) if self.connection.release_status == "loading" else None
         if "expected_movies" in self.sql:
             return self.connection.expected_counts
         if "metadata_passages" in self.sql:
