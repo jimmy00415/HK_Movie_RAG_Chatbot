@@ -41,6 +41,7 @@ from .gcs_archive import (
 )
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
+from .rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
 from .release_data import build_release_data
 from .release_lock import ReleaseLockError
 from .release_manifest import ManifestError, build_release_manifest, verify_release_manifest
@@ -57,6 +58,12 @@ def main() -> None:
     subparsers.add_parser("build-manifest")
     verify_parser = subparsers.add_parser("verify-release")
     verify_parser.add_argument("path", type=Path)
+    rag_build_parser = subparsers.add_parser("build-rag-bundle")
+    rag_build_parser.add_argument("--source-root", required=True, type=Path)
+    rag_build_parser.add_argument("--config", required=True, type=Path)
+    rag_build_parser.add_argument("--output", required=True, type=Path)
+    rag_verify_parser = subparsers.add_parser("verify-rag-bundle")
+    rag_verify_parser.add_argument("path", type=Path)
     staging_parser = subparsers.add_parser("validate-staging")
     staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
     staging_parser.add_argument("path", type=Path)
@@ -94,6 +101,47 @@ def main() -> None:
                     "movie_count": result.movie_count,
                     "release_version": result.release_version,
                     "valid": result.valid,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "build-rag-bundle":
+        try:
+            rag_build_result = build_rag_bundle(args.source_root, args.config, args.output)
+        except (OSError, RagBundleError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "bundle_sha256": rag_build_result.bundle_sha256,
+                    "document_count": rag_build_result.document_count,
+                    "manifest": str(rag_build_result.manifest_path),
+                    "movie_count": rag_build_result.movie_count,
+                    "pdf_passage_count": rag_build_result.pdf_passage_count,
+                    "poster_row_count": rag_build_result.poster_row_count,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "verify-rag-bundle":
+        try:
+            rag_verify_result = verify_rag_bundle(args.path)
+        except (OSError, RagBundleError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "document_count": rag_verify_result.document_count,
+                    "embedding_dimension": rag_verify_result.embedding_dimension,
+                    "embedding_model": rag_verify_result.embedding_model,
+                    "movie_count": rag_verify_result.movie_count,
+                    "pdf_passage_count": rag_verify_result.pdf_passage_count,
+                    "poster_row_count": rag_verify_result.poster_row_count,
+                    "valid": True,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -145,7 +193,9 @@ def main() -> None:
                 client_factory=lambda token: create_storage_client(
                     token,
                     settings.gcp.project_id,
-                    token_refresher=lambda: archive_runner.access_token(settings.gcp.required_account),
+                    token_refresher=lambda: archive_runner.access_token(
+                        settings.gcp.required_account
+                    ),
                 ),
             )
             assert_archive_authority_current(authority)
@@ -174,7 +224,9 @@ def main() -> None:
                 client_factory=lambda token: create_storage_client(
                     token,
                     settings.gcp.project_id,
-                    token_refresher=lambda: archive_runner.access_token(settings.gcp.required_account),
+                    token_refresher=lambda: archive_runner.access_token(
+                        settings.gcp.required_account
+                    ),
                 ),
             )
             assert_archive_authority_current(authority)

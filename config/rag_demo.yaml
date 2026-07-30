@@ -1,0 +1,22 @@
+schema_version: "1.0"
+rag_release_id: v1.2-demo
+parent_release_manifest_sha256: e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c
+expected_movies: 4658
+expected_poster_rows: 4658
+embedding_model: gemini-embedding-2
+embedding_dimension: 768
+generation_model: gemini-3.5-flash-lite
+access_mode: restricted_demo
+deep_documents:
+  - movie_id: 1978_ZQ_001
+    document_id: drunken-master-deep-analysis-v1
+    source_filename: S 級港⽚-醉拳.pdf
+    source_sha256: ab27baf8e22ceb63a476b65dbfb02951a63a9e9bf39d96a47cd8e3f9fd314a75
+    rights_status: restricted
+    quality_status: manual_approved
+  - movie_id: 1982_ZJPD_001
+    document_id: aces-go-places-deep-analysis-v1
+    source_filename: S 級港⽚-最佳拍檔.pdf
+    source_sha256: 69fa1ad28916c043689ef4fe826cde816c05a3b254e5a0372d1a57ca2ce63bce
+    rights_status: restricted
+    quality_status: manual_approved
