@@ -490,7 +490,9 @@ class RagRepository:
                                WHERE asset.release_id = chunk.release_id
                                  AND asset.movie_id = chunk.movie_id
                                  AND asset.asset_type = 'poster'
+                                 AND asset.is_primary
                                  AND asset.derived_object_uri <> ''
+                                 AND asset.content_sha256 <> ''
                                  AND asset.payload ->> 'quality_status'
                                      IN ('machine_passed', 'manual_approved')
                            ) AS poster_available,
@@ -570,16 +572,31 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT asset_id, derived_object_uri
+                SELECT asset_id, derived_object_uri, content_sha256,
+                       payload ->> 'quality_status' AS quality_status,
+                       COALESCE(NULLIF(payload ->> 'rights_status', ''), 'unknown')
+                           AS rights_status
                 FROM media_assets
-                WHERE release_id = %s AND movie_id = %s AND asset_type = 'poster' AND is_primary
+                WHERE release_id = %s AND movie_id = %s
+                      AND asset_type = 'poster' AND is_primary
+                      AND derived_object_uri <> ''
+                      AND payload ->> 'quality_status'
+                          IN ('machine_passed', 'manual_approved')
                 """,
                 (release_id, movie_id),
             )
             row = cursor.fetchone()
         if row is None:
             return None
-        return {"asset_id": row[0], "derived_object_uri": row[1]}
+        if len(row) != 5:
+            raise RagDatabaseError("poster asset record is invalid")
+        return {
+            "asset_id": row[0],
+            "derived_object_uri": row[1],
+            "content_sha256": row[2],
+            "quality_status": row[3],
+            "rights_status": row[4],
+        }
 
     def release_stats(self, release_id: str) -> ReleaseStats:
         with self._cursor() as cursor:

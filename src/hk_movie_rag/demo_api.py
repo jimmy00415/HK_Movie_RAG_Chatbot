@@ -1,0 +1,770 @@
+"""Restricted same-origin FastAPI demo for the minimum movie RAG slice."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
+from importlib.resources import files
+from io import BytesIO
+from typing import IO, Protocol, cast
+from urllib.parse import urlsplit
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from google.cloud import storage
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .demo_auth import SessionAuth
+from .rag_db import (
+    DatabaseSettings,
+    RagRepository,
+    ReleaseState,
+    ReleaseStats,
+    connect_db,
+)
+from .rag_query import (
+    ChatAnswer,
+    Citation,
+    MovieCard,
+    QueryRepository,
+    QueryService,
+    QueryValidationError,
+)
+from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
+
+_COOKIE_NAME = "rag_demo_session"
+_MAX_POSTER_BYTES = 16 * 1024 * 1024
+_POSTER_CHUNK_BYTES = 64 * 1024
+_APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
+_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_HEADER_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
+
+
+class DemoConfigurationError(RuntimeError):
+    """Raised when the demo cannot start with a safe complete configuration."""
+
+
+class PosterNotFoundError(RuntimeError):
+    """Raised when a governed poster object is absent or fails its identity gate."""
+
+
+class PosterStorageError(RuntimeError):
+    """Raised when private object storage is temporarily unavailable."""
+
+
+@dataclass(frozen=True)
+class DemoSettings:
+    """Non-secret app settings plus a repr-protected access code."""
+
+    project_id: str
+    vertex_location: str
+    release_id: str
+    embedding_model: str
+    embedding_dimension: int
+    generation_model: str
+    poster_bucket: str
+    access_key: str = field(repr=False)
+    session_ttl_seconds: int = 3600
+
+    def __post_init__(self) -> None:
+        text_values = {
+            "GOOGLE_CLOUD_PROJECT": self.project_id,
+            "VERTEX_LOCATION": self.vertex_location,
+            "RAG_RELEASE_ID": self.release_id,
+            "RAG_EMBEDDING_MODEL": self.embedding_model,
+            "RAG_GENERATION_MODEL": self.generation_model,
+            "RAG_RELEASE_BUCKET": self.poster_bucket,
+            "RAG_DEMO_ACCESS_KEY": self.access_key,
+        }
+        missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
+        if missing:
+            raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
+        if self.vertex_location != "global":
+            raise DemoConfigurationError("Vertex location must be global")
+        if self.embedding_dimension != 768:
+            raise DemoConfigurationError("embedding dimension must be 768")
+        if self.generation_model != "gemini-3.5-flash-lite":
+            raise DemoConfigurationError("generation model is not approved for this demo")
+        if self.session_ttl_seconds < 1:
+            raise DemoConfigurationError("session TTL must be positive")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", self.poster_bucket):
+            raise DemoConfigurationError("release bucket name is invalid")
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> DemoSettings:
+        values = os.environ if environ is None else environ
+        required = (
+            "GOOGLE_CLOUD_PROJECT",
+            "VERTEX_LOCATION",
+            "RAG_RELEASE_ID",
+            "RAG_EMBEDDING_MODEL",
+            "RAG_EMBEDDING_DIMENSION",
+            "RAG_GENERATION_MODEL",
+            "RAG_RELEASE_BUCKET",
+            "RAG_DEMO_ACCESS_KEY",
+        )
+        missing = [name for name in required if not values.get(name)]
+        if missing:
+            raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
+        try:
+            dimension = int(values["RAG_EMBEDDING_DIMENSION"])
+            ttl = int(values.get("RAG_SESSION_TTL_SECONDS", "3600"))
+        except ValueError as exc:
+            raise DemoConfigurationError("numeric demo setting is invalid") from exc
+        return cls(
+            project_id=values["GOOGLE_CLOUD_PROJECT"],
+            vertex_location=values["VERTEX_LOCATION"],
+            release_id=values["RAG_RELEASE_ID"],
+            embedding_model=values["RAG_EMBEDDING_MODEL"],
+            embedding_dimension=dimension,
+            generation_model=values["RAG_GENERATION_MODEL"],
+            poster_bucket=values["RAG_RELEASE_BUCKET"],
+            access_key=values["RAG_DEMO_ACCESS_KEY"],
+            session_ttl_seconds=ttl,
+        )
+
+
+@dataclass(frozen=True)
+class PosterContent:
+    """A bounded, hash-verified poster stream and its GCS response metadata."""
+
+    stream: IO[bytes]
+    size: int
+    content_type: str
+    etag: str
+    content_sha256: str
+
+
+class DemoQueryService(Protocol):
+    def answer(self, question: str) -> ChatAnswer: ...
+
+
+class DemoRepository(Protocol):
+    def release_state(self, release_id: str) -> ReleaseState: ...
+
+    def release_stats(self, release_id: str) -> ReleaseStats: ...
+
+    def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None: ...
+
+
+class PosterStorage(Protocol):
+    def open_object(
+        self,
+        bucket_name: str,
+        object_name: str,
+        *,
+        expected_sha256: str,
+        max_bytes: int,
+    ) -> PosterContent: ...
+
+
+class GcsPosterStorage:
+    """Open an exact private GCS object into a bounded spool before HTTP streaming."""
+
+    def __init__(self, client: storage.Client) -> None:
+        self._client = client
+
+    def open_object(
+        self,
+        bucket_name: str,
+        object_name: str,
+        *,
+        expected_sha256: str,
+        max_bytes: int,
+    ) -> PosterContent:
+        spool: IO[bytes] | None = None
+        try:
+            blob = self._client.bucket(bucket_name).get_blob(object_name)
+            if blob is None:
+                raise PosterNotFoundError("poster is unavailable")
+            if (
+                not isinstance(blob.size, int)
+                or isinstance(blob.size, bool)
+                or blob.size < 1
+                or blob.size > max_bytes
+                or blob.content_type not in _IMAGE_CONTENT_TYPES
+                or not isinstance(blob.etag, str)
+                or not blob.etag
+            ):
+                raise PosterNotFoundError("poster is unavailable")
+            spool = _new_poster_spool()
+            digest = hashlib.sha256()
+            observed = 0
+            with blob.open("rb") as source:
+                while True:
+                    chunk = source.read(_POSTER_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    observed += len(chunk)
+                    if observed > max_bytes:
+                        raise PosterNotFoundError("poster is unavailable")
+                    digest.update(chunk)
+                    spool.write(chunk)
+            if observed != blob.size or digest.hexdigest() != expected_sha256:
+                raise PosterNotFoundError("poster is unavailable")
+            spool.seek(0)
+            return PosterContent(
+                stream=spool,
+                size=observed,
+                content_type=blob.content_type,
+                etag=blob.etag,
+                content_sha256=digest.hexdigest(),
+            )
+        except PosterNotFoundError:
+            if spool is not None:
+                spool.close()
+            raise
+        except Exception as exc:
+            if spool is not None:
+                spool.close()
+            raise PosterStorageError("poster storage is unavailable") from exc
+
+
+@dataclass
+class _DemoServices:
+    settings: DemoSettings
+    auth: SessionAuth
+    query_service: DemoQueryService
+    repository: DemoRepository
+    poster_storage: PosterStorage
+    closeable: object | None = None
+
+    def close(self) -> None:
+        close = getattr(self.closeable, "close", None)
+        if callable(close):
+            close()
+
+
+class _SessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    access_code: str = Field(min_length=1, max_length=4096)
+
+
+class _ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    question: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("question")
+    @classmethod
+    def question_must_have_non_whitespace_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("question is empty")
+        return normalized
+
+
+def create_app(
+    *,
+    settings: DemoSettings | None = None,
+    query_service: DemoQueryService | None = None,
+    repository: DemoRepository | None = None,
+    poster_storage: PosterStorage | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> FastAPI:
+    """Build the ASGI app; tests inject external boundaries but never bypass auth."""
+    injected = (settings, query_service, repository, poster_storage)
+    if any(item is not None for item in injected) and not all(item is not None for item in injected):
+        raise DemoConfigurationError("all injected demo dependencies are required")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        if all(item is not None for item in injected):
+            assert settings is not None
+            assert query_service is not None
+            assert repository is not None
+            assert poster_storage is not None
+            services = _DemoServices(
+                settings=settings,
+                auth=SessionAuth(
+                    settings.access_key,
+                    ttl_seconds=settings.session_ttl_seconds,
+                ),
+                query_service=query_service,
+                repository=repository,
+                poster_storage=poster_storage,
+            )
+        else:
+            services = _runtime_services(environ)
+        application.state.demo_services = services
+        try:
+            yield
+        finally:
+            services.close()
+
+    application = FastAPI(
+        title="HK Movie RAG restricted demo",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+
+    @application.exception_handler(RequestValidationError)
+    async def controlled_validation_error(
+        _request: Request, _exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": "invalid request"})
+
+    @application.get("/", include_in_schema=False)
+    def index() -> Response:
+        return _static_response("index.html", "text/html; charset=utf-8")
+
+    @application.get("/static/app.js", include_in_schema=False)
+    def javascript() -> Response:
+        return _static_response("app.js", "text/javascript; charset=utf-8")
+
+    @application.get("/static/styles.css", include_in_schema=False)
+    def stylesheet() -> Response:
+        return _static_response("styles.css", "text/css; charset=utf-8")
+
+    @application.get("/healthz")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.post("/api/session", status_code=status.HTTP_204_NO_CONTENT)
+    def create_session(request: Request, payload: _SessionRequest) -> Response:
+        services = _services(request)
+        if not services.auth.matches_access_code(payload.access_code):
+            raise HTTPException(status_code=401, detail="invalid demo code")
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        response.set_cookie(
+            key=_COOKIE_NAME,
+            value=services.auth.issue_token(),
+            max_age=services.settings.session_ttl_seconds,
+            secure=True,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
+    @application.delete("/api/session", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_session() -> Response:
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        response.delete_cookie(
+            key=_COOKIE_NAME,
+            secure=True,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
+    def require_session(
+        request: Request,
+        token: str | None = Cookie(default=None, alias=_COOKIE_NAME),
+    ) -> _DemoServices:
+        services = _services(request)
+        if not services.auth.is_valid_token(token):
+            raise HTTPException(status_code=401, detail="authentication required")
+        return services
+
+    session_dependency = Depends(require_session)
+    movie_id_path = Path(min_length=1, max_length=128, pattern=_MOVIE_ID.pattern)
+
+    @application.get("/api/config")
+    def config(services: _DemoServices = session_dependency) -> dict[str, object]:
+        try:
+            release = services.repository.release_state(services.settings.release_id)
+            counts = services.repository.release_stats(services.settings.release_id)
+            if (
+                release.status != "active"
+                or release.embedding_model != services.settings.embedding_model
+                or release.embedding_dimension != services.settings.embedding_dimension
+                or release.embeddings != counts.embeddings
+                or (
+                    counts.movies,
+                    counts.assets,
+                    counts.metadata_passages,
+                    counts.documents,
+                    counts.pdf_passages,
+                    counts.embeddings,
+                )
+                != _REQUIRED_DEMO_COUNTS
+            ):
+                raise DemoConfigurationError("active release contract is unavailable")
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="configuration temporarily unavailable") from exc
+        return {
+            "access_mode": "restricted_demo",
+            "rag_release_id": services.settings.release_id,
+            "status": release.status,
+            "embedding_model": release.embedding_model,
+            "embedding_dimension": release.embedding_dimension,
+            "generation_model": services.settings.generation_model,
+            "counts": {
+                "movies": counts.movies,
+                "media_assets": counts.assets,
+                "metadata_passages": counts.metadata_passages,
+                "movie_documents": counts.documents,
+                "pdf_passages": counts.pdf_passages,
+                "embeddings": counts.embeddings,
+            },
+        }
+
+    @application.post("/api/chat")
+    def chat(
+        payload: _ChatRequest,
+        services: _DemoServices = session_dependency,
+    ) -> dict[str, object]:
+        try:
+            answer = services.query_service.answer(payload.question)
+        except QueryValidationError as exc:
+            raise HTTPException(status_code=422, detail="invalid request") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="chat temporarily unavailable") from exc
+        return _chat_payload(answer)
+
+    @application.get("/api/posters/{movie_id}")
+    def poster(
+        movie_id: str = movie_id_path,
+        services: _DemoServices = session_dependency,
+    ) -> StreamingResponse:
+        try:
+            asset = services.repository.get_poster_asset(services.settings.release_id, movie_id)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
+        identity = _approved_poster_identity(asset, services.settings.poster_bucket)
+        if identity is None:
+            raise HTTPException(status_code=404, detail="poster not found")
+        object_name, expected_sha256, rights_status = identity
+        try:
+            content = services.poster_storage.open_object(
+                services.settings.poster_bucket,
+                object_name,
+                expected_sha256=expected_sha256,
+                max_bytes=_MAX_POSTER_BYTES,
+            )
+        except PosterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="poster not found") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
+        if not _valid_poster_content(content, expected_sha256):
+            content.stream.close()
+            raise HTTPException(status_code=404, detail="poster not found")
+        return StreamingResponse(
+            _poster_chunks(content),
+            media_type=content.content_type,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Content-Length": str(content.size),
+                "ETag": content.etag,
+                "X-RAG-Rights-Status": rights_status,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    return application
+
+
+def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
+    values = os.environ if environ is None else environ
+    settings = DemoSettings.from_env(values)
+    connection = connect_db(DatabaseSettings.from_env(values))
+    repository = RagRepository(connection)
+    query_service = QueryService(
+        settings.release_id,
+        cast(QueryRepository, repository),
+        VertexEmbeddingClient(
+            settings.project_id,
+            settings.vertex_location,
+            settings.embedding_model,
+            settings.embedding_dimension,
+        ),
+        VertexGenerationClient(
+            settings.project_id,
+            settings.vertex_location,
+            settings.generation_model,
+        ),
+    )
+    return _DemoServices(
+        settings=settings,
+        auth=SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds),
+        query_service=query_service,
+        repository=repository,
+        poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
+        closeable=connection,
+    )
+
+
+def _new_poster_spool() -> IO[bytes]:
+    """Create a spool whose ownership transfers to the returned PosterContent."""
+    return tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
+
+
+def _services(request: Request) -> _DemoServices:
+    services = getattr(request.app.state, "demo_services", None)
+    if not isinstance(services, _DemoServices):
+        raise HTTPException(status_code=503, detail="demo is unavailable")
+    return services
+
+
+def _chat_payload(answer: ChatAnswer) -> dict[str, object]:
+    if (
+        not isinstance(answer, ChatAnswer)
+        or not isinstance(answer.answer_markdown, str)
+        or not answer.answer_markdown.strip()
+        or not isinstance(answer.citations, tuple)
+        or not isinstance(answer.movies, tuple)
+        or not all(_valid_citation(citation) for citation in answer.citations)
+        or not all(_valid_movie_card(movie) for movie in answer.movies)
+    ):
+        raise HTTPException(status_code=503, detail="chat temporarily unavailable")
+    return {
+        "answer_markdown": answer.answer_markdown,
+        "citations": [asdict(citation) for citation in answer.citations],
+        "movies": [asdict(movie) for movie in answer.movies],
+    }
+
+
+def _valid_citation(citation: object) -> bool:
+    if not isinstance(citation, Citation):
+        return False
+    return (
+        all(
+            isinstance(value, str) and value
+            for value in (
+                citation.citation_id,
+                citation.movie_id,
+                citation.movie_title,
+                citation.source_kind,
+                citation.excerpt,
+            )
+        )
+        and citation.source_kind in {"movie_metadata", "pdf_page"}
+        and (
+            citation.page_number is None
+            or (
+                isinstance(citation.page_number, int)
+                and not isinstance(citation.page_number, bool)
+                and citation.page_number > 0
+            )
+        )
+        and (citation.source_filename is None or isinstance(citation.source_filename, str))
+    )
+
+
+def _valid_movie_card(movie: object) -> bool:
+    if not isinstance(movie, MovieCard) or _MOVIE_ID.fullmatch(movie.movie_id) is None:
+        return False
+    if not all(
+        isinstance(value, str)
+        for value in (
+            movie.chinese_title,
+            movie.english_title,
+            movie.release_date,
+            movie.director,
+            movie.cast,
+            movie.genre,
+        )
+    ):
+        return False
+    return movie.poster_url is None or movie.poster_url == f"/api/posters/{movie.movie_id}"
+
+
+def _approved_poster_identity(
+    asset: Mapping[str, object] | None,
+    expected_bucket: str,
+) -> tuple[str, str, str] | None:
+    if not isinstance(asset, Mapping):
+        return None
+    quality_status = asset.get("quality_status")
+    rights_status = asset.get("rights_status")
+    content_sha256 = asset.get("content_sha256")
+    object_uri = asset.get("derived_object_uri")
+    if (
+        quality_status not in _APPROVED_POSTER_STATES
+        or not isinstance(rights_status, str)
+        or _SAFE_HEADER_VALUE.fullmatch(rights_status) is None
+        or not isinstance(content_sha256, str)
+        or _SHA256.fullmatch(content_sha256) is None
+        or not isinstance(object_uri, str)
+    ):
+        return None
+    parsed = urlsplit(object_uri)
+    if (
+        parsed.scheme != "gs"
+        or parsed.netloc != expected_bucket
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path.startswith("/")
+        or parsed.path.startswith("//")
+    ):
+        return None
+    object_name = parsed.path[1:]
+    if not object_name or "\x00" in object_name:
+        return None
+    return object_name, content_sha256, rights_status
+
+
+def _valid_poster_content(content: object, expected_sha256: str) -> bool:
+    return (
+        isinstance(content, PosterContent)
+        and isinstance(content.size, int)
+        and not isinstance(content.size, bool)
+        and 1 <= content.size <= _MAX_POSTER_BYTES
+        and content.content_type in _IMAGE_CONTENT_TYPES
+        and content.content_sha256 == expected_sha256
+        and isinstance(content.etag, str)
+        and 0 < len(content.etag) <= 256
+        and "\r" not in content.etag
+        and "\n" not in content.etag
+        and callable(getattr(content.stream, "read", None))
+    )
+
+
+def _poster_chunks(content: PosterContent) -> Iterator[bytes]:
+    remaining = content.size
+    try:
+        while remaining:
+            chunk = content.stream.read(min(_POSTER_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise PosterStorageError("poster stream ended early")
+            remaining -= len(chunk)
+            yield chunk
+        if content.stream.read(1):
+            raise PosterStorageError("poster stream exceeded declared size")
+    finally:
+        content.stream.close()
+
+
+def _static_response(filename: str, media_type: str) -> Response:
+    resource = files("hk_movie_rag").joinpath("static", filename)
+    try:
+        body = resource.read_bytes()
+    except (FileNotFoundError, OSError) as exc:
+        raise HTTPException(status_code=503, detail="demo UI is unavailable") from exc
+    headers = {
+        "Cache-Control": "public, max-age=300",
+        "Content-Security-Policy": (
+            "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        ),
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
+    return Response(content=body, media_type=media_type, headers=headers)
+
+
+_OFFLINE_POSTER = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf"
+    b"\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class _OfflineQueryService:
+    def answer(self, question: str) -> ChatAnswer:
+        del question
+        return ChatAnswer(
+            answer_markdown="《醉拳》的動作設計結合了喜劇節奏。[pdf:drunken:p2]",
+            citations=(
+                Citation(
+                    citation_id="pdf:drunken:p2",
+                    movie_id="1978_ZQ_001",
+                    movie_title="醉拳",
+                    source_kind="pdf_page",
+                    page_number=2,
+                    source_filename="S 級港⽚-醉拳.pdf",
+                    excerpt="本地 smoke 使用的受控示例摘錄。",
+                ),
+            ),
+            movies=(
+                MovieCard(
+                    movie_id="1978_ZQ_001",
+                    chinese_title="醉拳",
+                    english_title="Drunken Master",
+                    release_date="1978-10-05",
+                    director="袁和平",
+                    cast="成龍、袁小田",
+                    genre="動作、喜劇",
+                    poster_url="/api/posters/1978_ZQ_001",
+                ),
+            ),
+        )
+
+
+class _OfflineRepository:
+    def release_state(self, release_id: str) -> ReleaseState:
+        del release_id
+        return ReleaseState("active", "gemini-embedding-2", 768, 4664)
+
+    def release_stats(self, release_id: str) -> ReleaseStats:
+        del release_id
+        return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
+
+    def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
+        del release_id
+        if movie_id != "1978_ZQ_001":
+            return None
+        return {
+            "asset_id": "poster:1978_ZQ_001:offline",
+            "derived_object_uri": "gs://offline-private-bucket/posters/1978_ZQ_001.png",
+            "content_sha256": hashlib.sha256(_OFFLINE_POSTER).hexdigest(),
+            "quality_status": "machine_passed",
+            "rights_status": "unknown",
+        }
+
+
+class _OfflinePosterStorage:
+    def open_object(
+        self,
+        bucket_name: str,
+        object_name: str,
+        *,
+        expected_sha256: str,
+        max_bytes: int,
+    ) -> PosterContent:
+        if (
+            bucket_name != "offline-private-bucket"
+            or object_name != "posters/1978_ZQ_001.png"
+            or expected_sha256 != hashlib.sha256(_OFFLINE_POSTER).hexdigest()
+            or len(_OFFLINE_POSTER) > max_bytes
+        ):
+            raise PosterNotFoundError("poster is unavailable")
+        return PosterContent(
+            stream=BytesIO(_OFFLINE_POSTER),
+            size=len(_OFFLINE_POSTER),
+            content_type="image/png",
+            etag='"offline-poster"',
+            content_sha256=expected_sha256,
+        )
+
+
+def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
+    """Create an explicit local-only fake-bound app for browser smoke testing."""
+    values = os.environ if environ is None else environ
+    if values.get("RAG_DEMO_OFFLINE") != "1" or values.get("K_SERVICE"):
+        raise DemoConfigurationError("offline demo is local-only")
+    access_key = values.get("RAG_DEMO_ACCESS_KEY")
+    if not access_key:
+        raise DemoConfigurationError("missing required demo settings: RAG_DEMO_ACCESS_KEY")
+    return create_app(
+        settings=DemoSettings(
+            project_id="offline-local",
+            vertex_location="global",
+            release_id="v1.2-demo",
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+            generation_model="gemini-3.5-flash-lite",
+            poster_bucket="offline-private-bucket",
+            access_key=access_key,
+        ),
+        query_service=_OfflineQueryService(),
+        repository=_OfflineRepository(),
+        poster_storage=_OfflinePosterStorage(),
+    )
+
+
+app = create_app()

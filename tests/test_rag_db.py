@@ -425,7 +425,13 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
     repository.connection.search_rows = [
         ("metadata:1978_ZQ_001", "1978_ZQ_001", "metadata", "text", 0.25)
     ]
-    repository.connection.poster_row = ("poster:1978_ZQ_001:v1", "gs://demo/poster.webp")
+    repository.connection.poster_row = (
+        "poster:1978_ZQ_001:v1",
+        "gs://demo/poster.webp",
+        "a" * 64,
+        "machine_passed",
+        "unknown",
+    )
 
     assert repository.pending_passages(EXPECTED_RELEASE) == [
         {
@@ -457,6 +463,9 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
     assert repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001") == {
         "asset_id": "poster:1978_ZQ_001:v1",
         "derived_object_uri": "gs://demo/poster.webp",
+        "content_sha256": "a" * 64,
+        "quality_status": "machine_passed",
+        "rights_status": "unknown",
     }
 
     scoped = [call.params for call in repository.connection.calls if call.params]
@@ -495,6 +504,35 @@ def test_release_state_and_ingestion_run_lifecycle_are_release_scoped(
     assert len(lifecycle) == 2
     assert all(EXPECTED_RELEASE in call.params for call in lifecycle)
     assert "embedding request failed (status 400)" in lifecycle[-1].params
+
+
+def test_poster_lookup_returns_only_governed_approved_identity_fields(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if the proxy cannot verify exact object hash, quality, and rights from the DB."""
+    connection.poster_row = (
+        "poster:1978_ZQ_001:v1",
+        "gs://private-demo/posters/1978_ZQ_001.webp",
+        "a" * 64,
+        "machine_passed",
+        "unknown",
+    )
+
+    poster = repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001")
+
+    assert poster == {
+        "asset_id": "poster:1978_ZQ_001:v1",
+        "derived_object_uri": "gs://private-demo/posters/1978_ZQ_001.webp",
+        "content_sha256": "a" * 64,
+        "quality_status": "machine_passed",
+        "rights_status": "unknown",
+    }
+    call = connection.calls[-1]
+    assert call.params == (EXPECTED_RELEASE, "1978_ZQ_001")
+    assert "quality_status" in call.sql
+    assert "machine_passed" in call.sql
+    assert "manual_approved" in call.sql
+    assert "derived_object_uri <> ''" in call.sql
 
 
 @dataclass(frozen=True)

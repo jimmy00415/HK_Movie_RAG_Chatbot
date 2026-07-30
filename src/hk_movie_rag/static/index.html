@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>香港電影 RAG｜受限技術演示</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <div>
+          <p class="eyebrow">Hong Kong Movie RAG</p>
+          <h1>從電影資料，找到有出處的答案。</h1>
+        </div>
+        <button id="logout-button" class="quiet-button" type="button" hidden>登出</button>
+      </header>
+
+      <aside class="rights-notice" aria-label="演示限制">
+        <strong>restricted technical demo</strong>
+        <span>poster rights not cleared for public publication. 海報只會在登入後經受控代理顯示。</span>
+      </aside>
+
+      <section id="access-panel" class="panel access-panel" aria-labelledby="access-title">
+        <div>
+          <p class="section-kicker">Access</p>
+          <h2 id="access-title">輸入演示碼</h2>
+          <p class="supporting-copy">這是最小可驗證版本，內容限於 4,658 部電影的結構化資料與兩份深度分析。</p>
+        </div>
+        <form id="access-form" class="access-form">
+          <label for="access-code">演示碼</label>
+          <div class="input-row">
+            <input id="access-code" name="access_code" type="password" autocomplete="current-password" required>
+            <button type="submit">進入</button>
+          </div>
+          <p id="access-error" class="error" role="alert" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section id="chat-panel" class="chat-layout" aria-labelledby="chat-title" hidden>
+        <div class="chat-column">
+          <div class="section-heading">
+            <div>
+              <p class="section-kicker">Grounded chat</p>
+              <h2 id="chat-title">問一個香港電影問題</h2>
+            </div>
+            <p id="release-summary" class="release-summary" aria-live="polite"></p>
+          </div>
+
+          <div class="examples" aria-label="示例問題">
+            <button type="button" data-question="醉拳的導演是誰？">醉拳的導演是誰？</button>
+            <button type="button" data-question="醉拳的視覺美學有甚麼特色？">醉拳的視覺美學</button>
+            <button type="button" data-question="比較醉拳與最佳拍檔的動作設計。">比較兩片動作設計</button>
+          </div>
+
+          <div id="conversation" class="conversation" aria-live="polite" aria-label="對話結果">
+            <p class="empty-state">答案會在這裡顯示，並附上資料庫引用。</p>
+          </div>
+
+          <form id="question-form" class="question-form">
+            <label for="question">你的問題</label>
+            <textarea id="question" name="question" rows="3" maxlength="1000" required placeholder="例如：醉拳的視覺美學有甚麼特色？"></textarea>
+            <div class="form-footer">
+              <p id="chat-status" class="status" role="status"></p>
+              <button id="ask-button" type="submit">查找並回答</button>
+            </div>
+            <p id="chat-error" class="error" role="alert" aria-live="assertive"></p>
+          </form>
+        </div>
+
+        <aside class="scope-card">
+          <p class="section-kicker">Current scope</p>
+          <h2>先證明垂直閉環</h2>
+          <dl>
+            <div><dt>電影</dt><dd>4,658</dd></div>
+            <div><dt>深度文檔</dt><dd>2</dd></div>
+            <div><dt>深度頁面</dt><dd>6</dd></div>
+          </dl>
+          <p>沒有深度文檔支持的美學或敘事問題，系統會明確拒絕推測。</p>
+        </aside>
+      </section>
+    </main>
+  </body>
+</html>

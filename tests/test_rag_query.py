@@ -842,6 +842,8 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "exact_position" in call.sql
     assert "payload ->> 'chinese_title'" in call.sql
     assert "quality_status" in call.sql
+    assert "asset.is_primary" in call.sql
+    assert "asset.content_sha256 <> ''" in call.sql
     assert call.params[-1] == 8
     assert "比較醉拳與其他電影" in call.params
 
