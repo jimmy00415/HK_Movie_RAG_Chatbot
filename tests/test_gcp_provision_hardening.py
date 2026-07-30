@@ -165,7 +165,12 @@ responses = {
         drifted_replication if scenario == "secret_replication" else automatic_replication
     ),
     ("secrets", "describe", "hk-rag-demo-key"): automatic_replication,
-    ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}],
+    ("secrets", "versions", "list", "hk-rag-db-password"): [
+        {"name": "1", "state": "ENABLED"}
+    ],
+    ("secrets", "versions", "list", "hk-rag-demo-key"): [
+        {"name": "1", "state": "ENABLED"}
+    ],
     ("secrets", "versions", "access", "latest"): secret,
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
     ("sql", "users", "list"): [{"name": "hk_rag_app", "type": "BUILT_IN"}],

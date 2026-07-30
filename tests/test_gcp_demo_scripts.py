@@ -189,7 +189,12 @@ responses = {
         {"name": f"projects/{project}/secrets/hk-rag-db-password", "replication": {"automatic": {}}},
         {"name": f"projects/{project}/secrets/hk-rag-demo-key", "replication": {"automatic": {}}},
     ],
-    ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}],
+    ("secrets", "versions", "list", "hk-rag-db-password"): [
+        {"name": "1", "state": "ENABLED"}
+    ],
+    ("secrets", "versions", "list", "hk-rag-demo-key"): [
+        {"name": "1", "state": "ENABLED"}
+    ],
     ("secrets", "versions", "access", "latest"): "db-secret-value",
     ("secrets", "describe", "hk-rag-db-password"): {"replication": {"automatic": {}}},
     ("secrets", "describe", "hk-rag-demo-key"): {"replication": {"automatic": {}}},
@@ -346,7 +351,12 @@ responses = {
     ] if partial else [],
     ("secrets", "describe", "hk-rag-db-password"): secret_value,
     ("secrets", "describe", "hk-rag-demo-key"): secret_value,
-    ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}] if partial else [],
+    ("secrets", "versions", "list", "hk-rag-db-password"): (
+        [{"name": "1", "state": "ENABLED"}] if partial else []
+    ),
+    ("secrets", "versions", "list", "hk-rag-demo-key"): (
+        [{"name": "1", "state": "ENABLED"}] if partial else []
+    ),
     ("secrets", "versions", "access", "latest"): "db-secret-value",
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}] if partial else [],
     ("sql", "users", "list"): [],
@@ -428,6 +438,34 @@ else:
     calls = [entry["args"] for entry in entries]
     assert all(not arg.startswith("--password") for call in calls for arg in call)
     assert all("db-secret-value" not in arg for call in calls for arg in call)
+    secret_version_list_calls = [
+        call for call in calls if call[:3] == ["secrets", "versions", "list"]
+    ]
+    assert secret_version_list_calls == [
+        [
+            "secrets",
+            "versions",
+            "list",
+            "hk-rag-db-password",
+            "--filter=state=ENABLED",
+            "--project=motionexpaiweb",
+            "--format=json",
+        ],
+        [
+            "secrets",
+            "versions",
+            "list",
+            "hk-rag-demo-key",
+            "--filter=state=ENABLED",
+            "--project=motionexpaiweb",
+            "--format=json",
+        ],
+    ]
+    assert all(
+        not argument.startswith("--secret=")
+        for call in secret_version_list_calls
+        for argument in call
+    )
     assert not any(call[:3] == ["sql", "users", "create"] for call in calls)
     assert not any(call[:3] == ["sql", "users", "set-password"] for call in calls)
     assert [call["method"] for call in api_calls] == ["POST"]

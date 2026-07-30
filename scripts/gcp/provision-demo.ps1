@@ -481,7 +481,7 @@ function Ensure-Secret {
     }
     $versions = @(Invoke-GcloudJson -Arguments @(
         'secrets', 'versions', 'list',
-        "--secret=$Name",
+        $Name,
         '--filter=state=ENABLED',
         "--project=$ProjectId"
     ))
