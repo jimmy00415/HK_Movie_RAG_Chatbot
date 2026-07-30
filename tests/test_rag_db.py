@@ -64,6 +64,9 @@ def test_migration_creates_vector_768_hnsw_and_all_six_tables(
     assert "CREATE EXTENSION IF NOT EXISTS vector" in migration
     assert "embedding vector(768)" in migration
     assert "USING hnsw" in migration
+    assert "error_summary text" in migration
+    assert "embedded_count integer" in migration
+    assert "skipped_count integer" in migration
 
 
 def test_migration_enforces_release_bound_content_and_one_primary_poster(
@@ -173,6 +176,22 @@ def test_migrate_submits_the_full_ddl_as_one_transactional_operation(
     assert "CREATE TABLE document_chunks" in connection.calls[0].sql
 
 
+def test_ensure_schema_migrates_only_a_fresh_database(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if the ingestion CLI cannot bootstrap once or reruns destructive DDL."""
+    connection.schema_ready = False
+    repository.ensure_schema()
+    assert any("to_regclass" in call.sql for call in connection.calls)
+    assert any("CREATE TABLE document_chunks" in call.sql for call in connection.calls)
+
+    connection.calls.clear()
+    connection.schema_ready = True
+    repository.ensure_schema()
+    assert len(connection.calls) == 1
+    assert "to_regclass" in connection.calls[0].sql
+
+
 def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contract(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -236,6 +255,32 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     assert all("醉拳" not in call.sql for call in writes)
     assert {call.params[0] for call in writes} == {EXPECTED_RELEASE}
     assert any("INSERT INTO document_chunks" in call.sql for call in writes)
+
+
+def test_begin_release_locks_embedding_model_after_first_stored_vector(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a fallback model can silently mix vectors into an existing release."""
+    connection.release_embedding_model = "gemini-embedding-2"
+    connection.release_embeddings = 1
+
+    with pytest.raises(RagDatabaseError, match="embedding model is immutable"):
+        repository.begin_release(replace(_bundle(), embedding_model="gemini-embedding-001"))
+
+    assert not any("SET embedding_model" in call.sql for call in connection.calls)
+
+
+def test_begin_release_can_record_fallback_only_before_first_stored_vector(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if the explicitly authorized pre-ingestion fallback cannot be recorded safely."""
+    connection.release_embedding_model = "gemini-embedding-2"
+    connection.release_embeddings = 0
+
+    repository.begin_release(replace(_bundle(), embedding_model="gemini-embedding-001"))
+
+    update = next(call for call in connection.calls if "SET embedding_model" in call.sql)
+    assert update.params == ("gemini-embedding-001", EXPECTED_RELEASE)
 
 
 def test_activate_release_requires_exact_counts(repository: RagRepository) -> None:
@@ -314,7 +359,7 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
 ) -> None:
     """Breaks if reads or embedding writes can escape the requested release."""
     repository.connection.pending_rows = [
-        ("metadata:1978_ZQ_001", "1978_ZQ_001", "metadata", "text", "d" * 64)
+        ("metadata:1978_ZQ_001", "1978_ZQ_001", "metadata", "醉拳", "text", "d" * 64)
     ]
     repository.connection.search_rows = [
         ("metadata:1978_ZQ_001", "1978_ZQ_001", "metadata", "text", 0.25)
@@ -326,6 +371,7 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
             "passage_id": "metadata:1978_ZQ_001",
             "movie_id": "1978_ZQ_001",
             "passage_kind": "metadata",
+            "title": "醉拳",
             "body": "text",
             "content_sha256": "d" * 64,
         }
@@ -347,6 +393,40 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
 
     scoped = [call.params for call in repository.connection.calls if call.params]
     assert scoped and all(EXPECTED_RELEASE in params for params in scoped)
+    embedding_write = next(
+        call for call in repository.connection.calls if "UPDATE document_chunks" in call.sql
+    )
+    assert "embedding IS NULL" in embedding_write.sql
+
+
+def test_release_state_and_ingestion_run_lifecycle_are_release_scoped(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if resume/model state or a safe failure summary is not persisted."""
+    connection.release_status = "loading"
+    connection.release_embedding_model = "gemini-embedding-2"
+    connection.release_embedding_dimension = 768
+    connection.release_embeddings = 4650
+
+    state = repository.release_state(EXPECTED_RELEASE)
+    repository.start_ingestion_run(EXPECTED_RELEASE, "run-1")
+    repository.finish_ingestion_run(
+        EXPECTED_RELEASE,
+        "run-1",
+        status="failed",
+        embedded_count=1,
+        skipped_count=4650,
+        error_summary="embedding request failed (status 400)",
+    )
+
+    assert state.status == "loading"
+    assert state.embedding_model == "gemini-embedding-2"
+    assert state.embedding_dimension == 768
+    assert state.embeddings == 4650
+    lifecycle = [call for call in connection.calls if "ingestion_runs" in call.sql]
+    assert len(lifecycle) == 2
+    assert all(EXPECTED_RELEASE in call.params for call in lifecycle)
+    assert "embedding request failed (status 400)" in lifecycle[-1].params
 
 
 @dataclass(frozen=True)
@@ -386,6 +466,10 @@ class RecordingConnection:
     rolled_back: bool = False
     fail_next_execute: bool = False
     release_status: str = "loading"
+    release_embedding_model: str = "gemini-embedding-2"
+    release_embedding_dimension: int = 768
+    release_embeddings: int = 0
+    schema_ready: bool = True
     transactions: list[list[SqlCall]] = field(default_factory=list)
     _active_transaction: list[SqlCall] | None = None
 
@@ -426,6 +510,15 @@ class RecordingCursor:
             self.connection._active_transaction.append(call)
 
     def fetchone(self) -> tuple[object, ...] | None:
+        if "to_regclass" in self.sql:
+            return (self.connection.schema_ready,)
+        if "embedding_model" in self.sql and "COUNT(*)" in self.sql:
+            return (
+                self.connection.release_status,
+                self.connection.release_embedding_model,
+                self.connection.release_embedding_dimension,
+                self.connection.release_embeddings,
+            )
         if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
             return ("release",) if self.connection.release_status == "loading" else None
         if "expected_movies" in self.sql:

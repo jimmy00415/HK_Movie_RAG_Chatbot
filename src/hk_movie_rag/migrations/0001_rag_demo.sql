@@ -20,6 +20,9 @@ CREATE TABLE ingestion_runs (
     release_id text NOT NULL REFERENCES rag_releases(release_id) ON DELETE RESTRICT,
     run_id text NOT NULL,
     status text NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
+    embedded_count integer NOT NULL DEFAULT 0 CHECK (embedded_count >= 0),
+    skipped_count integer NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
+    error_summary text,
     created_at timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
     PRIMARY KEY (release_id, run_id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -22,17 +23,36 @@ class RagDatabaseError(RuntimeError):
     """Raised when the repository cannot safely complete a database operation."""
 
 
-class _Bundle(Protocol):
-    rag_release_id: str
-    movie_count: int
-    poster_row_count: int
-    metadata_passage_count: int
-    document_count: int
-    pdf_passage_count: int
-    embedding_model: str
-    embedding_dimension: int
-    generation_model: str
-    access_mode: str
+class RagReleaseBundle(Protocol):
+    @property
+    def rag_release_id(self) -> str: ...
+
+    @property
+    def movie_count(self) -> int: ...
+
+    @property
+    def poster_row_count(self) -> int: ...
+
+    @property
+    def metadata_passage_count(self) -> int: ...
+
+    @property
+    def document_count(self) -> int: ...
+
+    @property
+    def pdf_passage_count(self) -> int: ...
+
+    @property
+    def embedding_model(self) -> str: ...
+
+    @property
+    def embedding_dimension(self) -> int: ...
+
+    @property
+    def generation_model(self) -> str: ...
+
+    @property
+    def access_mode(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -105,6 +125,14 @@ class ReleaseStats:
     embeddings: int
 
 
+@dataclass(frozen=True)
+class ReleaseState:
+    status: str
+    embedding_model: str
+    embedding_dimension: int
+    embeddings: int
+
+
 class RagRepository:
     """Release-scoped SQL boundary; callers cannot read or write across releases."""
 
@@ -116,7 +144,15 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
-    def begin_release(self, bundle: _Bundle) -> str:
+    def ensure_schema(self) -> None:
+        """Apply the initial migration only when the release schema is absent."""
+        with self._cursor() as cursor:
+            cursor.execute("SELECT to_regclass('public.rag_releases') IS NOT NULL")
+            row = cursor.fetchone()
+        if row is None or not bool(row[0]):
+            self.migrate()
+
+    def begin_release(self, bundle: RagReleaseBundle) -> str:
         if bundle.embedding_dimension != 768:
             raise RagDatabaseError("embedding dimension must be 768")
         self._assert_literal_counts(
@@ -147,7 +183,108 @@ class RagRepository:
                     bundle.access_mode,
                 ),
             )
+            cursor.execute(
+                """
+                SELECT release.status, release.embedding_model, release.embedding_dimension,
+                       (SELECT COUNT(*) FROM document_chunks AS chunk
+                        WHERE chunk.release_id = release.release_id
+                          AND chunk.embedding IS NOT NULL) AS embeddings
+                FROM rag_releases AS release
+                WHERE release.release_id = %s
+                FOR UPDATE
+                """,
+                (bundle.rag_release_id,),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise RagDatabaseError("release state is unavailable")
+            state = self._state_from_row(row)
+            if state.embedding_dimension != bundle.embedding_dimension:
+                raise RagDatabaseError("embedding dimension is immutable")
+            if state.embedding_model != bundle.embedding_model:
+                if state.status != "loading" or state.embeddings:
+                    raise RagDatabaseError(
+                        "embedding model is immutable after first stored embedding"
+                    )
+                cursor.execute(
+                    """
+                    UPDATE rag_releases
+                    SET embedding_model = %s
+                    WHERE release_id = %s AND status = 'loading'
+                    """,
+                    (bundle.embedding_model, bundle.rag_release_id),
+                )
         return bundle.rag_release_id
+
+    def release_state(self, release_id: str) -> ReleaseState:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT release.status, release.embedding_model, release.embedding_dimension,
+                       (SELECT COUNT(*) FROM document_chunks AS chunk
+                        WHERE chunk.release_id = release.release_id
+                          AND chunk.embedding IS NOT NULL) AS embeddings
+                FROM rag_releases AS release
+                WHERE release.release_id = %s
+                """,
+                (release_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise RagDatabaseError("release state is unavailable")
+        return self._state_from_row(row)
+
+    def start_ingestion_run(self, release_id: str, run_id: str) -> None:
+        if not run_id:
+            raise RagDatabaseError("ingestion run ID must be non-empty")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO ingestion_runs (release_id, run_id, status)
+                VALUES (%s, %s, 'running')
+                """,
+                (release_id, run_id),
+            )
+
+    def finish_ingestion_run(
+        self,
+        release_id: str,
+        run_id: str,
+        *,
+        status: str,
+        embedded_count: int,
+        skipped_count: int,
+        error_summary: str | None,
+    ) -> None:
+        if status not in {"complete", "failed"}:
+            raise RagDatabaseError("ingestion run status must be complete or failed")
+        if embedded_count < 0 or skipped_count < 0:
+            raise RagDatabaseError("ingestion run counts must be non-negative")
+        if status == "complete" and error_summary is not None:
+            raise RagDatabaseError("complete ingestion run cannot contain an error summary")
+        if status == "failed" and not error_summary:
+            raise RagDatabaseError("failed ingestion run requires an error summary")
+        if error_summary is not None and len(error_summary) > 512:
+            raise RagDatabaseError("ingestion error summary is too long")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE ingestion_runs
+                SET status = %s, embedded_count = %s, skipped_count = %s,
+                    error_summary = %s, completed_at = now()
+                WHERE release_id = %s AND run_id = %s AND status = 'running'
+                """,
+                (
+                    status,
+                    embedded_count,
+                    skipped_count,
+                    error_summary,
+                    release_id,
+                    run_id,
+                ),
+            )
+            if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
+                raise RagDatabaseError("ingestion run is not running")
 
     def upsert_bundle_records(
         self, release_id: str, records: Iterable[Mapping[str, object]]
@@ -163,10 +300,16 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT passage_id, movie_id, passage_kind, body, content_sha256
-                FROM document_chunks
-                WHERE release_id = %s AND embedding IS NULL
-                ORDER BY passage_id
+                SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind,
+                       COALESCE(NULLIF(movie.payload ->> 'chinese_title', ''),
+                                NULLIF(movie.payload ->> 'english_title', ''),
+                                chunk.movie_id) AS title,
+                       chunk.body, chunk.content_sha256
+                FROM document_chunks AS chunk
+                JOIN movies AS movie
+                  ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                WHERE chunk.release_id = %s AND chunk.embedding IS NULL
+                ORDER BY chunk.passage_id
                 LIMIT %s
                 """,
                 (release_id, limit),
@@ -177,8 +320,9 @@ class RagRepository:
                 "passage_id": row[0],
                 "movie_id": row[1],
                 "passage_kind": row[2],
-                "body": row[3],
-                "content_sha256": row[4],
+                "title": row[3],
+                "body": row[4],
+                "content_sha256": row[5],
             }
             for row in rows
         ]
@@ -195,9 +339,12 @@ class RagRepository:
                 UPDATE document_chunks
                 SET embedding = %s::vector
                 WHERE release_id = %s AND passage_id = %s AND content_sha256 = %s
+                      AND embedding IS NULL
                 """,
                 (self._vector(embedding), release_id, passage_id, content_sha256),
             )
+            if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
+                raise RagDatabaseError("passage content changed before embedding persistence")
 
     def activate_release(self, release_id: str) -> None:
         with self._cursor() as cursor:
@@ -439,6 +586,28 @@ class RagRepository:
     @staticmethod
     def _vector(embedding: Sequence[float]) -> str:
         try:
-            return Vector(list(embedding)).to_text()
+            values = [float(value) for value in embedding if not isinstance(value, bool)]
         except (TypeError, ValueError) as exc:
             raise RagDatabaseError("embedding values must be numeric") from exc
+        if len(values) != len(embedding) or not all(math.isfinite(value) for value in values):
+            raise RagDatabaseError("embedding values must be finite numbers")
+        return Vector(values).to_text()
+
+    @staticmethod
+    def _state_from_row(row: Sequence[object]) -> ReleaseState:
+        if len(row) != 4:
+            raise RagDatabaseError("release state is invalid")
+        status, model, dimension, embeddings = row
+        if status not in {"loading", "active", "failed"}:
+            raise RagDatabaseError("release status is invalid")
+        if not isinstance(model, str) or not model:
+            raise RagDatabaseError("release embedding model is invalid")
+        if (
+            not isinstance(dimension, int)
+            or isinstance(dimension, bool)
+            or not isinstance(embeddings, int)
+            or isinstance(embeddings, bool)
+            or embeddings < 0
+        ):
+            raise RagDatabaseError("release embedding state is invalid")
+        return ReleaseState(status, model, dimension, embeddings)

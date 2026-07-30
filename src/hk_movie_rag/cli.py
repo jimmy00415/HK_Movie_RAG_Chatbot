@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from .cleanup import (
@@ -42,10 +43,13 @@ from .gcs_archive import (
 from .inventory import build_inventory, write_inventory
 from .posters import build_posters, load_release_ids
 from .rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
+from .rag_db import DatabaseSettings, RagDatabaseError, RagRepository, connect_db
+from .rag_ingest import IngestionError, ingest_bundle, verified_bundle_source
 from .release_data import build_release_data
 from .release_lock import ReleaseLockError
 from .release_manifest import ManifestError, build_release_manifest, verify_release_manifest
 from .staging import StagingError, validate_analysis_submission, validate_poster_submission
+from .vertex_clients import VertexEmbeddingClient, VertexEmbeddingError
 
 
 def main() -> None:
@@ -64,6 +68,10 @@ def main() -> None:
     rag_build_parser.add_argument("--output", required=True, type=Path)
     rag_verify_parser = subparsers.add_parser("verify-rag-bundle")
     rag_verify_parser.add_argument("path", type=Path)
+    rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
+    rag_ingest_parser.add_argument("manifest")
+    rag_stats_parser = subparsers.add_parser("rag-db-stats")
+    rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
     staging_parser = subparsers.add_parser("validate-staging")
     staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
     staging_parser.add_argument("path", type=Path)
@@ -142,6 +150,68 @@ def main() -> None:
                     "pdf_passage_count": rag_verify_result.pdf_passage_count,
                     "poster_row_count": rag_verify_result.poster_row_count,
                     "valid": True,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "ingest-rag-bundle":
+        project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
+        location = os.environ.get("RAG_VERTEX_LOCATION", "global")
+        try:
+            with verified_bundle_source(args.manifest, project_id=project_id) as bundle:
+                embedding_client = VertexEmbeddingClient(
+                    project_id,
+                    location,
+                    bundle.embedding_model,
+                    bundle.embedding_dimension,
+                )
+                with _repository_from_env() as repository:
+                    ingestion = ingest_bundle(bundle, repository, embedding_client)
+        except (
+            IngestionError,
+            OSError,
+            RagBundleError,
+            RagDatabaseError,
+            ValueError,
+            VertexEmbeddingError,
+        ) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "active": ingestion.active,
+                    "embedded": ingestion.embedded,
+                    "release_id": ingestion.release_id,
+                    "run_id": ingestion.run_id,
+                    "skipped": ingestion.skipped,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "rag-db-stats":
+        try:
+            with _repository_from_env() as repository:
+                stats = repository.release_stats(args.release_id)
+                state = repository.release_state(args.release_id)
+        except (OSError, RagDatabaseError, ValueError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "assets": stats.assets,
+                    "documents": stats.documents,
+                    "embedding_dimension": state.embedding_dimension,
+                    "embedding_model": state.embedding_model,
+                    "embeddings": stats.embeddings,
+                    "metadata_passages": stats.metadata_passages,
+                    "movies": stats.movies,
+                    "pdf_passages": stats.pdf_passages,
+                    "release_id": args.release_id,
+                    "status": state.status,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -369,6 +439,17 @@ def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Pat
     if any(resolved_output.is_relative_to(root.resolve(strict=True)) for root in inventory_roots):
         raise ValueError("output path is under a protected source root")
     return resolved_output
+
+
+@contextmanager
+def _repository_from_env() -> Iterator[RagRepository]:
+    connection = connect_db(DatabaseSettings.from_env())
+    try:
+        repository = RagRepository(connection)
+        repository.ensure_schema()
+        yield repository
+    finally:
+        connection.close()
 
 
 def _resolve_preflight_output(

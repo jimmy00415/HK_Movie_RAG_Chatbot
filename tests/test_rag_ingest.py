@@ -1,0 +1,602 @@
+"""Resumable Vertex embedding ingestion contracts for the minimum RAG demo."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hk_movie_rag.rag_db import RagDatabaseError, ReleaseState, ReleaseStats
+from hk_movie_rag.rag_ingest import (
+    IngestionError,
+    IngestionSummary,
+    ingest_bundle,
+    verified_bundle_source,
+)
+from hk_movie_rag.vertex_clients import VertexEmbeddingClient, VertexEmbeddingError
+
+EXPECTED_PASSAGES = 4664
+
+
+@dataclass(frozen=True)
+class FakeBundle:
+    rag_release_id: str = "v1.2-demo"
+    movie_count: int = 4658
+    poster_row_count: int = 4658
+    metadata_passage_count: int = 4658
+    document_count: int = 2
+    pdf_passage_count: int = 6
+    embedding_model: str = "gemini-embedding-2"
+    embedding_dimension: int = 768
+    generation_model: str = "gemini-3.5-flash-lite"
+    access_mode: str = "restricted_demo"
+    records: tuple[Mapping[str, object], ...] = ()
+
+    def iter_records(self) -> Iterator[dict[str, object]]:
+        for record in self.records:
+            yield dict(record)
+
+
+@dataclass
+class FakeEmbeddingClient:
+    model: str = "gemini-embedding-2"
+    dimension: int = 768
+    fail_on_call: int | None = None
+    document_calls: list[tuple[str, str]] = field(default_factory=list)
+
+    def embed_document(self, text: str, *, title: str) -> list[float]:
+        self.document_calls.append((text, title))
+        if self.fail_on_call == len(self.document_calls):
+            raise VertexEmbeddingError("embedding request failed (status 400)")
+        return [0.25] * self.dimension
+
+    def embed_query(self, text: str) -> list[float]:
+        return [0.5] * self.dimension
+
+
+@dataclass
+class FakeRepository:
+    existing_embeddings: int = 0
+    status: str = "loading"
+    model: str = "gemini-embedding-2"
+    dimension: int = 768
+    pending: list[dict[str, object]] = field(default_factory=list)
+    upserted: bool = False
+    stored: list[str] = field(default_factory=list)
+    started_runs: list[str] = field(default_factory=list)
+    finished_runs: list[dict[str, object]] = field(default_factory=list)
+
+    def begin_release(self, bundle: FakeBundle) -> str:
+        if self.model != bundle.embedding_model:
+            if self.existing_embeddings:
+                raise RagDatabaseError("embedding model is immutable after first stored embedding")
+            self.model = bundle.embedding_model
+        if self.dimension != bundle.embedding_dimension:
+            raise RagDatabaseError("embedding dimension is immutable")
+        return bundle.rag_release_id
+
+    def release_state(self, release_id: str) -> ReleaseState:
+        assert release_id == "v1.2-demo"
+        return ReleaseState(self.status, self.model, self.dimension, self.existing_embeddings)
+
+    def upsert_bundle_records(
+        self, release_id: str, records: Iterator[dict[str, object]]
+    ) -> None:
+        assert release_id == "v1.2-demo"
+        list(records)
+        self.upserted = True
+
+    def start_ingestion_run(self, release_id: str, run_id: str) -> None:
+        assert release_id == "v1.2-demo"
+        self.started_runs.append(run_id)
+
+    def pending_passages(self, release_id: str, limit: int = 100) -> list[dict[str, object]]:
+        assert release_id == "v1.2-demo"
+        return self.pending[:limit]
+
+    def store_embedding(
+        self, release_id: str, passage_id: str, content_sha256: str, embedding: list[float]
+    ) -> None:
+        assert release_id == "v1.2-demo"
+        passage = next(item for item in self.pending if item["passage_id"] == passage_id)
+        assert passage["content_sha256"] == content_sha256
+        assert len(embedding) == 768
+        self.pending.remove(passage)
+        self.stored.append(passage_id)
+        self.existing_embeddings += 1
+
+    def activate_release(self, release_id: str) -> None:
+        assert release_id == "v1.2-demo"
+        assert self.existing_embeddings == EXPECTED_PASSAGES
+        self.status = "active"
+
+    def finish_ingestion_run(
+        self,
+        release_id: str,
+        run_id: str,
+        *,
+        status: str,
+        embedded_count: int,
+        skipped_count: int,
+        error_summary: str | None,
+    ) -> None:
+        assert release_id == "v1.2-demo"
+        self.finished_runs.append(
+            {
+                "run_id": run_id,
+                "status": status,
+                "embedded_count": embedded_count,
+                "skipped_count": skipped_count,
+                "error_summary": error_summary,
+            }
+        )
+
+    def release_stats(self, release_id: str) -> ReleaseStats:
+        assert release_id == "v1.2-demo"
+        return ReleaseStats(4658, 4658, 4658, 2, 6, self.existing_embeddings)
+
+
+def _passages(count: int) -> list[dict[str, object]]:
+    return [
+        {
+            "passage_id": f"metadata:movie-{index:04d}",
+            "movie_id": f"movie-{index:04d}",
+            "passage_kind": "metadata",
+            "title": f"電影 {index}",
+            "body": f"電影資料 {index}",
+            "content_sha256": f"{index:064x}",
+        }
+        for index in range(count)
+    ]
+
+
+def test_ingestion_resumes_only_missing_embeddings_and_persists_each_one() -> None:
+    repository = FakeRepository(existing_embeddings=4650, pending=_passages(14))
+    embedding_client = FakeEmbeddingClient()
+
+    result = ingest_bundle(FakeBundle(), repository, embedding_client)
+
+    assert result.embedded == 14
+    assert result.skipped == 4650
+    assert result.active is True
+    assert len(embedding_client.document_calls) == 14
+    assert repository.stored == [f"metadata:movie-{index:04d}" for index in range(14)]
+    assert repository.status == "active"
+    assert repository.finished_runs == [
+        {
+            "run_id": result.run_id,
+            "status": "complete",
+            "embedded_count": 14,
+            "skipped_count": 4650,
+            "error_summary": None,
+        }
+    ]
+
+
+def test_ingestion_passes_semantic_title_and_unmodified_body_to_client() -> None:
+    repository = FakeRepository(existing_embeddings=4663, pending=_passages(1))
+    embedding_client = FakeEmbeddingClient()
+
+    ingest_bundle(FakeBundle(), repository, embedding_client)
+
+    assert embedding_client.document_calls == [("電影資料 0", "電影 0")]
+
+
+def test_ingestion_never_switches_model_after_first_embedding() -> None:
+    repository = FakeRepository(existing_embeddings=1, model="gemini-embedding-2")
+    fallback_bundle = replace(FakeBundle(), embedding_model="gemini-embedding-001")
+    fallback_client = FakeEmbeddingClient(model="gemini-embedding-001")
+
+    with pytest.raises(IngestionError, match="embedding model is immutable"):
+        ingest_bundle(fallback_bundle, repository, fallback_client)
+
+    assert repository.started_runs == []
+    assert fallback_client.document_calls == []
+
+
+def test_ingestion_rejects_client_model_or_dimension_drift_before_writes() -> None:
+    repository = FakeRepository()
+
+    with pytest.raises(IngestionError, match="client model does not match bundle"):
+        ingest_bundle(
+            FakeBundle(), repository, FakeEmbeddingClient(model="gemini-embedding-001")
+        )
+    with pytest.raises(IngestionError, match="client dimension does not match bundle"):
+        ingest_bundle(FakeBundle(), repository, FakeEmbeddingClient(dimension=1536))
+
+    assert repository.started_runs == []
+    assert repository.upserted is False
+
+
+def test_active_release_rerun_is_idempotent_and_does_not_upsert_or_embed() -> None:
+    repository = FakeRepository(existing_embeddings=EXPECTED_PASSAGES, status="active")
+    embedding_client = FakeEmbeddingClient()
+
+    result = ingest_bundle(FakeBundle(), repository, embedding_client)
+
+    assert result.embedded == 0
+    assert result.skipped == EXPECTED_PASSAGES
+    assert result.active is True
+    assert repository.upserted is False
+    assert embedding_client.document_calls == []
+    assert repository.finished_runs[0]["status"] == "complete"
+
+
+def test_permanent_error_keeps_release_loading_and_records_safe_error_summary() -> None:
+    repository = FakeRepository(existing_embeddings=4662, pending=_passages(2))
+    embedding_client = FakeEmbeddingClient(fail_on_call=2)
+
+    with pytest.raises(IngestionError, match="embedding request failed"):
+        ingest_bundle(FakeBundle(), repository, embedding_client)
+
+    assert repository.status == "loading"
+    assert repository.stored == ["metadata:movie-0000"]
+    assert repository.finished_runs == [
+        {
+            "run_id": repository.started_runs[0],
+            "status": "failed",
+            "embedded_count": 1,
+            "skipped_count": 4662,
+            "error_summary": "embedding request failed (status 400)",
+        }
+    ]
+
+
+class StatusError(RuntimeError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"remote detail that must not be exposed: {status_code}")
+        self.status_code = status_code
+
+
+class FakeModels:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = outcomes
+        self.calls: list[dict[str, object]] = []
+
+    def embed_content(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _embedding_response(values: list[float] | None = None) -> object:
+    return SimpleNamespace(
+        embeddings=[SimpleNamespace(values=[0.125] * 768 if values is None else values)]
+    )
+
+
+def _vertex_client(monkeypatch: pytest.MonkeyPatch, models: FakeModels) -> VertexEmbeddingClient:
+    fake_genai_client = SimpleNamespace(models=models)
+    monkeypatch.setattr(
+        "hk_movie_rag.vertex_clients.genai.Client", lambda **kwargs: fake_genai_client
+    )
+    return VertexEmbeddingClient("motionexpaiweb", "global", "gemini-embedding-2", 768)
+
+
+def test_vertex_document_format_and_exact_dimension(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = FakeModels([_embedding_response()])
+    client = _vertex_client(monkeypatch, models)
+
+    vector = client.embed_document("body", title="醉拳")
+
+    assert vector == [0.125] * 768
+    assert models.calls[0]["model"] == "gemini-embedding-2"
+    assert models.calls[0]["contents"] == "title: 醉拳 | text: body"
+    assert models.calls[0]["config"].output_dimensionality == 768
+
+
+def test_vertex_can_use_explicit_short_lived_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: dict[str, object] = {}
+    sentinel_credentials = object()
+
+    def fake_client(**kwargs: object) -> object:
+        observed.update(kwargs)
+        return SimpleNamespace(models=FakeModels([_embedding_response()]))
+
+    monkeypatch.setattr("hk_movie_rag.vertex_clients.genai.Client", fake_client)
+
+    VertexEmbeddingClient(
+        "motionexpaiweb",
+        "global",
+        "gemini-embedding-2",
+        768,
+        credentials=sentinel_credentials,
+    )
+
+    assert observed["credentials"] is sentinel_credentials
+    assert observed["http_options"].retry_options.attempts == 1
+
+
+def test_vertex_query_passes_task_formatted_text_without_rewriting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = FakeModels([_embedding_response()])
+    client = _vertex_client(monkeypatch, models)
+
+    client.embed_query("task: search result | query: 醉拳是誰主演？")
+
+    assert models.calls[0]["contents"] == "task: search result | query: 醉拳是誰主演？"
+
+
+def test_vertex_retries_only_transient_statuses_with_at_most_five_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    models = FakeModels([StatusError(429), StatusError(503), _embedding_response()])
+    client = _vertex_client(monkeypatch, models)
+    monkeypatch.setattr("hk_movie_rag.vertex_clients.time.sleep", sleeps.append)
+    monkeypatch.setattr("hk_movie_rag.vertex_clients.random.uniform", lambda _a, _b: 0.125)
+
+    assert client.embed_document("body", title="title") == [0.125] * 768
+    assert len(models.calls) == 3
+    assert sleeps == [1.125, 2.125]
+
+    exhausted = FakeModels([StatusError(503) for _ in range(5)])
+    exhausted_client = _vertex_client(monkeypatch, exhausted)
+    with pytest.raises(VertexEmbeddingError, match="status 503 after 5 attempts") as raised:
+        exhausted_client.embed_query("query")
+    assert "remote detail" not in str(raised.value)
+    assert len(exhausted.calls) == 5
+
+
+def test_vertex_does_not_retry_permanent_status_or_invalid_vectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    permanent = FakeModels([StatusError(400)])
+    client = _vertex_client(monkeypatch, permanent)
+    monkeypatch.setattr("hk_movie_rag.vertex_clients.time.sleep", sleeps.append)
+
+    with pytest.raises(VertexEmbeddingError, match="status 400 after 1 attempt"):
+        client.embed_document("body", title="title")
+    assert len(permanent.calls) == 1
+    assert sleeps == []
+
+    wrong_dimension = _vertex_client(monkeypatch, FakeModels([_embedding_response([0.1] * 767)]))
+    with pytest.raises(VertexEmbeddingError, match="exactly 768 finite floats"):
+        wrong_dimension.embed_query("query")
+
+    non_finite = [0.1] * 768
+    non_finite[-1] = float("nan")
+    nan_client = _vertex_client(monkeypatch, FakeModels([_embedding_response(non_finite)]))
+    with pytest.raises(VertexEmbeddingError, match="exactly 768 finite floats"):
+        nan_client.embed_query("query")
+
+
+def test_ingest_cli_uses_verified_gcs_bundle_and_declared_model(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hk_movie_rag import cli
+
+    bundle = FakeBundle()
+    repository = object()
+    observed: dict[str, object] = {}
+
+    @contextmanager
+    def fake_source(source: str, *, project_id: str) -> Iterator[FakeBundle]:
+        observed.update(source=source, source_project=project_id)
+        yield bundle
+
+    @contextmanager
+    def fake_repository() -> Iterator[object]:
+        yield repository
+
+    class FakeVertex:
+        def __init__(self, project_id: str, location: str, model: str, dimension: int) -> None:
+            observed.update(
+                project_id=project_id,
+                location=location,
+                model=model,
+                dimension=dimension,
+            )
+
+    def fake_ingest(bundle_arg: object, repository_arg: object, client_arg: object) -> object:
+        observed.update(
+            bundle=bundle_arg,
+            repository=repository_arg,
+            client=client_arg,
+        )
+        return IngestionSummary("v1.2-demo", "run-1", 14, 4650, True)
+
+    monkeypatch.setattr(cli, "verified_bundle_source", fake_source, raising=False)
+    monkeypatch.setattr(cli, "_repository_from_env", fake_repository, raising=False)
+    monkeypatch.setattr(cli, "VertexEmbeddingClient", FakeVertex, raising=False)
+    monkeypatch.setattr(cli, "ingest_bundle", fake_ingest, raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "ingest-rag-bundle",
+            "gs://demo/rag/v1.2-demo/rag_release_manifest.json",
+        ],
+    )
+
+    cli.main()
+
+    assert observed == {
+        "source": "gs://demo/rag/v1.2-demo/rag_release_manifest.json",
+        "source_project": "motionexpaiweb",
+        "project_id": "motionexpaiweb",
+        "location": "global",
+        "model": "gemini-embedding-2",
+        "dimension": 768,
+        "bundle": bundle,
+        "repository": repository,
+        "client": observed["client"],
+    }
+    assert json.loads(capsys.readouterr().out) == {
+        "active": True,
+        "embedded": 14,
+        "release_id": "v1.2-demo",
+        "run_id": "run-1",
+        "skipped": 4650,
+    }
+
+
+def test_rag_db_stats_cli_emits_counts_without_secrets(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hk_movie_rag import cli
+
+    class StatsRepository:
+        def release_stats(self, release_id: str) -> ReleaseStats:
+            assert release_id == "v1.2-demo"
+            return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
+
+        def release_state(self, release_id: str) -> ReleaseState:
+            assert release_id == "v1.2-demo"
+            return ReleaseState("active", "gemini-embedding-2", 768, 4664)
+
+    @contextmanager
+    def fake_repository() -> Iterator[StatsRepository]:
+        yield StatsRepository()
+
+    monkeypatch.setattr(cli, "_repository_from_env", fake_repository, raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["hk-movie-rag", "rag-db-stats", "--release-id", "v1.2-demo"]
+    )
+
+    cli.main()
+
+    assert json.loads(capsys.readouterr().out) == {
+        "assets": 4658,
+        "documents": 2,
+        "embedding_dimension": 768,
+        "embedding_model": "gemini-embedding-2",
+        "embeddings": 4664,
+        "metadata_passages": 4658,
+        "movies": 4658,
+        "pdf_passages": 6,
+        "release_id": "v1.2-demo",
+        "status": "active",
+    }
+
+
+def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        {"record_kind": "movie", "movie_id": "movie-1"},
+        {"record_kind": "poster", "movie_id": "movie-1"},
+        {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-1"},
+        {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-2"},
+        {
+            "record_kind": "passage",
+            "passage_kind": "metadata",
+            "movie_id": "movie-1",
+            "page_number": 0,
+        },
+        {
+            "record_kind": "passage",
+            "passage_kind": "pdf",
+            "movie_id": "movie-1",
+            "document_id": "doc-1",
+            "page_number": 1,
+        },
+        {
+            "record_kind": "passage",
+            "passage_kind": "pdf",
+            "movie_id": "movie-1",
+            "document_id": "doc-2",
+            "page_number": 1,
+        },
+    ]
+    bundle_bytes = b"".join(
+        json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        for record in records
+    )
+    manifest = {
+        "schema_version": "1.0",
+        "rag_release_id": "vtest-demo",
+        "parent_release_manifest_sha256": "a" * 64,
+        "bundle": {
+            "filename": "rag_bundle.jsonl",
+            "sha256": hashlib.sha256(bundle_bytes).hexdigest(),
+            "size_bytes": len(bundle_bytes),
+        },
+        "counts": {
+            "movies": 1,
+            "poster_rows": 1,
+            "metadata_passages": 1,
+            "documents": 2,
+            "pdf_passages": 2,
+        },
+        "models": {
+            "embedding_model": "gemini-embedding-2",
+            "embedding_dimension": 768,
+            "generation_model": "gemini-3.5-flash-lite",
+        },
+        "access_mode": "restricted_demo",
+        "documents": [
+            {
+                "movie_id": "movie-1",
+                "document_id": "doc-1",
+                "source_filename": "one.pdf",
+                "source_sha256": "b" * 64,
+                "rights_status": "restricted",
+                "quality_status": "manual_approved",
+            },
+            {
+                "movie_id": "movie-1",
+                "document_id": "doc-2",
+                "source_filename": "two.pdf",
+                "source_sha256": "c" * 64,
+                "rights_status": "restricted",
+                "quality_status": "manual_approved",
+            },
+        ],
+    }
+    objects = {
+        "rag/vtest/rag_release_manifest.json": json.dumps(
+            manifest, sort_keys=True, separators=(",", ":")
+        ).encode()
+        + b"\n",
+        "rag/vtest/rag_bundle.jsonl": bundle_bytes,
+        "rag/vtest/not-declared.txt": b"must not be downloaded",
+    }
+    downloads: list[str] = []
+
+    class FakeBlob:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def download_to_filename(self, filename: str) -> None:
+            downloads.append(self.name)
+            Path(filename).write_bytes(objects[self.name])
+
+    class FakeBucket:
+        def blob(self, name: str) -> FakeBlob:
+            return FakeBlob(name)
+
+    class FakeStorageClient:
+        def __init__(self, *, project: str) -> None:
+            assert project == "motionexpaiweb"
+
+        def bucket(self, name: str) -> FakeBucket:
+            assert name == "demo-bucket"
+            return FakeBucket()
+
+    monkeypatch.setattr("hk_movie_rag.rag_ingest.storage.Client", FakeStorageClient)
+
+    with verified_bundle_source(
+        "gs://demo-bucket/rag/vtest/rag_release_manifest.json",
+        project_id="motionexpaiweb",
+    ) as bundle:
+        assert bundle.rag_release_id == "vtest-demo"
+        assert bundle.bundle_path.is_file()
+    assert downloads == [
+        "rag/vtest/rag_release_manifest.json",
+        "rag/vtest/rag_bundle.jsonl",
+    ]

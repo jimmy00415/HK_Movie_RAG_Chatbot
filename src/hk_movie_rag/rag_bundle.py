@@ -55,6 +55,7 @@ class RagBundleResult:
 class VerifiedRagBundle:
     manifest_path: Path
     bundle_path: Path
+    rag_release_id: str
     movie_count: int
     poster_row_count: int
     metadata_passage_count: int
@@ -173,6 +174,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     return VerifiedRagBundle(
         manifest_path=manifest_path,
         bundle_path=bundle_path,
+        rag_release_id=_required_text(manifest, "rag_release_id"),
         movie_count=observed["movies"],
         poster_row_count=observed["poster_rows"],
         metadata_passage_count=observed["metadata_passages"],
