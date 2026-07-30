@@ -226,4 +226,3 @@ The final link is deliverable only when fresh evidence proves:
 - Unauthenticated chat/poster access is rejected.
 - Cloud Run `/healthz`, authenticated `/api/config`, browser login/chat/poster rendering, and live
   Vertex generation all pass against the deployed revision.
-

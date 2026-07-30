@@ -365,8 +365,9 @@ Commit: `feat: answer grounded movie questions with citations`.
 
 **Interfaces:**
 - ASGI entrypoint: `hk_movie_rag.demo_api:create_app` and module-level `app`.
-- Required environment: project/model/DB/bucket settings, `RAG_DEMO_ACCESS_KEY`, and
-  `RAG_SESSION_SIGNING_KEY`; secret values are never returned or logged.
+- Required environment: project/model/DB/bucket settings and `RAG_DEMO_ACCESS_KEY`; a
+  domain-separated HMAC key for session cookies is derived from the demo key and neither value
+  is ever returned or logged.
 - Public: `/`, `/healthz`, `/api/session`; authenticated: `/api/config`, `/api/chat`,
   `/api/posters/{movie_id}`.
 
@@ -445,7 +446,7 @@ Commit: `feat: add access controlled rag chatbot demo`.
 - `live-smoke.py --base-url ... --access-code-env RAG_DEMO_ACCESS_KEY` verifies the deployed
   contract without printing the access code.
 
-- [ ] **Step 1: Write failing plan-only and container contract tests**
+- [ ] **Step 1: Write failing plan-only deployment contract tests**
 
 ```python
 def test_provision_plan_has_exact_region_and_never_creates_a_key(run_plan):
@@ -453,9 +454,6 @@ def test_provision_plan_has_exact_region_and_never_creates_a_key(run_plan):
     assert plan["region"] == "us-central1"
     assert plan["cloud_sql_instance"] == "hk-movie-rag-pg"
     assert all("keys create" not in command for command in plan["commands"])
-
-def test_docker_image_has_one_uvicorn_entrypoint(dockerfile_text):
-    assert 'CMD ["uvicorn", "hk_movie_rag.demo_api:app"' in dockerfile_text
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -467,9 +465,11 @@ Expected: missing scripts and Dockerfile.
 - [ ] **Step 3: Implement container and idempotent scripts**
 
 Use Python 3.13 slim, non-root runtime user, locked `uv sync --frozen --no-dev`, port `$PORT`, and
-no source data or credentials in the image. Provision APIs `run`, `cloudbuild`, `artifactregistry`,
+no source data or credentials in the image. The actual container behavior is verified by the
+local/Cloud Build image build and health smoke, not by grepping Dockerfile text. Provision APIs `run`, `cloudbuild`, `artifactregistry`,
 `secretmanager`, `sqladmin`, `aiplatform`, and `storage`; create the exact design resources only
-when absent; create random DB/demo/session secrets without echoing values; grant the runtime
+when absent; create random DB/demo secrets without echoing values; derive the cookie HMAC key
+inside the application using domain separation; grant the runtime
 service account only the scoped roles in the design.
 
 `deploy-demo.ps1` must:
