@@ -16,6 +16,14 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from _gcp_secret_manager_fake import (
+    DB_SECRET,
+    DEFAULT_DB_SECRET,
+    DEFAULT_DEMO_SECRET,
+    DEMO_SECRET,
+    enabled_payloads,
+    secret_manager_server,
+)
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,6 +147,9 @@ def test_provision_plan_is_deterministic_exact_and_non_mutating(tmp_path: Path) 
     assert commands
     assert all("keys create" not in command for command in commands)
     assert all("--project=motionexpaiweb" in command for command in commands)
+    assert sum("Secret Manager v1" in command for command in commands) == 2
+    assert all("secrets versions add" not in command for command in commands)
+    assert all("--data-file=-" not in command for command in commands)
     serialized = json.dumps(first, sort_keys=True)
     assert "secret-value" not in serialized
     assert "password=" not in serialized.lower()
@@ -239,9 +250,17 @@ print(value if isinstance(value, str) else json.dumps(value))
     env = os.environ.copy()
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_GCLOUD_LOG"] = str(log)
-    with _provision_sql_admin_server() as (endpoint, api_calls):
+    with (
+        _provision_sql_admin_server() as (endpoint, api_calls),
+        secret_manager_server() as (
+            secret_endpoint,
+            _,
+        ),
+    ):
         env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
         env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        env["RAG_DEMO_ALLOW_TEST_SECRET_MANAGER_API"] = "1"
+        env["RAG_DEMO_TEST_SECRET_MANAGER_API_BASE_URI"] = secret_endpoint
         result = subprocess.run(
             [
                 _powershell(),
@@ -264,7 +283,7 @@ print(value if isinstance(value, str) else json.dumps(value))
         )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "db-secret-value" not in result.stdout + result.stderr
+    assert DEFAULT_DB_SECRET.decode() not in result.stdout + result.stderr
     assert json.loads(result.stdout)["status"] == "applied"
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     forbidden_mutating = {
@@ -282,9 +301,9 @@ print(value if isinstance(value, str) else json.dumps(value))
     assert not any(call[:3] == ["sql", "users", "create"] for call in calls)
     assert not any(call[:3] == ["sql", "users", "set-password"] for call in calls)
     assert [call["method"] for call in api_calls] == ["PUT"]
-    assert api_calls[0]["body"]["password"] == "db-secret-value"
+    assert api_calls[0]["body"]["password"] == DEFAULT_DB_SECRET.decode()
     assert all(not argument.startswith("--password") for call in calls for argument in call)
-    assert all("db-secret-value" not in argument for call in calls for argument in call)
+    assert all(DEFAULT_DB_SECRET.decode() not in argument for call in calls for argument in call)
 
 
 @pytest.mark.parametrize("scenario", ["fresh", "partial"])
@@ -410,9 +429,18 @@ else:
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_GCLOUD_LOG"] = str(log)
     env["FAKE_SCENARIO"] = scenario
-    with _provision_sql_admin_server() as (endpoint, api_calls):
+    initial_payloads = {
+        DB_SECRET: DEFAULT_DB_SECRET if scenario == "partial" else None,
+        DEMO_SECRET: DEFAULT_DEMO_SECRET if scenario == "partial" else None,
+    }
+    with (
+        _provision_sql_admin_server() as (endpoint, api_calls),
+        secret_manager_server(initial_payloads) as (secret_endpoint, secret_state),
+    ):
         env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
         env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        env["RAG_DEMO_ALLOW_TEST_SECRET_MANAGER_API"] = "1"
+        env["RAG_DEMO_TEST_SECRET_MANAGER_API_BASE_URI"] = secret_endpoint
         result = subprocess.run(
             [
                 _powershell(),
@@ -435,34 +463,16 @@ else:
             timeout=60,
         )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "db-secret-value" not in result.stdout + result.stderr
+    database_password = enabled_payloads(secret_state, DB_SECRET)[0].decode()
+    assert database_password not in result.stdout + result.stderr
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     calls = [entry["args"] for entry in entries]
     assert all(not arg.startswith("--password") for call in calls for arg in call)
-    assert all("db-secret-value" not in arg for call in calls for arg in call)
+    assert all(database_password not in arg for call in calls for arg in call)
     secret_version_list_calls = [
         call for call in calls if call[:3] == ["secrets", "versions", "list"]
     ]
-    assert secret_version_list_calls == [
-        [
-            "secrets",
-            "versions",
-            "list",
-            "hk-rag-db-password",
-            "--filter=state=ENABLED",
-            "--project=motionexpaiweb",
-            "--format=json",
-        ],
-        [
-            "secrets",
-            "versions",
-            "list",
-            "hk-rag-demo-key",
-            "--filter=state=ENABLED",
-            "--project=motionexpaiweb",
-            "--format=json",
-        ],
-    ]
+    assert secret_version_list_calls == []
     assert all(
         not argument.startswith("--secret=")
         for call in secret_version_list_calls
@@ -471,7 +481,7 @@ else:
     assert not any(call[:3] == ["sql", "users", "create"] for call in calls)
     assert not any(call[:3] == ["sql", "users", "set-password"] for call in calls)
     assert [call["method"] for call in api_calls] == ["POST"]
-    assert api_calls[0]["body"]["password"] == "db-secret-value"
+    assert api_calls[0]["body"]["password"] == database_password
     if scenario == "fresh":
         service_enable_calls = [call for call in calls if call[:2] == ["services", "enable"]]
         assert service_enable_calls == [
@@ -490,7 +500,7 @@ else:
                 "--quiet",
             ]
         ]
-        assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 2
+        assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 0
         sql_create_calls = [call for call in calls if call[:3] == ["sql", "instances", "create"]]
         assert sql_create_calls == [
             [

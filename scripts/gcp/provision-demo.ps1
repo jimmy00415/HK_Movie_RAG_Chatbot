@@ -54,9 +54,9 @@ $commands = @(
     "gcloud storage buckets create gs://$bucket --location=$Region --uniform-bucket-level-access --public-access-prevention --project=$ProjectId",
     "gcloud sql instances create $instance --database-version=POSTGRES_16 --edition=ENTERPRISE --tier=db-g1-small --storage-size=10 --storage-type=SSD --availability-type=zonal --no-storage-auto-increase --deletion-protection --region=$Region --project=$ProjectId",
     "gcloud secrets create $dbSecret --replication-policy=automatic --project=$ProjectId",
-    "gcloud secrets versions add $dbSecret --data-file=- --project=$ProjectId",
+    "Secret Manager v1 versions.list/access/addVersion/disable over HTTPS for $dbSecret --project=$ProjectId",
     "gcloud secrets create $demoSecret --replication-policy=automatic --project=$ProjectId",
-    "gcloud secrets versions add $demoSecret --data-file=- --project=$ProjectId",
+    "Secret Manager v1 versions.list/access/addVersion/disable over HTTPS for $demoSecret --project=$ProjectId",
     "gcloud sql databases create $database --instance=$instance --project=$ProjectId",
     "gcloud auth print-access-token --project=$ProjectId",
     "Cloud SQL Admin v1beta4 users.insert/users.update over HTTPS for $databaseUser --project=$ProjectId",
@@ -140,11 +140,42 @@ function Get-SqlAdminApiBaseUri {
 
 $script:SqlAdminApiBaseUri = (Get-SqlAdminApiBaseUri).AbsoluteUri.TrimEnd('/')
 
+function Get-SecretManagerApiBaseUri {
+    $productionUri = [System.Uri]::new('https://secretmanager.googleapis.com')
+    $testUriValue = $env:RAG_DEMO_TEST_SECRET_MANAGER_API_BASE_URI
+    if ([string]::IsNullOrWhiteSpace($testUriValue)) {
+        return $productionUri
+    }
+    if ($env:RAG_DEMO_ALLOW_TEST_SECRET_MANAGER_API -cne '1') {
+        throw 'test Secret Manager API endpoint requires explicit opt-in'
+    }
+    if ([string]::IsNullOrWhiteSpace($env:PYTEST_CURRENT_TEST)) {
+        throw 'test Secret Manager API endpoint requires active pytest context'
+    }
+    try {
+        $testUri = [System.Uri]::new($testUriValue)
+    }
+    catch {
+        throw 'test Secret Manager API endpoint is invalid'
+    }
+    if (
+        -not $testUri.IsAbsoluteUri -or
+        $testUri.Scheme -cne 'http' -or
+        -not $testUri.IsLoopback -or
+        -not [string]::IsNullOrEmpty($testUri.UserInfo) -or
+        -not [string]::IsNullOrEmpty($testUri.Query) -or
+        -not [string]::IsNullOrEmpty($testUri.Fragment) -or
+        $testUri.AbsolutePath -ne '/'
+    ) {
+        throw 'test Secret Manager API endpoint must be an unqualified HTTP loopback origin'
+    }
+    return $testUri
+}
+
+$script:SecretManagerApiBaseUri = (Get-SecretManagerApiBaseUri).AbsoluteUri.TrimEnd('/')
+
 function New-GcloudStartInfo {
-    param(
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [bool]$RedirectInput = $false
-    )
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     if ([System.IO.Path]::GetExtension($script:Gcloud) -eq '.ps1') {
         $startInfo.FileName = (Get-Process -Id $PID).Path
@@ -161,7 +192,7 @@ function New-GcloudStartInfo {
         $startInfo.ArgumentList.Add($gcloudArgument)
     }
     $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardInput = $RedirectInput
+    $startInfo.RedirectStandardInput = $false
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.CreateNoWindow = $true
@@ -414,39 +445,65 @@ function Set-CloudSqlBuiltInUserPassword {
     }
 }
 
-function Invoke-GcloudWithStdin {
+function Invoke-SecretManagerRequest {
     param(
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [Parameter(Mandatory = $true)][string]$SecretValue,
-        [switch]$AppendNewline
+        [Parameter(Mandatory = $true)][ValidateSet('GET', 'POST')][string]$Method,
+        [Parameter(Mandatory = $true)][System.Uri]$Uri,
+        [Parameter(Mandatory = $true)][string]$AccessToken,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$Body,
+        [Parameter(Mandatory = $true)][ValidateRange(1, 3600)][int]$TimeoutSeconds
     )
-    $startInfo = New-GcloudStartInfo -Arguments $Arguments -RedirectInput $true
-    $process = [System.Diagnostics.Process]::new()
-    $process.StartInfo = $startInfo
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [System.TimeSpan]::FromSeconds($TimeoutSeconds)
+    $request = [System.Net.Http.HttpRequestMessage]::new(
+        [System.Net.Http.HttpMethod]::new($Method),
+        $Uri
+    )
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
+        'Bearer', $AccessToken
+    )
+    $jsonBody = $null
+    if ($null -ne $Body) {
+        $jsonBody = $Body | ConvertTo-Json -Depth 5 -Compress
+        $request.Content = [System.Net.Http.StringContent]::new(
+            $jsonBody,
+            [System.Text.Encoding]::UTF8,
+            'application/json'
+        )
+    }
     try {
-        if (-not $process.Start()) {
-            throw 'gcloud secret-input process did not start'
+        try {
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
         }
-        if ($AppendNewline) {
-            $process.StandardInput.WriteLine($SecretValue)
+        catch {
+            throw 'Secret Manager API request failed without exposing request or response content'
         }
-        else {
-            $process.StandardInput.Write($SecretValue)
+        try {
+            if (-not $response.IsSuccessStatusCode) {
+                $statusCode = [int]$response.StatusCode
+                throw "Secret Manager API request failed without exposing request or response content (HTTP $statusCode)"
+            }
+            try {
+                $responseText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $parsed = $responseText | ConvertFrom-Json
+            }
+            catch {
+                throw 'Secret Manager API returned an invalid response without exposing its content'
+            }
+            if ($null -eq $parsed) {
+                throw 'Secret Manager API returned an invalid response without exposing its content'
+            }
+            return $parsed
         }
-        $process.StandardInput.Close()
-        $standardOutput = $process.StandardOutput.ReadToEndAsync()
-        $standardError = $process.StandardError.ReadToEndAsync()
-        Wait-GcloudProcess -Process $process -TimeoutSeconds $ProcessTimeoutSeconds
-        $null = $standardOutput.GetAwaiter().GetResult()
-        $null = $standardError.GetAwaiter().GetResult()
-        if ($process.ExitCode -ne 0) {
-            throw "gcloud secret-input command failed without exposing command output (exit $($process.ExitCode))"
+        finally {
+            $responseText = $null
+            $response.Dispose()
         }
     }
     finally {
-        $standardOutput = $null
-        $standardError = $null
-        $process.Dispose()
+        $jsonBody = $null
+        $request.Dispose()
+        $client.Dispose()
     }
 }
 
@@ -454,6 +511,241 @@ function New-RandomSecret {
     $bytes = [byte[]]::new(32)
     [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
     return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Get-GcloudAccessToken {
+    $tokenResult = Invoke-Gcloud -Arguments @(
+        'auth', 'print-access-token', "--project=$ProjectId"
+    )
+    try {
+        $accessToken = $tokenResult.Output.Trim()
+        if ([string]::IsNullOrWhiteSpace($accessToken)) {
+            throw 'gcloud auth returned no usable access token'
+        }
+        return $accessToken
+    }
+    finally {
+        $accessToken = $null
+        $tokenResult = $null
+    }
+}
+
+function Get-SecretVersionId {
+    param(
+        [Parameter(Mandatory = $true)][object]$Version,
+        [Parameter(Mandatory = $true)][string]$SecretName
+    )
+    if ($Version -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "secret $SecretName has malformed enabled version metadata"
+    }
+    $nameProperty = $Version.PSObject.Properties['name']
+    if ($null -eq $nameProperty -or $nameProperty.Value -isnot [string]) {
+        throw "secret $SecretName has malformed enabled version metadata"
+    }
+    $resourceName = [string]$nameProperty.Value
+    $prefix = @(
+        "projects/$projectNumber/secrets/$SecretName/versions/",
+        "projects/$ProjectId/secrets/$SecretName/versions/"
+    ) | Where-Object {
+        $resourceName.StartsWith($_, [System.StringComparison]::Ordinal)
+    } | Select-Object -First 1
+    if ($null -eq $prefix) {
+        throw "secret $SecretName has malformed enabled version metadata"
+    }
+    $versionId = $resourceName.Substring($prefix.Length)
+    [uint64]$versionNumber = 0
+    if (
+        $versionId -cnotmatch '^[1-9][0-9]*$' -or
+        -not [uint64]::TryParse($versionId, [ref]$versionNumber) -or
+        $versionNumber -eq 0
+    ) {
+        throw "secret $SecretName has malformed enabled version metadata"
+    }
+    return $versionId
+}
+
+function Get-EnabledSecretVersions {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$AccessToken
+    )
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $secretSegment = [System.Uri]::EscapeDataString($Name)
+    $filter = [System.Uri]::EscapeDataString('state:ENABLED')
+    $uri = [System.Uri]::new(
+        "$script:SecretManagerApiBaseUri/v1/projects/$projectSegment/secrets/$secretSegment/versions?filter=$filter"
+    )
+    $response = Invoke-SecretManagerRequest -Method 'GET' -Uri $uri `
+        -AccessToken $AccessToken -TimeoutSeconds $ProcessTimeoutSeconds
+    if ($response -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "secret $Name has malformed enabled version metadata"
+    }
+    $nextPageProperty = $response.PSObject.Properties['nextPageToken']
+    if (
+        $null -ne $nextPageProperty -and
+        -not [string]::IsNullOrEmpty([string]$nextPageProperty.Value)
+    ) {
+        throw "secret $Name has ambiguous paginated enabled versions"
+    }
+    $versionsProperty = $response.PSObject.Properties['versions']
+    if ($null -eq $versionsProperty) {
+        return
+    }
+    if ($versionsProperty.Value -isnot [System.Array]) {
+        throw "secret $Name has malformed enabled version metadata"
+    }
+    $versions = @()
+    foreach ($version in @($versionsProperty.Value)) {
+        $versionId = Get-SecretVersionId -Version $version -SecretName $Name
+        $stateProperty = $version.PSObject.Properties['state']
+        if (
+            $null -eq $stateProperty -or
+            $stateProperty.Value -isnot [string] -or
+            [string]$stateProperty.Value -cne 'ENABLED'
+        ) {
+            throw "secret $Name has malformed enabled version metadata"
+        }
+        $versions += [pscustomobject]@{
+            Id = $versionId
+            SortKey = [uint64]$versionId
+        }
+    }
+    return @($versions | Sort-Object SortKey)
+}
+
+function Get-SecretPayloadBytes {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$VersionId,
+        [Parameter(Mandatory = $true)][string]$AccessToken
+    )
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $secretSegment = [System.Uri]::EscapeDataString($Name)
+    $versionSegment = [System.Uri]::EscapeDataString($VersionId)
+    $uri = [System.Uri]::new(
+        "$script:SecretManagerApiBaseUri/v1/projects/$projectSegment/secrets/$secretSegment/versions/${versionSegment}:access"
+    )
+    $response = Invoke-SecretManagerRequest -Method 'GET' -Uri $uri `
+        -AccessToken $AccessToken -TimeoutSeconds $ProcessTimeoutSeconds
+    $payloadProperty = $response.PSObject.Properties['payload']
+    if (
+        $null -eq $payloadProperty -or
+        $payloadProperty.Value -isnot [System.Management.Automation.PSCustomObject]
+    ) {
+        throw "secret $Name version $VersionId returned a malformed payload"
+    }
+    $dataProperty = $payloadProperty.Value.PSObject.Properties['data']
+    if ($null -eq $dataProperty -or $dataProperty.Value -isnot [string]) {
+        throw "secret $Name version $VersionId returned a malformed payload"
+    }
+    $encodedPayload = [string]$dataProperty.Value
+    try {
+        [byte[]]$payloadBytes = [Convert]::FromBase64String($encodedPayload)
+    }
+    catch {
+        throw "secret $Name version $VersionId returned a malformed payload"
+    }
+    if ([Convert]::ToBase64String($payloadBytes) -cne $encodedPayload) {
+        throw "secret $Name version $VersionId returned a malformed payload"
+    }
+    return ,$payloadBytes
+}
+
+function Get-SecretPayloadClassification {
+    param(
+        [Parameter(Mandatory = $true)][byte[]]$Bytes,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$VersionId
+    )
+    if ($Bytes.Length -eq 43) {
+        $value = [System.Text.Encoding]::ASCII.GetString($Bytes)
+        if ($value -cmatch '^[A-Za-z0-9_-]{43}$') {
+            return [pscustomobject]@{ Kind = 'canonical'; Value = $value }
+        }
+    }
+    elseif ($Bytes.Length -eq 45 -and $Bytes[43] -eq 13 -and $Bytes[44] -eq 10) {
+        $value = [System.Text.Encoding]::ASCII.GetString($Bytes, 0, 43)
+        if ($value -cmatch '^[A-Za-z0-9_-]{43}$') {
+            return [pscustomobject]@{ Kind = 'legacy-crlf'; Value = $value }
+        }
+    }
+    throw "secret $Name version $VersionId has a non-canonical enabled payload"
+}
+
+function Add-CanonicalSecretVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$AccessToken
+    )
+    if ($Value -cnotmatch '^[A-Za-z0-9_-]{43}$') {
+        throw "secret $Name canonical value is invalid"
+    }
+    [byte[]]$secretBytes = [System.Text.Encoding]::ASCII.GetBytes($Value)
+    $encodedPayload = [Convert]::ToBase64String($secretBytes)
+    $body = [ordered]@{
+        payload = [ordered]@{ data = $encodedPayload }
+    }
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $secretSegment = [System.Uri]::EscapeDataString($Name)
+    $uri = [System.Uri]::new(
+        "$script:SecretManagerApiBaseUri/v1/projects/$projectSegment/secrets/${secretSegment}:addVersion"
+    )
+    try {
+        $response = Invoke-SecretManagerRequest -Method 'POST' -Uri $uri `
+            -AccessToken $AccessToken -Body $body -TimeoutSeconds $ProcessTimeoutSeconds
+        $versionId = Get-SecretVersionId -Version $response -SecretName $Name
+        $stateProperty = $response.PSObject.Properties['state']
+        if (
+            $null -eq $stateProperty -or
+            $stateProperty.Value -isnot [string] -or
+            [string]$stateProperty.Value -cne 'ENABLED'
+        ) {
+            throw "secret $Name addVersion returned malformed version metadata"
+        }
+        [byte[]]$readBackBytes = Get-SecretPayloadBytes -Name $Name `
+            -VersionId $versionId -AccessToken $AccessToken
+        if (-not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals(
+            $secretBytes,
+            $readBackBytes
+        )) {
+            throw "secret $Name addVersion read-back did not match the canonical payload"
+        }
+        return $versionId
+    }
+    finally {
+        $body = $null
+        $encodedPayload = $null
+        $response = $null
+        $readBackBytes = $null
+        $secretBytes = $null
+    }
+}
+
+function Disable-SecretVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$VersionId,
+        [Parameter(Mandatory = $true)][string]$AccessToken
+    )
+    $projectSegment = [System.Uri]::EscapeDataString($ProjectId)
+    $secretSegment = [System.Uri]::EscapeDataString($Name)
+    $versionSegment = [System.Uri]::EscapeDataString($VersionId)
+    $uri = [System.Uri]::new(
+        "$script:SecretManagerApiBaseUri/v1/projects/$projectSegment/secrets/$secretSegment/versions/${versionSegment}:disable"
+    )
+    $response = Invoke-SecretManagerRequest -Method 'POST' -Uri $uri `
+        -AccessToken $AccessToken -Body ([ordered]@{}) -TimeoutSeconds $ProcessTimeoutSeconds
+    $responseVersionId = Get-SecretVersionId -Version $response -SecretName $Name
+    $stateProperty = $response.PSObject.Properties['state']
+    if (
+        $responseVersionId -cne $VersionId -or
+        $null -eq $stateProperty -or
+        $stateProperty.Value -isnot [string] -or
+        [string]$stateProperty.Value -cne 'DISABLED'
+    ) {
+        throw "secret $Name disable returned malformed version metadata"
+    }
 }
 
 function Ensure-Secret {
@@ -480,25 +772,85 @@ function Ensure-Secret {
     ) {
         throw "secret $Name does not use exact automatic replication"
     }
-    $versions = @(Invoke-GcloudJson -Arguments @(
-        'secrets', 'versions', 'list',
-        $Name,
-        '--filter=state=ENABLED',
-        "--project=$ProjectId"
-    ))
-    if (-not ($versions | Where-Object { $_.state -eq 'ENABLED' })) {
-        $secretValue = New-RandomSecret
-        try {
-            Invoke-GcloudWithStdin -Arguments @(
-                'secrets', 'versions', 'add', $Name,
-                '--data-file=-',
-                "--project=$ProjectId",
-                '--quiet'
-            ) -SecretValue $secretValue
+    $accessToken = Get-GcloudAccessToken
+    try {
+        $versions = @(Get-EnabledSecretVersions -Name $Name -AccessToken $accessToken)
+        if ($versions.Count -gt 2) {
+            throw "secret $Name has ambiguous enabled versions"
         }
-        finally {
-            $secretValue = $null
+        $canonicalVersions = @()
+        $legacyVersions = @()
+        foreach ($version in $versions) {
+            [byte[]]$payloadBytes = Get-SecretPayloadBytes -Name $Name `
+                -VersionId $version.Id -AccessToken $accessToken
+            $classification = Get-SecretPayloadClassification -Bytes $payloadBytes `
+                -Name $Name -VersionId $version.Id
+            $record = [pscustomobject]@{
+                Id = $version.Id
+                Value = $classification.Value
+            }
+            if ($classification.Kind -ceq 'canonical') {
+                $canonicalVersions += $record
+            }
+            else {
+                $legacyVersions += $record
+            }
+            $payloadBytes = $null
+            $classification = $null
+            $record = $null
         }
+
+        if ($versions.Count -eq 0) {
+            $canonicalValue = New-RandomSecret
+            $targetVersionId = Add-CanonicalSecretVersion -Name $Name `
+                -Value $canonicalValue -AccessToken $accessToken
+        }
+        elseif ($canonicalVersions.Count -eq 1 -and $legacyVersions.Count -eq 0) {
+            $canonicalValue = $canonicalVersions[0].Value
+            $targetVersionId = $canonicalVersions[0].Id
+        }
+        elseif ($canonicalVersions.Count -eq 0 -and $legacyVersions.Count -eq 1) {
+            $canonicalValue = $legacyVersions[0].Value
+            $targetVersionId = Add-CanonicalSecretVersion -Name $Name `
+                -Value $canonicalValue -AccessToken $accessToken
+            Disable-SecretVersion -Name $Name -VersionId $legacyVersions[0].Id `
+                -AccessToken $accessToken
+        }
+        elseif (
+            $canonicalVersions.Count -eq 1 -and
+            $legacyVersions.Count -eq 1 -and
+            $canonicalVersions[0].Value -ceq $legacyVersions[0].Value
+        ) {
+            $canonicalValue = $canonicalVersions[0].Value
+            $targetVersionId = $canonicalVersions[0].Id
+            Disable-SecretVersion -Name $Name -VersionId $legacyVersions[0].Id `
+                -AccessToken $accessToken
+        }
+        else {
+            throw "secret $Name has ambiguous enabled versions"
+        }
+
+        $finalVersions = @(Get-EnabledSecretVersions -Name $Name -AccessToken $accessToken)
+        if ($finalVersions.Count -ne 1 -or $finalVersions[0].Id -cne $targetVersionId) {
+            throw "secret $Name did not converge to exactly one canonical enabled version"
+        }
+        [byte[]]$finalBytes = Get-SecretPayloadBytes -Name $Name `
+            -VersionId $targetVersionId -AccessToken $accessToken
+        $finalClassification = Get-SecretPayloadClassification -Bytes $finalBytes `
+            -Name $Name -VersionId $targetVersionId
+        if (
+            $finalClassification.Kind -cne 'canonical' -or
+            $finalClassification.Value -cne $canonicalValue
+        ) {
+            throw "secret $Name did not converge to exactly one canonical enabled version"
+        }
+        return $canonicalValue
+    }
+    finally {
+        $accessToken = $null
+        $canonicalValue = $null
+        $finalBytes = $null
+        $finalClassification = $null
     }
 }
 
@@ -746,8 +1098,8 @@ if (
 $existingSecrets = @(Invoke-GcloudJson -Arguments @(
     'secrets', 'list', "--project=$ProjectId"
 ))
-Ensure-Secret -Name $dbSecret -ExistingSecrets $existingSecrets
-Ensure-Secret -Name $demoSecret -ExistingSecrets $existingSecrets
+$databasePassword = Ensure-Secret -Name $dbSecret -ExistingSecrets $existingSecrets
+$null = Ensure-Secret -Name $demoSecret -ExistingSecrets $existingSecrets
 
 $databases = @(Invoke-GcloudJson -Arguments @(
     'sql', 'databases', 'list', "--instance=$instance", "--project=$ProjectId"
@@ -804,22 +1156,12 @@ if ($targetUsers.Count -eq 1) {
     }
     $databaseUserExists = $true
 }
-$passwordResult = Invoke-Gcloud -Arguments @(
-    'secrets', 'versions', 'access', 'latest',
-    "--secret=$dbSecret",
-    "--project=$ProjectId"
-)
-$databasePassword = $passwordResult.Output.Trim()
 try {
-    if ([string]::IsNullOrWhiteSpace($databasePassword)) {
-        throw 'database password secret has no usable value'
-    }
     Set-CloudSqlBuiltInUserPassword -Password $databasePassword `
         -UserExists $databaseUserExists
 }
 finally {
     $databasePassword = $null
-    $passwordResult = $null
 }
 
 Ensure-ProjectRoles

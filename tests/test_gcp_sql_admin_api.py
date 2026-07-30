@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _gcp_secret_manager_fake import DB_SECRET, DEMO_SECRET, secret_manager_server
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
-_PASSWORD = "admin-api-password-must-stay-redacted"
+_PASSWORD = "P" * 43
 _TOKEN = "fake-access-token"
 
 
@@ -247,15 +248,21 @@ def _run_apply(
     ]
     if process_timeout_seconds is not None:
         command.extend(["-ProcessTimeoutSeconds", str(process_timeout_seconds)])
-    result = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=30,
-    )
+    with secret_manager_server({DB_SECRET: _PASSWORD.encode(), DEMO_SECRET: b"Q" * 43}) as (
+        secret_endpoint,
+        _,
+    ):
+        env["RAG_DEMO_ALLOW_TEST_SECRET_MANAGER_API"] = "1"
+        env["RAG_DEMO_TEST_SECRET_MANAGER_API_BASE_URI"] = secret_endpoint
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
     calls = (
         [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         if log.exists()

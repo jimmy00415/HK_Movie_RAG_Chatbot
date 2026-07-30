@@ -13,10 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from _gcp_secret_manager_fake import DB_SECRET, DEMO_SECRET, secret_manager_server
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
-_FAKE_SECRET = "fake-password-must-stay-redacted"
+_FAKE_SECRET = "R" * 43
 
 
 def _powershell() -> str:
@@ -305,9 +306,17 @@ def _run_apply(
     ]
     if process_timeout_seconds is not None:
         command.extend(["-ProcessTimeoutSeconds", str(process_timeout_seconds)])
-    with _sql_admin_server(scenario) as endpoint:
+    with (
+        _sql_admin_server(scenario) as endpoint,
+        secret_manager_server({DB_SECRET: _FAKE_SECRET.encode(), DEMO_SECRET: b"S" * 43}) as (
+            secret_endpoint,
+            _,
+        ),
+    ):
         env["RAG_DEMO_ALLOW_TEST_SQL_ADMIN_API"] = "1"
         env["RAG_DEMO_TEST_SQL_ADMIN_API_BASE_URI"] = endpoint
+        env["RAG_DEMO_ALLOW_TEST_SECRET_MANAGER_API"] = "1"
+        env["RAG_DEMO_TEST_SECRET_MANAGER_API_BASE_URI"] = secret_endpoint
         return subprocess.run(
             command,
             check=False,
