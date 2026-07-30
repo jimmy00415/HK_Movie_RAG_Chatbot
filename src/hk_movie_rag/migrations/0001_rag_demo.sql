@@ -89,8 +89,8 @@ CREATE INDEX document_chunks_embedding_hnsw
 
 CREATE FUNCTION reject_payload_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.payload IS DISTINCT FROM OLD.payload THEN
-        RAISE EXCEPTION 'payload is immutable';
+    IF NEW.content_sha256 <> OLD.content_sha256 OR NEW.payload IS DISTINCT FROM OLD.payload THEN
+        RAISE EXCEPTION 'content hash and payload are immutable';
     END IF;
     RETURN NEW;
 END;

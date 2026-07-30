@@ -89,6 +89,23 @@ def test_migration_binds_pdf_chunks_to_their_document_movie_and_immutable_payloa
     assert "NEW.body IS DISTINCT FROM OLD.body" in migration
 
 
+def test_migration_rejects_direct_asset_and_document_hash_mutation(
+    migration_statements: list[str],
+) -> None:
+    """Breaks if a direct SQL update can alter an asset or document hash without payload drift."""
+    migration = "\n".join(migration_statements)
+    payload_guard = re.search(
+        r"CREATE FUNCTION reject_payload_change\(\) RETURNS trigger LANGUAGE plpgsql AS \$\$(.*?)\$\$",
+        migration,
+        re.DOTALL,
+    )
+
+    assert payload_guard is not None
+    assert "NEW.content_sha256 <> OLD.content_sha256" in payload_guard.group(1)
+    assert "BEFORE UPDATE ON media_assets" in migration
+    assert "BEFORE UPDATE ON movie_documents" in migration
+
+
 def test_packaged_migration_matches_the_repository_migration() -> None:
     """Breaks if an installed wheel loses or drifts from the SQL migration it executes."""
     packaged = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql").read_text(
