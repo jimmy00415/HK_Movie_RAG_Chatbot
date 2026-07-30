@@ -1,0 +1,418 @@
+"""PostgreSQL/pgvector boundary for the minimum verifiable RAG release."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import psycopg
+from pgvector import Vector
+
+
+class RagDatabaseError(RuntimeError):
+    """Raised when the repository cannot safely complete a database operation."""
+
+
+class _Bundle(Protocol):
+    rag_release_id: str
+    movie_count: int
+    poster_row_count: int
+    metadata_passage_count: int
+    document_count: int
+    pdf_passage_count: int
+    embedding_model: str
+    embedding_dimension: int
+    generation_model: str
+    access_mode: str
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    """Connection parameters kept separate from printable DSNs and logs."""
+
+    dbname: str
+    user: str
+    password: str
+    host: str | None = None
+    port: int | None = None
+    instance_connection_name: str | None = None
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> DatabaseSettings:
+        values = os.environ if environ is None else environ
+        missing = [key for key in ("DB_NAME", "DB_USER", "DB_PASSWORD") if not values.get(key)]
+        if missing:
+            raise RagDatabaseError(f"missing required database settings: {', '.join(missing)}")
+        instance = values.get("INSTANCE_CONNECTION_NAME")
+        if instance:
+            return cls(
+                dbname=values["DB_NAME"],
+                user=values["DB_USER"],
+                password=values["DB_PASSWORD"],
+                instance_connection_name=instance,
+            )
+        host = values.get("DB_HOST")
+        raw_port = values.get("DB_PORT")
+        if not host or not raw_port:
+            raise RagDatabaseError("local database requires explicit DB_HOST and DB_PORT")
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise RagDatabaseError("DB_PORT must be an integer") from exc
+        if not 1 <= port <= 65535:
+            raise RagDatabaseError("DB_PORT must be between 1 and 65535")
+        return cls(values["DB_NAME"], values["DB_USER"], values["DB_PASSWORD"], host, port)
+
+    def connection_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "dbname": self.dbname,
+            "user": self.user,
+            "password": self.password,
+        }
+        if self.instance_connection_name:
+            kwargs["host"] = f"/cloudsql/{self.instance_connection_name}"
+        elif self.host is not None and self.port is not None:
+            kwargs.update(host=self.host, port=self.port)
+        else:
+            raise RagDatabaseError("database endpoint is incomplete")
+        return kwargs
+
+
+def connect_db(settings: DatabaseSettings) -> psycopg.Connection[Any]:
+    """Connect without serialising connection details into an error message."""
+    try:
+        return psycopg.connect(**settings.connection_kwargs())
+    except psycopg.Error as exc:
+        raise RagDatabaseError("database connection failed") from exc
+
+
+@dataclass(frozen=True)
+class ReleaseStats:
+    movies: int
+    assets: int
+    metadata_passages: int
+    documents: int
+    pdf_passages: int
+    embeddings: int
+
+
+class RagRepository:
+    """Release-scoped SQL boundary; callers cannot read or write across releases."""
+
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    def migrate(self) -> None:
+        migration = Path(__file__).resolve().parents[2] / "migrations" / "0001_rag_demo.sql"
+        with self._cursor() as cursor:
+            cursor.execute(migration.read_text(encoding="utf-8"))
+
+    def begin_release(self, bundle: _Bundle) -> str:
+        if bundle.embedding_dimension != 768:
+            raise RagDatabaseError("embedding dimension must be 768")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO rag_releases (
+                    release_id, status, expected_movies, expected_assets,
+                    expected_metadata_passages, expected_documents, expected_pdf_passages,
+                    embedding_model, embedding_dimension, generation_model, access_mode
+                ) VALUES (%s, 'loading', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (release_id) DO NOTHING
+                """,
+                (
+                    bundle.rag_release_id,
+                    bundle.movie_count,
+                    bundle.poster_row_count,
+                    bundle.metadata_passage_count,
+                    bundle.document_count,
+                    bundle.pdf_passage_count,
+                    bundle.embedding_model,
+                    bundle.embedding_dimension,
+                    bundle.generation_model,
+                    bundle.access_mode,
+                ),
+            )
+        return bundle.rag_release_id
+
+    def upsert_bundle_records(
+        self, release_id: str, records: Iterable[Mapping[str, object]]
+    ) -> None:
+        with self._cursor() as cursor:
+            for record in records:
+                self._upsert_record(cursor, release_id, record)
+
+    def pending_passages(self, release_id: str, limit: int = 100) -> list[dict[str, object]]:
+        if limit < 1:
+            raise RagDatabaseError("limit must be positive")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT passage_id, movie_id, passage_kind, body, content_sha256
+                FROM document_chunks
+                WHERE release_id = %s AND embedding IS NULL
+                ORDER BY passage_id
+                LIMIT %s
+                """,
+                (release_id, limit),
+            )
+            rows = cursor.fetchall()
+        return [
+            {
+                "passage_id": row[0],
+                "movie_id": row[1],
+                "passage_kind": row[2],
+                "body": row[3],
+                "content_sha256": row[4],
+            }
+            for row in rows
+        ]
+
+    def store_embedding(
+        self, release_id: str, passage_id: str, content_sha256: str, embedding: Sequence[float]
+    ) -> None:
+        if len(embedding) != 768:
+            raise RagDatabaseError("embedding must contain 768 values")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE document_chunks
+                SET embedding = %s::vector
+                WHERE release_id = %s AND passage_id = %s AND content_sha256 = %s
+                """,
+                (self._vector(embedding), release_id, passage_id, content_sha256),
+            )
+
+    def activate_release(self, release_id: str) -> None:
+        expected = self._expected_counts(release_id)
+        actual = self.release_stats(release_id)
+        checks = (
+            ("movies", expected[0], actual.movies),
+            ("assets", expected[1], actual.assets),
+            ("metadata passages", expected[2], actual.metadata_passages),
+            ("documents", expected[3], actual.documents),
+            ("pdf passages", expected[4], actual.pdf_passages),
+            ("embeddings", expected[2] + expected[4], actual.embeddings),
+        )
+        for label, wanted, observed in checks:
+            if wanted != observed:
+                raise RagDatabaseError(f"{label}: expected {wanted}, got {observed}")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE rag_releases
+                SET status = 'active', activated_at = now()
+                WHERE release_id = %s AND status = 'loading'
+                """,
+                (release_id,),
+            )
+
+    def search(
+        self, release_id: str, embedding: Sequence[float], limit: int = 5
+    ) -> list[dict[str, object]]:
+        if len(embedding) != 768:
+            raise RagDatabaseError("embedding must contain 768 values")
+        if limit < 1:
+            raise RagDatabaseError("limit must be positive")
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
+                       chunk.embedding <=> %s::vector AS distance
+                FROM document_chunks AS chunk
+                JOIN rag_releases AS release ON release.release_id = chunk.release_id
+                WHERE chunk.release_id = %s AND release.status = 'active'
+                      AND chunk.embedding IS NOT NULL
+                ORDER BY chunk.embedding <=> %s::vector, chunk.passage_id
+                LIMIT %s
+                """,
+                (self._vector(embedding), release_id, self._vector(embedding), limit),
+            )
+            rows = cursor.fetchall()
+        return [
+            {
+                "passage_id": row[0],
+                "movie_id": row[1],
+                "passage_kind": row[2],
+                "body": row[3],
+                "distance": row[4],
+            }
+            for row in rows
+        ]
+
+    def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT asset_id, derived_object_uri
+                FROM media_assets
+                WHERE release_id = %s AND movie_id = %s AND asset_type = 'poster' AND is_primary
+                """,
+                (release_id, movie_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return {"asset_id": row[0], "derived_object_uri": row[1]}
+
+    def release_stats(self, release_id: str) -> ReleaseStats:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM movies WHERE release_id = %s) AS movies,
+                    (SELECT COUNT(*) FROM media_assets WHERE release_id = %s) AS assets,
+                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                        AND passage_kind = 'metadata') AS metadata_passages,
+                    (SELECT COUNT(*) FROM movie_documents WHERE release_id = %s) AS documents,
+                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                        AND passage_kind = 'pdf') AS pdf_passages,
+                    (SELECT COUNT(*) FROM document_chunks WHERE release_id = %s
+                        AND embedding IS NOT NULL) AS embeddings
+                """,
+                (release_id, release_id, release_id, release_id, release_id, release_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise RagDatabaseError("release statistics are unavailable")
+        return ReleaseStats(*(int(value) for value in row))
+
+    def _expected_counts(self, release_id: str) -> tuple[int, int, int, int, int]:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT expected_movies, expected_assets, expected_metadata_passages,
+                       expected_documents, expected_pdf_passages
+                FROM rag_releases
+                WHERE release_id = %s AND status = 'loading'
+                """,
+                (release_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise RagDatabaseError("release is not loading")
+        return tuple(int(value) for value in row)  # type: ignore[return-value]
+
+    def _upsert_record(self, cursor: Any, release_id: str, record: Mapping[str, object]) -> None:
+        kind = record.get("record_kind")
+        payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if kind == "movie":
+            cursor.execute(
+                """
+                INSERT INTO movies (release_id, movie_id, payload) VALUES (%s, %s, %s::jsonb)
+                ON CONFLICT (release_id, movie_id) DO UPDATE SET payload = EXCLUDED.payload
+                """,
+                (release_id, self._text(record, "movie_id"), payload),
+            )
+        elif kind == "poster":
+            cursor.execute(
+                """
+                INSERT INTO media_assets (
+                    release_id, asset_id, movie_id, asset_type, content_sha256,
+                    original_object_uri, derived_object_uri, is_primary, payload
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (release_id, asset_id) DO UPDATE SET
+                    original_object_uri = EXCLUDED.original_object_uri,
+                    derived_object_uri = EXCLUDED.derived_object_uri,
+                    is_primary = EXCLUDED.is_primary,
+                    payload = EXCLUDED.payload,
+                    content_sha256 = EXCLUDED.content_sha256
+                """,
+                (
+                    release_id,
+                    self._text(record, "asset_id"),
+                    self._text(record, "movie_id"),
+                    str(record.get("asset_type", "poster")),
+                    self._text(record, "content_sha256"),
+                    str(record.get("original_object_uri", "")),
+                    str(record.get("derived_object_uri", "")),
+                    bool(record.get("is_primary", False)),
+                    payload,
+                ),
+            )
+        elif kind == "document":
+            cursor.execute(
+                """
+                INSERT INTO movie_documents (
+                    release_id, document_id, movie_id, content_sha256, source_filename,
+                    rights_status, quality_status, payload
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (release_id, document_id) DO UPDATE SET
+                    source_filename = EXCLUDED.source_filename,
+                    rights_status = EXCLUDED.rights_status,
+                    quality_status = EXCLUDED.quality_status,
+                    payload = EXCLUDED.payload,
+                    content_sha256 = EXCLUDED.content_sha256
+                """,
+                (
+                    release_id,
+                    self._text(record, "document_id"),
+                    self._text(record, "movie_id"),
+                    self._text(record, "source_sha256"),
+                    self._text(record, "source_filename"),
+                    self._text(record, "rights_status"),
+                    self._text(record, "quality_status"),
+                    payload,
+                ),
+            )
+        elif kind == "passage":
+            document_id = str(record.get("document_id", "")) or None
+            cursor.execute(
+                """
+                INSERT INTO document_chunks (
+                    release_id, passage_id, movie_id, document_id, passage_kind,
+                    page_number, body, content_sha256
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (release_id, passage_id) DO UPDATE SET
+                    body = EXCLUDED.body,
+                    content_sha256 = EXCLUDED.content_sha256
+                """,
+                (
+                    release_id,
+                    self._text(record, "passage_id"),
+                    self._text(record, "movie_id"),
+                    document_id,
+                    self._text(record, "passage_kind"),
+                    self._integer(record, "page_number"),
+                    self._text(record, "body"),
+                    self._text(record, "content_sha256"),
+                ),
+            )
+        else:
+            raise RagDatabaseError("unsupported bundle record kind")
+
+    @contextmanager
+    def _cursor(self) -> Iterator[Any]:
+        try:
+            with self.connection.transaction(), self.connection.cursor() as cursor:
+                yield cursor
+        except RagDatabaseError:
+            raise
+        except Exception as exc:
+            raise RagDatabaseError("database operation failed") from exc
+
+    @staticmethod
+    def _text(record: Mapping[str, object], key: str) -> str:
+        value = record.get(key)
+        if not isinstance(value, str) or not value:
+            raise RagDatabaseError(f"bundle record field must be non-empty text: {key}")
+        return value
+
+    @staticmethod
+    def _integer(record: Mapping[str, object], key: str) -> int:
+        value = record.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise RagDatabaseError(f"bundle record field must be a non-negative integer: {key}")
+        return value
+
+    @staticmethod
+    def _vector(embedding: Sequence[float]) -> str:
+        try:
+            return Vector(list(embedding)).to_text()
+        except (TypeError, ValueError) as exc:
+            raise RagDatabaseError("embedding values must be numeric") from exc
