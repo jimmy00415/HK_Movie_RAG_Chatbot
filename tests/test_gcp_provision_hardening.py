@@ -106,6 +106,7 @@ instance = {
     "databaseVersion": "POSTGRES_16",
     "region": "us-central1",
     "settings": {
+        "edition": "ENTERPRISE",
         "tier": "db-g1-small",
         "dataDiskSizeGb": "10",
         "dataDiskType": "PD_SSD",
@@ -117,6 +118,10 @@ instance = {
 if scenario not in {"sql_auto_resize", "sql_deletion_protection"}:
     instance["settings"]["storageAutoResize"] = False
     instance["settings"]["deletionProtectionEnabled"] = True
+if scenario == "sql_missing_edition":
+    del instance["settings"]["edition"]
+elif scenario == "sql_wrong_edition":
+    instance["settings"]["edition"] = "ENTERPRISE_PLUS"
 
 project_bindings = [
     {"role": "roles/aiplatform.user", "members": [member]},
@@ -259,6 +264,14 @@ def _run_apply(
         ),
         (
             "sql_deletion_protection",
+            "Cloud SQL instance exists with incompatible immutable demo configuration",
+        ),
+        (
+            "sql_missing_edition",
+            "Cloud SQL instance exists with incompatible immutable demo configuration",
+        ),
+        (
+            "sql_wrong_edition",
             "Cloud SQL instance exists with incompatible immutable demo configuration",
         ),
     ],

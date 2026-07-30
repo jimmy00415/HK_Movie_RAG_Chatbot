@@ -51,7 +51,7 @@ $commands = @(
     "gcloud iam service-accounts create $serviceAccountName --project=$ProjectId",
     "gcloud artifacts repositories create $repository --repository-format=docker --location=$Region --project=$ProjectId",
     "gcloud storage buckets create gs://$bucket --location=$Region --uniform-bucket-level-access --public-access-prevention --project=$ProjectId",
-    "gcloud sql instances create $instance --database-version=POSTGRES_16 --tier=db-g1-small --storage-size=10 --storage-type=SSD --availability-type=zonal --no-storage-auto-increase --deletion-protection --region=$Region --project=$ProjectId",
+    "gcloud sql instances create $instance --database-version=POSTGRES_16 --edition=ENTERPRISE --tier=db-g1-small --storage-size=10 --storage-type=SSD --availability-type=zonal --no-storage-auto-increase --deletion-protection --region=$Region --project=$ProjectId",
     "gcloud secrets create $dbSecret --replication-policy=automatic --project=$ProjectId",
     "gcloud secrets versions add $dbSecret --data-file=- --project=$ProjectId",
     "gcloud secrets create $demoSecret --replication-policy=automatic --project=$ProjectId",
@@ -77,6 +77,7 @@ function New-ProvisionPlan {
         cloud_sql_instance = $instance
         cloud_sql = [ordered]@{
             database_version = 'POSTGRES_16'
+            edition = 'ENTERPRISE'
             tier = 'db-g1-small'
             storage_gb = 10
             storage_type = 'SSD'
@@ -661,6 +662,7 @@ if (-not $existingInstance) {
     $null = Invoke-Gcloud -Arguments @(
         'sql', 'instances', 'create', $instance,
         '--database-version=POSTGRES_16',
+        '--edition=ENTERPRISE',
         '--tier=db-g1-small',
         '--storage-size=10',
         '--storage-type=SSD',
@@ -676,9 +678,12 @@ if (-not $existingInstance) {
     ))[0]
 }
 $instanceSettings = $existingInstance.settings
+$editionProperty = $instanceSettings.PSObject.Properties['edition']
+$instanceEdition = if ($null -eq $editionProperty) { $null } else { $editionProperty.Value }
 if (
     $existingInstance.databaseVersion -ne 'POSTGRES_16' -or
     $existingInstance.region -ne $Region -or
+    $instanceEdition -cne 'ENTERPRISE' -or
     $instanceSettings.tier -ne 'db-g1-small' -or
     [int]$instanceSettings.dataDiskSizeGb -ne 10 -or
     $instanceSettings.dataDiskType -ne 'PD_SSD' -or

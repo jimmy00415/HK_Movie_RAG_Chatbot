@@ -116,6 +116,7 @@ def test_provision_plan_is_deterministic_exact_and_non_mutating(tmp_path: Path) 
     assert first["cloud_sql_instance"] == "hk-movie-rag-pg"
     assert first["cloud_sql"] == {
         "database_version": "POSTGRES_16",
+        "edition": "ENTERPRISE",
         "tier": "db-g1-small",
         "storage_gb": 10,
         "storage_type": "SSD",
@@ -179,7 +180,7 @@ responses = {
     ("sql", "instances", "list"): [{
         "name": "hk-movie-rag-pg", "databaseVersion": "POSTGRES_16",
         "region": "us-central1", "settings": {
-            "tier": "db-g1-small", "dataDiskSizeGb": "10",
+            "edition": "ENTERPRISE", "tier": "db-g1-small", "dataDiskSizeGb": "10",
             "dataDiskType": "PD_SSD", "availabilityType": "ZONAL",
             "storageAutoResize": False, "deletionProtectionEnabled": True,
         },
@@ -306,7 +307,8 @@ instance = {
     "name": "hk-movie-rag-pg", "databaseVersion": "POSTGRES_16",
     "region": "us-central1", "connectionName": f"{project}:us-central1:hk-movie-rag-pg",
     "settings": {
-        "tier": "db-g1-small", "dataDiskSizeGb": "10", "dataDiskType": "PD_SSD",
+        "edition": "ENTERPRISE", "tier": "db-g1-small", "dataDiskSizeGb": "10",
+        "dataDiskType": "PD_SSD",
         "availabilityType": "ZONAL", "storageAutoResize": False,
         "deletionProtectionEnabled": True,
     },
@@ -432,7 +434,26 @@ else:
     assert api_calls[0]["body"]["password"] == "db-secret-value"
     if scenario == "fresh":
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 2
-        assert any(call[:3] == ["sql", "instances", "create"] for call in calls)
+        sql_create_calls = [call for call in calls if call[:3] == ["sql", "instances", "create"]]
+        assert sql_create_calls == [
+            [
+                "sql",
+                "instances",
+                "create",
+                "hk-movie-rag-pg",
+                "--database-version=POSTGRES_16",
+                "--edition=ENTERPRISE",
+                "--tier=db-g1-small",
+                "--storage-size=10",
+                "--storage-type=SSD",
+                "--availability-type=zonal",
+                "--no-storage-auto-increase",
+                "--deletion-protection",
+                "--region=us-central1",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ]
+        ]
     else:
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 0
         assert not any(call[:3] == ["sql", "instances", "create"] for call in calls)

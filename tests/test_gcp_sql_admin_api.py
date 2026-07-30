@@ -64,6 +64,7 @@ responses = {
         "databaseVersion": "POSTGRES_16",
         "region": "us-central1",
         "settings": {
+            "edition": "ENTERPRISE",
             "tier": "db-g1-small",
             "dataDiskSizeGb": "10",
             "dataDiskType": "PD_SSD",

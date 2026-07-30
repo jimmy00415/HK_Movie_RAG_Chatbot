@@ -76,7 +76,7 @@ deletes resources or makes GCS public.
 The exact resources are:
 
 - Project/region: `motionexpaiweb` / `us-central1` (Vertex uses the global endpoint).
-- Cloud SQL: `hk-movie-rag-pg`, PostgreSQL 16, `db-g1-small`, 10 GB SSD, zonal;
+- Cloud SQL: `hk-movie-rag-pg`, PostgreSQL 16 Enterprise edition, `db-g1-small`, 10 GB SSD, zonal;
   database/user `hk_movie_rag` / `hk_rag_app`.
 - Private bucket: `motionexpaiweb-880586285913-hk-movie-rag-release`.
 - Artifact Registry repository: `hk-movie-rag`.
