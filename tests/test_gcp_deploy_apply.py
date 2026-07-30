@@ -140,14 +140,35 @@ bundle_uri = f"gs://{bucket}/rag/v1.2-demo/rag_bundle.jsonl"
 def object_value(uri):
     local = bundle_dir / ("rag_release_manifest.json" if uri == manifest_uri else "rag_bundle.jsonl")
     digest = hashlib.sha256(local.read_bytes()).hexdigest()
-    if scenario == "drift" and uri == manifest_uri:
+    if scenario in {"drift", "metadata-wrong-hash"} and uri == manifest_uri:
         digest = "0" * 64
-    return {
-        "metadata": {"sha256": digest},
+    value = {
+        "custom_fields": {"sha256": digest},
         "size": str(local.stat().st_size),
         "content_type": "application/json" if uri == manifest_uri else "application/x-ndjson",
         "cache_control": "no-store",
     }
+    if scenario == "legacy-metadata":
+        value["metadata"] = value.pop("custom_fields")
+    elif scenario == "metadata-both":
+        value["metadata"] = {"sha256": digest}
+    elif scenario == "metadata-missing":
+        value.pop("custom_fields")
+    elif scenario == "metadata-null":
+        value["custom_fields"] = None
+    elif scenario == "metadata-scalar":
+        value["custom_fields"] = digest
+    elif scenario == "metadata-array":
+        value["custom_fields"] = [{"sha256": digest}]
+    elif scenario == "metadata-extra-key":
+        value["custom_fields"]["undeclared"] = "not-allowed"
+    elif scenario == "metadata-wrong-size":
+        value["size"] = str(local.stat().st_size + 1)
+    elif scenario == "metadata-wrong-content-type":
+        value["content_type"] = "application/octet-stream"
+    elif scenario == "metadata-wrong-cache-control":
+        value["cache_control"] = "public,max-age=3600"
+    return value
 
 if key[:4] == ("artifacts", "docker", "images", "describe") and any(
     item.startswith("--location") for item in args
@@ -542,7 +563,7 @@ def test_deploy_fails_before_gcp_when_head_advances_after_capture(
     assert not any(event["tool"] == "gcloud" for event in events)
 
 
-@pytest.mark.parametrize("scenario", ["fresh", "existing"])
+@pytest.mark.parametrize("scenario", ["fresh", "existing", "legacy-metadata"])
 def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
@@ -620,6 +641,32 @@ def test_deploy_fails_closed_on_immutable_or_reserved_prefix_drift(
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     if scenario == "drift":
         assert not any(call[:2] in (["storage", "cp"], ["storage", "rsync"]) for call in calls)
+    assert not any(call[:2] == ["builds", "submit"] for call in calls)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "metadata-both",
+        "metadata-missing",
+        "metadata-null",
+        "metadata-scalar",
+        "metadata-array",
+        "metadata-extra-key",
+        "metadata-wrong-hash",
+        "metadata-wrong-size",
+        "metadata-wrong-content-type",
+        "metadata-wrong-cache-control",
+    ],
+)
+def test_deploy_rejects_ambiguous_malformed_or_drifted_object_metadata(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if immutable object verification accepts a non-exact GCS description."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    assert not any(call[:2] in (["storage", "cp"], ["storage", "rsync"]) for call in calls)
     assert not any(call[:2] == ["builds", "submit"] for call in calls)
 
 

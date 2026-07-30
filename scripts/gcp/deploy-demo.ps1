@@ -235,6 +235,43 @@ function Get-GcsObjectDescription {
     throw "gcloud object lookup failed without exposing command output (exit $($result.ExitCode))"
 }
 
+function Get-ImmutableReleaseObjectSha256 {
+    param([Parameter(Mandatory = $true)][object]$Description)
+
+    if ($null -eq $Description -or $Description -isnot [pscustomobject]) {
+        throw 'immutable release object description is not a JSON object'
+    }
+    $customFieldsProperty = $Description.PSObject.Properties['custom_fields']
+    $legacyMetadataProperty = $Description.PSObject.Properties['metadata']
+    if ($null -ne $customFieldsProperty -and $null -ne $legacyMetadataProperty) {
+        throw 'immutable release object metadata shape is ambiguous'
+    }
+    if ($null -eq $customFieldsProperty -and $null -eq $legacyMetadataProperty) {
+        throw 'immutable release object metadata is missing'
+    }
+
+    # gcloud 553 emits custom_fields; retain the previous metadata shape for SDK compatibility.
+    if ($null -ne $customFieldsProperty) {
+        $fields = $customFieldsProperty.Value
+    }
+    else {
+        $fields = $legacyMetadataProperty.Value
+    }
+    if ($null -eq $fields -or $fields -isnot [pscustomobject]) {
+        throw 'immutable release object metadata is not a JSON object'
+    }
+    $fieldProperties = @($fields.PSObject.Properties)
+    if (
+        $fieldProperties.Count -ne 1 -or
+        $fieldProperties[0].Name -cne 'sha256' -or
+        $fieldProperties[0].Value -isnot [string] -or
+        [string]::IsNullOrWhiteSpace([string]$fieldProperties[0].Value)
+    ) {
+        throw 'immutable release object metadata is not the exact sha256 contract'
+    }
+    return [string]$fieldProperties[0].Value
+}
+
 function Assert-ImmutableReleaseObject {
     param(
         [Parameter(Mandatory = $true)][string]$LocalPath,
@@ -264,11 +301,9 @@ function Assert-ImmutableReleaseObject {
             $description = Get-GcsObjectDescription -Uri $Uri
         }
     }
-    $metadataNames = @($description.metadata.PSObject.Properties.Name | Sort-Object)
+    $actualSha256 = Get-ImmutableReleaseObjectSha256 -Description $description
     if (
-        $description.metadata.sha256 -ne $Sha256 -or
-        $metadataNames.Count -ne 1 -or
-        $metadataNames[0] -ne 'sha256' -or
+        $actualSha256 -cne $Sha256 -or
         [int64]$description.size -ne (Get-Item -LiteralPath $LocalPath).Length -or
         $description.content_type -ne $ContentType -or
         $description.cache_control -ne 'no-store'
