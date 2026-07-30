@@ -990,6 +990,38 @@ def test_cli_converts_malformed_yaml_to_status_2(
     assert "Traceback" not in captured.err
 
 
+def test_verify_release_cli_accepts_an_inventory_root_detached_after_cleanup(
+    valid_release: ReleaseFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if Release verification still requires archived raw inventory roots."""
+    build_release_manifest(valid_release.settings)
+    local_config = valid_release.root / "config" / "local.yaml"
+    local_config.write_text(
+        local_config.read_text(encoding="utf-8").replace(
+            "inventory_roots: [FinalDelivery_2026-07-16]",
+            "inventory_roots: [FinalDelivery_2026-07-16, detached-posters]",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(valid_release.root)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["hk-movie-rag", "verify-release", str(valid_release.manifest_path)],
+    )
+
+    main()
+
+    assert json.loads(capsys.readouterr().out) == {
+        "artifact_count": 6,
+        "movie_count": 2,
+        "release_version": "v0.1",
+        "valid": True,
+    }
+
+
 @pytest.mark.parametrize("command", ["build-manifest", "verify-release"])
 @pytest.mark.parametrize("phase", ["acquire", "release"])
 def test_cli_converts_release_lock_failures_to_status_2(

@@ -73,7 +73,7 @@ class Settings:
             tiers_xlsx=_resolve_input(resolved_root, _string(local, "tiers_xlsx")),
             issue_ledger_xlsx=_resolve_input(resolved_root, _string(local, "issue_ledger_xlsx")),
             inventory_roots=tuple(
-                _resolve_input(resolved_root, path)
+                _resolve_input(resolved_root, path, allow_missing=True)
                 for path in _strings(local, "inventory_roots")
             ),
             canonical_poster_roots=tuple(
@@ -105,7 +105,12 @@ class Settings:
         return _resolve_input(self.repo_root, relative_path)
 
 
-def _resolve_input(repo_root: Path, relative_path: str) -> Path:
+def _resolve_input(
+    repo_root: Path,
+    relative_path: str,
+    *,
+    allow_missing: bool = False,
+) -> Path:
     candidate = Path(relative_path)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ConfigError("input path is outside workspace")
@@ -125,6 +130,8 @@ def _resolve_input(repo_root: Path, relative_path: str) -> Path:
             if index < len(relative_parts) - 1 and not stat.S_ISDIR(current_stat.st_mode):
                 raise ConfigError(f"configured input is missing: {relative_path}")
     except FileNotFoundError as exc:
+        if allow_missing:
+            return lexical
         raise ConfigError(f"configured input is missing: {relative_path}") from exc
     except OSError as exc:
         raise ConfigError(f"configured input is unreadable: {relative_path}") from exc

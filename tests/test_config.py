@@ -73,6 +73,18 @@ def test_load_rejects_configured_reparse_escape(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="no-follow containment"):
         Settings.load(configured_root)
 
+def test_load_retains_an_absent_detached_inventory_root(
+    tmp_path: Path,
+) -> None:
+    """Breaks if read-only post-cleanup checks require archived raw roots to exist."""
+    configured_root = _configured_repo(tmp_path)
+    detached_root = configured_root / "inputs" / "inventory"
+    detached_root.rmdir()
+
+    settings = Settings.load(configured_root)
+
+    assert settings.inventory_roots == (detached_root,)
+
 
 def test_load_rejects_configured_source_reparse_inside_workspace(
     tmp_path: Path,

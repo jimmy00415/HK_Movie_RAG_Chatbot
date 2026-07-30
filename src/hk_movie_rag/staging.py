@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from collections.abc import Iterable
@@ -545,6 +546,6 @@ def _is_publishable(quality_status: str, rights_status: str) -> bool:
     return quality_status in _PUBLISHABLE_QUALITY and rights_status == "cleared"
 
 
-def _is_reparse(path_stat: stat.stat_result) -> bool:
+def _is_reparse(path_stat: os.stat_result) -> bool:
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     return bool(path_stat.st_file_attributes & reparse_flag) if reparse_flag else False

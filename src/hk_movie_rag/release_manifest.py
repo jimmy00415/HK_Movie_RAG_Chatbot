@@ -721,7 +721,7 @@ def _derive_canonical_source_rows(
         storage_movies: list[dict[str, object]] = []
         column_map = dict(zip(MOVIE_COLUMNS, MOVIE_STORAGE_COLUMNS, strict=True))
         for row in source_movies:
-            storage_row = {
+            storage_row: dict[str, object] = {
                 column_map[column]: _text(row[column]) for column in MOVIE_COLUMNS
             }
             storage_row["release_date"] = _date_text(row["上映日期"])
@@ -919,7 +919,10 @@ def _open_protected_descriptor(path: Path, *, deny_write_delete: bool) -> int:
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
         )
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            fcntl.flock(  # type: ignore[attr-defined]
+                descriptor,
+                fcntl.LOCK_SH,  # type: ignore[attr-defined]
+            )
         except OSError:
             os.close(descriptor)
             raise

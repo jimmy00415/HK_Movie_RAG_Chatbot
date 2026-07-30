@@ -251,7 +251,11 @@ def verify_archive(
 ) -> ArchiveVerificationReport:
     """Stream-hash every archived source object and create an immutable report."""
     inventory_digest, local_inventory_size, objects = _load_archive_objects(
-        repo_root, inventory_path, prefix, source_roots
+        repo_root,
+        inventory_path,
+        prefix,
+        source_roots,
+        require_local_sources=False,
     )
     snapshots = _verify_exact_listing(bucket, objects, prefix)
     generations = {snapshot.object_name: snapshot.generation for snapshot in snapshots}
@@ -855,6 +859,8 @@ def _load_archive_objects(
     inventory_path: Path,
     prefix: str,
     source_roots: Sequence[Path] | None,
+    *,
+    require_local_sources: bool = True,
 ) -> tuple[str, int, tuple[ArchiveObject, ...]]:
     resolved_root = repo_root.resolve(strict=True)
     inventory = _contained_regular_file(resolved_root, inventory_path)
@@ -863,18 +869,33 @@ def _load_archive_objects(
         _verify_held_archive_file(held_inventory)
     entries = _read_inventory(inventory_bytes)
     roots = tuple(
-        (root if root.is_absolute() else resolved_root / root) for root in (source_roots or ())
+        Path(os.path.abspath(root if root.is_absolute() else resolved_root / root))
+        for root in (source_roots or ())
     )
+    if any(not root.is_relative_to(resolved_root) for root in roots):
+        raise ArchiveError("configured source root is outside workspace")
     objects: list[ArchiveObject] = []
     physical_sources: set[tuple[int, int]] = set()
     for entry in entries:
-        source = _inventory_source_path(resolved_root, entry.relative_path, roots)
-        with _hold_archive_file(resolved_root, source, f"source {entry.relative_path}") as held:
-            identity = (held.binding.device, held.binding.inode)
-            _verify_held_archive_file(held)
-        if identity in physical_sources:
-            raise ArchiveError(f"duplicate physical inventory source: {entry.relative_path}")
-        physical_sources.add(identity)
+        if require_local_sources:
+            source = _inventory_source_path(resolved_root, entry.relative_path, roots)
+            with _hold_archive_file(
+                resolved_root, source, f"source {entry.relative_path}"
+            ) as held:
+                identity = (held.binding.device, held.binding.inode)
+                _verify_held_archive_file(held)
+            if identity in physical_sources:
+                raise ArchiveError(
+                    f"duplicate physical inventory source: {entry.relative_path}"
+                )
+            physical_sources.add(identity)
+        else:
+            source = _inventory_declared_path(
+                resolved_root,
+                entry.relative_path,
+                roots,
+            )
+            identity = None
         objects.append(
             ArchiveObject(
                 inventory=entry,
@@ -1101,6 +1122,21 @@ def _inventory_source_path(repo_root: Path, relative_path: str, roots: Sequence[
     source = _contained_regular_file(repo_root, Path(relative_path))
     if roots and not any(source.is_relative_to(root.resolve(strict=True)) for root in roots):
         raise ArchiveError(f"inventory path is outside configured source roots: {relative_path}")
+    return source
+
+
+def _inventory_declared_path(
+    repo_root: Path,
+    relative_path: str,
+    roots: Sequence[Path],
+) -> Path:
+    source = Path(os.path.abspath(repo_root / Path(relative_path)))
+    if not source.is_relative_to(repo_root):
+        raise ArchiveError(f"inventory path is outside workspace: {relative_path}")
+    if roots and not any(source.is_relative_to(root) for root in roots):
+        raise ArchiveError(
+            f"inventory path is outside configured source roots: {relative_path}"
+        )
     return source
 
 

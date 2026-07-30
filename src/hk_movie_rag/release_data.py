@@ -492,7 +492,7 @@ def _build_provenance_rows(
         movie_id = _text(source["影片唯一ID"])
         if not movie_id or movie_id not in release_ids:
             raise ReleaseDataError("provenance row does not reference a Release movie ID")
-        row = {
+        row: dict[str, object] = {
             "movie_id": movie_id,
             "chinese_title": _text(source["中文片名"]),
             "release_date": _date_text(source["上映日期"]),

@@ -23,10 +23,15 @@ hk-movie-rag = "hk_movie_rag.cli:main"
 
 [dependency-groups]
 dev = [
+  "mypy>=1.17,<2",
   "pytest>=8.3",
   "python-hcl2==8.1.2",
   "ruff>=0.6",
+  "types-PyYAML>=6.0.12",
 ]
+
+[tool.mypy]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

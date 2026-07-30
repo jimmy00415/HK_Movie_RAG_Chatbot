@@ -328,8 +328,15 @@ def _resolve_preflight_output(
     lexical_output = Path(os.path.abspath(resolved_repo / output))
     if not lexical_output.is_relative_to(resolved_repo):
         raise ValueError("output path is outside workspace")
-    if any(lexical_output.is_relative_to(root.resolve(strict=True)) for root in inventory_roots):
-        raise ValueError("output path is under a protected source root")
+    for root in inventory_roots:
+        try:
+            protected_root = root.resolve(strict=True)
+        except FileNotFoundError:
+            protected_root = Path(os.path.abspath(root))
+        if not protected_root.is_relative_to(resolved_repo):
+            raise ValueError("protected source root is outside workspace")
+        if lexical_output.is_relative_to(protected_root):
+            raise ValueError("output path is under a protected source root")
     return lexical_output
 
 

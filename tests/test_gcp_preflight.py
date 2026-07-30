@@ -760,6 +760,21 @@ def test_cli_output_resolution_preserves_parent_alias_for_writer_rejection(
     assert not (target / "preflight.json").exists()
 
 
+def test_cli_output_resolution_accepts_a_detached_protected_root(
+    tmp_path: Path,
+) -> None:
+    """Breaks if post-cleanup report output requires an archived source root."""
+    detached_root = tmp_path / "detached-posters"
+
+    output = cli._resolve_preflight_output(
+        tmp_path,
+        Path("artifacts/post-cleanup-verification.json"),
+        (detached_root,),
+    )
+
+    assert output == tmp_path / "artifacts" / "post-cleanup-verification.json"
+
+
 def test_report_write_rejects_hardlink_leaf_without_changing_alias(
     tmp_path: Path, settings: Settings, fake_gcloud: FakeRunner
 ) -> None:

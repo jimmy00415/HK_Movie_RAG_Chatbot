@@ -379,6 +379,97 @@ def test_upload_and_verify_reject_extra_objects_and_create_immutable_reports(
         )
 
 
+def test_verify_archive_uses_inventory_after_local_sources_are_detached(
+    tmp_path: Path, fake_bucket: FakeBucket
+) -> None:
+    """Breaks if post-cleanup remote verification reopens detached source files."""
+    source_root = tmp_path / "sources"
+    source_root.mkdir()
+    source = source_root / "a"
+    content = b"expected"
+    source.write_bytes(content)
+    inventory_path = tmp_path / "source_inventory.jsonl"
+    inventory_path.write_text(
+        json.dumps(
+            {
+                "classification": "formal_release_source",
+                "relative_path": "sources/a",
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    upload_archive(
+        fake_bucket,
+        repo_root=tmp_path,
+        inventory_path=inventory_path,
+        release_version="v1.2",
+        prefix="source/v1.2",
+        source_roots=(source_root,),
+    )
+    source.unlink()
+    source_root.rmdir()
+
+    report = verify_archive(
+        fake_bucket,
+        repo_root=tmp_path,
+        inventory_path=inventory_path,
+        release_version="v1.2",
+        prefix="source/v1.2",
+        source_roots=(source_root,),
+    )
+
+    assert report.verified is True
+    assert report.object_count == 1
+
+
+def test_detached_archive_verification_still_enforces_configured_source_roots(
+    tmp_path: Path, fake_bucket: FakeBucket
+) -> None:
+    """Breaks if detached verification trusts inventory paths outside its root allowlist."""
+    source_root = tmp_path / "other"
+    source_root.mkdir()
+    source = source_root / "a"
+    content = b"expected"
+    source.write_bytes(content)
+    inventory_path = tmp_path / "source_inventory.jsonl"
+    inventory_path.write_text(
+        json.dumps(
+            {
+                "classification": "formal_release_source",
+                "relative_path": "other/a",
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    upload_archive(
+        fake_bucket,
+        repo_root=tmp_path,
+        inventory_path=inventory_path,
+        release_version="v1.2",
+        prefix="source/v1.2",
+    )
+    source.unlink()
+    source_root.rmdir()
+
+    with pytest.raises(ArchiveError, match="outside configured source roots"):
+        verify_archive(
+            fake_bucket,
+            repo_root=tmp_path,
+            inventory_path=inventory_path,
+            release_version="v1.2",
+            prefix="source/v1.2",
+            source_roots=(tmp_path / "approved-detached-root",),
+        )
+
+
 def test_verify_rejects_an_archive_generation_change_before_report(
     tmp_path: Path, fake_bucket: FakeBucket
 ) -> None:
@@ -1376,6 +1467,105 @@ def test_archive_cli_reports_config_failure_as_json(
         "ok": False,
         "reason": "archive configuration is invalid",
     }
+
+
+def test_archive_verify_cli_runs_after_an_inventory_root_is_detached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if the post-cleanup CLI selects strict source-building settings."""
+    config_dir = tmp_path / "config"
+    inputs = tmp_path / "inputs"
+    poster_root = inputs / "posters"
+    inventory_dir = tmp_path / "artifacts" / "inventory" / "v1.2"
+    config_dir.mkdir()
+    poster_root.mkdir(parents=True)
+    inventory_dir.mkdir(parents=True)
+    for name in (
+        "manifest.json",
+        "validation.json",
+        "movies.csv",
+        "movies.xlsx",
+        "tiers.xlsx",
+        "issues.xlsx",
+    ):
+        (inputs / name).touch()
+    inventory_path = inventory_dir / "source_inventory.jsonl"
+    inventory_path.write_text("{}\n", encoding="utf-8")
+    (config_dir / "local.yaml").write_text(
+        """release_version: v1.2
+source_manifest: inputs/manifest.json
+source_validation: inputs/validation.json
+movies_csv: inputs/movies.csv
+movies_xlsx: inputs/movies.xlsx
+tiers_xlsx: inputs/tiers.xlsx
+issue_ledger_xlsx: inputs/issues.xlsx
+inventory_roots: [detached-posters]
+canonical_poster_roots:
+  - path: inputs/posters
+    recursive: false
+expected:
+  release_movies: 1
+  quarantine_movies: 0
+  tier_counts: {S: 1}
+  pilot_movies: 1
+  audit_rows: 1
+  poster_states: {machine_passed: 1}
+""",
+        encoding="utf-8",
+    )
+    (config_dir / "gcp.yaml").write_text(
+        """project_id: test-project
+region: us-central1
+required_account: test@example.com
+archive_bucket_template: test-{project_id}
+archive_prefix: source/v1.2
+required_services: [storage.googleapis.com]
+""",
+        encoding="utf-8",
+    )
+    report = ArchiveVerificationReport(
+        bucket="archive-bucket",
+        prefix="source/v1.2",
+        object_count=1,
+        total_bytes=8,
+        inventory_digest="inventory-digest",
+        objects=(),
+        verification_timestamp="2026-07-30T00:00:00+00:00",
+        verified=True,
+    )
+    authority = SimpleNamespace(bucket=FakeBucket("archive-bucket"))
+    monkeypatch.setattr(cli, "establish_archive_authority", lambda *_args, **_kwargs: authority)
+    monkeypatch.setattr(cli, "assert_archive_authority_current", lambda _authority: None)
+    monkeypatch.setattr(cli, "assert_authority_state_current", lambda _authority: None)
+    monkeypatch.setattr(cli, "verify_archive", lambda *_args, **_kwargs: report)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "archive-verify",
+            "--inventory",
+            "artifacts/inventory/v1.2/source_inventory.jsonl",
+            "--bucket",
+            "archive-bucket",
+            "--output",
+            "artifacts/archive/v1.2/post-cleanup-verification.json",
+        ],
+    )
+
+    cli.main()
+
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    assert (
+        tmp_path
+        / "artifacts"
+        / "archive"
+        / "v1.2"
+        / "post-cleanup-verification.json"
+    ).exists()
 
 
 def test_upload_rejects_inventory_parent_identity_swap(

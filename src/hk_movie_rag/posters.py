@@ -612,12 +612,12 @@ def _atomic_replace_bytes(
             if os.name == "nt":
                 import msvcrt
 
-                temporary, temporary_path = _create_windows_temporary_file(path)
-                with temporary:
-                    install_handle = msvcrt.get_osfhandle(temporary.fileno())
-                    temporary.write(content)
-                    temporary.flush()
-                    os.fsync(temporary.fileno())
+                windows_temporary, temporary_path = _create_windows_temporary_file(path)
+                with windows_temporary:
+                    install_handle = msvcrt.get_osfhandle(windows_temporary.fileno())
+                    windows_temporary.write(content)
+                    windows_temporary.flush()
+                    os.fsync(windows_temporary.fileno())
                     _require_ancestor_identities(root, path.parent, guard.identities)
                     assert guard.parent_handle is not None
                     _release_windows_directory_locks(guard)
@@ -629,15 +629,15 @@ def _atomic_replace_bytes(
                         _require_ancestor_identities(
                             root, path.parent, guard.identities
                         )
-                        installed_stat = os.fstat(temporary.fileno())
+                        installed_stat = os.fstat(windows_temporary.fileno())
                         if not stat.S_ISREG(installed_stat.st_mode) or _is_reparse(
                             installed_stat
                         ):
                             raise PosterError(
                                 f"cannot write poster artifact: {path.name}"
                             )
-                        temporary.seek(0)
-                        installed_content = temporary.read()
+                        windows_temporary.seek(0)
+                        installed_content = windows_temporary.read()
                         if (
                             installed_stat.st_size != len(content)
                             or installed_content != content
@@ -650,11 +650,11 @@ def _atomic_replace_bytes(
                             _require_ancestor_identities(
                                 root, path.parent, guard.identities
                             )
-                        temporary.seek(0)
-                        final_handle_stat = os.fstat(temporary.fileno())
+                        windows_temporary.seek(0)
+                        final_handle_stat = os.fstat(windows_temporary.fileno())
                         if (
                             final_handle_stat.st_size != len(content)
-                            or temporary.read() != content
+                            or windows_temporary.read() != content
                         ):
                             raise PosterError(
                                 f"installed poster artifact content changed: {path.name}"

@@ -231,7 +231,7 @@ def _protected_lock_directory(root: Path, directory: Path) -> Iterator[int | Non
             body_failed = True
             raise
     finally:
-        cleanup_error: ReleaseLockError | None = None
+        posix_cleanup_error: ReleaseLockError | None = None
         if descriptor is not None:
             if directory_identity is not None:
                 try:
@@ -242,24 +242,24 @@ def _protected_lock_directory(root: Path, directory: Path) -> Iterator[int | Non
                         expected=directory_identity,
                     )
                 except ReleaseLockError as exc:
-                    cleanup_error = exc
+                    posix_cleanup_error = exc
             if directory_locked:
                 try:
                     _unlock_posix_descriptor(descriptor)
                 except OSError as exc:
-                    if cleanup_error is None:
-                        cleanup_error = ReleaseLockError(
+                    if posix_cleanup_error is None:
+                        posix_cleanup_error = ReleaseLockError(
                             f"cannot release Release lock directory: {exc}"
                         )
-                        cleanup_error.__cause__ = exc
+                        posix_cleanup_error.__cause__ = exc
             try:
                 os.close(descriptor)
             except OSError as exc:
-                if cleanup_error is None:
-                    cleanup_error = ReleaseLockError(
+                if posix_cleanup_error is None:
+                    posix_cleanup_error = ReleaseLockError(
                         f"cannot close Release lock directory: {exc}"
                     )
-                    cleanup_error.__cause__ = exc
+                    posix_cleanup_error.__cause__ = exc
         try:
             _require_posix_directory_identity(
                 authority_descriptor,
@@ -268,27 +268,27 @@ def _protected_lock_directory(root: Path, directory: Path) -> Iterator[int | Non
                 expected=authority_identity,
             )
         except ReleaseLockError as exc:
-            if cleanup_error is None:
-                cleanup_error = exc
+            if posix_cleanup_error is None:
+                posix_cleanup_error = exc
         if authority_locked:
             try:
                 _unlock_posix_descriptor(authority_descriptor)
             except OSError as exc:
-                if cleanup_error is None:
-                    cleanup_error = ReleaseLockError(
+                if posix_cleanup_error is None:
+                    posix_cleanup_error = ReleaseLockError(
                         f"cannot release stable Release root authority: {exc}"
                     )
-                    cleanup_error.__cause__ = exc
+                    posix_cleanup_error.__cause__ = exc
         try:
             os.close(authority_descriptor)
         except OSError as exc:
-            if cleanup_error is None:
-                cleanup_error = ReleaseLockError(
+            if posix_cleanup_error is None:
+                posix_cleanup_error = ReleaseLockError(
                     f"cannot close stable Release root authority: {exc}"
                 )
-                cleanup_error.__cause__ = exc
-        if cleanup_error is not None and not body_failed:
-            raise cleanup_error
+                posix_cleanup_error.__cause__ = exc
+        if posix_cleanup_error is not None and not body_failed:
+            raise posix_cleanup_error
 
 
 def _open_posix_lock_directory(root: Path, directory: Path) -> int:
@@ -621,13 +621,16 @@ def _unlock_posix(lock_file: BinaryIO) -> None:
 def _lock_posix_descriptor(descriptor: int, *, exclusive: bool) -> None:
     import fcntl
 
-    fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    fcntl.flock(  # type: ignore[attr-defined]
+        descriptor,
+        fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH,  # type: ignore[attr-defined]
+    )
 
 
 def _unlock_posix_descriptor(descriptor: int) -> None:
     import fcntl
 
-    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    fcntl.flock(descriptor, fcntl.LOCK_UN)  # type: ignore[attr-defined]
 
 
 def _lock_windows(lock_file: BinaryIO, *, exclusive: bool) -> None:
