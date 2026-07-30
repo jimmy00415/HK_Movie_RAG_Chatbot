@@ -513,6 +513,9 @@ function Get-IamPolicyBindings {
     if ($null -eq $bindingsProperty -or $null -eq $bindingsProperty.Value) {
         return
     }
+    if ($bindingsProperty.Value -isnot [System.Array]) {
+        throw "$PolicyName IAM policy has malformed bindings"
+    }
     $bindings = @($bindingsProperty.Value)
     foreach ($binding in $bindings) {
         if ($null -eq $binding) {
@@ -524,7 +527,8 @@ function Get-IamPolicyBindings {
             $null -eq $roleProperty -or
             $roleProperty.Value -isnot [string] -or
             [string]::IsNullOrWhiteSpace([string]$roleProperty.Value) -or
-            $null -eq $membersProperty
+            $null -eq $membersProperty -or
+            $membersProperty.Value -isnot [System.Array]
         ) {
             throw "$PolicyName IAM policy has malformed bindings"
         }

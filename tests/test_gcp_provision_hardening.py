@@ -232,6 +232,24 @@ elif scenario == "malformed_iam":
     responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
         "etag": "ACAB", "bindings": [{"role": "roles/secretmanager.secretAccessor"}]
     }
+elif scenario == "scalar_bindings":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
+        "etag": "ACAB",
+        "bindings": {
+            "role": "roles/secretmanager.secretAccessor",
+            "members": [member],
+        },
+    }
+elif scenario == "scalar_members":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
+        "etag": "ACAB",
+        "bindings": [
+            {
+                "role": "roles/secretmanager.secretAccessor",
+                "members": member,
+            }
+        ],
+    }
 
 mutating = {
     ("projects", "add-iam-policy-binding"),
@@ -395,6 +413,8 @@ def test_apply_treats_omitted_or_null_iam_bindings_as_empty_policy(
             "secret hk-rag-db-password IAM has extra or conditional runtime bindings",
         ),
         ("malformed_iam", "secret hk-rag-db-password IAM policy has malformed bindings"),
+        ("scalar_bindings", "secret hk-rag-db-password IAM policy has malformed bindings"),
+        ("scalar_members", "secret hk-rag-db-password IAM policy has malformed bindings"),
     ],
 )
 def test_apply_rejects_present_extra_conditional_or_malformed_iam_bindings(
