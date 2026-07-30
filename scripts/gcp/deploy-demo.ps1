@@ -78,7 +78,7 @@ function New-DeployPlan {
         image_template = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:<git-sha-12>"
         cloud_run_job = $job
         cloud_run_service = $service
-        service_iam = 'public_invoker_with_app_access_gate'
+        service_iam = 'invoker_iam_check_disabled_with_app_access_gate'
         gcs_publication = $false
         steps = @(
             'verify_source_release',
@@ -344,6 +344,29 @@ function Invoke-Local {
     return $output
 }
 
+function Get-ExactGitCommit {
+    $commit = (Invoke-Local -Executable 'git' -Arguments @(
+        'rev-parse', '--verify', 'HEAD^{commit}'
+    ) -WorkingDirectory $repoRoot).Trim()
+    if ($commit -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+        throw 'git did not return one full immutable commit identity'
+    }
+    return $commit
+}
+
+function Assert-GitSourcePinned {
+    param([Parameter(Mandatory = $true)][string]$ExpectedCommit)
+    $status = Invoke-Local -Executable 'git' -Arguments @(
+        'status', '--porcelain', '--untracked-files=all'
+    ) -WorkingDirectory $repoRoot
+    if (-not [string]::IsNullOrWhiteSpace($status)) {
+        throw 'deployment source changed after its immutable commit was captured'
+    }
+    if ((Get-ExactGitCommit) -cne $ExpectedCommit) {
+        throw 'deployment source commit changed after its immutable commit was captured'
+    }
+}
+
 function Assert-TemporaryBuildRoot {
     param([Parameter(Mandatory = $true)][string]$Path)
     $temporaryBase = [System.IO.Path]::GetFullPath(
@@ -426,20 +449,43 @@ function Get-ObjectProperty {
     return $property.Value
 }
 
-function Get-ControlledExecutionName {
-    param([Parameter(Mandatory = $true)][object]$Execution)
-    $name = Get-ObjectProperty -Object $Execution -Name 'name'
-    if ([string]::IsNullOrWhiteSpace($name)) {
-        $metadata = Get-ObjectProperty -Object $Execution -Name 'metadata'
-        $name = Get-ObjectProperty -Object $metadata -Name 'name'
+function ConvertTo-ControlledExecutionId {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $shortPattern = '^' + [regex]::Escape($job) + '-[a-z0-9]{5}$'
+    if ($Name -cmatch $shortPattern) {
+        return $Name
     }
-    if (
-        $name -notmatch '^[A-Za-z0-9._:/-]+$' -or
-        $name -notmatch '(?:^|/)executions/[A-Za-z0-9._-]+$'
-    ) {
+
+    $fullPrefix = "projects/$ProjectId/locations/$Region/jobs/$job/executions/"
+    if (-not $Name.StartsWith($fullPrefix, [System.StringComparison]::Ordinal)) {
+        throw 'Cloud Run Job returned an execution identity outside the exact job scope'
+    }
+    $shortName = $Name.Substring($fullPrefix.Length)
+    if ($shortName -cnotmatch $shortPattern) {
         throw 'Cloud Run Job returned an invalid execution identity'
     }
-    return [string]$name
+    return $shortName
+}
+
+function Get-ControlledExecutionId {
+    param([Parameter(Mandatory = $true)][object]$Execution)
+    $topLevelName = [string](Get-ObjectProperty -Object $Execution -Name 'name')
+    $metadata = Get-ObjectProperty -Object $Execution -Name 'metadata'
+    $metadataName = [string](Get-ObjectProperty -Object $metadata -Name 'name')
+    $names = @(@($topLevelName, $metadataName) | Where-Object {
+        -not [string]::IsNullOrWhiteSpace($_)
+    })
+    if ($names.Count -eq 0) {
+        throw 'Cloud Run Job returned an invalid execution identity'
+    }
+
+    $executionIds = @($names | ForEach-Object {
+        ConvertTo-ControlledExecutionId -Name $_
+    } | Select-Object -Unique)
+    if ($executionIds.Count -ne 1) {
+        throw 'Cloud Run Job returned ambiguous execution identities'
+    }
+    return [string]$executionIds[0]
 }
 
 function Get-ExecutionCompletedStatus {
@@ -500,35 +546,35 @@ function Assert-NoActiveJobExecution {
         "--project=$ProjectId"
     ) -TimeoutSeconds 300)
     foreach ($candidate in $executions) {
-        $candidateName = Get-ControlledExecutionName -Execution $candidate
+        $candidateId = Get-ControlledExecutionId -Execution $candidate
         if ((Get-ExecutionCompletedStatus -Execution $candidate) -eq 'Unknown') {
-            throw "Cloud Run Job already has active execution $candidateName"
+            throw "Cloud Run Job already has active execution $candidateId"
         }
     }
 }
 
 function Wait-JobExecution {
-    param([Parameter(Mandatory = $true)][string]$ExecutionName)
+    param([Parameter(Mandatory = $true)][string]$ExecutionId)
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $execution = Invoke-GcloudJson -Arguments @(
-            'run', 'jobs', 'executions', 'describe', $ExecutionName,
+            'run', 'jobs', 'executions', 'describe', $ExecutionId,
             "--region=$Region",
             "--project=$ProjectId"
         ) -TimeoutSeconds 300
-        $observedName = Get-ControlledExecutionName -Execution $execution
-        if ($observedName -ne $ExecutionName) {
-            throw "Cloud Run Job execution identity drifted from $ExecutionName"
+        $observedId = Get-ControlledExecutionId -Execution $execution
+        if ($observedId -cne $ExecutionId) {
+            throw "Cloud Run Job execution identity drifted from $ExecutionId"
         }
         $completedStatus = Get-ExecutionCompletedStatus -Execution $execution
         if ($completedStatus -eq 'True') {
-            return $ExecutionName
+            return $ExecutionId
         }
         if ($completedStatus -eq 'False') {
-            throw "Cloud Run Job execution $ExecutionName completed unsuccessfully"
+            throw "Cloud Run Job execution $ExecutionId completed unsuccessfully"
         }
         if ($stopwatch.Elapsed.TotalSeconds -ge $jobDeadlineSeconds) {
-            throw "Cloud Run Job execution $ExecutionName exceeded the controlled polling deadline"
+            throw "Cloud Run Job execution $ExecutionId exceeded the controlled polling deadline"
         }
         Start-Sleep -Milliseconds $jobPollMilliseconds
     }
@@ -619,12 +665,8 @@ $trackedStatus = Invoke-Local -Executable 'git' -Arguments @(
 if (-not [string]::IsNullOrWhiteSpace($trackedStatus)) {
     throw 'deployment requires a clean worktree so the image tag identifies its source'
 }
-$gitSha = (Invoke-Local -Executable 'git' -Arguments @(
-    'rev-parse', '--short=12', 'HEAD'
-) -WorkingDirectory $repoRoot).Trim()
-if ($gitSha -notmatch '^[0-9a-f]{12}$') {
-    throw 'git did not return a 12-character commit identity'
-}
+$gitCommit = Get-ExactGitCommit
+$gitSha = $gitCommit.Substring(0, 12)
 
 $null = Invoke-Local -Executable 'uv' -Arguments @(
     'run', 'hk-movie-rag', 'verify-release',
@@ -646,6 +688,7 @@ $verificationText = Invoke-Local -Executable 'uv' -Arguments @(
 $verification = $verificationText | ConvertFrom-Json
 Assert-ExactBundleContract -Verification $verification
 $derivedRoot = Assert-ExactPosterAllowlist -RagBundlePath $ragBundlePath
+Assert-GitSourcePinned -ExpectedCommit $gitCommit
 
 # Fail closed if provisioning drifted before any release upload.
 $bucketDescription = Invoke-GcloudJson -Arguments @(
@@ -711,7 +754,7 @@ try {
     $archivePath = Join-Path $temporaryBuildRoot 'committed-source.zip'
     $buildContext = Join-Path $temporaryBuildRoot 'context'
     $null = Invoke-Local -Executable 'git' -Arguments @(
-        'archive', '--format=zip', "--output=$archivePath", 'HEAD'
+        'archive', '--format=zip', "--output=$archivePath", $gitCommit
     ) -WorkingDirectory $repoRoot -TimeoutSeconds 300
     $null = New-Item -ItemType Directory -Path $buildContext
     [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $buildContext)
@@ -779,8 +822,8 @@ $execution = Invoke-GcloudJson -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
-$executionName = Get-ControlledExecutionName -Execution $execution
-$null = Wait-JobExecution -ExecutionName $executionName
+$executionId = Get-ControlledExecutionId -Execution $execution
+$null = Wait-JobExecution -ExecutionId $executionId
 
 $serviceEnvironment = @(
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
@@ -802,7 +845,7 @@ $null = Invoke-Gcloud -Arguments @(
     "--set-cloudsql-instances=$instanceConnection",
     "--set-env-vars=$serviceEnvironment",
     "--set-secrets=DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:latest",
-    '--allow-unauthenticated',
+    '--no-invoker-iam-check',
     '--port=8080',
     '--cpu=1',
     '--memory=1Gi',
@@ -820,6 +863,14 @@ $serviceDescription = Invoke-GcloudJson -Arguments @(
 )
 $serviceUrl = $serviceDescription.status.url
 $revision = $serviceDescription.status.latestReadyRevisionName
+$serviceMetadata = Get-ObjectProperty -Object $serviceDescription -Name 'metadata'
+$serviceAnnotations = Get-ObjectProperty -Object $serviceMetadata -Name 'annotations'
+$invokerIamDisabled = Get-ObjectProperty `
+    -Object $serviceAnnotations `
+    -Name 'run.googleapis.com/invoker-iam-disabled'
+if ($invokerIamDisabled -cne 'true') {
+    throw 'Cloud Run service invoker IAM check is not disabled after deployment'
+}
 if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSpace($revision)) {
     throw 'Cloud Run service did not become ready with a usable HTTPS URL'
 }
@@ -833,7 +884,7 @@ if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSp
     revision = $revision
     image = $image
     image_digest = $imageDigest
-    job_execution = $executionName
+    job_execution = $executionId
     bundle_sha256 = $bundleSha
     manifest_sha256 = $manifestSha
     poster_object_count = 4545

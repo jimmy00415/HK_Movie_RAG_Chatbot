@@ -84,9 +84,11 @@ The exact resources are:
 - Secrets: `hk-rag-db-password`, `hk-rag-demo-key`.
 - Cloud Run Job/service: `hk-movie-rag-ingest`, `hk-movie-rag-demo`.
 
-The service is public only at the Cloud Run invoker layer so the link is reachable. Chat, config,
-and poster routes remain protected by the Secret Manager access code and a short-lived signed
-HTTP-only cookie. This is an operational demo gate, not end-user authentication/authorization.
+The service link is reachable because deployment disables the Cloud Run invoker IAM check and then
+verifies the resulting service annotation. This avoids a public IAM grant that the project's domain
+restriction blocks. Chat, config, and poster routes remain protected by the Secret Manager access
+code and a short-lived signed HTTP-only cookie. This is an operational demo gate, not end-user
+authentication/authorization.
 
 ## Live acceptance
 

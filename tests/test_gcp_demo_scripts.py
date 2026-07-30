@@ -479,7 +479,7 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
     ]
     assert first["cloud_run_job"] == "hk-movie-rag-ingest"
     assert first["cloud_run_service"] == "hk-movie-rag-demo"
-    assert first["service_iam"] == "public_invoker_with_app_access_gate"
+    assert first["service_iam"] == "invoker_iam_check_disabled_with_app_access_gate"
     assert first["gcs_publication"] is False
     serialized = json.dumps(first, sort_keys=True)
     assert "RAG_DEMO_ACCESS_KEY=" not in serialized

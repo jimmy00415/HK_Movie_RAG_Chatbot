@@ -75,11 +75,21 @@ def _write_fake_tools(bin_dir: Path) -> None:
         r"""
 import json
 import os
+import pathlib
+import subprocess
 import sys
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_EVENT_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps({"tool": "uv", "args": args}) + "\n")
+if (
+    os.environ["FAKE_DEPLOY_SCENARIO"] == "head-advance"
+    and args[:3] == ["run", "hk-movie-rag", "build-rag-bundle"]
+):
+    marker = pathlib.Path.cwd() / "head-drift.txt"
+    marker.write_text(marker.read_text(encoding="utf-8") + "x" if marker.exists() else "x")
+    subprocess.run(["git", "add", "head-drift.txt"], check=True)
+    subprocess.run(["git", "commit", "-m", "advance fixture head"], check=True)
 if args[:3] == ["run", "hk-movie-rag", "verify-rag-bundle"]:
     print(json.dumps({
         "valid": True,
@@ -203,8 +213,7 @@ elif key[:3] == ("sql", "instances", "describe"):
 elif key[:4] == ("run", "jobs", "executions", "list"):
     if scenario == "job-active":
         value = [{
-            "name": "projects/motionexpaiweb/locations/us-central1/jobs/"
-                    "hk-movie-rag-ingest/executions/already-running",
+            "metadata": {"name": "hk-movie-rag-ingest-live1"},
             "completionStatus": "EXECUTION_RUNNING",
         }]
     else:
@@ -212,11 +221,20 @@ elif key[:4] == ("run", "jobs", "executions", "list"):
 elif key[:3] == ("run", "jobs", "deploy"):
     value = {}
 elif key[:3] == ("run", "jobs", "execute"):
-    execution_name = "projects/motionexpaiweb/locations/us-central1/jobs/" \
-                     "hk-movie-rag-ingest/executions/fake-execution"
-    value = {"name": execution_name} if scenario == "existing" else {
-        "metadata": {"name": execution_name}
-    }
+    execution_id = "hk-movie-rag-ingest-abcde"
+    full_name = "projects/motionexpaiweb/locations/us-central1/jobs/" \
+                f"hk-movie-rag-ingest/executions/{execution_id}"
+    if scenario == "existing":
+        value = {"name": full_name}
+    elif scenario == "job-wrong-name":
+        value = {"metadata": {"name": "other-job-abcde"}}
+    elif scenario == "job-ambiguous-name":
+        value = {
+            "name": full_name,
+            "metadata": {"name": "hk-movie-rag-ingest-fghij"},
+        }
+    else:
+        value = {"metadata": {"name": execution_id}}
 elif key[:4] == ("run", "jobs", "executions", "describe"):
     prior_describes = sum(
         event["tool"] == "gcloud"
@@ -232,7 +250,8 @@ elif key[:4] == ("run", "jobs", "executions", "describe"):
     if scenario == "existing":
         state = "CONDITION_SUCCEEDED" if status == "True" else "CONDITION_RECONCILING"
         value = {
-            "name": key[4],
+            "name": "projects/motionexpaiweb/locations/us-central1/jobs/"
+                    f"hk-movie-rag-ingest/executions/{key[4]}",
             "conditions": [{"type": "Completed", "state": state}],
         }
     else:
@@ -243,10 +262,18 @@ elif key[:4] == ("run", "jobs", "executions", "describe"):
 elif key[:2] == ("run", "deploy"):
     value = {}
 elif key[:3] == ("run", "services", "describe"):
-    value = {"status": {
-        "url": "https://hk-movie-rag-demo-abc-uc.a.run.app",
-        "latestReadyRevisionName": "hk-movie-rag-demo-00001-test",
-    }}
+    annotations = {"run.googleapis.com/invoker-iam-disabled": "true"}
+    if scenario == "service-annotation-false":
+        annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
+    elif scenario == "service-annotation-missing":
+        annotations = {}
+    value = {
+        "metadata": {"annotations": annotations},
+        "status": {
+            "url": "https://hk-movie-rag-demo-abc-uc.a.run.app",
+            "latestReadyRevisionName": "hk-movie-rag-demo-00001-test",
+        },
+    }
 else:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
     raise SystemExit(9)
@@ -410,6 +437,40 @@ def test_current_sdk_supports_nonblocking_job_start_list_and_describe() -> None:
     assert "'run', 'jobs', 'executions', 'describe'" in source
 
 
+def test_current_sdk_supports_disabling_the_invoker_iam_check() -> None:
+    gcloud = shutil.which("gcloud")
+    if gcloud is None:
+        pytest.skip("gcloud is unavailable")
+    result = subprocess.run(
+        [gcloud, "run", "deploy", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--[no-]invoker-iam-check" in result.stdout
+
+
+def test_service_deploy_disables_invoker_check_without_public_iam_grant() -> None:
+    source = DEPLOY.read_text(encoding="utf-8")
+    service_block = source.split("'run', 'deploy', $service", 1)[1].split(")", 1)[0]
+    assert "--no-invoker-iam-check" in service_block
+    assert "--allow-unauthenticated" not in service_block
+    assert "allUsers" not in source
+
+
+def test_image_tag_and_archive_share_one_full_immutable_commit() -> None:
+    source = DEPLOY.read_text(encoding="utf-8")
+    assert "'rev-parse', '--verify', 'HEAD^{commit}'" in source
+    assert "'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'" in source
+    assert "$gitSha = $gitCommit.Substring(0, 12)" in source
+    archive_block = source.split("'archive', '--format=zip'", 1)[1].split(")", 1)[0]
+    assert "$gitCommit" in archive_block
+    assert "'HEAD'" not in archive_block
+
+
 def test_deploy_rejects_tracked_and_staged_dirt_before_archive(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     script_dir = repo / "scripts" / "gcp"
@@ -472,6 +533,15 @@ def test_deploy_rejects_tracked_and_staged_dirt_before_archive(tmp_path: Path) -
     assert not marker.exists()
 
 
+def test_deploy_fails_before_gcp_when_head_advances_after_capture(
+    deploy_fixture: dict[str, object],
+) -> None:
+    result, events = _run_apply(deploy_fixture, "head-advance")
+    assert result.returncode != 0
+    assert "source commit changed" in result.stderr
+    assert not any(event["tool"] == "gcloud" for event in events)
+
+
 @pytest.mark.parametrize("scenario", ["fresh", "existing"])
 def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     deploy_fixture: dict[str, object], scenario: str
@@ -481,6 +551,7 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     report = json.loads(result.stdout)
     assert report["poster_object_count"] == 4_545
     assert report["access_code"] == "[SECRET_MANAGER:hk-rag-demo-key]"
+    assert report["job_execution"] == "hk-movie-rag-ingest-abcde"
     assert "secret" not in result.stderr.lower()
 
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
@@ -492,6 +563,12 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert "--if-generation-match=0" in rsync
     assert not any(call[:3] == ["storage", "objects", "update"] for call in gcloud_calls)
     assert not any("delete" in call for call in gcloud_calls)
+    service_deploy = next(
+        call for call in gcloud_calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    assert "--no-invoker-iam-check" in service_deploy
+    assert "--allow-unauthenticated" not in service_deploy
+    assert all("allUsers" not in argument for call in gcloud_calls for argument in call)
     build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
     build_context = Path(build_call[2])
     assert build_context != Path(deploy_fixture["script"]).parents[2]
@@ -511,6 +588,7 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
         call for call in gcloud_calls if call[:4] == ["run", "jobs", "executions", "describe"]
     ]
     assert len(describe_calls) == 2
+    assert all(call[4] == "hk-movie-rag-ingest-abcde" for call in describe_calls)
 
     first_gcloud = next(index for index, event in enumerate(events) if event["tool"] == "gcloud")
     assert [event["args"][2] for event in events[:first_gcloud]] == [
@@ -545,7 +623,16 @@ def test_deploy_fails_closed_on_immutable_or_reserved_prefix_drift(
     assert not any(call[:2] == ["builds", "submit"] for call in calls)
 
 
-@pytest.mark.parametrize("scenario", ["job-failure", "job-timeout", "job-active"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "job-failure",
+        "job-timeout",
+        "job-active",
+        "job-wrong-name",
+        "job-ambiguous-name",
+    ],
+)
 def test_deploy_prevents_overlapping_job_and_fails_on_terminal_or_deadline(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
@@ -557,5 +644,24 @@ def test_deploy_prevents_overlapping_job_and_fails_on_terminal_or_deadline(
         assert not execution_starts
     else:
         assert len(execution_starts) == 1
-        assert "fake-execution" in result.stderr
+        if scenario in {"job-failure", "job-timeout"}:
+            assert "hk-movie-rag-ingest-abcde" in result.stderr
+    if scenario == "job-wrong-name":
+        assert "outside the exact job scope" in result.stderr
+    if scenario == "job-ambiguous-name":
+        assert "ambiguous execution identities" in result.stderr
     assert not any(call[:2] == ["run", "deploy"] for call in calls)
+
+
+@pytest.mark.parametrize("scenario", ["service-annotation-false", "service-annotation-missing"])
+def test_deploy_fails_closed_when_invoker_check_annotation_is_not_true(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert "invoker IAM check" in result.stderr
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    service_deploys = [call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]]
+    assert len(service_deploys) == 1
+    assert "--no-invoker-iam-check" in service_deploys[0]
+    assert not any("allUsers" in argument for call in calls for argument in call)
