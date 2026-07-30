@@ -150,6 +150,23 @@ def _service(
     return service, repository, embedder, generator
 
 
+def _two_citation_passages() -> list[dict[str, object]]:
+    return [
+        _passage(
+            "metadata:first",
+            "first",
+            chinese_title="第一部",
+            english_title="First",
+        ),
+        _passage(
+            "metadata:second",
+            "second",
+            chinese_title="第二部",
+            english_title="Second",
+        ),
+    ]
+
+
 @pytest.mark.parametrize("question", ["", "  \n\t  ", "問" * 1001])
 def test_answer_rejects_empty_or_overlong_questions_before_remote_calls(question: str) -> None:
     service, repository, embedder, generator = _service([], "", ())
@@ -401,6 +418,116 @@ def test_answer_rejects_citation_markers_without_substantive_text() -> None:
 
     with pytest.raises(GroundingError, match="substantive"):
         service.answer("問題")
+
+
+@pytest.mark.parametrize("separator", [",", ", ", "，", "， "])
+def test_grouped_known_inline_citations_are_normalized_to_separate_markers(
+    separator: str,
+) -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        f"兩部都有資料。[metadata:first{separator}metadata:second]",
+        ("metadata:first", "metadata:second"),
+    )
+
+    result = service.answer("比較兩部電影")
+
+    assert result.answer_markdown == "兩部都有資料。[metadata:first][metadata:second]"
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:first",
+        "metadata:second",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("marker", "citation_ids"),
+    [
+        ("[metadata:first, metadata:missing]", ("metadata:first",)),
+        ("[metadata:first,]", ("metadata:first",)),
+        ("[,metadata:second]", ("metadata:second",)),
+        (
+            "[metadata:first,,metadata:second]",
+            ("metadata:first", "metadata:second"),
+        ),
+        (
+            "[metadata:first；metadata:second]",
+            ("metadata:first", "metadata:second"),
+        ),
+    ],
+)
+def test_grouped_inline_citations_reject_unknown_empty_or_other_delimiters(
+    marker: str, citation_ids: tuple[str, ...]
+) -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        f"兩部都有資料。{marker}",
+        citation_ids,
+    )
+
+    with pytest.raises(GroundingError, match="unknown citation"):
+        service.answer("比較兩部電影")
+
+
+def test_exact_known_citation_id_containing_a_comma_is_not_split() -> None:
+    composite_id = "metadata:first,metadata:second"
+    composite = _passage(
+        composite_id,
+        "composite",
+        chinese_title="複合識別碼",
+        english_title="Composite ID",
+    )
+    service, *_ = _service(
+        [composite, *_two_citation_passages()],
+        f"這是單一證據。[{composite_id}]",
+        (composite_id,),
+    )
+
+    result = service.answer("比較兩部電影")
+
+    assert result.answer_markdown == f"這是單一證據。[{composite_id}]"
+    assert [citation.citation_id for citation in result.citations] == [composite_id]
+
+
+def test_grouped_inline_citations_do_not_expand_the_declared_citation_set() -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        "兩部都有資料。[metadata:first, metadata:second]",
+        ("metadata:first",),
+    )
+
+    with pytest.raises(GroundingError, match="inline citations"):
+        service.answer("比較兩部電影")
+
+
+def test_grouped_inline_citations_do_not_relax_per_line_grounding() -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        "第一行有資料。[metadata:first, metadata:second]\n第二行沒有引用。",
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError, match="uncited generated claim"):
+        service.answer("比較兩部電影")
+
+
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        "資料。[metadata:first, metadata:second](relative-target)",
+        "路徑:/api/poster。[metadata:first, metadata:second]",
+    ],
+)
+def test_grouped_inline_citations_do_not_relax_link_or_path_rejection(
+    answer_markdown: str,
+) -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        answer_markdown,
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError, match="URL or Markdown link"):
+        service.answer("比較兩部電影")
 
 
 def test_inline_citations_must_exactly_match_declared_citation_ids() -> None:
@@ -736,6 +863,8 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     assert config.top_p is None
     assert "只可使用" in config.system_instruction
     assert "目前只有結構化電影資料" in config.system_instruction
+    assert "獨立方括號" in config.system_instruction
+    assert "[id1][id2]" in config.system_instruction
     assert "metadata:movie" in str(call["contents"])
 
 

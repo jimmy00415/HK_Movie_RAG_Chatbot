@@ -540,6 +540,7 @@ def _validated_generated_answer(
         or _HTML_LINK.search(without_declared_citations)
     ):
         raise GroundingError("generated answer contains a URL or Markdown link")
+    answer_markdown = _normalized_grouped_citations(answer_markdown, known)
     inline_ids = _BRACKETED_TOKEN.findall(answer_markdown)
     if any(token not in known for token in inline_ids):
         raise GroundingError("unknown citation ID")
@@ -556,6 +557,22 @@ def _validated_generated_answer(
         if line.strip() and not any(marker in line for marker in markers):
             raise GroundingError("uncited generated claim")
     return answer_markdown, citation_ids
+
+
+def _normalized_grouped_citations(answer_markdown: str, known: set[str]) -> str:
+    def normalize(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if token in known:
+            return match.group(0)
+        parts = re.split(r"[,，]", token)
+        citation_ids = tuple(part.strip() for part in parts)
+        if len(citation_ids) < 2 or any(
+            not citation_id or citation_id not in known for citation_id in citation_ids
+        ):
+            return match.group(0)
+        return "".join(f"[{citation_id}]" for citation_id in citation_ids)
+
+    return _BRACKETED_TOKEN.sub(normalize, answer_markdown)
 
 
 def _build_citations(
