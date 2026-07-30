@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -796,6 +797,15 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         del format, args
 
     def do_GET(self) -> None:
+        if self.path in {"/header-success", "/header-error"}:
+            body = b"header-value-preservation"
+            self.send_response(200 if self.path == "/header-success" else 418)
+            self.send_header("X-CaSe-Probe", "MiXeD Value, 123")
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/health":
             self._json(200, {"status": "ok"})
             return
@@ -833,10 +843,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(404, {"detail": "not found"})
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "image/webp")
+            self.send_header("content-type", "image/webp")
             self.send_header("Content-Length", str(len(poster)))
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header("X-RAG-Rights-Status", "unknown")
+            self.send_header("cache-control", "private, no-store")
+            self.send_header("x-rag-rights-status", "unknown")
             self.end_headers()
             self.wfile.write(poster)
             return
@@ -931,6 +941,35 @@ def _smoke_server() -> Iterator[str]:
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [("/header-success", 200), ("/header-error", 418)],
+)
+def test_live_smoke_request_casefolds_success_and_error_headers_without_changing_values(
+    path: str, expected_status: int
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("header_case_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+
+    with _smoke_server() as base_url:
+        result = module._request(
+            urllib.request.build_opener(),
+            base_url,
+            "GET",
+            path,
+            timeout=5,
+        )
+
+    assert result.status == expected_status
+    assert result.body == b"header-value-preservation"
+    assert result.headers["x-case-probe"] == "MiXeD Value, 123"
+    assert result.headers["content-type"] == "application/octet-stream"
+    assert all(name == name.casefold() for name in result.headers)
 
 
 def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report(

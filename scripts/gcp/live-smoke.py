@@ -235,11 +235,19 @@ def _request(
     )
     try:
         with opener.open(request, timeout=timeout) as response:
-            return HttpResult(response.status, dict(response.headers.items()), response.read())
+            return HttpResult(
+                response.status,
+                _casefolded_headers(response.headers),
+                response.read(),
+            )
     except urllib.error.HTTPError as exc:
-        return HttpResult(exc.code, dict(exc.headers.items()), exc.read())
+        return HttpResult(exc.code, _casefolded_headers(exc.headers), exc.read())
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SmokeFailure(f"HTTP request failed: {method} {path}") from exc
+
+
+def _casefolded_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {name.casefold(): value for name, value in headers.items()}
 
 
 def _assert_config(result: HttpResult) -> None:
@@ -336,13 +344,13 @@ def _assert_poster(
     expected = _EXPECTED_POSTERS.get(movie_id)
     if expected is None:
         raise SmokeFailure("poster expectation is missing")
-    content_type = result.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    content_type = result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     cache_directives = {
         directive.strip().lower()
-        for directive in result.headers.get("Cache-Control", "").split(",")
+        for directive in result.headers.get("cache-control", "").split(",")
         if directive.strip()
     }
-    rights_status = result.headers.get("X-RAG-Rights-Status", "")
+    rights_status = result.headers.get("x-rag-rights-status", "")
     if (
         result.status != 200
         or content_type != expected["mime_type"]
