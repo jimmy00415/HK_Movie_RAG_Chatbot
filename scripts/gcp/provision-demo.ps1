@@ -521,7 +521,7 @@ function Ensure-ProjectRoles {
         if (-not ($memberBindings | Where-Object { $_.role -eq $role })) {
             $null = Invoke-Gcloud -Arguments @(
                 'projects', 'add-iam-policy-binding', $ProjectId,
-                "--member=$member",
+                '--member', $member,
                 "--role=$role",
                 '--condition=None',
                 "--project=$ProjectId",
@@ -548,7 +548,7 @@ function Ensure-SecretRole {
     if (-not $memberBindings) {
         $null = Invoke-Gcloud -Arguments @(
             'secrets', 'add-iam-policy-binding', $Name,
-            "--member=serviceAccount:$serviceAccount",
+            '--member', $member,
             '--role=roles/secretmanager.secretAccessor',
             '--condition=None',
             "--project=$ProjectId",
@@ -573,7 +573,7 @@ function Ensure-BucketRole {
     if (-not $memberBindings) {
         $null = Invoke-Gcloud -Arguments @(
             'storage', 'buckets', 'add-iam-policy-binding', "gs://$bucket",
-            "--member=serviceAccount:$serviceAccount",
+            '--member', $member,
             '--role=roles/storage.objectViewer',
             "--project=$ProjectId",
             '--quiet'

@@ -492,6 +492,79 @@ else:
                 "--quiet",
             ]
         ]
+        runtime_member = "serviceAccount:hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com"
+        iam_binding_calls = [
+            call
+            for call in calls
+            if call[:2] == ["projects", "add-iam-policy-binding"]
+            or call[:3] == ["storage", "buckets", "add-iam-policy-binding"]
+            or call[:2] == ["secrets", "add-iam-policy-binding"]
+        ]
+        assert iam_binding_calls == [
+            [
+                "projects",
+                "add-iam-policy-binding",
+                "motionexpaiweb",
+                "--member",
+                runtime_member,
+                "--role=roles/aiplatform.user",
+                "--condition=None",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ],
+            [
+                "projects",
+                "add-iam-policy-binding",
+                "motionexpaiweb",
+                "--member",
+                runtime_member,
+                "--role=roles/cloudsql.client",
+                "--condition=None",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ],
+            [
+                "storage",
+                "buckets",
+                "add-iam-policy-binding",
+                "gs://motionexpaiweb-880586285913-hk-movie-rag-release",
+                "--member",
+                runtime_member,
+                "--role=roles/storage.objectViewer",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ],
+            [
+                "secrets",
+                "add-iam-policy-binding",
+                "hk-rag-db-password",
+                "--member",
+                runtime_member,
+                "--role=roles/secretmanager.secretAccessor",
+                "--condition=None",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ],
+            [
+                "secrets",
+                "add-iam-policy-binding",
+                "hk-rag-demo-key",
+                "--member",
+                runtime_member,
+                "--role=roles/secretmanager.secretAccessor",
+                "--condition=None",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ],
+        ]
+        assert all(
+            not any(argument.startswith("--member=") for argument in call)
+            for call in iam_binding_calls
+        )
+        assert all(
+            "hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com" not in call
+            for call in iam_binding_calls
+        )
     else:
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 0
         assert not any(call[:3] == ["sql", "instances", "create"] for call in calls)
