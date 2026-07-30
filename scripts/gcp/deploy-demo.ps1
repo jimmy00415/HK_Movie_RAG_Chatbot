@@ -227,7 +227,11 @@ function Get-GcsObjectDescription {
         if ([string]::IsNullOrWhiteSpace($result.Output)) {
             throw 'gcloud returned no object description JSON'
         }
-        return ($result.Output | ConvertFrom-Json)
+        $description = ConvertFrom-Json -InputObject $result.Output -NoEnumerate
+        if ($description -is [System.Array]) {
+            throw 'gcloud object description must be one JSON object'
+        }
+        return $description
     }
     if ($result.ErrorOutput -match '(?i)(\b404\b|not[ -]?found)') {
         return $null

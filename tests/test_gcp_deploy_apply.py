@@ -200,7 +200,13 @@ elif key[:3] == ("storage", "objects", "describe"):
     if scenario == "fresh" and not already_uploaded:
         print("ERROR: HTTP 404 not found", file=sys.stderr)
         raise SystemExit(1)
-    value = object_value(uri)
+    object_description = object_value(uri)
+    if scenario == "description-array-singleton":
+        value = [object_description]
+    elif scenario == "description-array-multiple":
+        value = [object_description, object_description]
+    else:
+        value = object_description
 elif key[:2] == ("storage", "cp"):
     value = {}
 elif key[:2] == ("storage", "rsync"):
@@ -663,6 +669,18 @@ def test_deploy_rejects_ambiguous_malformed_or_drifted_object_metadata(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
     """Breaks if immutable object verification accepts a non-exact GCS description."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    assert not any(call[:2] in (["storage", "cp"], ["storage", "rsync"]) for call in calls)
+    assert not any(call[:2] == ["builds", "submit"] for call in calls)
+
+
+@pytest.mark.parametrize("scenario", ["description-array-singleton", "description-array-multiple"])
+def test_deploy_rejects_top_level_array_object_descriptions(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if PowerShell pipeline enumeration disguises a JSON array as one object."""
     result, events = _run_apply(deploy_fixture, scenario)
     assert result.returncode != 0
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
