@@ -26,6 +26,7 @@ from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCa
 _ACCESS_CODE = "correct-demo-code"
 _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
+_ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
 
 
 def _poster_asset(
@@ -33,7 +34,10 @@ def _poster_asset(
     *,
     quality_status: str = "machine_passed",
     derived_object_uri: str | None = None,
-    content_sha256: str = _POSTER_SHA256,
+    content_sha256: str = _ORIGINAL_POSTER_SHA256,
+    derived_content_sha256: str = _POSTER_SHA256,
+    derived_byte_length: int = len(_POSTER_BYTES),
+    derived_mime_type: str = "image/webp",
     rights_status: str = "unknown",
 ) -> dict[str, object]:
     return {
@@ -45,6 +49,9 @@ def _poster_asset(
             else derived_object_uri
         ),
         "content_sha256": content_sha256,
+        "derived_content_sha256": derived_content_sha256,
+        "derived_byte_length": derived_byte_length,
+        "derived_mime_type": derived_mime_type,
         "quality_status": quality_status,
         "rights_status": rights_status,
     }
@@ -108,7 +115,7 @@ class FakeRepository:
 
 @dataclass
 class FakePosterStorage:
-    calls: list[tuple[str, str, str, int]] = field(default_factory=list)
+    calls: list[tuple[str, str, str, int, str, int]] = field(default_factory=list)
 
     def open_object(
         self,
@@ -116,9 +123,20 @@ class FakePosterStorage:
         object_name: str,
         *,
         expected_sha256: str,
+        expected_size: int,
+        expected_mime_type: str,
         max_bytes: int,
     ) -> PosterContent:
-        self.calls.append((bucket_name, object_name, expected_sha256, max_bytes))
+        self.calls.append(
+            (
+                bucket_name,
+                object_name,
+                expected_sha256,
+                expected_size,
+                expected_mime_type,
+                max_bytes,
+            )
+        )
         return PosterContent(
             stream=BytesIO(_POSTER_BYTES),
             size=len(_POSTER_BYTES),
@@ -157,7 +175,9 @@ def repository() -> FakeRepository:
             "conflicted_movie": _poster_asset(
                 "conflicted_movie", quality_status="content_conflict"
             ),
-            "wrong_hash": _poster_asset("wrong_hash", content_sha256="0" * 64),
+            "wrong_hash": _poster_asset("wrong_hash", derived_content_sha256="0" * 64),
+            "wrong_length": _poster_asset("wrong_length", derived_byte_length=999),
+            "wrong_mime": _poster_asset("wrong_mime", derived_mime_type="image/jpeg"),
             "absolute_gs": _poster_asset(
                 "absolute_gs",
                 derived_object_uri=(
@@ -515,6 +535,7 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     client: TestClient,
     login: Any,
     storage: FakePosterStorage,
+    repository: FakeRepository,
     movie_id: str,
 ) -> None:
     """Breaks if approved private poster bytes, MIME, ETag, rights, or exact key drift."""
@@ -529,7 +550,18 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     assert response.headers["cache-control"] == "private, no-store"
     assert response.headers["x-rag-rights-status"] in {"unknown", "restricted"}
     expected_name = f"assets/posters/derived/{movie_id}.webp"
-    assert storage.calls[-1][:3] == ("private-demo-bucket", expected_name, _POSTER_SHA256)
+    assert storage.calls[-1] == (
+        "private-demo-bucket",
+        expected_name,
+        _POSTER_SHA256,
+        len(_POSTER_BYTES),
+        "image/webp",
+        16 * 1024 * 1024,
+    )
+    asset = repository.assets[movie_id]
+    assert asset is not None
+    assert asset["content_sha256"] == _ORIGINAL_POSTER_SHA256
+    assert asset["derived_content_sha256"] == _POSTER_SHA256
     assert "gs://" not in str(response.headers)
 
 
@@ -539,6 +571,8 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
         "/api/posters/conflicted_movie",
         "/api/posters/missing_movie",
         "/api/posters/wrong_hash",
+        "/api/posters/wrong_length",
+        "/api/posters/wrong_mime",
         "/api/posters/absolute_gs",
         "/api/posters/absolute_path",
         "/api/posters/parent_path",
@@ -591,6 +625,60 @@ def test_all_113_nonapproved_release_rows_are_unavailable_without_storage_reads(
 
     assert statuses_seen == [404] * 113
     assert storage.calls == []
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["derived_content_sha256", "derived_byte_length", "derived_mime_type"],
+)
+def test_incomplete_derived_identity_is_rejected_before_storage(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    missing_field: str,
+) -> None:
+    """Breaks if the proxy falls back to the original hash or guesses WebP metadata."""
+    asset = _poster_asset("incomplete_movie")
+    del asset[missing_field]
+    storage = FakePosterStorage()
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=FakeRepository(assets={"incomplete_movie": asset}),
+        poster_storage=storage,
+    )
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.get("/api/posters/incomplete_movie")
+
+    assert response.status_code == 404
+    assert storage.calls == []
+
+
+def test_invalid_storage_adapter_result_returns_controlled_poster_error(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    repository: FakeRepository,
+) -> None:
+    """Breaks if a regressed storage adapter turns poster validation into an uncontrolled 500."""
+
+    class InvalidPosterStorage:
+        def open_object(self, *_args: object, **_kwargs: object) -> object:
+            return object()
+
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=repository,
+        poster_storage=InvalidPosterStorage(),  # type: ignore[arg-type]
+    )
+    with TestClient(
+        application, base_url="https://testserver", raise_server_exceptions=False
+    ) as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.get("/api/posters/1978_ZQ_001")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "poster not found"}
 
 
 def test_logout_deletes_session_and_relocks_data_routes(client: TestClient, login: Any) -> None:
@@ -688,6 +776,8 @@ def test_gcs_adapter_hashes_and_bounds_the_exact_private_object_before_streaming
         "private-demo-bucket",
         "posters/1978_ZQ_001.webp",
         expected_sha256=_POSTER_SHA256,
+        expected_size=len(_POSTER_BYTES),
+        expected_mime_type="image/webp",
         max_bytes=1024,
     )
 
@@ -704,15 +794,45 @@ def test_gcs_adapter_hashes_and_bounds_the_exact_private_object_before_streaming
 
 
 @pytest.mark.parametrize(
-    "blob, expected_sha256, max_bytes",
+    "blob, expected_sha256, expected_size, expected_mime_type, max_bytes",
     [
-        (_StorageBlob(_POSTER_BYTES), "0" * 64, 1024),
-        (_StorageBlob(_POSTER_BYTES, declared_size=len(_POSTER_BYTES) - 1), _POSTER_SHA256, 1024),
-        (_StorageBlob(_POSTER_BYTES), _POSTER_SHA256, len(_POSTER_BYTES) - 1),
+        (_StorageBlob(_POSTER_BYTES), "0" * 64, len(_POSTER_BYTES), "image/webp", 1024),
+        (
+            _StorageBlob(_POSTER_BYTES, declared_size=len(_POSTER_BYTES) - 1),
+            _POSTER_SHA256,
+            len(_POSTER_BYTES),
+            "image/webp",
+            1024,
+        ),
+        (
+            _StorageBlob(_POSTER_BYTES),
+            _POSTER_SHA256,
+            len(_POSTER_BYTES) - 1,
+            "image/webp",
+            1024,
+        ),
+        (
+            _StorageBlob(_POSTER_BYTES, content_type="image/jpeg"),
+            _POSTER_SHA256,
+            len(_POSTER_BYTES),
+            "image/webp",
+            1024,
+        ),
+        (
+            _StorageBlob(_POSTER_BYTES),
+            _POSTER_SHA256,
+            len(_POSTER_BYTES),
+            "image/webp",
+            len(_POSTER_BYTES) - 1,
+        ),
     ],
 )
 def test_gcs_adapter_fails_closed_on_hash_size_or_bound_mismatch(
-    blob: _StorageBlob, expected_sha256: str, max_bytes: int
+    blob: _StorageBlob,
+    expected_sha256: str,
+    expected_size: int,
+    expected_mime_type: str,
+    max_bytes: int,
 ) -> None:
     """Breaks if truncated, replaced, or oversized GCS content can reach the proxy."""
     adapter = GcsPosterStorage(_StorageClient(_StorageBucket(blob)))  # type: ignore[arg-type]
@@ -722,5 +842,7 @@ def test_gcs_adapter_fails_closed_on_hash_size_or_bound_mismatch(
             "private-demo-bucket",
             "posters/1978_ZQ_001.webp",
             expected_sha256=expected_sha256,
+            expected_size=expected_size,
+            expected_mime_type=expected_mime_type,
             max_bytes=max_bytes,
         )

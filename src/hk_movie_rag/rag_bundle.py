@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from importlib.resources import files
+from pathlib import Path, PurePosixPath
 
 import pyarrow.parquet as pq
 import yaml
@@ -33,10 +35,30 @@ _MOVIE_FIELDS = (
 )
 _KIND_ORDER = {"movie": 0, "poster": 1, "document": 2, "passage": 3}
 _RAG_PRIMARY_POLICY = "one_state_row_per_movie"
-_POSTER_DERIVATION = {
+_APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
+_UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
+_DERIVED_MIME_TYPE = "image/webp"
+_DERIVED_IDENTITY_FIELDS = (
+    "derived_content_sha256",
+    "derived_byte_length",
+    "derived_mime_type",
+)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_V12_PARENT_MANIFEST_SHA256 = (
+    "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+)
+_V12_RAG_RELEASE_ID = "v1.2-demo"
+_V12_DERIVED_INVENTORY_SHA256 = (
+    "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+)
+_V12_POSTER_SEMANTICS = (4658, 4545, 113)
+_POSTER_DERIVATION_POLICY = {
     "derived_is_primary": True,
     "mode": _RAG_PRIMARY_POLICY,
     "source_is_primary_field": "source_is_primary",
+    "derived_object_key_template": "assets/posters/derived/{movie_id}.webp",
+    "derived_mime_type": _DERIVED_MIME_TYPE,
+    "unavailable_identity": "absent",
 }
 
 
@@ -51,6 +73,10 @@ class RagBundleResult:
     movie_count: int
     poster_row_count: int
     primary_poster_row_count: int
+    approved_poster_object_count: int
+    unavailable_poster_row_count: int
+    derived_poster_bytes: int
+    derived_inventory_sha256: str
     metadata_passage_count: int
     document_count: int
     pdf_passage_count: int
@@ -66,6 +92,10 @@ class VerifiedRagBundle:
     movie_count: int
     poster_row_count: int
     primary_poster_row_count: int
+    approved_poster_object_count: int
+    unavailable_poster_row_count: int
+    derived_poster_bytes: int
+    derived_inventory_sha256: str
     metadata_passage_count: int
     document_count: int
     pdf_passage_count: int
@@ -90,6 +120,15 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     """Build a byte-deterministic JSONL bundle from the declared Release and PDFs only."""
     root = source_root.resolve()
     config = _load_config(config_path)
+    _require_v12_binding(
+        _required_text(config, "rag_release_id"),
+        _required_text(config, "parent_release_manifest_sha256"),
+    )
+    expected_derived_inventory_sha256 = _required_text(
+        config, "expected_derived_inventory_sha256"
+    )
+    if not _valid_sha256(expected_derived_inventory_sha256):
+        raise RagBundleError("configured derived poster inventory SHA-256 is invalid")
     manifest_path = root / str(
         config.get("parent_release_manifest_path", "data/release/v1.2/release_manifest.json")
     )
@@ -108,6 +147,8 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     posters = _read_posters(root, release_dir, parent)
     expected_movies = _required_int(config, "expected_movies")
     expected_posters = _required_int(config, "expected_poster_rows")
+    expected_approved = _required_int(config, "expected_approved_poster_objects")
+    expected_unavailable = _required_int(config, "expected_unavailable_poster_rows")
     if len(movies) != expected_movies:
         raise RagBundleError(f"movie count mismatch: expected {expected_movies}, got {len(movies)}")
     if len(posters) != expected_posters:
@@ -116,13 +157,25 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         )
     if set(movies) != set(posters):
         raise RagBundleError("poster movie membership does not match movies")
+    if expected_approved + expected_unavailable != expected_posters:
+        raise RagBundleError("configured poster semantic counts do not match poster rows")
     documents = _declared_documents(root, config, movies)
-    records = _records(movies, posters, documents)
+    records = _records(root, movies, posters, documents)
+    _require_poster_derivation(records)
     output_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = output_dir / "rag_bundle.jsonl"
     bundle_bytes = b"".join(_canonical_json(record) + b"\n" for record in records)
     bundle_path.write_bytes(bundle_bytes)
     counts = _record_counts(records)
+    if (
+        counts["approved_poster_objects"] != expected_approved
+        or counts["unavailable_poster_rows"] != expected_unavailable
+    ):
+        raise RagBundleError("poster semantic counts do not match configuration")
+    derived_inventory_sha256 = _derived_inventory_sha256(records)
+    if derived_inventory_sha256 != expected_derived_inventory_sha256:
+        raise RagBundleError("derived poster inventory does not match configuration")
+    _require_v12_inventory(_required_text(config, "rag_release_id"), derived_inventory_sha256)
     bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
     manifest: dict[str, object] = {
         "schema_version": _required_text(config, "schema_version"),
@@ -134,7 +187,12 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
             "size_bytes": len(bundle_bytes),
         },
         "counts": counts,
-        "poster_derivation": _POSTER_DERIVATION,
+        "poster_derivation": {
+            **_POSTER_DERIVATION_POLICY,
+            "expected_approved_poster_objects": expected_approved,
+            "expected_unavailable_poster_rows": expected_unavailable,
+            "derived_inventory_sha256": derived_inventory_sha256,
+        },
         "models": {
             "embedding_model": _required_text(config, "embedding_model"),
             "embedding_dimension": _required_int(config, "embedding_dimension"),
@@ -153,6 +211,10 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         movie_count=counts["movies"],
         poster_row_count=counts["poster_rows"],
         primary_poster_row_count=counts["primary_poster_rows"],
+        approved_poster_object_count=counts["approved_poster_objects"],
+        unavailable_poster_row_count=counts["unavailable_poster_rows"],
+        derived_poster_bytes=counts["derived_poster_bytes"],
+        derived_inventory_sha256=derived_inventory_sha256,
         metadata_passage_count=counts["metadata_passages"],
         document_count=counts["documents"],
         pdf_passage_count=counts["pdf_passages"],
@@ -181,14 +243,41 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     counts = _mapping(manifest, "counts")
     if observed != {key: _required_int(counts, key) for key in observed}:
         raise RagBundleError("bundle record counts mismatch")
+    poster_derivation = _mapping(manifest, "poster_derivation")
+    if (
+        observed["approved_poster_objects"]
+        != _required_int(poster_derivation, "expected_approved_poster_objects")
+        or observed["unavailable_poster_rows"]
+        != _required_int(poster_derivation, "expected_unavailable_poster_rows")
+    ):
+        raise RagBundleError("bundle poster semantic counts mismatch")
+    derived_inventory_sha256 = _derived_inventory_sha256(records)
+    if derived_inventory_sha256 != _required_text(
+        poster_derivation, "derived_inventory_sha256"
+    ):
+        raise RagBundleError("bundle derived poster inventory mismatch")
+    parent_manifest_sha256 = _required_text(manifest, "parent_release_manifest_sha256")
+    rag_release_id = _required_text(manifest, "rag_release_id")
+    _require_v12_binding(rag_release_id, parent_manifest_sha256)
+    if rag_release_id == _V12_RAG_RELEASE_ID and (
+        observed["poster_rows"],
+        observed["approved_poster_objects"],
+        observed["unavailable_poster_rows"],
+    ) != _V12_POSTER_SEMANTICS:
+        raise RagBundleError("v1.2 poster semantics mismatch")
+    _require_v12_inventory(rag_release_id, derived_inventory_sha256)
     models = _mapping(manifest, "models")
     return VerifiedRagBundle(
         manifest_path=manifest_path,
         bundle_path=bundle_path,
-        rag_release_id=_required_text(manifest, "rag_release_id"),
+        rag_release_id=rag_release_id,
         movie_count=observed["movies"],
         poster_row_count=observed["poster_rows"],
         primary_poster_row_count=observed["primary_poster_rows"],
+        approved_poster_object_count=observed["approved_poster_objects"],
+        unavailable_poster_row_count=observed["unavailable_poster_rows"],
+        derived_poster_bytes=observed["derived_poster_bytes"],
+        derived_inventory_sha256=derived_inventory_sha256,
         metadata_passage_count=observed["metadata_passages"],
         document_count=observed["documents"],
         pdf_passage_count=observed["pdf_passages"],
@@ -264,6 +353,7 @@ def _declared_documents(
 
 
 def _records(
+    root: Path,
     movies: Mapping[str, Mapping[str, str]],
     posters: Mapping[str, Mapping[str, object]],
     documents: Sequence[_Document],
@@ -272,18 +362,20 @@ def _records(
     for movie_id, movie in movies.items():
         records.append({"record_kind": "movie", **movie})
         source_poster = dict(posters[movie_id])
+        for field in _DERIVED_IDENTITY_FIELDS:
+            source_poster.pop(field, None)
         source_is_primary = source_poster.get("is_primary")
         if not isinstance(source_is_primary, bool):
             raise RagBundleError("parent poster is_primary must be boolean")
-        records.append(
-            {
-                "record_kind": "poster",
-                **source_poster,
-                "source_is_primary": source_is_primary,
-                "is_primary": True,
-                "rag_primary_policy": _RAG_PRIMARY_POLICY,
-            }
-        )
+        poster_record = {
+            "record_kind": "poster",
+            **source_poster,
+            "source_is_primary": source_is_primary,
+            "is_primary": True,
+            "rag_primary_policy": _RAG_PRIMARY_POLICY,
+        }
+        poster_record.update(_derived_poster_identity(root, movie_id, source_poster))
+        records.append(poster_record)
         body = "\n".join(f"{field}: {movie[field]}" for field in _MOVIE_FIELDS)
         records.append(
             {
@@ -336,6 +428,22 @@ def _record_counts(records: Sequence[Mapping[str, object]]) -> dict[str, int]:
             record["record_kind"] == "poster" and record.get("is_primary") is True
             for record in records
         ),
+        "approved_poster_objects": sum(
+            record["record_kind"] == "poster"
+            and record.get("quality_status") in _APPROVED_POSTER_STATES
+            for record in records
+        ),
+        "unavailable_poster_rows": sum(
+            record["record_kind"] == "poster"
+            and record.get("quality_status") in _UNAVAILABLE_POSTER_STATES
+            for record in records
+        ),
+        "derived_poster_bytes": sum(
+            _positive_integer(record.get("derived_byte_length"))
+            for record in records
+            if record["record_kind"] == "poster"
+            and record.get("quality_status") in _APPROVED_POSTER_STATES
+        ),
         "metadata_passages": sum(record.get("passage_kind") == "metadata" for record in records),
         "documents": sum(record["record_kind"] == "document" for record in records),
         "pdf_passages": sum(record.get("passage_kind") == "pdf" for record in records),
@@ -346,11 +454,146 @@ def _require_poster_derivation(records: Sequence[Mapping[str, object]]) -> None:
     posters = [record for record in records if record.get("record_kind") == "poster"]
     if not posters or any(
         record.get("is_primary") is not True
-        or not isinstance(record.get("source_is_primary"), bool)
+        or record.get("source_is_primary") is not False
         or record.get("rag_primary_policy") != _RAG_PRIMARY_POLICY
         for record in posters
     ):
         raise RagBundleError("bundle poster primary derivation is invalid")
+    for record in posters:
+        movie_id = record.get("movie_id")
+        quality_status = record.get("quality_status")
+        if not isinstance(movie_id, str) or not movie_id:
+            raise RagBundleError("bundle poster movie identity is invalid")
+        if quality_status in _APPROVED_POSTER_STATES:
+            if (
+                record.get("derived_object_uri")
+                != f"assets/posters/derived/{movie_id}.webp"
+                or not _valid_sha256(record.get("content_sha256"))
+                or not _valid_sha256(record.get("derived_content_sha256"))
+                or not _is_positive_integer(record.get("derived_byte_length"))
+                or record.get("derived_mime_type") != _DERIVED_MIME_TYPE
+            ):
+                raise RagBundleError("bundle approved poster derived identity is invalid")
+        elif quality_status in _UNAVAILABLE_POSTER_STATES:
+            if record.get("derived_object_uri") != "" or any(
+                field in record for field in _DERIVED_IDENTITY_FIELDS
+            ):
+                raise RagBundleError("bundle unavailable poster has derived identity")
+        else:
+            raise RagBundleError("bundle poster quality state is invalid")
+
+
+def _derived_poster_identity(
+    root: Path, movie_id: str, poster: Mapping[str, object]
+) -> dict[str, object]:
+    quality_status = poster.get("quality_status")
+    object_uri = poster.get("derived_object_uri")
+    if quality_status in _UNAVAILABLE_POSTER_STATES:
+        if object_uri != "":
+            raise RagBundleError("unavailable poster must not declare a derivative")
+        return {}
+    if quality_status not in _APPROVED_POSTER_STATES:
+        raise RagBundleError("unsupported poster quality state")
+    canonical_uri = f"assets/posters/derived/{movie_id}.webp"
+    if object_uri != canonical_uri:
+        raise RagBundleError("approved poster derivative key is not canonical")
+    if not _valid_sha256(poster.get("content_sha256")):
+        raise RagBundleError("approved poster original hash is invalid")
+    relative = PurePosixPath(canonical_uri)
+    candidate = root.joinpath(*relative.parts)
+    derived_root = root / "assets" / "posters" / "derived"
+    try:
+        resolved_root = derived_root.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise RagBundleError("approved derived poster is missing") from exc
+    if (
+        not resolved_root.is_relative_to(root)
+        or not resolved.is_relative_to(root)
+        or candidate.is_symlink()
+        or resolved.parent != resolved_root
+        or not resolved.is_file()
+    ):
+        raise RagBundleError("approved derived poster is outside its canonical directory")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with resolved.open("rb") as stream:
+            header = stream.read(12)
+            digest.update(header)
+            size += len(header)
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+                size += len(block)
+    except OSError as exc:
+        raise RagBundleError("approved derived poster is unreadable") from exc
+    if (
+        len(header) != 12
+        or header[:4] != b"RIFF"
+        or header[8:12] != b"WEBP"
+        or int.from_bytes(header[4:8], "little") + 8 != size
+    ):
+        raise RagBundleError("derived poster is not WebP")
+    return {
+        "derived_content_sha256": digest.hexdigest(),
+        "derived_byte_length": size,
+        "derived_mime_type": _DERIVED_MIME_TYPE,
+    }
+
+
+def _derived_inventory_sha256(records: Sequence[Mapping[str, object]]) -> str:
+    inventory = [
+        {
+            key: record[key]
+            for key in (
+                "movie_id",
+                "derived_object_uri",
+                "derived_content_sha256",
+                "derived_byte_length",
+                "derived_mime_type",
+            )
+        }
+        for record in records
+        if record.get("record_kind") == "poster"
+        and record.get("quality_status") in _APPROVED_POSTER_STATES
+    ]
+    return hashlib.sha256(_canonical_json_list(inventory)).hexdigest()
+
+
+def _canonical_json_list(value: Sequence[Mapping[str, object]]) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+def _valid_sha256(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _require_v12_binding(rag_release_id: str, parent_manifest_sha256: str) -> None:
+    if (rag_release_id == _V12_RAG_RELEASE_ID) != (
+        parent_manifest_sha256 == _V12_PARENT_MANIFEST_SHA256
+    ):
+        raise RagBundleError("v1.2 RAG release parent binding mismatch")
+
+
+def _require_v12_inventory(rag_release_id: str, derived_inventory_sha256: str) -> None:
+    if (
+        rag_release_id == _V12_RAG_RELEASE_ID
+        and derived_inventory_sha256 != _V12_DERIVED_INVENTORY_SHA256
+    ):
+        raise RagBundleError("v1.2 derived poster inventory mismatch")
+
+
+def _is_positive_integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _positive_integer(value: object) -> int:
+    if not _is_positive_integer(value):
+        raise RagBundleError("bundle derived poster byte length is invalid")
+    assert isinstance(value, int)
+    return value
 
 
 def _declared_path(
@@ -387,11 +630,12 @@ def _load_config(path: Path) -> Mapping[str, object]:
 
 
 def _validate_manifest(manifest: Mapping[str, object]) -> None:
-    schema_path = (
-        Path(__file__).resolve().parents[2] / "schemas" / "rag_release_manifest.schema.json"
-    )
     try:
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema = json.loads(
+            files("hk_movie_rag.schemas")
+            .joinpath("rag_release_manifest.schema.json")
+            .read_text(encoding="utf-8")
+        )
         Draft202012Validator(schema).validate(manifest)
     except Exception as exc:
         raise RagBundleError(f"RAG release manifest is invalid: {exc}") from exc

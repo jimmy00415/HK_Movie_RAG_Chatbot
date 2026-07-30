@@ -130,6 +130,16 @@ def main() -> None:
                     "pdf_passage_count": rag_build_result.pdf_passage_count,
                     "poster_row_count": rag_build_result.poster_row_count,
                     "primary_poster_row_count": rag_build_result.primary_poster_row_count,
+                    "approved_poster_object_count": (
+                        rag_build_result.approved_poster_object_count
+                    ),
+                    "unavailable_poster_row_count": (
+                        rag_build_result.unavailable_poster_row_count
+                    ),
+                    "derived_poster_bytes": rag_build_result.derived_poster_bytes,
+                    "derived_inventory_sha256": (
+                        rag_build_result.derived_inventory_sha256
+                    ),
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -151,6 +161,16 @@ def main() -> None:
                     "pdf_passage_count": rag_verify_result.pdf_passage_count,
                     "poster_row_count": rag_verify_result.poster_row_count,
                     "primary_poster_row_count": rag_verify_result.primary_poster_row_count,
+                    "approved_poster_object_count": (
+                        rag_verify_result.approved_poster_object_count
+                    ),
+                    "unavailable_poster_row_count": (
+                        rag_verify_result.unavailable_poster_row_count
+                    ),
+                    "derived_poster_bytes": rag_verify_result.derived_poster_bytes,
+                    "derived_inventory_sha256": (
+                        rag_verify_result.derived_inventory_sha256
+                    ),
                     "valid": True,
                 },
                 sort_keys=True,

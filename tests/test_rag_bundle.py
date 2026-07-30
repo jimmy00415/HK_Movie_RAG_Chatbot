@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
@@ -80,7 +82,17 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
     pq.write_table(pa.Table.from_pylist([]), release / "enrichment_provenance.parquet")
     pq.write_table(pa.Table.from_pylist([]), release / "movie_tiers.parquet")
     pq.write_table(pa.Table.from_pylist([]), release / "pilot_movies.parquet")
-    posters = [_poster(movie["movie_id"]) for movie in movies]
+    derived_dir = root / "assets" / "posters" / "derived"
+    derived_dir.mkdir(parents=True)
+    approved_ids = {"1978_ZQ_001", "1982_ZJPD_001"}
+    for index, movie_id in enumerate(sorted(approved_ids), start=1):
+        Image.new("RGB", (2, 2), (index * 30, index * 40, index * 50)).save(
+            derived_dir / f"{movie_id}.webp", format="WEBP", lossless=True
+        )
+    posters = [
+        _poster(movie["movie_id"], approved=movie["movie_id"] in approved_ids)
+        for movie in movies
+    ]
     pq.write_table(pa.Table.from_pylist(posters), release / "poster_manifest.parquet")
     manifest_path = release / "release_manifest.json"
     artifacts = sorted(path for path in release.glob("*") if path.name != manifest_path.name)
@@ -123,6 +135,11 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
                 "parent_release_manifest_sha256": _sha256(manifest_path),
                 "expected_movies": 3,
                 "expected_poster_rows": 3,
+                "expected_approved_poster_objects": 2,
+                "expected_unavailable_poster_rows": 1,
+                "expected_derived_inventory_sha256": _fixture_inventory_sha256(
+                    root, approved_ids
+                ),
                 "embedding_model": "gemini-embedding-2",
                 "embedding_dimension": 768,
                 "generation_model": "gemini-3.5-flash-lite",
@@ -166,16 +183,174 @@ def test_bundle_derives_one_primary_rag_poster_per_movie_and_preserves_source_st
     assert all(record["is_primary"] is True for record in posters)
     assert all(record["source_is_primary"] is False for record in posters)
     assert all(record["rag_primary_policy"] == "one_state_row_per_movie" for record in posters)
+    approved = [record for record in posters if record["quality_status"] == "machine_passed"]
+    unavailable = [record for record in posters if record["quality_status"] == "missing"]
+    assert len(approved) == 2
+    assert len(unavailable) == 1
+    for record in approved:
+        path = rag_source.root / str(record["derived_object_uri"])
+        assert record["content_sha256"] == "1" * 64
+        assert record["derived_content_sha256"] == _sha256(path)
+        assert record["derived_content_sha256"] != record["content_sha256"]
+        assert record["derived_byte_length"] == path.stat().st_size
+        assert record["derived_mime_type"] == "image/webp"
+    assert all("derived_content_sha256" not in record for record in unavailable)
+    assert all("derived_byte_length" not in record for record in unavailable)
+    assert all("derived_mime_type" not in record for record in unavailable)
     assert manifest["counts"]["primary_poster_rows"] == 3
-    assert manifest["poster_derivation"] == {
-        "derived_is_primary": True,
-        "mode": "one_state_row_per_movie",
-        "source_is_primary_field": "source_is_primary",
-    }
+    assert manifest["counts"]["approved_poster_objects"] == 2
+    assert manifest["counts"]["unavailable_poster_rows"] == 1
+    assert manifest["counts"]["derived_poster_bytes"] == sum(
+        int(record["derived_byte_length"]) for record in approved
+    )
+    assert manifest["poster_derivation"]["derived_is_primary"] is True
+    assert manifest["poster_derivation"]["mode"] == "one_state_row_per_movie"
+    assert manifest["poster_derivation"]["source_is_primary_field"] == "source_is_primary"
+    assert manifest["poster_derivation"]["derived_inventory_sha256"] == _inventory_sha256(
+        approved
+    )
 
     verified = verify_rag_bundle(result.manifest_path)
     assert verified.poster_row_count == 3
     assert verified.primary_poster_row_count == 3
+
+
+def test_bundle_rejects_missing_or_non_webp_approved_derivative(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    derived = rag_source.root / "assets/posters/derived/1978_ZQ_001.webp"
+    derived.write_bytes(b"not-a-webp")
+
+    with pytest.raises(RagBundleError, match="derived poster is not WebP"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_bundle_rejects_missing_approved_derivative(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    (rag_source.root / "assets/posters/derived/1978_ZQ_001.webp").unlink()
+
+    with pytest.raises(RagBundleError, match="approved derived poster is missing"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_verifier_rejects_self_consistent_false_source_primary_provenance(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    records = [json.loads(line) for line in result.bundle_path.read_text(encoding="utf-8").splitlines()]
+    poster = next(record for record in records if record["record_kind"] == "poster")
+    poster["source_is_primary"] = True
+    _rewrite_bundle_and_hash(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(RagBundleError, match="poster primary derivation is invalid"):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_verifier_rejects_self_consistent_noncanonical_approved_identity(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    records = [json.loads(line) for line in result.bundle_path.read_text(encoding="utf-8").splitlines()]
+    approved = next(
+        record
+        for record in records
+        if record.get("record_kind") == "poster"
+        and record.get("quality_status") == "machine_passed"
+    )
+    approved["derived_object_uri"] = "assets/posters/derived/other.webp"
+    _rewrite_bundle_and_hash(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(RagBundleError, match="approved poster derived identity is invalid"):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_verifier_rejects_self_consistent_unavailable_derived_identity(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    records = [json.loads(line) for line in result.bundle_path.read_text(encoding="utf-8").splitlines()]
+    unavailable = next(
+        record
+        for record in records
+        if record.get("record_kind") == "poster" and record.get("quality_status") == "missing"
+    )
+    unavailable["derived_content_sha256"] = "f" * 64
+    _rewrite_bundle_and_hash(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(RagBundleError, match="unavailable poster has derived identity"):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_verifier_enforces_literal_v12_poster_semantics_even_if_manifest_is_self_consistent(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    manifest["parent_release_manifest_sha256"] = (
+        "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+    )
+    manifest["rag_release_id"] = "v1.2-demo"
+    result.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RagBundleError, match="v1.2 poster semantics mismatch"):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_verifier_rejects_v12_release_id_with_a_self_consistent_different_parent(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    manifest["rag_release_id"] = "v1.2-demo"
+    result.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RagBundleError, match="v1.2 RAG release parent binding mismatch"):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_builder_rejects_configured_poster_semantic_split_drift(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["expected_approved_poster_objects"] = 1
+    config["expected_unavailable_poster_rows"] = 2
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    with pytest.raises(RagBundleError, match="poster semantic counts do not match configuration"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_builder_rejects_configured_derived_inventory_drift(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["expected_derived_inventory_sha256"] = "0" * 64
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    with pytest.raises(RagBundleError, match="derived poster inventory does not match configuration"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_packaged_rag_manifest_schema_matches_repository_schema() -> None:
+    """Breaks if an installed wheel cannot execute bundle build/verify validation."""
+    packaged = files("hk_movie_rag").joinpath(
+        "schemas", "rag_release_manifest.schema.json"
+    ).read_text(encoding="utf-8")
+    repository = (
+        Path(__file__).resolve().parents[1] / "schemas/rag_release_manifest.schema.json"
+    ).read_text(encoding="utf-8")
+    assert packaged == repository
 
 
 def test_bundle_rejects_changed_pdf_before_extraction(
@@ -203,24 +378,24 @@ def _document(movie_id: str, document_id: str, path: Path) -> dict[str, str]:
     }
 
 
-def _poster(movie_id: str) -> dict[str, object]:
+def _poster(movie_id: str, *, approved: bool = False) -> dict[str, object]:
     return {
         "asset_id": f"poster:{movie_id}:v1",
         "movie_id": movie_id,
         "asset_type": "poster",
         "source_object_uri": "",
-        "original_object_uri": "",
-        "derived_object_uri": "",
+        "original_object_uri": f"assets/posters/originals/{movie_id}.jpg" if approved else "",
+        "derived_object_uri": f"assets/posters/derived/{movie_id}.webp" if approved else "",
         "quarantine_object_uri": "",
-        "content_sha256": "",
-        "detected_format": "",
-        "detected_mime_type": "",
-        "detected_extension": "",
-        "width": None,
-        "height": None,
-        "color_mode": "",
-        "byte_length": None,
-        "quality_status": "missing",
+        "content_sha256": "1" * 64 if approved else "",
+        "detected_format": "JPEG" if approved else "",
+        "detected_mime_type": "image/jpeg" if approved else "",
+        "detected_extension": ".jpg" if approved else "",
+        "width": 2 if approved else None,
+        "height": 2 if approved else None,
+        "color_mode": "RGB" if approved else "",
+        "byte_length": 123 if approved else None,
+        "quality_status": "machine_passed" if approved else "missing",
         "identity_confidence": None,
         "source_url": None,
         "rights_status": "unknown",
@@ -263,3 +438,81 @@ def _write_one_page_pdf(path: Path, text: str) -> None:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _inventory_sha256(records: list[dict[str, object]]) -> str:
+    inventory = [
+        {
+            key: record[key]
+            for key in (
+                "movie_id",
+                "derived_object_uri",
+                "derived_content_sha256",
+                "derived_byte_length",
+                "derived_mime_type",
+            )
+        }
+        for record in sorted(records, key=lambda item: str(item["movie_id"]))
+    ]
+    payload = json.dumps(
+        inventory, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _fixture_inventory_sha256(root: Path, movie_ids: set[str]) -> str:
+    records = []
+    for movie_id in sorted(movie_ids):
+        path = root / f"assets/posters/derived/{movie_id}.webp"
+        records.append(
+            {
+                "movie_id": movie_id,
+                "derived_object_uri": f"assets/posters/derived/{movie_id}.webp",
+                "derived_content_sha256": _sha256(path),
+                "derived_byte_length": path.stat().st_size,
+                "derived_mime_type": "image/webp",
+            }
+        )
+    payload = json.dumps(
+        records, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _rewrite_bundle_and_hash(
+    manifest_path: Path, bundle_path: Path, records: list[dict[str, object]]
+) -> None:
+    bundle_bytes = b"".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        + b"\n"
+        for record in records
+    )
+    bundle_path.write_bytes(bundle_bytes)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["bundle"]["sha256"] = hashlib.sha256(bundle_bytes).hexdigest()
+    manifest["bundle"]["size_bytes"] = len(bundle_bytes)
+    posters = [record for record in records if record.get("record_kind") == "poster"]
+    approved = [
+        record
+        for record in posters
+        if record.get("quality_status") in {"machine_passed", "manual_approved"}
+    ]
+    unavailable = [
+        record
+        for record in posters
+        if record.get("quality_status") in {"content_conflict", "missing", "placeholder"}
+    ]
+    manifest["counts"]["approved_poster_objects"] = len(approved)
+    manifest["counts"]["unavailable_poster_rows"] = len(unavailable)
+    manifest["counts"]["derived_poster_bytes"] = sum(
+        int(record["derived_byte_length"]) for record in approved
+    )
+    manifest["poster_derivation"]["expected_approved_poster_objects"] = len(approved)
+    manifest["poster_derivation"]["expected_unavailable_poster_rows"] = len(unavailable)
+    manifest["poster_derivation"]["derived_inventory_sha256"] = _inventory_sha256(approved)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )

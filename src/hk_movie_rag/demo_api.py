@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from collections.abc import AsyncIterator, Iterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from io import BytesIO
@@ -41,7 +41,6 @@ _COOKIE_NAME = "rag_demo_session"
 _MAX_POSTER_BYTES = 16 * 1024 * 1024
 _POSTER_CHUNK_BYTES = 64 * 1024
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
-_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_HEADER_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -162,6 +161,8 @@ class PosterStorage(Protocol):
         object_name: str,
         *,
         expected_sha256: str,
+        expected_size: int,
+        expected_mime_type: str,
         max_bytes: int,
     ) -> PosterContent: ...
 
@@ -178,6 +179,8 @@ class GcsPosterStorage:
         object_name: str,
         *,
         expected_sha256: str,
+        expected_size: int,
+        expected_mime_type: str,
         max_bytes: int,
     ) -> PosterContent:
         spool: IO[bytes] | None = None
@@ -188,9 +191,11 @@ class GcsPosterStorage:
             if (
                 not isinstance(blob.size, int)
                 or isinstance(blob.size, bool)
-                or blob.size < 1
+                or blob.size != expected_size
+                or expected_size < 1
                 or blob.size > max_bytes
-                or blob.content_type not in _IMAGE_CONTENT_TYPES
+                or expected_mime_type != "image/webp"
+                or blob.content_type != expected_mime_type
                 or not isinstance(blob.etag, str)
                 or not blob.etag
             ):
@@ -208,7 +213,11 @@ class GcsPosterStorage:
                         raise PosterNotFoundError("poster is unavailable")
                     digest.update(chunk)
                     spool.write(chunk)
-            if observed != blob.size or digest.hexdigest() != expected_sha256:
+            if (
+                observed != expected_size
+                or observed != blob.size
+                or digest.hexdigest() != expected_sha256
+            ):
                 raise PosterNotFoundError("poster is unavailable")
             spool.seek(0)
             return PosterContent(
@@ -437,20 +446,27 @@ def create_app(
         identity = _approved_poster_identity(asset, movie_id)
         if identity is None:
             raise HTTPException(status_code=404, detail="poster not found")
-        object_name, expected_sha256, rights_status = identity
+        object_name, expected_sha256, expected_size, expected_mime_type, rights_status = identity
         try:
             content = services.poster_storage.open_object(
                 services.settings.poster_bucket,
                 object_name,
                 expected_sha256=expected_sha256,
+                expected_size=expected_size,
+                expected_mime_type=expected_mime_type,
                 max_bytes=_MAX_POSTER_BYTES,
             )
         except PosterNotFoundError as exc:
             raise HTTPException(status_code=404, detail="poster not found") from exc
         except Exception as exc:
             raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
-        if not _valid_poster_content(content, expected_sha256):
-            content.stream.close()
+        if not _valid_poster_content(
+            content, expected_sha256, expected_size, expected_mime_type
+        ):
+            close = getattr(getattr(content, "stream", None), "close", None)
+            if callable(close):
+                with suppress(Exception):
+                    close()
             raise HTTPException(status_code=404, detail="poster not found")
         return StreamingResponse(
             _poster_chunks(content),
@@ -575,12 +591,14 @@ def _valid_movie_card(movie: object) -> bool:
 def _approved_poster_identity(
     asset: Mapping[str, object] | None,
     requested_movie_id: str,
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, int, str, str] | None:
     if not isinstance(asset, Mapping):
         return None
     quality_status = asset.get("quality_status")
     rights_status = asset.get("rights_status")
-    content_sha256 = asset.get("content_sha256")
+    derived_content_sha256 = asset.get("derived_content_sha256")
+    derived_byte_length = asset.get("derived_byte_length")
+    derived_mime_type = asset.get("derived_mime_type")
     object_uri = asset.get("derived_object_uri")
     asset_movie_id = asset.get("movie_id")
     canonical_object_name = f"assets/posters/derived/{requested_movie_id}.webp"
@@ -589,22 +607,35 @@ def _approved_poster_identity(
         or quality_status not in _APPROVED_POSTER_STATES
         or not isinstance(rights_status, str)
         or _SAFE_HEADER_VALUE.fullmatch(rights_status) is None
-        or not isinstance(content_sha256, str)
-        or _SHA256.fullmatch(content_sha256) is None
+        or not isinstance(derived_content_sha256, str)
+        or _SHA256.fullmatch(derived_content_sha256) is None
+        or not isinstance(derived_byte_length, int)
+        or isinstance(derived_byte_length, bool)
+        or not 1 <= derived_byte_length <= _MAX_POSTER_BYTES
+        or derived_mime_type != "image/webp"
         or not isinstance(object_uri, str)
         or object_uri != canonical_object_name
     ):
         return None
-    return canonical_object_name, content_sha256, rights_status
+    return (
+        canonical_object_name,
+        derived_content_sha256,
+        derived_byte_length,
+        derived_mime_type,
+        rights_status,
+    )
 
 
-def _valid_poster_content(content: object, expected_sha256: str) -> bool:
+def _valid_poster_content(
+    content: object, expected_sha256: str, expected_size: int, expected_mime_type: str
+) -> bool:
     return (
         isinstance(content, PosterContent)
         and isinstance(content.size, int)
         and not isinstance(content.size, bool)
+        and content.size == expected_size
         and 1 <= content.size <= _MAX_POSTER_BYTES
-        and content.content_type in _IMAGE_CONTENT_TYPES
+        and content.content_type == expected_mime_type == "image/webp"
         and content.content_sha256 == expected_sha256
         and isinstance(content.etag, str)
         and 0 < len(content.etag) <= 256
@@ -648,9 +679,8 @@ def _static_response(filename: str, media_type: str) -> Response:
 
 
 _OFFLINE_POSTER = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf"
-    b"\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
+    b"RIFF\x1e\x00\x00\x00WEBPVP8L\x11\x00\x00\x00/\x00\x00\x00\x00\x07P\x98b"
+    b"\x94\xa4\xff\x81\x88\xe8\x7f\x00\x00"
 )
 
 
@@ -702,7 +732,10 @@ class _OfflineRepository:
             "asset_id": f"poster:{movie_id}:offline",
             "movie_id": movie_id,
             "derived_object_uri": f"assets/posters/derived/{movie_id}.webp",
-            "content_sha256": hashlib.sha256(_OFFLINE_POSTER).hexdigest(),
+            "content_sha256": hashlib.sha256(b"offline original poster").hexdigest(),
+            "derived_content_sha256": hashlib.sha256(_OFFLINE_POSTER).hexdigest(),
+            "derived_byte_length": len(_OFFLINE_POSTER),
+            "derived_mime_type": "image/webp",
             "quality_status": "machine_passed",
             "rights_status": "unknown",
         }
@@ -715,6 +748,8 @@ class _OfflinePosterStorage:
         object_name: str,
         *,
         expected_sha256: str,
+        expected_size: int,
+        expected_mime_type: str,
         max_bytes: int,
     ) -> PosterContent:
         if (
@@ -725,13 +760,15 @@ class _OfflinePosterStorage:
                 "assets/posters/derived/1982_ZJPD_001.webp",
             }
             or expected_sha256 != hashlib.sha256(_OFFLINE_POSTER).hexdigest()
+            or expected_size != len(_OFFLINE_POSTER)
+            or expected_mime_type != "image/webp"
             or len(_OFFLINE_POSTER) > max_bytes
         ):
             raise PosterNotFoundError("poster is unavailable")
         return PosterContent(
             stream=BytesIO(_OFFLINE_POSTER),
             size=len(_OFFLINE_POSTER),
-            content_type="image/png",
+            content_type="image/webp",
             etag='"offline-poster"',
             content_sha256=expected_sha256,
         )

@@ -843,7 +843,9 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "payload ->> 'chinese_title'" in call.sql
     assert "quality_status" in call.sql
     assert "asset.is_primary" in call.sql
-    assert "asset.content_sha256 <> ''" in call.sql
+    assert "asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
+    assert "asset.derived_byte_length > 0" in call.sql
+    assert "asset.derived_mime_type = 'image/webp'" in call.sql
     assert call.params[-1] == 8
     assert "比較醉拳與其他電影" in call.params
 

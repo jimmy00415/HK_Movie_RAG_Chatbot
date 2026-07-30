@@ -3,6 +3,9 @@ rag_release_id: v1.2-demo
 parent_release_manifest_sha256: e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c
 expected_movies: 4658
 expected_poster_rows: 4658
+expected_approved_poster_objects: 4545
+expected_unavailable_poster_rows: 113
+expected_derived_inventory_sha256: b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154
 embedding_model: gemini-embedding-2
 embedding_dimension: 768
 generation_model: gemini-3.5-flash-lite

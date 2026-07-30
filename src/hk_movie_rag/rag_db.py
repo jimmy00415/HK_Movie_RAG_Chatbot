@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,15 @@ from pgvector import Vector
 
 _REQUIRED_COUNTS = (4658, 4658, 4658, 2, 6)
 _COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
+_REQUIRED_POSTER_SEMANTICS = (4658, 4545, 113)
+_POSTER_SEMANTIC_LABELS = (
+    "primary poster rows",
+    "approved poster objects",
+    "unavailable poster rows",
+)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
+_UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 
 
 class RagDatabaseError(RuntimeError):
@@ -32,6 +42,15 @@ class RagReleaseBundle(Protocol):
 
     @property
     def poster_row_count(self) -> int: ...
+
+    @property
+    def primary_poster_row_count(self) -> int: ...
+
+    @property
+    def approved_poster_object_count(self) -> int: ...
+
+    @property
+    def unavailable_poster_row_count(self) -> int: ...
 
     @property
     def metadata_passage_count(self) -> int: ...
@@ -145,12 +164,41 @@ class RagRepository:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
     def ensure_schema(self) -> None:
-        """Apply the initial migration only when the release schema is absent."""
+        """Apply a fresh schema once and fail closed on an obsolete partial contract."""
         with self._cursor() as cursor:
-            cursor.execute("SELECT to_regclass('public.rag_releases') IS NOT NULL")
+            cursor.execute(
+                """
+                SELECT
+                    to_regclass('public.rag_releases') IS NOT NULL AS schema_exists,
+                    to_regclass('public.rag_releases') IS NOT NULL
+                    AND (
+                        SELECT COUNT(*) = 3
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'media_assets'
+                          AND column_name IN (
+                              'derived_content_sha256',
+                              'derived_byte_length',
+                              'derived_mime_type'
+                          )
+                    )
+                    AND EXISTS (
+                        SELECT 1
+                        FROM pg_trigger AS database_trigger
+                        JOIN pg_proc AS trigger_function
+                          ON trigger_function.oid = database_trigger.tgfoid
+                        WHERE database_trigger.tgname = 'media_assets_immutable'
+                          AND NOT database_trigger.tgisinternal
+                          AND trigger_function.proname = 'reject_media_asset_change'
+                    ) AS schema_ready
+                """
+            )
             row = cursor.fetchone()
-        if row is None or not bool(row[0]):
+        if row is None or len(row) != 2:
+            raise RagDatabaseError("database schema status is unavailable")
+        if not bool(row[0]):
             self.migrate()
+        elif not bool(row[1]):
+            raise RagDatabaseError("database schema contract is outdated")
 
     def begin_release(self, bundle: RagReleaseBundle) -> str:
         if bundle.embedding_dimension != 768:
@@ -162,6 +210,13 @@ class RagRepository:
                 bundle.metadata_passage_count,
                 bundle.document_count,
                 bundle.pdf_passage_count,
+            )
+        )
+        self._assert_bundle_poster_semantics(
+            (
+                bundle.primary_poster_row_count,
+                bundle.approved_poster_object_count,
+                bundle.unavailable_poster_row_count,
             )
         )
         with self._cursor() as cursor:
@@ -382,6 +437,12 @@ class RagRepository:
                     actual.pdf_passages,
                 )
             )
+            approved_posters, unavailable_posters = self._poster_semantic_counts(
+                cursor, release_id
+            )
+            self._assert_bundle_poster_semantics(
+                (actual.assets, approved_posters, unavailable_posters)
+            )
             expected_embeddings = _REQUIRED_COUNTS[2] + _REQUIRED_COUNTS[4]
             if actual.embeddings != expected_embeddings:
                 raise RagDatabaseError(
@@ -491,8 +552,11 @@ class RagRepository:
                                  AND asset.movie_id = chunk.movie_id
                                  AND asset.asset_type = 'poster'
                                  AND asset.is_primary
-                                 AND asset.derived_object_uri <> ''
-                                 AND asset.content_sha256 <> ''
+                                 AND asset.derived_object_uri =
+                                     'assets/posters/derived/' || asset.movie_id || '.webp'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                                 AND asset.derived_byte_length > 0
+                                 AND asset.derived_mime_type = 'image/webp'
                                  AND asset.payload ->> 'quality_status'
                                      IN ('machine_passed', 'manual_approved')
                            ) AS poster_available,
@@ -573,13 +637,18 @@ class RagRepository:
             cursor.execute(
                 """
                 SELECT asset_id, movie_id, derived_object_uri, content_sha256,
+                       derived_content_sha256, derived_byte_length, derived_mime_type,
                        payload ->> 'quality_status' AS quality_status,
                        COALESCE(NULLIF(payload ->> 'rights_status', ''), 'unknown')
                            AS rights_status
                 FROM media_assets
                 WHERE release_id = %s AND movie_id = %s
                       AND asset_type = 'poster' AND is_primary
-                      AND derived_object_uri <> ''
+                      AND derived_object_uri =
+                          'assets/posters/derived/' || movie_id || '.webp'
+                      AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                      AND derived_byte_length > 0
+                      AND derived_mime_type = 'image/webp'
                       AND payload ->> 'quality_status'
                           IN ('machine_passed', 'manual_approved')
                 """,
@@ -588,15 +657,18 @@ class RagRepository:
             row = cursor.fetchone()
         if row is None:
             return None
-        if len(row) != 6:
+        if len(row) != 9:
             raise RagDatabaseError("poster asset record is invalid")
         return {
             "asset_id": row[0],
             "movie_id": row[1],
             "derived_object_uri": row[2],
             "content_sha256": row[3],
-            "quality_status": row[4],
-            "rights_status": row[5],
+            "derived_content_sha256": row[4],
+            "derived_byte_length": row[5],
+            "derived_mime_type": row[6],
+            "quality_status": row[7],
+            "rights_status": row[8],
         }
 
     def release_stats(self, release_id: str) -> ReleaseStats:
@@ -625,8 +697,55 @@ class RagRepository:
         return ReleaseStats(*(int(value) for value in row))
 
     @staticmethod
+    def _poster_semantic_counts(cursor: Any, release_id: str) -> tuple[int, int]:
+        cursor.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE asset_type = 'poster' AND is_primary
+                      AND payload ->> 'quality_status'
+                          IN ('machine_passed', 'manual_approved')
+                      AND payload ->> 'source_is_primary' = 'false'
+                      AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
+                      AND content_sha256 ~ '^[0-9a-f]{64}$'
+                      AND derived_object_uri =
+                          'assets/posters/derived/' || movie_id || '.webp'
+                      AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                      AND derived_byte_length > 0
+                      AND derived_mime_type = 'image/webp'
+                ) AS approved_poster_objects,
+                COUNT(*) FILTER (
+                    WHERE asset_type = 'poster' AND is_primary
+                      AND payload ->> 'quality_status'
+                          IN ('content_conflict', 'missing', 'placeholder')
+                      AND payload ->> 'source_is_primary' = 'false'
+                      AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
+                      AND derived_object_uri = ''
+                      AND derived_content_sha256 = ''
+                      AND derived_byte_length IS NULL
+                      AND derived_mime_type = ''
+                ) AS unavailable_poster_rows
+            FROM media_assets
+            WHERE release_id = %s
+            """,
+            (release_id,),
+        )
+        row = cursor.fetchone()
+        if row is None or len(row) != 2:
+            raise RagDatabaseError("poster semantic counts are unavailable")
+        return int(row[0]), int(row[1])
+
+    @staticmethod
     def _assert_literal_counts(counts: tuple[int, int, int, int, int]) -> None:
         for label, expected, observed in zip(_COUNT_LABELS, _REQUIRED_COUNTS, counts, strict=True):
+            if observed != expected:
+                raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
+
+    @staticmethod
+    def _assert_bundle_poster_semantics(counts: tuple[int, int, int]) -> None:
+        for label, expected, observed in zip(
+            _POSTER_SEMANTIC_LABELS, _REQUIRED_POSTER_SEMANTICS, counts, strict=True
+        ):
             if observed != expected:
                 raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
 
@@ -684,15 +803,20 @@ class RagRepository:
                 (release_id, self._text(record, "movie_id"), payload_sha256, payload),
             )
         elif kind == "poster":
+            poster = self._poster_values(record)
             cursor.execute(
                 """
                 INSERT INTO media_assets (
                     release_id, asset_id, movie_id, asset_type, content_sha256,
-                    original_object_uri, derived_object_uri, is_primary, payload
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    original_object_uri, derived_object_uri, derived_content_sha256,
+                    derived_byte_length, derived_mime_type, is_primary, payload
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 ON CONFLICT (release_id, asset_id) DO UPDATE SET
                     original_object_uri = EXCLUDED.original_object_uri,
                     derived_object_uri = EXCLUDED.derived_object_uri,
+                    derived_content_sha256 = EXCLUDED.derived_content_sha256,
+                    derived_byte_length = EXCLUDED.derived_byte_length,
+                    derived_mime_type = EXCLUDED.derived_mime_type,
                     is_primary = EXCLUDED.is_primary,
                     payload = EXCLUDED.payload,
                     content_sha256 = EXCLUDED.content_sha256
@@ -700,12 +824,7 @@ class RagRepository:
                 (
                     release_id,
                     self._text(record, "asset_id"),
-                    self._text(record, "movie_id"),
-                    str(record.get("asset_type", "poster")),
-                    self._text(record, "content_sha256"),
-                    str(record.get("original_object_uri", "")),
-                    str(record.get("derived_object_uri", "")),
-                    bool(record.get("is_primary", False)),
+                    *poster,
                     payload,
                 ),
             )
@@ -783,6 +902,66 @@ class RagRepository:
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise RagDatabaseError(f"bundle record field must be a non-negative integer: {key}")
         return value
+
+    @classmethod
+    def _poster_values(cls, record: Mapping[str, object]) -> tuple[object, ...]:
+        movie_id = cls._text(record, "movie_id")
+        if record.get("asset_type", "poster") != "poster":
+            raise RagDatabaseError("bundle poster asset type is invalid")
+        if record.get("is_primary") is not True:
+            raise RagDatabaseError("bundle poster primary state is invalid")
+        quality_status = cls._text(record, "quality_status")
+        content_sha256 = record.get("content_sha256")
+        original_object_uri = record.get("original_object_uri", "")
+        derived_object_uri = record.get("derived_object_uri", "")
+        if not isinstance(content_sha256, str) or (
+            content_sha256 == "" and quality_status != "missing"
+        ):
+            raise RagDatabaseError("bundle poster original hash is invalid")
+        if content_sha256 and _SHA256.fullmatch(content_sha256) is None:
+            raise RagDatabaseError("bundle poster original hash is invalid")
+        if not isinstance(original_object_uri, str) or not isinstance(derived_object_uri, str):
+            raise RagDatabaseError("bundle poster object identity is invalid")
+        if quality_status in _APPROVED_POSTER_STATES:
+            derived_content_sha256 = record.get("derived_content_sha256")
+            derived_byte_length = record.get("derived_byte_length")
+            derived_mime_type = record.get("derived_mime_type")
+            if (
+                derived_object_uri != f"assets/posters/derived/{movie_id}.webp"
+                or not isinstance(derived_content_sha256, str)
+                or _SHA256.fullmatch(derived_content_sha256) is None
+                or not isinstance(derived_byte_length, int)
+                or isinstance(derived_byte_length, bool)
+                or derived_byte_length < 1
+                or derived_mime_type != "image/webp"
+            ):
+                raise RagDatabaseError("bundle poster derivative identity is invalid")
+        elif quality_status in _UNAVAILABLE_POSTER_STATES:
+            if derived_object_uri != "" or any(
+                field in record
+                for field in (
+                    "derived_content_sha256",
+                    "derived_byte_length",
+                    "derived_mime_type",
+                )
+            ):
+                raise RagDatabaseError("unavailable poster has derived identity")
+            derived_content_sha256 = ""
+            derived_byte_length = None
+            derived_mime_type = ""
+        else:
+            raise RagDatabaseError("bundle poster quality state is invalid")
+        return (
+            movie_id,
+            "poster",
+            content_sha256,
+            original_object_uri,
+            derived_object_uri,
+            derived_content_sha256,
+            derived_byte_length,
+            derived_mime_type,
+            True,
+        )
 
     @staticmethod
     def _vector(embedding: Sequence[float]) -> str:

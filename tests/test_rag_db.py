@@ -77,6 +77,19 @@ def test_migration_enforces_release_bound_content_and_one_primary_poster(
 
     assert "FOREIGN KEY (release_id, movie_id)" in migration
     assert "content_sha256" in migration
+    assert "derived_content_sha256" in migration
+    assert "derived_byte_length" in migration
+    assert "derived_mime_type" in migration
+    assert "derived_mime_type = 'image/webp'" in migration
+    assert "derived_byte_length IS NOT NULL" in migration
+    assert "derived_content_sha256 = ''" in migration
+    assert "derived_byte_length IS NULL" in migration
+    poster_contract = next(
+        statement
+        for statement in migration_statements
+        if "CONSTRAINT media_assets_poster_derivative_contract" in statement
+    )
+    assert poster_contract.count("OR ( is_primary AND") == 2
     assert "WHERE is_primary AND asset_type = 'poster'" in migration
 
 
@@ -105,7 +118,15 @@ def test_migration_rejects_direct_asset_and_document_hash_mutation(
 
     assert payload_guard is not None
     assert "NEW.content_sha256 <> OLD.content_sha256" in payload_guard.group(1)
+    asset_guard = re.search(
+        r"CREATE FUNCTION reject_media_asset_change\(\) RETURNS trigger LANGUAGE plpgsql AS \$\$(.*?)\$\$",
+        migration,
+        re.DOTALL,
+    )
+    assert asset_guard is not None
+    assert "NEW IS DISTINCT FROM OLD" in asset_guard.group(1)
     assert "BEFORE UPDATE ON media_assets" in migration
+    assert "EXECUTE FUNCTION reject_media_asset_change()" in migration
     assert "BEFORE UPDATE ON movie_documents" in migration
 
 
@@ -180,16 +201,27 @@ def test_ensure_schema_migrates_only_a_fresh_database(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if the ingestion CLI cannot bootstrap once or reruns destructive DDL."""
+    connection.schema_exists = False
     connection.schema_ready = False
     repository.ensure_schema()
     assert any("to_regclass" in call.sql for call in connection.calls)
     assert any("CREATE TABLE document_chunks" in call.sql for call in connection.calls)
 
     connection.calls.clear()
+    connection.schema_exists = True
     connection.schema_ready = True
     repository.ensure_schema()
     assert len(connection.calls) == 1
     assert "to_regclass" in connection.calls[0].sql
+    assert "derived_content_sha256" in connection.calls[0].sql
+    assert "reject_media_asset_change" in connection.calls[0].sql
+
+    connection.calls.clear()
+    connection.schema_exists = True
+    connection.schema_ready = False
+    with pytest.raises(RagDatabaseError, match="database schema contract is outdated"):
+        repository.ensure_schema()
+    assert len(connection.calls) == 1
 
 
 def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contract(
@@ -210,6 +242,23 @@ def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contrac
     assert connection.calls == []
 
 
+def test_begin_release_rejects_bundle_poster_semantics_other_than_v12_contract(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a verified bundle can discard the 4,545/113 poster split at DB entry."""
+    wrong_split = replace(
+        _bundle(),
+        approved_poster_object_count=4658,
+        unavailable_poster_row_count=0,
+    )
+
+    with pytest.raises(
+        RagDatabaseError, match="approved poster objects: expected 4545, got 4658"
+    ):
+        repository.begin_release(wrong_split)
+    assert connection.calls == []
+
+
 def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -225,7 +274,11 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
                 "movie_id": "1978_ZQ_001",
                 "content_sha256": "a" * 64,
                 "original_object_uri": "gs://demo/poster.jpg",
-                "derived_object_uri": "gs://demo/poster.webp",
+                "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
+                "derived_content_sha256": "d" * 64,
+                "derived_byte_length": 38140,
+                "derived_mime_type": "image/webp",
+                "quality_status": "machine_passed",
                 "is_primary": True,
             },
             {
@@ -255,6 +308,78 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     assert all("醉拳" not in call.sql for call in writes)
     assert {call.params[0] for call in writes} == {EXPECTED_RELEASE}
     assert any("INSERT INTO document_chunks" in call.sql for call in writes)
+    asset_write = next(call for call in writes if "INSERT INTO media_assets" in call.sql)
+    assert "derived_content_sha256" in asset_write.sql
+    assert "derived_byte_length" in asset_write.sql
+    assert "derived_mime_type" in asset_write.sql
+    assert "a" * 64 in asset_write.params
+    assert "d" * 64 in asset_write.params
+    assert 38140 in asset_write.params
+    assert "image/webp" in asset_write.params
+
+
+def test_upsert_accepts_missing_poster_without_original_or_derived_identity(
+    repository: RagRepository,
+) -> None:
+    """Breaks if one of the 31 governed missing rows makes the 4,658-row load impossible."""
+    repository.upsert_bundle_records(
+        EXPECTED_RELEASE,
+        [
+            {"record_kind": "movie", "movie_id": "missing_movie"},
+            {
+                "record_kind": "poster",
+                "asset_id": "poster:missing_movie:v1",
+                "movie_id": "missing_movie",
+                "content_sha256": "",
+                "original_object_uri": "",
+                "derived_object_uri": "",
+                "quality_status": "missing",
+                "is_primary": True,
+            },
+        ],
+    )
+
+    asset_write = next(
+        call for call in repository.connection.calls if "INSERT INTO media_assets" in call.sql
+    )
+    assert "" in asset_write.params
+    assert None in asset_write.params
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("derived_content_sha256", None),
+        ("derived_byte_length", 0),
+        ("derived_mime_type", "image/jpeg"),
+        ("derived_object_uri", "assets/posters/derived/other.webp"),
+    ],
+)
+def test_upsert_rejects_partial_or_noncanonical_approved_derivative(
+    repository: RagRepository, field: str, value: object
+) -> None:
+    """Breaks if a caller can persist an approved poster outside the verified bundle contract."""
+    poster: dict[str, object] = {
+        "record_kind": "poster",
+        "asset_id": "poster:1978_ZQ_001:v1",
+        "movie_id": "1978_ZQ_001",
+        "asset_type": "poster",
+        "content_sha256": "a" * 64,
+        "original_object_uri": "assets/posters/originals/1978_ZQ_001.jpg",
+        "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
+        "derived_content_sha256": "d" * 64,
+        "derived_byte_length": 38140,
+        "derived_mime_type": "image/webp",
+        "quality_status": "machine_passed",
+        "is_primary": True,
+    }
+    if value is None:
+        del poster[field]
+    else:
+        poster[field] = value
+
+    with pytest.raises(RagDatabaseError, match="poster derivative identity is invalid"):
+        repository.upsert_bundle_records(EXPECTED_RELEASE, [poster])
 
 
 def test_begin_release_locks_embedding_model_after_first_stored_vector(
@@ -296,6 +421,23 @@ def test_activate_release_requires_exact_counts(repository: RagRepository) -> No
         )
 
 
+def test_activate_release_requires_exact_persisted_poster_semantics(
+    repository: RagRepository,
+) -> None:
+    """Breaks if 4,658 assets with a falsified approved/unavailable split can activate."""
+    repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
+    repository.connection.poster_semantic_counts = (4658, 0)
+
+    with pytest.raises(
+        RagDatabaseError, match="approved poster objects: expected 4545, got 4658"
+    ):
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
+
+
 def test_activate_release_uses_one_release_lock_transaction_for_counts_and_transition(
     repository: RagRepository,
 ) -> None:
@@ -311,6 +453,7 @@ def test_activate_release_uses_one_release_lock_transaction_for_counts_and_trans
     assert len(repository.connection.transactions) == 1
     statements = repository.connection.transactions[0]
     assert any("FROM rag_releases" in call.sql and "FOR UPDATE" in call.sql for call in statements)
+    assert any("approved_poster_objects" in call.sql for call in statements)
     assert any("UPDATE rag_releases" in call.sql for call in statements)
 
 
@@ -430,6 +573,9 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
         "1978_ZQ_001",
         "assets/posters/derived/1978_ZQ_001.webp",
         "a" * 64,
+        "d" * 64,
+        38140,
+        "image/webp",
         "machine_passed",
         "unknown",
     )
@@ -466,6 +612,9 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
         "movie_id": "1978_ZQ_001",
         "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
         "content_sha256": "a" * 64,
+        "derived_content_sha256": "d" * 64,
+        "derived_byte_length": 38140,
+        "derived_mime_type": "image/webp",
         "quality_status": "machine_passed",
         "rights_status": "unknown",
     }
@@ -517,6 +666,9 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
         "1978_ZQ_001",
         "assets/posters/derived/1978_ZQ_001.webp",
         "a" * 64,
+        "d" * 64,
+        38140,
+        "image/webp",
         "machine_passed",
         "unknown",
     )
@@ -528,6 +680,9 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
         "movie_id": "1978_ZQ_001",
         "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
         "content_sha256": "a" * 64,
+        "derived_content_sha256": "d" * 64,
+        "derived_byte_length": 38140,
+        "derived_mime_type": "image/webp",
         "quality_status": "machine_passed",
         "rights_status": "unknown",
     }
@@ -536,7 +691,10 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     assert "quality_status" in call.sql
     assert "machine_passed" in call.sql
     assert "manual_approved" in call.sql
-    assert "derived_object_uri <> ''" in call.sql
+    assert "derived_object_uri =" in call.sql
+    assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
+    assert "derived_byte_length > 0" in call.sql
+    assert "derived_mime_type = 'image/webp'" in call.sql
 
 
 @dataclass(frozen=True)
@@ -544,6 +702,9 @@ class _Bundle:
     rag_release_id: str = EXPECTED_RELEASE
     movie_count: int = 4658
     poster_row_count: int = 4658
+    primary_poster_row_count: int = 4658
+    approved_poster_object_count: int = 4545
+    unavailable_poster_row_count: int = 113
     metadata_passage_count: int = 4658
     document_count: int = 2
     pdf_passage_count: int = 6
@@ -570,6 +731,7 @@ class RecordingConnection:
     calls: list[SqlCall] = field(default_factory=list)
     expected_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     actual_counts: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    poster_semantic_counts: tuple[int, int] = (4545, 113)
     pending_rows: list[tuple[object, ...]] = field(default_factory=list)
     search_rows: list[tuple[object, ...]] = field(default_factory=list)
     poster_row: tuple[object, ...] | None = None
@@ -580,6 +742,7 @@ class RecordingConnection:
     release_embedding_dimension: int = 768
     release_embeddings: int = 0
     schema_ready: bool = True
+    schema_exists: bool = True
     transactions: list[list[SqlCall]] = field(default_factory=list)
     _active_transaction: list[SqlCall] | None = None
 
@@ -623,7 +786,7 @@ class RecordingCursor:
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
-            return (self.connection.schema_ready,)
+            return (self.connection.schema_exists, self.connection.schema_ready)
         if "embedding_model" in self.sql and "COUNT(*)" in self.sql:
             return (
                 self.connection.release_status,
@@ -646,6 +809,8 @@ class RecordingCursor:
             return self.connection.expected_counts
         if "metadata_passages" in self.sql:
             return self.connection.actual_counts
+        if "approved_poster_objects" in self.sql:
+            return self.connection.poster_semantic_counts
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:

@@ -41,13 +41,48 @@ CREATE TABLE media_assets (
     asset_id text NOT NULL,
     movie_id text NOT NULL,
     asset_type text NOT NULL,
-    content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    content_sha256 text NOT NULL,
     original_object_uri text NOT NULL,
     derived_object_uri text NOT NULL,
+    derived_content_sha256 text NOT NULL,
+    derived_byte_length bigint,
+    derived_mime_type text NOT NULL,
     is_primary boolean NOT NULL DEFAULT false,
     payload jsonb NOT NULL,
     PRIMARY KEY (release_id, asset_id),
-    FOREIGN KEY (release_id, movie_id) REFERENCES movies(release_id, movie_id) ON DELETE RESTRICT
+    FOREIGN KEY (release_id, movie_id) REFERENCES movies(release_id, movie_id) ON DELETE RESTRICT,
+    CONSTRAINT media_assets_source_sha256_format CHECK (
+        content_sha256 = '' OR content_sha256 ~ '^[0-9a-f]{64}$'
+    ),
+    CONSTRAINT media_assets_poster_derivative_contract CHECK (
+        asset_type <> 'poster'
+        OR (
+            is_primary
+            AND
+            COALESCE(payload ->> 'quality_status', '')
+                IN ('machine_passed', 'manual_approved')
+            AND content_sha256 ~ '^[0-9a-f]{64}$'
+            AND derived_object_uri =
+                'assets/posters/derived/' || movie_id || '.webp'
+            AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
+            AND derived_byte_length IS NOT NULL
+            AND derived_byte_length > 0
+            AND derived_mime_type = 'image/webp'
+        )
+        OR (
+            is_primary
+            AND
+            COALESCE(payload ->> 'quality_status', '')
+                IN ('content_conflict', 'missing', 'placeholder')
+            AND (content_sha256 ~ '^[0-9a-f]{64}$'
+                OR (COALESCE(payload ->> 'quality_status', '') = 'missing'
+                    AND content_sha256 = ''))
+            AND derived_object_uri = ''
+            AND derived_content_sha256 = ''
+            AND derived_byte_length IS NULL
+            AND derived_mime_type = ''
+        )
+    )
 );
 
 CREATE UNIQUE INDEX media_assets_one_primary_poster_per_movie
@@ -108,6 +143,15 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION reject_media_asset_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW IS DISTINCT FROM OLD THEN
+        RAISE EXCEPTION 'media asset identity is immutable';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 CREATE FUNCTION reject_chunk_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.content_sha256 <> OLD.content_sha256 OR NEW.body IS DISTINCT FROM OLD.body THEN
@@ -121,7 +165,7 @@ CREATE TRIGGER movies_immutable
     BEFORE UPDATE ON movies FOR EACH ROW EXECUTE FUNCTION reject_movie_change();
 
 CREATE TRIGGER media_assets_immutable
-    BEFORE UPDATE ON media_assets FOR EACH ROW EXECUTE FUNCTION reject_payload_change();
+    BEFORE UPDATE ON media_assets FOR EACH ROW EXECUTE FUNCTION reject_media_asset_change();
 
 CREATE TRIGGER movie_documents_immutable
     BEFORE UPDATE ON movie_documents FOR EACH ROW EXECUTE FUNCTION reject_payload_change();

@@ -30,6 +30,9 @@ class FakeBundle:
     rag_release_id: str = "v1.2-demo"
     movie_count: int = 4658
     poster_row_count: int = 4658
+    primary_poster_row_count: int = 4658
+    approved_poster_object_count: int = 4545
+    unavailable_poster_row_count: int = 113
     metadata_passage_count: int = 4658
     document_count: int = 2
     pdf_passage_count: int = 6
@@ -565,6 +568,9 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
             "is_primary": True,
             "source_is_primary": False,
             "rag_primary_policy": "one_state_row_per_movie",
+            "quality_status": "missing",
+            "content_sha256": "",
+            "derived_object_uri": "",
         },
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-1"},
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-2"},
@@ -606,6 +612,9 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
             "movies": 1,
             "poster_rows": 1,
             "primary_poster_rows": 1,
+            "approved_poster_objects": 0,
+            "unavailable_poster_rows": 1,
+            "derived_poster_bytes": 0,
             "metadata_passages": 1,
             "documents": 2,
             "pdf_passages": 2,
@@ -614,6 +623,12 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
             "derived_is_primary": True,
             "mode": "one_state_row_per_movie",
             "source_is_primary_field": "source_is_primary",
+            "derived_object_key_template": "assets/posters/derived/{movie_id}.webp",
+            "derived_mime_type": "image/webp",
+            "unavailable_identity": "absent",
+            "expected_approved_poster_objects": 0,
+            "expected_unavailable_poster_rows": 1,
+            "derived_inventory_sha256": hashlib.sha256(b"[]").hexdigest(),
         },
         "models": {
             "embedding_model": "gemini-embedding-2",
