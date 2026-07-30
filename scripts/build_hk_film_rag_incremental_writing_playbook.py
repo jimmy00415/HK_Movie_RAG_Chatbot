@@ -261,7 +261,7 @@ def draw_header_footer(canvas: Canvas, page_number: int) -> None:
     canvas.line(16 * mm, 10 * mm, A4[0] - 16 * mm, 10 * mm)
     canvas.setFillColor(NAVY)
     canvas.setFont(FONT_NAME, 8.5)
-    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 知识增量写作手册 · v3.0")
+    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 知识增量写作手册 · v4.0")
     canvas.setFillColor(colors.HexColor("#486581"))
     canvas.setFont(FONT_NAME, 8)
     canvas.drawRightString(A4[0] - 16 * mm, 6.5 * mm, f"Jimmy Chen · 2026-07-30 · {page_number}/4")

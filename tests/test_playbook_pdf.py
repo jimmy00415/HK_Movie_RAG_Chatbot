@@ -15,10 +15,10 @@ SOURCE = REPO_ROOT / "docs/playbooks/hk-film-rag-incremental-writing-playbook.md
 ORIGINAL = REPO_ROOT / "Hong_Kong_Film_RAG_Writing_Playbook_Jimmy_Chen.pdf"
 ORIGINAL_SHA256 = "8ce2e03268c976b49c87f0e6412a67ee6afd93156a0a097c3cfada9b9b17702f"
 PAGE_TITLES = (
-    "1｜目标：写出 AI 无法凭空生成的分析",
-    "2｜看片：把感受变成一手证据",
-    "3｜论证：《最佳拍档》示范",
-    "4｜交付：一篇专业分析怎样完成",
+    "1｜目标：交付模型没有的电影知识",
+    "2｜影片证据：五类直接交付物",
+    "3｜研究增量：资料、分析与未知",
+    "4｜交付包：学生最终提交什么",
 )
 
 
@@ -46,11 +46,12 @@ class PlaybookPdfContractTest(unittest.TestCase):
             text = "\n".join(page.extract_text() or "" for page in reader.pages)
             for title in PAGE_TITLES:
                 self.assertIn(title, text)
-            self.assertIn("一手观影证据", text)
-            self.assertIn("场面调度", text)
-            self.assertIn("反例", text)
-            self.assertIn("臀部上的纹身", text)
-            self.assertNotIn("二元关口", text)
+            self.assertIn("逐场景观察", text)
+            self.assertIn("粤语对白", text)
+            self.assertIn("口述史", text)
+            self.assertIn("目前无法确认", text)
+            self.assertIn("最终交付包", text)
+            self.assertNotIn("三遍看片法", text)
 
     def test_pdf_metadata_identifies_training_artifact(self) -> None:
         builder = load_builder()
@@ -62,16 +63,18 @@ class PlaybookPdfContractTest(unittest.TestCase):
             self.assertEqual(metadata.author, "Jimmy Chen")
             self.assertEqual(metadata.subject, "香港电影 RAG 知识增量写作手册")
 
-    def test_ordered_workflow_steps_render_as_separate_list_items(self) -> None:
+    def test_numbered_deliverables_render_as_separate_items(self) -> None:
         builder = load_builder()
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "playbook.pdf"
             builder.build_pdf(SOURCE, output)
             page_text = PdfReader(output).pages[1].extract_text() or ""
             for item in (
-                "\n1. 第一次：不停片通看。",
-                "\n2. 第二次：只重看一个关键段落。",
-                "\n3. 第三次：主动找反例。",
+                "\n1. 带时间码的逐场景观察",
+                "\n2. 粤语对白、俚语和双关语",
+                "\n3. 不同发行与保存版本的差异",
+                "\n4. 容易遗漏的演职员与别名",
+                "\n5. 可复核的影片统计",
             ):
                 self.assertIn(item, page_text)
 

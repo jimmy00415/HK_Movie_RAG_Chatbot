@@ -9,25 +9,31 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE = REPO_ROOT / "docs/playbooks/hk-film-rag-incremental-writing-playbook.md"
 PAGE_BREAK = "<!-- PAGE_BREAK -->"
 PAGE_TITLES = (
-    "# 1｜目标：写出 AI 无法凭空生成的分析",
-    "# 2｜看片：把感受变成一手证据",
-    "# 3｜论证：《最佳拍档》示范",
-    "# 4｜交付：一篇专业分析怎样完成",
+    "# 1｜目标：交付模型没有的电影知识",
+    "# 2｜影片证据：五类直接交付物",
+    "# 3｜研究增量：资料、分析与未知",
+    "# 4｜交付包：学生最终提交什么",
 )
-BANNED = (
-    "A 组",
-    "B 组",
-    "二元关口",
-    "可用与不可用",
-    "加权总分",
-    "通过率",
-    "百分比",
-    "五分钟一小高潮",
-    "低机位车载镜头",
-    "中远景维持人物位置",
-    "卡通化音效",
-    "四部续集",
-    "00:xx",
+REQUIRED_DELIVERABLES = (
+    "带时间码的逐场景观察",
+    "粤语对白、俚语和双关语",
+    "不同发行与保存版本的差异",
+    "容易遗漏的演职员与别名",
+    "可复核的影片统计",
+    "同期报刊、广告、票房与观众反应",
+    "经许可的主创或从业者口述史",
+    "不同资料之间的矛盾",
+    "基于具体镜头的原创形式分析",
+    "“目前无法确认”的问题",
+)
+BANNED_PROCESS_COPY = (
+    "三遍看片法",
+    "第一次：不停片通看",
+    "第二次：只重看",
+    "第三次：主动找反例",
+    "五条观察通道",
+    "学生应补出的逐镜链",
+    "论证段落骨架",
 )
 
 
@@ -40,37 +46,42 @@ class PlaybookContentContractTest(unittest.TestCase):
         self.assertEqual(len(self.pages), 4)
         self.assertEqual(tuple(page.splitlines()[0] for page in self.pages), PAGE_TITLES)
 
-    def test_copy_centers_original_viewing_and_formal_analysis(self) -> None:
+    def test_copy_includes_all_ten_high_increment_deliverables(self) -> None:
+        for deliverable in REQUIRED_DELIVERABLES:
+            self.assertIn(deliverable, self.text)
+
+    def test_copy_specifies_final_package_instead_of_execution_process(self) -> None:
         for required in (
-            "一手观影证据",
-            "片源版本",
-            "实际时间码",
-            "镜头编号",
-            "场面调度",
-            "摄影与剪辑",
-            "声音",
-            "表演",
-            "叙事与观众位置",
-            "反例",
-            "关系型论点",
+            "最终交付包",
+            "知识卡集合",
+            "证据索引",
+            "原始附件",
+            "权利与授权说明",
+            "矛盾与未决清单",
+            "每张知识卡的必要字段",
+        ):
+            self.assertIn(required, self.text)
+        for banned in BANNED_PROCESS_COPY:
+            self.assertNotIn(banned, self.text)
+
+    def test_unresolved_questions_are_first_class_and_block_hallucination(self) -> None:
+        for required in (
+            "未决问题是正式研究成果",
+            "目前无法确认",
+            "已经查过的片源与资料范围",
+            "不得为了给出完整答案",
+            "不会被系统伪装成答案",
         ):
             self.assertIn(required, self.text)
 
-    def test_best_partner_example_is_specific_without_invented_shots(self) -> None:
-        self.assertIn("寻找钻石的线索被设置为女性臀部上的纹身", self.text)
-        self.assertIn("本页示范的是怎样提出专业问题，不替你虚构镜头", self.text)
-        self.assertIn("这不是可直接提交的结论", self.text)
-        self.assertIn("镜头 A【实际时间码／景别／人物位置】", self.text)
-        for unsupported in BANNED:
-            self.assertNotIn(unsupported, self.text)
-
-    def test_copy_sets_professional_fact_boundary(self) -> None:
+    def test_copy_preserves_professional_evidence_boundaries(self) -> None:
         for required in (
-            "事实性错误",
-            "历史主张",
-            "可靠来源",
-            "影片事实、你的观察、你的解释和外部资料",
-            "RAG 只负责检索已经完成的分析",
+            "片源版本",
+            "实际时间码",
+            "授权范围和引用限制",
+            "没有外部证据时，不推测删改原因",
+            "学生解释",
+            "证据不能证明什么",
         ):
             self.assertIn(required, self.text)
 
