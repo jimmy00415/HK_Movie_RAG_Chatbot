@@ -102,9 +102,18 @@ class FakeRepository:
         return self.pending[:limit]
 
     def store_embedding(
-        self, release_id: str, passage_id: str, content_sha256: str, embedding: list[float]
+        self,
+        release_id: str,
+        passage_id: str,
+        content_sha256: str,
+        embedding: list[float],
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
     ) -> None:
         assert release_id == "v1.2-demo"
+        assert embedding_model == self.model
+        assert embedding_dimension == self.dimension
         passage = next(item for item in self.pending if item["passage_id"] == passage_id)
         assert passage["content_sha256"] == content_sha256
         assert len(embedding) == 768
@@ -112,8 +121,16 @@ class FakeRepository:
         self.stored.append(passage_id)
         self.existing_embeddings += 1
 
-    def activate_release(self, release_id: str) -> None:
+    def activate_release(
+        self,
+        release_id: str,
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+    ) -> None:
         assert release_id == "v1.2-demo"
+        assert embedding_model == self.model
+        assert embedding_dimension == self.dimension
         assert self.existing_embeddings == EXPECTED_PASSAGES
         self.status = "active"
 
@@ -199,6 +216,59 @@ def test_ingestion_never_switches_model_after_first_embedding() -> None:
 
     assert repository.started_runs == []
     assert fallback_client.document_calls == []
+
+
+@dataclass
+class ModelSwitchingRepository(FakeRepository):
+    """Simulates a competing fallback worker after initial model validation."""
+
+    switched: bool = False
+
+    def pending_passages(self, release_id: str, limit: int = 100) -> list[dict[str, object]]:
+        if not self.switched:
+            self.model = "gemini-embedding-001"
+            self.switched = True
+        return super().pending_passages(release_id, limit)
+
+    def store_embedding(
+        self,
+        release_id: str,
+        passage_id: str,
+        content_sha256: str,
+        embedding: list[float],
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+    ) -> None:
+        if self.model != embedding_model or self.dimension != embedding_dimension:
+            raise RagDatabaseError("release embedding contract changed before persistence")
+        super().store_embedding(
+            release_id,
+            passage_id,
+            content_sha256,
+            embedding,
+            embedding_model=embedding_model,
+            embedding_dimension=embedding_dimension,
+        )
+
+
+def test_ingestion_rechecks_model_inside_every_embedding_write_transaction() -> None:
+    repository = ModelSwitchingRepository(
+        existing_embeddings=4663,
+        pending=_passages(1),
+    )
+    embedding_client = FakeEmbeddingClient()
+
+    with pytest.raises(IngestionError, match="embedding contract changed"):
+        ingest_bundle(FakeBundle(), repository, embedding_client)
+
+    assert repository.model == "gemini-embedding-001"
+    assert repository.status == "loading"
+    assert repository.stored == []
+    assert repository.finished_runs[0]["status"] == "failed"
+    assert repository.finished_runs[0]["error_summary"] == (
+        "release embedding contract changed before persistence"
+    )
 
 
 def test_ingestion_rejects_client_model_or_dimension_drift_before_writes() -> None:

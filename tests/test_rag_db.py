@@ -289,7 +289,11 @@ def test_activate_release_requires_exact_counts(repository: RagRepository) -> No
     repository.connection.actual_counts = (4658, 4658, 4657, 2, 6, 4663)
 
     with pytest.raises(RagDatabaseError, match="metadata passages: expected 4658, got 4657"):
-        repository.activate_release(EXPECTED_RELEASE)
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
 
 
 def test_activate_release_uses_one_release_lock_transaction_for_counts_and_transition(
@@ -298,7 +302,11 @@ def test_activate_release_uses_one_release_lock_transaction_for_counts_and_trans
     """Breaks if concurrent ingestion can race the checked counts before activation commits."""
     repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
 
-    repository.activate_release(EXPECTED_RELEASE)
+    repository.activate_release(
+        EXPECTED_RELEASE,
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+    )
 
     assert len(repository.connection.transactions) == 1
     statements = repository.connection.transactions[0]
@@ -313,7 +321,11 @@ def test_activation_uses_literal_counts_even_if_a_persisted_release_is_tampered(
     repository.connection.actual_counts = (0, 0, 0, 0, 0, 0)
 
     with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
-        repository.activate_release(EXPECTED_RELEASE)
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
 
 
 def test_activate_release_requires_one_embedding_per_passage(repository: RagRepository) -> None:
@@ -321,7 +333,11 @@ def test_activate_release_requires_one_embedding_per_passage(repository: RagRepo
     repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4663)
 
     with pytest.raises(RagDatabaseError, match="embeddings: expected 4664, got 4663"):
-        repository.activate_release(EXPECTED_RELEASE)
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
 
 
 def test_sql_failure_rolls_back_and_never_exposes_connection_details(
@@ -349,9 +365,54 @@ def test_ingestion_and_embedding_writes_reject_an_active_release(
             [{"record_kind": "movie", "movie_id": "1978_ZQ_001", "chinese_title": "醉拳"}],
         )
     with pytest.raises(RagDatabaseError, match="release is not loading"):
-        repository.store_embedding(EXPECTED_RELEASE, "metadata:1978_ZQ_001", "d" * 64, [0.1] * 768)
+        repository.store_embedding(
+            EXPECTED_RELEASE,
+            "metadata:1978_ZQ_001",
+            "d" * 64,
+            [0.1] * 768,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
 
     assert not any("INSERT INTO movies" in call.sql or "UPDATE document_chunks" in call.sql for call in connection.calls)
+
+
+def test_embedding_write_and_activation_lock_the_expected_model_contract(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a concurrent pre-first-vector fallback can relabel stale embeddings."""
+    connection.release_embedding_model = "gemini-embedding-001"
+
+    with pytest.raises(RagDatabaseError, match="embedding contract changed"):
+        repository.store_embedding(
+            EXPECTED_RELEASE,
+            "metadata:1978_ZQ_001",
+            "d" * 64,
+            [0.1] * 768,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
+    with pytest.raises(RagDatabaseError, match="embedding contract changed"):
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
+
+    assert not any(
+        "UPDATE document_chunks" in call.sql or "SET status = 'active'" in call.sql
+        for call in connection.calls
+    )
+    contract_locks = [
+        call
+        for call in connection.calls
+        if "FOR UPDATE" in call.sql and "embedding_model = %s" in call.sql
+    ]
+    assert len(contract_locks) == 2
+    assert all(
+        call.params == (EXPECTED_RELEASE, "gemini-embedding-2", 768)
+        for call in contract_locks
+    )
 
 
 def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
@@ -376,7 +437,14 @@ def test_passages_embeddings_search_and_poster_reads_share_release_boundary(
             "content_sha256": "d" * 64,
         }
     ]
-    repository.store_embedding(EXPECTED_RELEASE, "metadata:1978_ZQ_001", "d" * 64, [0.1] * 768)
+    repository.store_embedding(
+        EXPECTED_RELEASE,
+        "metadata:1978_ZQ_001",
+        "d" * 64,
+        [0.1] * 768,
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+    )
     assert repository.search(EXPECTED_RELEASE, [0.1] * 768, limit=1) == [
         {
             "passage_id": "metadata:1978_ZQ_001",
@@ -498,12 +566,14 @@ class RecordingCursor:
     def __init__(self, connection: RecordingConnection) -> None:
         self.connection = connection
         self.sql = ""
+        self.params: tuple[object, ...] = ()
 
     def execute(self, sql: str, params: tuple[object, ...] | None = None) -> None:
         if self.connection.fail_next_execute:
             self.connection.fail_next_execute = False
             raise RuntimeError("postgresql://rag_user:secret@localhost/rag")
         self.sql = sql
+        self.params = params or ()
         call = SqlCall(sql, params or ())
         self.connection.calls.append(call)
         if self.connection._active_transaction is not None:
@@ -520,6 +590,15 @@ class RecordingCursor:
                 self.connection.release_embeddings,
             )
         if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
+            if "embedding_model = %s" in self.sql:
+                expected_model = self.params[1]
+                expected_dimension = self.params[2]
+                if (
+                    self.connection.release_status != "loading"
+                    or self.connection.release_embedding_model != expected_model
+                    or self.connection.release_embedding_dimension != expected_dimension
+                ):
+                    return None
             return ("release",) if self.connection.release_status == "loading" else None
         if "expected_movies" in self.sql:
             return self.connection.expected_counts

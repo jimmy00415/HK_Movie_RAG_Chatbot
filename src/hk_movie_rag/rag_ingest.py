@@ -47,9 +47,18 @@ class IngestionRepository(Protocol):
         passage_id: str,
         content_sha256: str,
         embedding: Sequence[float],
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
     ) -> None: ...
 
-    def activate_release(self, release_id: str) -> None: ...
+    def activate_release(
+        self,
+        release_id: str,
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+    ) -> None: ...
 
     def finish_ingestion_run(
         self,
@@ -168,13 +177,19 @@ def ingest_bundle(
                         passage_id,
                         _required_text(passage, "content_sha256"),
                         _validated_embedding(vector, bundle.embedding_dimension),
+                        embedding_model=bundle.embedding_model,
+                        embedding_dimension=bundle.embedding_dimension,
                     )
                     embedded += 1
             if skipped + embedded != expected_passages:
                 raise IngestionError(
                     "embedded passage count does not match the verified bundle"
                 )
-            repository.activate_release(release_id)
+            repository.activate_release(
+                release_id,
+                embedding_model=bundle.embedding_model,
+                embedding_dimension=bundle.embedding_dimension,
+            )
         else:
             raise IngestionError("failed release cannot be ingested")
         repository.finish_ingestion_run(

@@ -328,12 +328,24 @@ class RagRepository:
         ]
 
     def store_embedding(
-        self, release_id: str, passage_id: str, content_sha256: str, embedding: Sequence[float]
+        self,
+        release_id: str,
+        passage_id: str,
+        content_sha256: str,
+        embedding: Sequence[float],
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
     ) -> None:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         with self._cursor() as cursor:
-            self._lock_loading_release(cursor, release_id)
+            self._lock_loading_embedding_contract(
+                cursor,
+                release_id,
+                embedding_model,
+                embedding_dimension,
+            )
             cursor.execute(
                 """
                 UPDATE document_chunks
@@ -346,9 +358,20 @@ class RagRepository:
             if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
                 raise RagDatabaseError("passage content changed before embedding persistence")
 
-    def activate_release(self, release_id: str) -> None:
+    def activate_release(
+        self,
+        release_id: str,
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+    ) -> None:
         with self._cursor() as cursor:
-            self._lock_loading_release(cursor, release_id)
+            self._lock_loading_embedding_contract(
+                cursor,
+                release_id,
+                embedding_model,
+                embedding_dimension,
+            )
             actual = self._release_stats(cursor, release_id)
             self._assert_literal_counts(
                 (
@@ -466,6 +489,29 @@ class RagRepository:
         row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("release is not loading")
+
+    @staticmethod
+    def _lock_loading_embedding_contract(
+        cursor: Any,
+        release_id: str,
+        embedding_model: str,
+        embedding_dimension: int,
+    ) -> None:
+        if not embedding_model or embedding_dimension != 768:
+            raise RagDatabaseError("release embedding contract is invalid")
+        cursor.execute(
+            """
+            SELECT release_id
+            FROM rag_releases
+            WHERE release_id = %s AND embedding_model = %s
+                  AND embedding_dimension = %s AND status = 'loading'
+            FOR UPDATE
+            """,
+            (release_id, embedding_model, embedding_dimension),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise RagDatabaseError("release is not loading or embedding contract changed")
 
     def _upsert_record(self, cursor: Any, release_id: str, record: Mapping[str, object]) -> None:
         kind = record.get("record_kind")
