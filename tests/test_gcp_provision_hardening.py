@@ -100,7 +100,8 @@ if scenario == "process_timeout":
 apis = [
     "run.googleapis.com", "cloudbuild.googleapis.com",
     "artifactregistry.googleapis.com", "secretmanager.googleapis.com",
-    "sqladmin.googleapis.com", "aiplatform.googleapis.com", "storage.googleapis.com",
+    "sqladmin.googleapis.com", "sql-component.googleapis.com",
+    "aiplatform.googleapis.com", "storage.googleapis.com",
 ]
 instance = {
     "name": "hk-movie-rag-pg",

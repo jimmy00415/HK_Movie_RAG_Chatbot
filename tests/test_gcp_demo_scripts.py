@@ -110,6 +110,7 @@ def test_provision_plan_is_deterministic_exact_and_non_mutating(tmp_path: Path) 
         "artifactregistry.googleapis.com",
         "secretmanager.googleapis.com",
         "sqladmin.googleapis.com",
+        "sql-component.googleapis.com",
         "aiplatform.googleapis.com",
         "storage.googleapis.com",
     ]
@@ -162,7 +163,8 @@ responses = {
     ("services", "list"): [{"config": {"name": name}} for name in [
         "run.googleapis.com", "cloudbuild.googleapis.com",
         "artifactregistry.googleapis.com", "secretmanager.googleapis.com",
-        "sqladmin.googleapis.com", "aiplatform.googleapis.com", "storage.googleapis.com",
+        "sqladmin.googleapis.com", "sql-component.googleapis.com",
+        "aiplatform.googleapis.com", "storage.googleapis.com",
     ]],
     ("iam", "service-accounts", "list"): [
         {"email": f"hk-rag-runtime@{project}.iam.gserviceaccount.com", "disabled": False}
@@ -304,7 +306,7 @@ email = f"hk-rag-runtime@{project}.iam.gserviceaccount.com"
 member = f"serviceAccount:{email}"
 apis = [
     "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
-    "secretmanager.googleapis.com", "sqladmin.googleapis.com",
+    "secretmanager.googleapis.com", "sqladmin.googleapis.com", "sql-component.googleapis.com",
     "aiplatform.googleapis.com", "storage.googleapis.com",
 ]
 bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
@@ -471,6 +473,23 @@ else:
     assert [call["method"] for call in api_calls] == ["POST"]
     assert api_calls[0]["body"]["password"] == "db-secret-value"
     if scenario == "fresh":
+        service_enable_calls = [call for call in calls if call[:2] == ["services", "enable"]]
+        assert service_enable_calls == [
+            [
+                "services",
+                "enable",
+                "run.googleapis.com",
+                "cloudbuild.googleapis.com",
+                "artifactregistry.googleapis.com",
+                "secretmanager.googleapis.com",
+                "sqladmin.googleapis.com",
+                "sql-component.googleapis.com",
+                "aiplatform.googleapis.com",
+                "storage.googleapis.com",
+                "--project=motionexpaiweb",
+                "--quiet",
+            ]
+        ]
         assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 2
         sql_create_calls = [call for call in calls if call[:3] == ["sql", "instances", "create"]]
         assert sql_create_calls == [

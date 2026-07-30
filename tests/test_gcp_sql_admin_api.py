@@ -44,7 +44,8 @@ bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
 apis = [
     "run.googleapis.com", "cloudbuild.googleapis.com",
     "artifactregistry.googleapis.com", "secretmanager.googleapis.com",
-    "sqladmin.googleapis.com", "aiplatform.googleapis.com", "storage.googleapis.com",
+    "sqladmin.googleapis.com", "sql-component.googleapis.com",
+    "aiplatform.googleapis.com", "storage.googleapis.com",
 ]
 responses = {
     ("services", "list"): [{"config": {"name": name}} for name in apis],

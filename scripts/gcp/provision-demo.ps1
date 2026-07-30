@@ -42,6 +42,7 @@ $apis = @(
     'artifactregistry.googleapis.com',
     'secretmanager.googleapis.com',
     'sqladmin.googleapis.com',
+    'sql-component.googleapis.com',
     'aiplatform.googleapis.com',
     'storage.googleapis.com'
 )
