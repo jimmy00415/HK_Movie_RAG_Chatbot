@@ -229,12 +229,12 @@ def markdown_to_flowables(markdown: str, styles: StyleSheet1) -> list[Flowable]:
         if line.startswith("> "):
             _append_paragraph(flowables, paragraph_lines, styles)
             callout = line[2:]
-            if "不可用" in callout:
+            if "警告" in callout:
                 style = styles["unusable"]
-            elif "可用" in callout:
+            elif "核心标准" in callout:
                 style = styles["usable"]
             else:
-                raise ValueError("callouts must include 可用 or 不可用")
+                raise ValueError("callouts must include 核心标准 or 警告")
             flowables.append(Paragraph(format_inline(callout), style))
             continue
         if line.startswith("- "):
@@ -261,10 +261,10 @@ def draw_header_footer(canvas: Canvas, page_number: int) -> None:
     canvas.line(16 * mm, 10 * mm, A4[0] - 16 * mm, 10 * mm)
     canvas.setFillColor(NAVY)
     canvas.setFont(FONT_NAME, 8.5)
-    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 知识增量写作手册 · v2.0")
+    canvas.drawString(16 * mm, A4[1] - 8 * mm, "香港电影 RAG 知识增量写作手册 · v3.0")
     canvas.setFillColor(colors.HexColor("#486581"))
     canvas.setFont(FONT_NAME, 8)
-    canvas.drawRightString(A4[0] - 16 * mm, 6.5 * mm, f"Jimmy Chen · 2026-07-29 · {page_number}/4")
+    canvas.drawRightString(A4[0] - 16 * mm, 6.5 * mm, f"Jimmy Chen · 2026-07-30 · {page_number}/4")
     canvas.restoreState()
 
 

@@ -9,24 +9,24 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE = REPO_ROOT / "docs/playbooks/hk-film-rag-incremental-writing-playbook.md"
 PAGE_BREAK = "<!-- PAGE_BREAK -->"
 PAGE_TITLES = (
-    "# 1｜什么样的电影分析对 RAG 有用",
-    "# 2｜怎样快速写出可用知识块",
-    "# 3｜《最佳拍档》：可用与不可用",
-    "# 4｜直接套用：模板与交付检查",
+    "# 1｜目标：写出 AI 无法凭空生成的分析",
+    "# 2｜看片：把感受变成一手证据",
+    "# 3｜论证：《最佳拍档》示范",
+    "# 4｜交付：一篇专业分析怎样完成",
 )
 BANNED = (
     "A 组",
     "B 组",
-    "N/U/E/A",
-    "CONTEXT",
-    "ACCEPT",
-    "UNRESOLVED",
-    "REJECT",
-    "评分",
-    "分数",
-    "百分比",
-    "通过率",
+    "二元关口",
+    "可用与不可用",
     "加权总分",
+    "通过率",
+    "百分比",
+    "五分钟一小高潮",
+    "低机位车载镜头",
+    "中远景维持人物位置",
+    "卡通化音效",
+    "四部续集",
     "00:xx",
 )
 
@@ -40,38 +40,39 @@ class PlaybookContentContractTest(unittest.TestCase):
         self.assertEqual(len(self.pages), 4)
         self.assertEqual(tuple(page.splitlines()[0] for page in self.pages), PAGE_TITLES)
 
-    def test_copy_uses_only_binary_gate(self) -> None:
-        self.assertIn("可用", self.text)
-        self.assertIn("不可用", self.text)
-        for banned in BANNED:
-            self.assertNotIn(banned, self.text)
-
-    def test_copy_contains_actionable_evidence_rules(self) -> None:
+    def test_copy_centers_original_viewing_and_formal_analysis(self) -> None:
         for required in (
+            "一手观影证据",
             "片源版本",
             "实际时间码",
-            "来源能够打开并支持原声明",
-            "事实、观察、解释",
-            "没有已知事实错误",
-            "一个知识块只解决一个问题",
+            "镜头编号",
+            "场面调度",
+            "摄影与剪辑",
+            "声音",
+            "表演",
+            "叙事与观众位置",
+            "反例",
+            "关系型论点",
         ):
             self.assertIn(required, self.text)
 
-    def test_series_correction_has_human_readable_source(self) -> None:
-        self.assertIn("1982-1989", self.text)
-        self.assertIn("四部续集", self.text)
-        self.assertIn(
-            "https://www.fortunestarentertainment.com/acesgoplacesv.html",
-            self.text,
-        )
+    def test_best_partner_example_is_specific_without_invented_shots(self) -> None:
+        self.assertIn("寻找钻石的线索被设置为女性臀部上的纹身", self.text)
+        self.assertIn("本页示范的是怎样提出专业问题，不替你虚构镜头", self.text)
+        self.assertIn("这不是可直接提交的结论", self.text)
+        self.assertIn("镜头 A【实际时间码／景别／人物位置】", self.text)
+        for unsupported in BANNED:
+            self.assertNotIn(unsupported, self.text)
 
-    def test_unverified_chase_example_is_not_presented_as_observation(self) -> None:
-        self.assertIn("追逐段落在未核验前不可用", self.text)
-        self.assertIn("若核对片源版本、场景和实际时间码后确认", self.text)
-        self.assertNotIn(
-            "在一段追逐中，低角度镜头让车辆和道路边缘占据画面前景",
-            self.text,
-        )
+    def test_copy_sets_professional_fact_boundary(self) -> None:
+        for required in (
+            "事实性错误",
+            "历史主张",
+            "可靠来源",
+            "影片事实、你的观察、你的解释和外部资料",
+            "RAG 只负责检索已经完成的分析",
+        ):
+            self.assertIn(required, self.text)
 
     def test_copy_has_no_unfinished_or_fake_locator(self) -> None:
         self.assertIsNone(
