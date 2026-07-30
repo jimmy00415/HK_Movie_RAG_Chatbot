@@ -164,7 +164,7 @@ This restricted demo behavior does not mutate `rights_status` or `publishable` i
 
 ## API and UI
 
-- `GET /healthz`: public liveness only; no database or secret details.
+- `GET /health`: public liveness only; no database or secret details.
 - `POST /api/session`: accepts the demo code and sets a Secure, HttpOnly, SameSite=Strict cookie.
 - `DELETE /api/session`: removes the cookie.
 - `GET /api/config`: authenticated, returns active release/model/count metadata without secrets.
@@ -224,5 +224,5 @@ The final link is deliverable only when fresh evidence proves:
 - Every returned citation ID belongs to the retrieved passage set.
 - Both known poster routes return the correct image MIME/hash through the authenticated proxy.
 - Unauthenticated chat/poster access is rejected.
-- Cloud Run `/healthz`, authenticated `/api/config`, browser login/chat/poster rendering, and live
+- Cloud Run `/health`, authenticated `/api/config`, browser login/chat/poster rendering, and live
   Vertex generation all pass against the deployed revision.

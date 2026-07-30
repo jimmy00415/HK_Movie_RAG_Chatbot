@@ -107,10 +107,10 @@ uv run python scripts/gcp/live-smoke.py `
 Remove-Item Env:RAG_DEMO_ACCESS_KEY
 ```
 
-The smoke reports redacted JSON and verifies public health, unauthenticated rejection, login,
-active counts/models, one metadata answer, one page-cited answer per PDF, both known WebP posters,
-and logout. The URL is deliverable only after this live smoke passes and a second ingestion run
-proves the active release is idempotent.
+The smoke reports redacted JSON and verifies public `GET /health` liveness, unauthenticated
+rejection, login, active counts/models, one metadata answer, one page-cited answer per PDF, both
+known WebP posters, and logout. The URL is deliverable only after this live smoke passes and a
+second ingestion run proves the active release is idempotent.
 
 ## Cost and cleanup boundary
 

@@ -111,7 +111,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
     public = urllib.request.build_opener()
-    health = _request(public, base_url, "GET", "/healthz", timeout=timeout)
+    health = _request(public, base_url, "GET", "/health", timeout=timeout)
     if health.status != 200 or health.json() != {"status": "ok"}:
         raise SmokeFailure("public health check failed")
     checks["public_health"] = True

@@ -257,11 +257,13 @@ def login(client: TestClient) -> Any:
 
 def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestClient) -> None:
     """Breaks if liveness or static UI leaks project, bucket, model, or demo secrets."""
-    health = client.get("/healthz")
+    health = client.get("/health")
+    reserved_legacy_health = client.get("/healthz")
     page = client.get("/")
 
     assert health.status_code == 200
     assert health.json() == {"status": "ok"}
+    assert reserved_legacy_health.status_code == 404
     assert page.status_code == 200
     assert "restricted technical demo" in page.text
     assert "poster rights not cleared for public publication" in page.text

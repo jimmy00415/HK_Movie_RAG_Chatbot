@@ -336,7 +336,7 @@ def create_app(
     def stylesheet() -> Response:
         return _static_response("styles.css", "text/css; charset=utf-8")
 
-    @application.get("/healthz")
+    @application.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
 

@@ -368,7 +368,7 @@ Commit: `feat: answer grounded movie questions with citations`.
 - Required environment: project/model/DB/bucket settings and `RAG_DEMO_ACCESS_KEY`; a
   domain-separated HMAC key for session cookies is derived from the demo key and neither value
   is ever returned or logged.
-- Public: `/`, `/healthz`, `/api/session`; authenticated: `/api/config`, `/api/chat`,
+- Public: `/`, `/health`, `/api/session`; authenticated: `/api/config`, `/api/chat`,
   `/api/posters/{movie_id}`.
 
 - [ ] **Step 1: Write failing API and poster tests**

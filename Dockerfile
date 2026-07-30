@@ -23,5 +23,5 @@ COPY --from=builder --chown=app:app /app/.venv /app/.venv
 USER app
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
-    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('PORT','8080')+'/healthz',timeout=2).read()"
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.getenv('PORT','8080')+'/health',timeout=2).read()"
 CMD ["sh", "-c", "exec uvicorn hk_movie_rag.demo_api:app --host 0.0.0.0 --port ${PORT:-8080}"]

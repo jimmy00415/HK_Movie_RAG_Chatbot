@@ -772,6 +772,8 @@ def test_container_context_excludes_data_pdfs_and_credentials() -> None:
     assert "uv sync --frozen --no-dev --no-editable" in dockerfile
     assert "USER app" in dockerfile
     assert "${PORT:-8080}" in dockerfile
+    assert "+'/health'" in dockerfile
+    assert "healthz" not in dockerfile
     assert "COPY ." not in dockerfile
     assert "src/**/__pycache__/" in dockerignore
     assert "src/**/*.py[cod]" in dockerignore
@@ -794,7 +796,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         del format, args
 
     def do_GET(self) -> None:
-        if self.path == "/healthz":
+        if self.path == "/health":
             self._json(200, {"status": "ok"})
             return
         if self.path == "/api/config":
@@ -969,7 +971,7 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         exit_code = module.main()
 
     captured = capsys.readouterr()
-    assert exit_code == 0, captured.stderr
+    assert exit_code == 0, captured.err
     assert _SmokeHandler.access_code not in captured.out
     assert _SmokeHandler.access_code not in captured.err
     assert output.is_file()
