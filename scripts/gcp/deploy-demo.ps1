@@ -135,8 +135,12 @@ function New-GcloudStartInfo {
     return $startInfo
 }
 
-function Invoke-Gcloud {
-    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+function Invoke-GcloudResult {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [switch]$AllowFailure,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600
+    )
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = New-GcloudStartInfo -Arguments $Arguments
     try {
@@ -145,7 +149,10 @@ function Invoke-Gcloud {
         }
         $standardOutput = $process.StandardOutput.ReadToEndAsync()
         $standardError = $process.StandardError.ReadToEndAsync()
-        $process.WaitForExit()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill($true)
+            throw "gcloud command exceeded its redacted $TimeoutSeconds-second deadline"
+        }
         $output = $standardOutput.GetAwaiter().GetResult()
         $errorOutput = $standardError.GetAwaiter().GetResult()
         $exitCode = $process.ExitCode
@@ -153,42 +160,165 @@ function Invoke-Gcloud {
     finally {
         $standardOutput = $null
         $standardError = $null
-        $errorOutput = $null
         $process.Dispose()
     }
-    if ($exitCode -ne 0) {
+    if ($exitCode -ne 0 -and -not $AllowFailure) {
         throw "gcloud command failed without exposing command output (exit $exitCode)"
     }
-    return $output
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $output
+        ErrorOutput = $errorOutput
+    }
+}
+
+function Invoke-Gcloud {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600
+    )
+    $result = Invoke-GcloudResult -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    return $result.Output
 }
 
 function Invoke-GcloudJson {
-    param([Parameter(Mandatory = $true)][string[]]$Arguments)
-    $text = Invoke-Gcloud -Arguments ($Arguments + '--format=json')
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600
+    )
+    $text = Invoke-Gcloud -Arguments ($Arguments + '--format=json') -TimeoutSeconds $TimeoutSeconds
     if ([string]::IsNullOrWhiteSpace($text)) {
         throw 'gcloud returned no JSON result'
     }
-    return $text | ConvertFrom-Json
+    return ($text | ConvertFrom-Json)
+}
+
+function Get-GcsObjectDescription {
+    param([Parameter(Mandatory = $true)][string]$Uri)
+    $result = Invoke-GcloudResult -Arguments @(
+        'storage', 'objects', 'describe', $Uri,
+        "--project=$ProjectId",
+        '--format=json'
+    ) -AllowFailure -TimeoutSeconds 300
+    if ($result.ExitCode -eq 0) {
+        if ([string]::IsNullOrWhiteSpace($result.Output)) {
+            throw 'gcloud returned no object description JSON'
+        }
+        return ($result.Output | ConvertFrom-Json)
+    }
+    if ($result.ErrorOutput -match '(?i)(\b404\b|not[ -]?found)') {
+        return $null
+    }
+    throw "gcloud object lookup failed without exposing command output (exit $($result.ExitCode))"
+}
+
+function Assert-ImmutableReleaseObject {
+    param(
+        [Parameter(Mandatory = $true)][string]$LocalPath,
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$ContentType,
+        [Parameter(Mandatory = $true)][string]$Sha256
+    )
+    $description = Get-GcsObjectDescription -Uri $Uri
+    if ($null -eq $description) {
+        $createResult = Invoke-GcloudResult -Arguments @(
+            'storage', 'cp', $LocalPath, $Uri,
+            "--content-type=$ContentType",
+            '--cache-control=no-store',
+            "--custom-metadata=sha256=$Sha256",
+            '--if-generation-match=0',
+            "--project=$ProjectId",
+            '--quiet'
+        ) -AllowFailure
+        if ($createResult.ExitCode -ne 0) {
+            # A concurrent identical deployment may have won the generation-zero race.
+            $description = Get-GcsObjectDescription -Uri $Uri
+            if ($null -eq $description) {
+                throw 'immutable release object creation failed without a verifiable winner'
+            }
+        }
+        else {
+            $description = Get-GcsObjectDescription -Uri $Uri
+        }
+    }
+    $metadataNames = @($description.metadata.PSObject.Properties.Name | Sort-Object)
+    if (
+        $description.metadata.sha256 -ne $Sha256 -or
+        $metadataNames.Count -ne 1 -or
+        $metadataNames[0] -ne 'sha256' -or
+        [int64]$description.size -ne (Get-Item -LiteralPath $LocalPath).Length -or
+        $description.content_type -ne $ContentType -or
+        $description.cache_control -ne 'no-store'
+    ) {
+        throw 'immutable release object exists with different bytes or metadata'
+    }
+}
+
+function New-LocalStartInfo {
+    param(
+        [Parameter(Mandatory = $true)][string]$Executable,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+    )
+    $command = Get-Command $Executable -ErrorAction Stop
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    if ([System.IO.Path]::GetExtension($command.Source) -eq '.ps1') {
+        $startInfo.FileName = (Get-Process -Id $PID).Path
+        foreach ($hostArgument in @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $command.Source
+        )) {
+            $startInfo.ArgumentList.Add($hostArgument)
+        }
+    }
+    else {
+        $startInfo.FileName = $command.Source
+    }
+    foreach ($argument in $Arguments) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    return $startInfo
 }
 
 function Invoke-Local {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1800
     )
-    Push-Location -LiteralPath $WorkingDirectory
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = New-LocalStartInfo `
+        -Executable $Executable `
+        -Arguments $Arguments `
+        -WorkingDirectory $WorkingDirectory
     try {
-        $output = @(& $Executable @Arguments 2>&1)
-        $exitCode = $LASTEXITCODE
+        if (-not $process.Start()) {
+            throw "$Executable process did not start"
+        }
+        $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        $standardError = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill($true)
+            throw "$Executable exceeded its redacted $TimeoutSeconds-second deadline"
+        }
+        $output = $standardOutput.GetAwaiter().GetResult()
+        $null = $standardError.GetAwaiter().GetResult()
+        $exitCode = $process.ExitCode
     }
     finally {
-        Pop-Location
+        $standardOutput = $null
+        $standardError = $null
+        $process.Dispose()
     }
     if ($exitCode -ne 0) {
         throw "$Executable failed without exposing command output (exit $exitCode)"
     }
-    return ($output -join "`n")
+    return $output
 }
 
 function Assert-ExactBundleContract {
@@ -271,10 +401,10 @@ function Assert-ExactPosterAllowlist {
 }
 
 $trackedStatus = Invoke-Local -Executable 'git' -Arguments @(
-    'status', '--porcelain', '--untracked-files=no'
+    'status', '--porcelain', '--untracked-files=all'
 ) -WorkingDirectory $repoRoot
 if (-not [string]::IsNullOrWhiteSpace($trackedStatus)) {
-    throw 'deployment requires a clean tracked worktree so the image tag identifies its source'
+    throw 'deployment requires a clean worktree so the image tag identifies its source'
 }
 $gitSha = (Invoke-Local -Executable 'git' -Arguments @(
     'rev-parse', '--short=12', 'HEAD'
@@ -318,46 +448,26 @@ if (
 
 $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $bundleSha = (Get-FileHash -LiteralPath $ragBundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
-$null = Invoke-Gcloud -Arguments @(
-    'storage', 'cp', $manifestPath, "gs://$bucket/$manifestObject",
-    '--content-type=application/json',
-    '--cache-control=no-store',
-    "--custom-metadata=sha256=$manifestSha",
-    "--project=$ProjectId",
-    '--quiet'
-)
-$null = Invoke-Gcloud -Arguments @(
-    'storage', 'cp', $ragBundlePath, "gs://$bucket/$bundleObject",
-    '--content-type=application/x-ndjson',
-    '--cache-control=no-store',
-    "--custom-metadata=sha256=$bundleSha",
-    "--project=$ProjectId",
-    '--quiet'
-)
+Assert-ImmutableReleaseObject `
+    -LocalPath $manifestPath `
+    -Uri "gs://$bucket/$manifestObject" `
+    -ContentType 'application/json' `
+    -Sha256 $manifestSha
+Assert-ImmutableReleaseObject `
+    -LocalPath $ragBundlePath `
+    -Uri "gs://$bucket/$bundleObject" `
+    -ContentType 'application/x-ndjson' `
+    -Sha256 $bundleSha
 $null = Invoke-Gcloud -Arguments @(
     'storage', 'rsync', $derivedRoot, "gs://$bucket/$posterPrefix",
     '--recursive',
     '--checksums-only',
+    '--if-generation-match=0',
+    '--content-type=image/webp',
     '--cache-control=private,no-store',
     "--project=$ProjectId",
     '--quiet'
 )
-$remoteManifest = Invoke-GcloudJson -Arguments @(
-    'storage', 'objects', 'describe', "gs://$bucket/$manifestObject",
-    "--project=$ProjectId"
-)
-$remoteBundle = Invoke-GcloudJson -Arguments @(
-    'storage', 'objects', 'describe', "gs://$bucket/$bundleObject",
-    "--project=$ProjectId"
-)
-if (
-    $remoteManifest.metadata.sha256 -ne $manifestSha -or
-    [int64]$remoteManifest.size -ne (Get-Item -LiteralPath $manifestPath).Length -or
-    $remoteBundle.metadata.sha256 -ne $bundleSha -or
-    [int64]$remoteBundle.size -ne (Get-Item -LiteralPath $ragBundlePath).Length
-) {
-    throw 'remote RAG bundle objects do not match their streamed local digests and sizes'
-}
 
 $remotePosterText = Invoke-Gcloud -Arguments @(
     'storage', 'ls', "gs://$bucket/$posterPrefix**",
@@ -365,28 +475,22 @@ $remotePosterText = Invoke-Gcloud -Arguments @(
 )
 $remotePosterObjects = @(
     $remotePosterText -split "`r?`n" |
-        Where-Object { $_ -match '^gs://.+\.webp$' } |
-        Sort-Object -Unique
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim() }
 )
 if ($remotePosterObjects.Count -ne 4545) {
-    throw 'remote poster allowlist does not contain exactly 4,545 WebP objects'
+    throw 'remote poster prefix does not contain exactly 4,545 total objects'
 }
-$remotePosterNames = @(
-    $remotePosterObjects | ForEach-Object { [System.IO.Path]::GetFileName($_) } | Sort-Object
+$expectedPosterObjects = @(
+    Get-ChildItem -LiteralPath $derivedRoot -File |
+        ForEach-Object { "gs://$bucket/$posterPrefix$($_.Name)" } |
+        Sort-Object
 )
-$localPosterNames = @(
-    Get-ChildItem -LiteralPath $derivedRoot -File | ForEach-Object { $_.Name } | Sort-Object
-)
-if (Compare-Object -ReferenceObject $localPosterNames -DifferenceObject $remotePosterNames) {
+if (Compare-Object -ReferenceObject $expectedPosterObjects -DifferenceObject @(
+    $remotePosterObjects | Sort-Object
+)) {
     throw 'remote poster object identities differ from the canonical local allowlist'
 }
-$null = Invoke-Gcloud -Arguments @(
-    'storage', 'objects', 'update', "gs://$bucket/$posterPrefix*.webp",
-    '--content-type=image/webp',
-    '--cache-control=private,no-store',
-    "--project=$ProjectId",
-    '--quiet'
-)
 
 $image = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:$gitSha"
 $null = Invoke-Gcloud -Arguments @(
@@ -397,7 +501,6 @@ $null = Invoke-Gcloud -Arguments @(
 )
 $imageDescription = Invoke-GcloudJson -Arguments @(
     'artifacts', 'docker', 'images', 'describe', $image,
-    "--location=$Region",
     "--project=$ProjectId"
 )
 $imageDigest = $imageDescription.image_summary.digest

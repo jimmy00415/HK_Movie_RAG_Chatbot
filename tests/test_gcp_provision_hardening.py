@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
+_FAKE_SECRET = "fake-password-must-stay-redacted"
+
+
+def _powershell() -> str:
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    if executable is None:
+        pytest.skip("PowerShell is unavailable")
+    return executable
+
+
+def _install_fake_gcloud(tmp_path: Path) -> None:
+    fake = tmp_path / "fake_provision_hardening.py"
+    fake.write_text(
+        r"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+key = tuple(item for item in args if not item.startswith("--"))
+scenario = os.environ["FAKE_SCENARIO"]
+project = "motionexpaiweb"
+email = f"hk-rag-runtime@{project}.iam.gserviceaccount.com"
+member = f"serviceAccount:{email}"
+bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
+secret = "fake-password-must-stay-redacted"
+
+def start_survivor_and_hang():
+    marker = os.environ["FAKE_SURVIVOR_MARKER"]
+    child_code = (
+        "import time; from pathlib import Path; time.sleep(2); "
+        f"Path({marker!r}).write_text('survived', encoding='utf-8')"
+    )
+    subprocess.Popen([sys.executable, "-c", child_code])
+    print(secret, file=sys.stderr, flush=True)
+    time.sleep(30)
+
+if scenario == "process_timeout":
+    start_survivor_and_hang()
+
+apis = [
+    "run.googleapis.com", "cloudbuild.googleapis.com",
+    "artifactregistry.googleapis.com", "secretmanager.googleapis.com",
+    "sqladmin.googleapis.com", "aiplatform.googleapis.com", "storage.googleapis.com",
+]
+instance = {
+    "name": "hk-movie-rag-pg",
+    "databaseVersion": "POSTGRES_16",
+    "region": "us-central1",
+    "settings": {
+        "tier": "db-g1-small",
+        "dataDiskSizeGb": "10",
+        "dataDiskType": "PD_SSD",
+        "availabilityType": "ZONAL",
+        "storageAutoResize": scenario == "sql_auto_resize",
+        "deletionProtectionEnabled": scenario != "sql_deletion_protection",
+    },
+}
+if scenario not in {"sql_auto_resize", "sql_deletion_protection"}:
+    instance["settings"]["storageAutoResize"] = False
+    instance["settings"]["deletionProtectionEnabled"] = True
+
+project_bindings = [
+    {"role": "roles/aiplatform.user", "members": [member]},
+    {"role": "roles/cloudsql.client", "members": [member]},
+]
+if scenario == "extra_iam":
+    project_bindings.append({"role": "roles/viewer", "members": [member]})
+if scenario == "conditional_iam":
+    project_bindings[0]["condition"] = {
+        "title": "unexpected-condition",
+        "expression": "request.time < timestamp('2099-01-01T00:00:00Z')",
+    }
+
+automatic_replication = {"replication": {"automatic": {}}}
+drifted_replication = {
+    "replication": {
+        "userManaged": {"replicas": [{"location": "us-central1"}]}
+    }
+}
+responses = {
+    ("services", "list"): [{"config": {"name": name}} for name in apis],
+    ("iam", "service-accounts", "list"): [
+        {"email": email, "disabled": scenario == "disabled_sa"}
+    ],
+    ("artifacts", "repositories", "list"): [{
+        "name": f"projects/{project}/locations/us-central1/repositories/hk-movie-rag",
+        "format": "DOCKER",
+    }],
+    ("storage", "buckets", "list"): [{
+        "name": bucket,
+        "location": "US-CENTRAL1",
+        "uniform_bucket_level_access": True,
+        "public_access_prevention": "enforced",
+    }],
+    ("sql", "instances", "list"): [instance],
+    ("secrets", "list"): [
+        {"name": f"projects/{project}/secrets/hk-rag-db-password"},
+        {"name": f"projects/{project}/secrets/hk-rag-demo-key"},
+    ],
+    ("secrets", "describe", "hk-rag-db-password"): (
+        drifted_replication if scenario == "secret_replication" else automatic_replication
+    ),
+    ("secrets", "describe", "hk-rag-demo-key"): automatic_replication,
+    ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}],
+    ("secrets", "versions", "access", "latest"): secret,
+    ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
+    ("sql", "users", "list"): [{"name": "hk_rag_app", "type": "BUILT_IN"}],
+    ("projects", "get-iam-policy", project): {"bindings": project_bindings},
+    ("storage", "buckets", "get-iam-policy", f"gs://{bucket}"): {
+        "bindings": [{"role": "roles/storage.objectViewer", "members": [member]}]
+    },
+    ("secrets", "get-iam-policy", "hk-rag-db-password"): {
+        "bindings": [
+            {"role": "roles/secretmanager.secretAccessor", "members": [member]}
+        ]
+    },
+    ("secrets", "get-iam-policy", "hk-rag-demo-key"): {
+        "bindings": [
+            {"role": "roles/secretmanager.secretAccessor", "members": [member]}
+        ]
+    },
+}
+
+if key == ("sql", "users", "set-password", "hk_rag_app"):
+    supplied = sys.stdin.readline().rstrip("\r\n")
+    assert supplied == secret
+    if scenario == "stdin_timeout":
+        start_survivor_and_hang()
+    print("{}")
+elif key in responses:
+    value = responses[key]
+    print(value if isinstance(value, str) else json.dumps(value))
+else:
+    print(json.dumps({"unexpected": args}), file=sys.stderr)
+    raise SystemExit(9)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "gcloud.ps1").write_text(
+        f'& "{sys.executable}" "{fake}" @args\nexit $LASTEXITCODE\n',
+        encoding="utf-8",
+    )
+
+
+def _run_apply(
+    tmp_path: Path,
+    scenario: str,
+    *,
+    process_timeout_seconds: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    _install_fake_gcloud(tmp_path)
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+    env["FAKE_SCENARIO"] = scenario
+    env["FAKE_SURVIVOR_MARKER"] = str(tmp_path / "survivor.txt")
+    command = [
+        _powershell(),
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        str(PROVISION),
+        "-ProjectId",
+        "motionexpaiweb",
+        "-Region",
+        "us-central1",
+        "-Apply",
+    ]
+    if process_timeout_seconds is not None:
+        command.extend(["-ProcessTimeoutSeconds", str(process_timeout_seconds)])
+    return subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=25,
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("disabled_sa", "runtime service account exists but is disabled"),
+        (
+            "extra_iam",
+            "runtime service account project IAM has extra or conditional roles",
+        ),
+        (
+            "conditional_iam",
+            "runtime service account project IAM has extra or conditional roles",
+        ),
+        (
+            "secret_replication",
+            "secret hk-rag-db-password does not use exact automatic replication",
+        ),
+        (
+            "sql_auto_resize",
+            "Cloud SQL instance exists with incompatible immutable demo configuration",
+        ),
+        (
+            "sql_deletion_protection",
+            "Cloud SQL instance exists with incompatible immutable demo configuration",
+        ),
+    ],
+)
+def test_apply_rejects_security_and_cloud_sql_drift(
+    tmp_path: Path,
+    scenario: str,
+    expected_error: str,
+) -> None:
+    result = _run_apply(tmp_path, scenario)
+
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert expected_error in combined
+    assert '"status":"applied"' not in result.stdout
+    assert _FAKE_SECRET not in combined
+
+
+@pytest.mark.parametrize("scenario", ["process_timeout", "stdin_timeout"])
+def test_apply_times_out_kills_the_process_tree_and_redacts_output(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    started = time.monotonic()
+    result = _run_apply(tmp_path, scenario, process_timeout_seconds=1)
+    elapsed = time.monotonic() - started
+
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert elapsed < 15
+    assert "gcloud command timed out after 1 seconds without exposing command output" in combined
+    assert _FAKE_SECRET not in combined
+    time.sleep(2.5)
+    assert not (tmp_path / "survivor.txt").exists()
+
+
+def test_current_gcloud_sdk_supports_prompted_sql_password_input() -> None:
+    gcloud = shutil.which("gcloud")
+    if gcloud is None:
+        pytest.skip("gcloud is unavailable")
+
+    result = subprocess.run(
+        [gcloud, "sql", "users", "set-password", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=90,
+    )
+
+    assert result.returncode == 0, result.stderr
+    synopsis = result.stdout.split("DESCRIPTION", 1)[0]
+    assert "--prompt-for-password" in synopsis

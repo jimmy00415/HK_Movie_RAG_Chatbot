@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -10,9 +13,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
@@ -80,12 +84,12 @@ def test_provision_plan_is_deterministic_exact_and_non_mutating(tmp_path: Path) 
         "storage_gb": 10,
         "storage_type": "SSD",
         "availability_type": "ZONAL",
+        "storage_auto_resize": False,
+        "deletion_protection": True,
     }
     assert first["database"] == "hk_movie_rag"
     assert first["database_user"] == "hk_rag_app"
-    assert first["release_bucket"] == (
-        "motionexpaiweb-880586285913-hk-movie-rag-release"
-    )
+    assert first["release_bucket"] == ("motionexpaiweb-880586285913-hk-movie-rag-release")
     assert first["artifact_registry"] == "hk-movie-rag"
     assert first["runtime_service_account"] == (
         "hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com"
@@ -124,7 +128,7 @@ responses = {
         "sqladmin.googleapis.com", "aiplatform.googleapis.com", "storage.googleapis.com",
     ]],
     ("iam", "service-accounts", "list"): [
-        {"email": f"hk-rag-runtime@{project}.iam.gserviceaccount.com"}
+        {"email": f"hk-rag-runtime@{project}.iam.gserviceaccount.com", "disabled": False}
     ],
     ("artifacts", "repositories", "list"): [{
         "name": f"projects/{project}/locations/us-central1/repositories/hk-movie-rag",
@@ -141,15 +145,20 @@ responses = {
         "region": "us-central1", "settings": {
             "tier": "db-g1-small", "dataDiskSizeGb": "10",
             "dataDiskType": "PD_SSD", "availabilityType": "ZONAL",
+            "storageAutoResize": False, "deletionProtectionEnabled": True,
         },
     }],
     ("secrets", "list"): [
-        {"name": f"projects/{project}/secrets/hk-rag-db-password"},
-        {"name": f"projects/{project}/secrets/hk-rag-demo-key"},
+        {"name": f"projects/{project}/secrets/hk-rag-db-password", "replication": {"automatic": {}}},
+        {"name": f"projects/{project}/secrets/hk-rag-demo-key", "replication": {"automatic": {}}},
     ],
     ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}],
+    ("secrets", "versions", "access", "latest"): "db-secret-value",
+    ("secrets", "describe", "hk-rag-db-password"): {"replication": {"automatic": {}}},
+    ("secrets", "describe", "hk-rag-demo-key"): {"replication": {"automatic": {}}},
     ("sql", "databases", "list"): [{"name": "hk_movie_rag"}],
     ("sql", "users", "list"): [{"name": "hk_rag_app", "type": "BUILT_IN"}],
+    ("sql", "users", "set-password", "hk_rag_app"): {},
     ("projects", "get-iam-policy", project): {"bindings": [
         {"role": "roles/aiplatform.user", "members": [member]},
         {"role": "roles/cloudsql.client", "members": [member]},
@@ -168,7 +177,10 @@ if key not in responses:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
     raise SystemExit(9)
 print("gcloud informational stderr", file=sys.stderr)
-print(json.dumps(responses[key]))
+if key == ("sql", "users", "set-password", "hk_rag_app"):
+    assert sys.stdin.readline().rstrip("\\r\\n") == "db-secret-value"
+value = responses[key]
+print(value if isinstance(value, str) else json.dumps(value))
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -208,9 +220,10 @@ print(json.dumps(responses[key]))
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "db-secret-value" not in result.stdout + result.stderr
     assert json.loads(result.stdout)["status"] == "applied"
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-    mutating = {
+    forbidden_mutating = {
         ("services", "enable"),
         ("iam", "service-accounts", "create"),
         ("artifacts", "repositories", "create"),
@@ -218,9 +231,175 @@ print(json.dumps(responses[key]))
         ("sql", "instances", "create"),
         ("secrets", "create"),
         ("sql", "databases", "create"),
-        ("sql", "users", "create"),
     }
-    assert not any(tuple(call[: len(prefix)]) == prefix for call in calls for prefix in mutating)
+    assert not any(
+        tuple(call[: len(prefix)]) == prefix for call in calls for prefix in forbidden_mutating
+    )
+    password_calls = [call for call in calls if call[:3] == ["sql", "users", "set-password"]]
+    assert len(password_calls) == 1
+    assert "--prompt-for-password" in password_calls[0]
+    assert all(not argument.startswith("--password") for call in calls for argument in call)
+    assert all("db-secret-value" not in argument for call in calls for argument in call)
+
+
+@pytest.mark.parametrize("scenario", ["fresh", "partial"])
+def test_provision_apply_converges_fresh_and_partial_without_secret_argv(
+    tmp_path: Path, scenario: str
+) -> None:
+    fake = tmp_path / "fake_provision.py"
+    fake.write_text(
+        r"""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+key = tuple(item for item in args if not item.startswith("--"))
+scenario = os.environ["FAKE_SCENARIO"]
+project = "motionexpaiweb"
+email = f"hk-rag-runtime@{project}.iam.gserviceaccount.com"
+member = f"serviceAccount:{email}"
+apis = [
+    "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
+    "secretmanager.googleapis.com", "sqladmin.googleapis.com",
+    "aiplatform.googleapis.com", "storage.googleapis.com",
+]
+bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
+instance = {
+    "name": "hk-movie-rag-pg", "databaseVersion": "POSTGRES_16",
+    "region": "us-central1", "connectionName": f"{project}:us-central1:hk-movie-rag-pg",
+    "settings": {
+        "tier": "db-g1-small", "dataDiskSizeGb": "10", "dataDiskType": "PD_SSD",
+        "availabilityType": "ZONAL", "storageAutoResize": False,
+        "deletionProtectionEnabled": True,
+    },
+}
+bucket_value = {
+    "name": bucket, "location": "US-CENTRAL1", "uniform_bucket_level_access": True,
+    "public_access_prevention": "enforced",
+}
+secret_value = {"replication": {"automatic": {}}}
+unconditional_project = {"bindings": [
+    {"role": "roles/aiplatform.user", "members": [member]},
+    {"role": "roles/cloudsql.client", "members": [member]},
+]}
+unconditional_bucket = {"bindings": [
+    {"role": "roles/storage.objectViewer", "members": [member]}
+]}
+unconditional_secret = {"bindings": [
+    {"role": "roles/secretmanager.secretAccessor", "members": [member]}
+]}
+partial = scenario == "partial"
+responses = {
+    ("services", "list"): [{"config": {"name": name}} for name in apis] if partial else [],
+    ("iam", "service-accounts", "list"): [{"email": email, "disabled": False}] if partial else [],
+    ("artifacts", "repositories", "list"): [{
+        "name": f"projects/{project}/locations/us-central1/repositories/hk-movie-rag",
+        "format": "DOCKER",
+    }] if partial else [],
+    ("storage", "buckets", "list"): [bucket_value] if partial else [],
+    ("storage", "buckets", "describe", f"gs://{bucket}"): bucket_value,
+    ("sql", "instances", "list"): [instance] if partial else [],
+    ("sql", "instances", "describe", "hk-movie-rag-pg"): instance,
+    ("secrets", "list"): [
+        {"name": f"projects/{project}/secrets/hk-rag-db-password"},
+        {"name": f"projects/{project}/secrets/hk-rag-demo-key"},
+    ] if partial else [],
+    ("secrets", "describe", "hk-rag-db-password"): secret_value,
+    ("secrets", "describe", "hk-rag-demo-key"): secret_value,
+    ("secrets", "versions", "list"): [{"name": "1", "state": "ENABLED"}] if partial else [],
+    ("secrets", "versions", "access", "latest"): "db-secret-value",
+    ("sql", "databases", "list"): [{"name": "hk_movie_rag"}] if partial else [],
+    ("sql", "users", "list"): [],
+    ("projects", "get-iam-policy", project): unconditional_project if partial else {"bindings": []},
+    ("storage", "buckets", "get-iam-policy", f"gs://{bucket}"): (
+        unconditional_bucket if partial else {"bindings": []}
+    ),
+    ("secrets", "get-iam-policy", "hk-rag-db-password"): (
+        unconditional_secret if partial else {"bindings": []}
+    ),
+    ("secrets", "get-iam-policy", "hk-rag-demo-key"): (
+        unconditional_secret if partial else {"bindings": []}
+    ),
+}
+mutating = {
+    ("services", "enable"), ("iam", "service-accounts", "create"),
+    ("artifacts", "repositories", "create"), ("storage", "buckets", "create"),
+    ("sql", "instances", "create"), ("secrets", "create"),
+    ("secrets", "versions", "add"), ("sql", "databases", "create"),
+    ("sql", "users", "create"), ("sql", "users", "set-password"),
+    ("projects", "add-iam-policy-binding"),
+    ("storage", "buckets", "add-iam-policy-binding"),
+    ("secrets", "add-iam-policy-binding"),
+}
+stdin_kind = None
+if key[:3] == ("secrets", "versions", "add"):
+    value = sys.stdin.read()
+    assert value and "\n" not in value and "\r" not in value
+    stdin_kind = "secret-version"
+elif key[:3] == ("sql", "users", "set-password"):
+    value = sys.stdin.readline().rstrip("\r\n")
+    assert value == "db-secret-value"
+    stdin_kind = "sql-password"
+with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as stream:
+    stream.write(json.dumps({"args": args, "stdin_kind": stdin_kind}) + "\n")
+if key in responses:
+    value = responses[key]
+    print(value if isinstance(value, str) else json.dumps(value))
+elif any(key[:len(prefix)] == prefix for prefix in mutating):
+    print("{}")
+else:
+    print(json.dumps({"unexpected": args}), file=sys.stderr)
+    raise SystemExit(9)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "gcloud.ps1").write_text(
+        f'& "{sys.executable}" "{fake}" @args\nexit $LASTEXITCODE\n', encoding="utf-8"
+    )
+    log = tmp_path / "provision-log.jsonl"
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+    env["FAKE_GCLOUD_LOG"] = str(log)
+    env["FAKE_SCENARIO"] = scenario
+    result = subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(PROVISION),
+            "-ProjectId",
+            "motionexpaiweb",
+            "-Region",
+            "us-central1",
+            "-Apply",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "db-secret-value" not in result.stdout + result.stderr
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    calls = [entry["args"] for entry in entries]
+    assert all(not arg.startswith("--password") for call in calls for arg in call)
+    assert all("db-secret-value" not in arg for call in calls for arg in call)
+    password_calls = [call for call in calls if call[:3] == ["sql", "users", "set-password"]]
+    assert len(password_calls) == 1 and "--prompt-for-password" in password_calls[0]
+    assert [entry["stdin_kind"] for entry in entries].count("sql-password") == 1
+    if scenario == "fresh":
+        assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 2
+        assert any(call[:3] == ["sql", "instances", "create"] for call in calls)
+    else:
+        assert [entry["stdin_kind"] for entry in entries].count("secret-version") == 0
+        assert not any(call[:3] == ["sql", "instances", "create"] for call in calls)
+    assert any(call[:3] == ["sql", "users", "create"] for call in calls)
 
 
 def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: Path) -> None:
@@ -272,6 +451,98 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
     assert "delete" not in serialized.lower()
 
 
+def test_artifact_describe_matches_current_sdk_parser_and_has_no_location_flag() -> None:
+    gcloud = shutil.which("gcloud")
+    if gcloud is None:
+        pytest.skip("gcloud is unavailable")
+    help_result = subprocess.run(
+        [gcloud, "artifacts", "docker", "images", "describe", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    synopsis = help_result.stdout.split("DESCRIPTION", 1)[0]
+    assert "--location" not in synopsis
+    deploy_source = DEPLOY.read_text(encoding="utf-8")
+    describe_block = deploy_source.split("'artifacts', 'docker', 'images', 'describe'", 1)[1].split(
+        ")", 1
+    )[0]
+    assert "--location" not in describe_block
+
+
+def test_deploy_rejects_untracked_provenance_but_ignores_gitignored_outputs(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    script_dir = repo / "scripts" / "gcp"
+    script_dir.mkdir(parents=True)
+    shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
+    (repo / "config").mkdir()
+    (repo / "config" / "rag_demo.yaml").write_text("fixture: true\n", encoding="utf-8")
+    source = repo / "source"
+    source.mkdir()
+    (source / ".gitkeep").write_text("", encoding="utf-8")
+    (repo / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "tests@example.invalid")
+    _git(repo, "config", "user.name", "tests")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fixture")
+    (repo / "ignored").mkdir()
+    (repo / "ignored" / "generated.tmp").write_text("ignored", encoding="utf-8")
+    rogue = repo / "rogue.txt"
+    rogue.write_text("must fail", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "gcloud.ps1").write_text("exit 99\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+
+    dirty = _run_deploy_apply(script_dir / DEPLOY.name, source, env)
+    assert dirty.returncode != 0
+    assert "clean worktree" in dirty.stderr
+
+    rogue.unlink()
+    ignored_only = _run_deploy_apply(script_dir / DEPLOY.name, source, env)
+    assert ignored_only.returncode != 0
+    assert "clean worktree" not in ignored_only.stderr
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def _run_deploy_apply(
+    script: Path, source: Path, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            "-ProjectId",
+            "motionexpaiweb",
+            "-Region",
+            "us-central1",
+            "-SourceRoot",
+            str(source),
+            "-Apply",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+    )
+
+
 def test_powershell_scripts_parse_without_execution() -> None:
     for script in (PROVISION, DEPLOY):
         command = (
@@ -305,11 +576,22 @@ def test_container_context_excludes_data_pdfs_and_credentials() -> None:
     assert "USER app" in dockerfile
     assert "${PORT:-8080}" in dockerfile
     assert "COPY ." not in dockerfile
+    assert "src/**/__pycache__/" in dockerignore
+    assert "src/**/*.py[cod]" in dockerignore
+
+
+def _webp_bytes(color: tuple[int, int, int]) -> bytes:
+    stream = io.BytesIO()
+    Image.new("RGB", (3, 2), color).save(stream, format="WEBP", lossless=True)
+    return stream.getvalue()
 
 
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
-    poster = b"RIFF\x04\x00\x00\x00WEBP"
+    posters: ClassVar[dict[str, bytes]] = {
+        "1978_ZQ_001": _webp_bytes((255, 0, 0)),
+        "1982_ZJPD_001": _webp_bytes((0, 0, 255)),
+    }
 
     def log_message(self, format: str, *args: object) -> None:
         del format, args
@@ -346,12 +628,18 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             if not self._authenticated():
                 self._json(401, {"detail": "authentication required"})
                 return
+            movie_id = self.path.rsplit("/", 1)[-1]
+            poster = self.posters.get(movie_id)
+            if poster is None:
+                self._json(404, {"detail": "not found"})
+                return
             self.send_response(200)
             self.send_header("Content-Type", "image/webp")
-            self.send_header("Content-Length", str(len(self.poster)))
+            self.send_header("Content-Length", str(len(poster)))
             self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-RAG-Rights-Status", "unknown")
             self.end_headers()
-            self.wfile.write(self.poster)
+            self.wfile.write(poster)
             return
         self._json(404, {"detail": "not found"})
 
@@ -415,6 +703,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
             self.send_response(204)
+            self.send_header("Set-Cookie", "rag_demo_session=; Max-Age=0; Path=/; HttpOnly")
             self.end_headers()
             return
         self._json(404, {"detail": "not found"})
@@ -445,30 +734,51 @@ def _smoke_server() -> Iterator[str]:
         server.server_close()
 
 
-def test_live_smoke_executes_full_contract_and_redacts_access_code() -> None:
+def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("task6_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    output = tmp_path / "nested" / "smoke.json"
     with _smoke_server() as base_url:
-        env = os.environ.copy()
-        env["RAG_DEMO_ACCESS_KEY"] = _SmokeHandler.access_code
-        result = subprocess.run(
+        monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+        monkeypatch.setattr(
+            sys,
+            "argv",
             [
-                sys.executable,
                 str(SMOKE),
                 "--base-url",
                 base_url,
                 "--access-code-env",
                 "RAG_DEMO_ACCESS_KEY",
+                "--output",
+                str(output),
             ],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
         )
+        exit_code = module.main()
 
-    assert result.returncode == 0, result.stderr
-    assert _SmokeHandler.access_code not in result.stdout
-    assert _SmokeHandler.access_code not in result.stderr
-    report = json.loads(result.stdout)
+    captured = capsys.readouterr()
+    assert exit_code == 0, captured.stderr
+    assert _SmokeHandler.access_code not in captured.out
+    assert _SmokeHandler.access_code not in captured.err
+    assert output.is_file()
+    assert not list(output.parent.glob(f".{output.name}.*.tmp"))
+    assert output.read_text(encoding="utf-8").strip() == captured.out.strip()
+    report = json.loads(captured.out)
     assert report["passed"] is True
     assert report["access_code"] == "[REDACTED]"
     assert report["checks"] == {
@@ -480,6 +790,8 @@ def test_live_smoke_executes_full_contract_and_redacts_access_code() -> None:
         "metadata_answer": True,
         "poster_aces_go_places": True,
         "poster_drunken_master": True,
+        "post_logout_chat_rejected": True,
+        "post_logout_config_rejected": True,
         "public_health": True,
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,

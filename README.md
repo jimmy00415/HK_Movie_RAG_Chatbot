@@ -93,7 +93,8 @@ $env:RAG_DEMO_ACCESS_KEY = gcloud secrets versions access latest `
   --secret=hk-rag-demo-key --project=motionexpaiweb
 uv run python scripts/gcp/live-smoke.py `
   --base-url 'https://SERVICE-URL.run.app' `
-  --access-code-env RAG_DEMO_ACCESS_KEY
+  --access-code-env RAG_DEMO_ACCESS_KEY `
+  --output 'artifacts/rag-demo/live-smoke.json'
 Remove-Item Env:RAG_DEMO_ACCESS_KEY
 ```
 
@@ -106,7 +107,10 @@ proves the active release is idempotent.
 
 Cloud SQL is the main persistent cost even when Cloud Run scales to zero. GCS, Artifact Registry,
 Vertex embedding/generation, Cloud Build, and Cloud Run add storage or usage-based charges.
-Provisioning therefore requires billing awareness before `-Apply`.
+Provisioning therefore requires billing awareness before `-Apply`. Cloud SQL storage auto-resize
+is disabled and deletion protection is enabled. Cleanup requires a separately reviewed action that
+first disables deletion protection for the exact instance; neither provisioning nor deployment
+performs that destructive transition.
 
 No automated cleanup is included: deletion could remove the only demo database or verified release
 objects. When the demo is no longer needed, separately review the exact Cloud Run service/Job,

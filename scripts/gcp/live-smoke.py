@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -23,6 +26,20 @@ _EXPECTED_COUNTS = {
     "movie_documents": 2,
     "pdf_passages": 6,
     "embeddings": 4664,
+}
+_EXPECTED_POSTERS: dict[str, dict[str, object]] = {
+    "1978_ZQ_001": {
+        "sha256": "a968160d2bafc410199e326a6dba6e357606ca0de8c38e6d0d9afd9caf0f8b3d",
+        "size": 38140,
+        "mime_type": "image/webp",
+        "rights_status": "unknown",
+    },
+    "1982_ZJPD_001": {
+        "sha256": "596ddd1d82855e6b7f3ca4c5e3c58af3655cb78d263cb21679464730dbba5b2b",
+        "size": 41166,
+        "mime_type": "image/webp",
+        "rights_status": "unknown",
+    },
 }
 
 
@@ -51,17 +68,20 @@ def main() -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     checks = _empty_checks()
     report: dict[str, object] = {
         "access_code": "[REDACTED]",
-        "base_url": _validated_base_url(args.base_url),
+        "base_url": "[UNVALIDATED]",
         "checks": checks,
         "passed": False,
         "schema_version": "rag-demo-live-smoke/v1",
     }
+    exit_code = 0
     try:
+        report["base_url"] = _validated_base_url(args.base_url)
         if not _ENV_NAME.fullmatch(args.access_code_env):
             raise SmokeFailure("access-code environment variable name is invalid")
         access_code = os.environ.get(args.access_code_env)
@@ -73,10 +93,18 @@ def main() -> int:
         report["passed"] = True
     except SmokeFailure as exc:
         report["error"] = str(exc)
-        print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-        return 1
-    print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return 0
+        exit_code = 1
+    encoded = _encoded_report(report)
+    if args.output is not None:
+        try:
+            _atomic_write(args.output, f"{encoded}\n")
+        except OSError:
+            report["passed"] = False
+            report["error"] = "output report write failed"
+            encoded = _encoded_report(report)
+            exit_code = 1
+    print(encoded)
+    return exit_code
 
 
 def _execute(base_url: object, access_code: str, timeout: float, checks: dict[str, bool]) -> None:
@@ -168,6 +196,21 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     if logout.status != 204:
         raise SmokeFailure("demo logout failed")
     checks["logout"] = True
+    post_logout_config = _request(authenticated, base_url, "GET", "/api/config", timeout=timeout)
+    if post_logout_config.status != 401:
+        raise SmokeFailure("logout did not revoke config access")
+    checks["post_logout_config_rejected"] = True
+    post_logout_chat = _request(
+        authenticated,
+        base_url,
+        "POST",
+        "/api/chat",
+        payload={"question": "醉拳是哪一年上映？"},
+        timeout=timeout,
+    )
+    if post_logout_chat.status != 401:
+        raise SmokeFailure("logout did not revoke chat access")
+    checks["post_logout_chat_rejected"] = True
 
 
 def _request(
@@ -290,16 +333,26 @@ def _assert_poster(
         f"/api/posters/{urllib.parse.quote(movie_id, safe='')}",
         timeout=timeout,
     )
+    expected = _EXPECTED_POSTERS.get(movie_id)
+    if expected is None:
+        raise SmokeFailure("poster expectation is missing")
     content_type = result.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    cache_control = result.headers.get("Cache-Control", "").lower()
+    cache_directives = {
+        directive.strip().lower()
+        for directive in result.headers.get("Cache-Control", "").split(",")
+        if directive.strip()
+    }
+    rights_status = result.headers.get("X-RAG-Rights-Status", "")
     if (
         result.status != 200
-        or content_type != "image/webp"
+        or content_type != expected["mime_type"]
+        or len(result.body) != expected["size"]
+        or hashlib.sha256(result.body).hexdigest() != expected["sha256"]
         or len(result.body) < 12
         or result.body[:4] != b"RIFF"
         or result.body[8:12] != b"WEBP"
-        or "private" not in cache_control
-        or "no-store" not in cache_control
+        or cache_directives != {"private", "no-store"}
+        or rights_status != expected["rights_status"]
     ):
         raise SmokeFailure("poster proxy contract failed")
 
@@ -315,7 +368,9 @@ def _validated_base_url(raw: str) -> str:
         or parsed.fragment
         or parsed.path not in {"", "/"}
     ):
-        raise SmokeFailure("base URL must be an origin without credentials, path, query, or fragment")
+        raise SmokeFailure(
+            "base URL must be an origin without credentials, path, query, or fragment"
+        )
     if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise SmokeFailure("non-local live smoke requires HTTPS")
     return raw.strip().rstrip("/")
@@ -331,10 +386,33 @@ def _empty_checks() -> dict[str, bool]:
         "metadata_answer": False,
         "poster_aces_go_places": False,
         "poster_drunken_master": False,
+        "post_logout_chat_rejected": False,
+        "post_logout_config_rejected": False,
         "public_health": False,
         "unauthenticated_chat_rejected": False,
         "unauthenticated_poster_rejected": False,
     }
+
+
+def _encoded_report(report: Mapping[str, object]) -> str:
+    return json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    destination = path.resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, raw_temporary = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    temporary = Path(raw_temporary)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
