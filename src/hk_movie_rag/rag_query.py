@@ -3,60 +3,223 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 from urllib.parse import quote
 
 _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
-# This conservative lexical gate is deliberately explicit and bilingual. A deep answer is
-# permitted only when every exactly named target movie has its own retrieved PDF passage.
-_DEEP_ANALYSIS_MARKERS = (
-    "分析",
-    "美學",
-    "美学",
-    "風格",
-    "风格",
-    "鏡頭",
-    "镜头",
-    "燈光",
-    "灯光",
-    "攝影",
-    "摄影",
-    "敘事",
-    "叙事",
-    "主題",
-    "主题",
-    "評論",
-    "评论",
-    "解讀",
-    "解读",
-    "深度",
-    "角色塑造",
-    "人物塑造",
-    "表現手法",
-    "表现手法",
-    "如何呈現",
-    "如何呈现",
-    "視覺",
-    "视觉",
-    "場面調度",
-    "场面调度",
-    "aesthetic",
-    "analysis",
-    "cinematography",
-    "narrative",
-    "style",
-    "theme",
+# This is a positive whitelist, not an attempt to enumerate every possible analytical wording.
+# An exactly named movie without PDF evidence may ask only for these canonical metadata fields.
+_METADATA_INTENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "__overview__",
+        (
+            "basic information",
+            "movie information",
+            "film information",
+            "tell me about",
+            "metadata",
+            "information",
+            "details",
+            "基本資料",
+            "基本资料",
+            "基本資訊",
+            "基本信息",
+            "電影資料",
+            "电影资料",
+            "資料",
+            "资料",
+            "資訊",
+            "信息",
+        ),
+    ),
+    ("movie_id", ("movie id", "movie_id", "電影編號", "电影编号")),
+    (
+        "english_title",
+        ("english title", "english name", "英文片名", "英文名"),
+    ),
+    (
+        "chinese_title",
+        ("chinese title", "chinese name", "中文片名", "中文名", "片名", "title"),
+    ),
+    (
+        "release_date",
+        (
+            "release date",
+            "release year",
+            "year released",
+            "when released",
+            "released",
+            "release",
+            "year",
+            "上映日期",
+            "上映年份",
+            "上映時間",
+            "上映时间",
+            "上映",
+            "年份",
+        ),
+    ),
+    (
+        "production_region",
+        (
+            "production region",
+            "country of origin",
+            "region",
+            "產地",
+            "产地",
+            "製作地區",
+            "制作地区",
+            "地區",
+            "地区",
+        ),
+    ),
+    ("director", ("directed", "director", "導演", "导演", "執導", "执导")),
+    (
+        "screenwriter",
+        ("screenwriter", "writer", "編劇", "编剧"),
+    ),
+    (
+        "cast",
+        ("who stars", "actors", "actor", "cast", "stars", "主演", "演員", "演员", "卡司"),
+    ),
+    ("genre", ("movie genre", "film genre", "genre", "類型", "类型")),
+    (
+        "runtime_minutes",
+        ("running time", "how long", "runtime", "duration", "片長", "片长", "時長", "时长"),
+    ),
+    (
+        "production_company",
+        ("production company", "studio", "製作公司", "制作公司", "出品公司"),
+    ),
+    ("data_source", ("data source", "資料來源", "资料来源")),
+    ("language", ("language", "語言", "语言")),
+    ("rating", ("rating", "評分", "评分")),
+)
+_SAFE_METADATA_ENGLISH = frozenset(
+    {
+        "a",
+        "about",
+        "and",
+        "are",
+        "compare",
+        "comparison",
+        "film",
+        "for",
+        "in",
+        "is",
+        "its",
+        "me",
+        "movie",
+        "of",
+        "please",
+        "show",
+        "tell",
+        "the",
+        "this",
+        "was",
+        "were",
+        "what",
+        "when",
+        "which",
+        "who",
+        "with",
+    }
+)
+_SAFE_METADATA_CHINESE = (
+    "我想知道",
+    "告訴我",
+    "告诉我",
+    "什麼時候",
+    "什么时候",
+    "哪一年",
+    "有哪些",
+    "請問",
+    "请问",
+    "這部",
+    "这部",
+    "該片",
+    "该片",
+    "相關",
+    "相关",
+    "比較",
+    "比较",
+    "列出",
+    "提供",
+    "顯示",
+    "显示",
+    "使用",
+    "名單",
+    "名单",
+    "甚麼",
+    "什么",
+    "何時",
+    "何时",
+    "多久",
+    "多少",
+    "還有",
+    "还有",
+    "電影",
+    "电影",
+    "影片",
+    "可以",
+    "能否",
+    "一部",
+    "有誰",
+    "有谁",
+    "以及",
+    "和",
+    "及",
+    "與",
+    "与",
+    "的",
+    "是",
+    "為",
+    "为",
+    "由",
+    "誰",
+    "谁",
+    "哪",
+    "幾",
+    "几",
+    "有",
+    "呢",
+    "嗎",
+    "吗",
+    "呀",
+    "了",
+)
+_CANONICAL_METADATA_FIELDS = frozenset(
+    {
+        "movie_id",
+        "chinese_title",
+        "english_title",
+        "release_date",
+        "production_region",
+        "director",
+        "screenwriter",
+        "cast",
+        "genre",
+        "runtime_minutes",
+        "production_company",
+        "data_source",
+        "language",
+        "rating",
+    }
 )
 _BRACKETED_TOKEN = re.compile(r"\[([^\[\]\r\n]+)\]")
 _MARKDOWN_LINK = re.compile(r"\[[^\[\]\r\n]+\]\([^\r\n)]+\)")
-_URL = re.compile(
-    r"(?i)(?:\b[a-z][a-z0-9+.-]*://|\bwww\.|"
-    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z]{2,63}(?:[/?:#][^\s\]]*)?|"
-    r"(?<!\S)/(?:[a-z0-9._~-]+/?)+)"
+_URI_SCHEME = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")
+_DOMAIN = re.compile(
+    r"(?i)\b(?:www\.|(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+)"
+    r"[a-z]{2,63}(?:[/?:#][^\s<>]*)?"
 )
+_PATH_REFERENCE = re.compile(
+    r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+"
+)
+_HTML_LINK = re.compile(r"(?is)<\s*a\b[^>]*>|\b(?:href|src)\s*=")
 
 
 class QueryValidationError(ValueError):
@@ -215,14 +378,14 @@ class QueryService:
                 movies=(),
             )
 
-        blocked_evidence = _metadata_only_deep_targets(normalized, evidence)
+        evidence, blocked_evidence = _metadata_target_policy(normalized, evidence)
         if blocked_evidence:
             citation_ids = tuple(passage.passage_id for passage in blocked_evidence)
             citations = _build_citations(citation_ids, blocked_evidence)
             markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
             return ChatAnswer(
                 answer_markdown=(
-                    "目前只有結構化電影資料，不能提供沒有深度文檔支持的分析。"
+                    "目前只有結構化電影資料，現有欄位不足以支持這個問題。"
                     f"{markers}"
                 ),
                 citations=citations,
@@ -368,15 +531,25 @@ def _validated_generated_answer(
     if not citation_ids:
         raise GroundingError("uncited generated claim")
 
-    if _URL.search(answer_markdown) or _MARKDOWN_LINK.search(answer_markdown):
-        raise GroundingError("generated answer contains a URL or Markdown link")
     markers = {f"[{citation_id}]" for citation_id in citation_ids}
+    without_declared_citations = answer_markdown
+    for marker in markers:
+        without_declared_citations = without_declared_citations.replace(marker, "")
+    if (
+        _MARKDOWN_LINK.search(without_declared_citations)
+        or _HTML_LINK.search(without_declared_citations)
+    ):
+        raise GroundingError("generated answer contains a URL or Markdown link")
     inline_ids = _BRACKETED_TOKEN.findall(answer_markdown)
     if any(token not in known for token in inline_ids):
         raise GroundingError("unknown citation ID")
     if set(inline_ids) != set(citation_ids):
         raise GroundingError("inline citations do not exactly match declared citation IDs")
-    without_citations = _BRACKETED_TOKEN.sub("", answer_markdown)
+    without_citations = answer_markdown
+    for citation_id in set(inline_ids):
+        without_citations = without_citations.replace(f"[{citation_id}]", "")
+    if _contains_uri_or_path(without_citations):
+        raise GroundingError("generated answer contains a URL or Markdown link")
     if not any(character.isalnum() for character in without_citations):
         raise GroundingError("generated answer has no substantive text")
     for line in answer_markdown.splitlines():
@@ -456,35 +629,147 @@ def _excerpt(body: str, limit: int = 360) -> str:
     return f"{normalized[: limit - 1].rstrip()}…"
 
 
-def _requires_deep_evidence(question: str) -> bool:
-    folded = question.casefold()
-    return any(marker in folded for marker in _DEEP_ANALYSIS_MARKERS)
-
-
-def _metadata_only_deep_targets(
-    question: str, evidence: Sequence[EvidencePassage]
-) -> tuple[EvidencePassage, ...]:
-    if not _requires_deep_evidence(question):
-        return ()
-    exact_targets = _exact_target_movie_ids(question, evidence)
-    if exact_targets:
-        metadata_only = {
-            movie_id
-            for movie_id in exact_targets
-            if not any(
-                passage.movie_id == movie_id and passage.source_kind == "pdf_page"
-                for passage in evidence
-            )
-        }
-        return tuple(
-            passage
-            for passage in evidence
-            if passage.movie_id in metadata_only
-            and passage.source_kind == "movie_metadata"
+def _contains_uri_or_path(text: str) -> bool:
+    return any(
+        pattern.search(text) is not None
+        for pattern in (
+            _URI_SCHEME,
+            _DOMAIN,
+            _PATH_REFERENCE,
         )
-    if all(passage.source_kind == "movie_metadata" for passage in evidence):
-        return tuple(evidence)
-    return ()
+    )
+
+
+def _metadata_target_policy(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[tuple[EvidencePassage, ...], tuple[EvidencePassage, ...]]:
+    """Restrict named metadata-only targets to provable canonical-field lookups.
+
+    The policy is intentionally fail closed: it positively recognizes a small metadata query
+    grammar. Any other wording is refused when an exactly named target lacks its own PDF evidence.
+    """
+    exact_targets = _exact_target_movie_ids(question, evidence)
+    if not exact_targets:
+        return tuple(evidence), ()
+    metadata_only = {
+        movie_id
+        for movie_id in exact_targets
+        if not any(
+            passage.movie_id == movie_id and passage.source_kind == "pdf_page"
+            for passage in evidence
+        )
+    }
+    if not metadata_only:
+        return tuple(evidence), ()
+    blocked_evidence = tuple(
+        passage
+        for passage in evidence
+        if passage.movie_id in metadata_only
+        and passage.source_kind == "movie_metadata"
+    )
+    if {passage.movie_id for passage in blocked_evidence} != metadata_only:
+        raise GroundingError("exact metadata target has no metadata passage")
+
+    requested_fields = _canonical_metadata_intents(question, exact_targets, evidence)
+    if requested_fields is None or not _metadata_fields_cover_targets(
+        requested_fields, metadata_only, blocked_evidence
+    ):
+        return tuple(evidence), blocked_evidence
+
+    target_metadata = tuple(
+        passage
+        for passage in evidence
+        if passage.movie_id in set(exact_targets)
+        and passage.source_kind == "movie_metadata"
+    )
+    if {passage.movie_id for passage in target_metadata} != set(exact_targets):
+        raise GroundingError("exact target has no metadata passage")
+    return target_metadata, ()
+
+
+def _canonical_metadata_intents(
+    question: str,
+    exact_targets: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+) -> frozenset[str] | None:
+    residual = question.casefold()
+    aliases: set[str] = set()
+    for passage in evidence:
+        if passage.movie_id not in exact_targets:
+            continue
+        aliases.update(
+            {
+                passage.movie_id,
+                _movie_text(passage.movie, "chinese_title"),
+                _movie_text(passage.movie, "english_title"),
+            }
+        )
+    for alias in sorted((item for item in aliases if item), key=len, reverse=True):
+        residual, _ = _remove_intent_phrase(residual, alias.casefold())
+
+    requested: set[str] = set()
+    intent_aliases = sorted(
+        (
+            (alias.casefold(), field)
+            for field, field_aliases in _METADATA_INTENT_ALIASES
+            for alias in field_aliases
+        ),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    for alias, field in intent_aliases:
+        residual, found = _remove_intent_phrase(residual, alias)
+        if found:
+            requested.add(field)
+    if not requested:
+        return None
+
+    for phrase in sorted(_SAFE_METADATA_CHINESE, key=len, reverse=True):
+        residual = residual.replace(phrase, " ")
+    word_tokens = re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", residual)
+    for token in word_tokens:
+        if token.isascii() and (token.isdigit() or token in _SAFE_METADATA_ENGLISH):
+            continue
+        return None
+    without_words = re.sub(r"[a-z0-9_]+|[\u3400-\u9fff]+", "", residual)
+    if any(character.isalnum() for character in without_words):
+        return None
+    return frozenset(requested)
+
+
+def _remove_intent_phrase(text: str, phrase: str) -> tuple[str, bool]:
+    if phrase.isascii():
+        pattern = re.compile(rf"(?<![a-z0-9_]){re.escape(phrase)}(?![a-z0-9_])")
+        updated, count = pattern.subn(" ", text)
+        return updated, bool(count)
+    found = phrase in text
+    return text.replace(phrase, " "), found
+
+
+def _metadata_fields_cover_targets(
+    requested_fields: Collection[str],
+    target_ids: set[str],
+    metadata_evidence: Sequence[EvidencePassage],
+) -> bool:
+    required = set(requested_fields) - {"__overview__"}
+    for movie_id in target_ids:
+        present: set[str] = set()
+        for passage in metadata_evidence:
+            if passage.movie_id == movie_id:
+                present.update(_present_metadata_fields(passage.body))
+        if not present or not required.issubset(present):
+            return False
+    return True
+
+
+def _present_metadata_fields(body: str) -> frozenset[str]:
+    present: set[str] = set()
+    for line in body.splitlines():
+        field, separator, value = line.partition(":")
+        normalized = field.strip()
+        if separator and value.strip() and normalized in _CANONICAL_METADATA_FIELDS:
+            present.add(normalized)
+    return frozenset(present)
 
 
 def _exact_target_movie_ids(

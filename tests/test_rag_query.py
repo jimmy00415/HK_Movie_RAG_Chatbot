@@ -34,11 +34,29 @@ def _passage(
     poster_available: bool = False,
     distance: float = 0.2,
 ) -> dict[str, object]:
+    body = f"{chinese_title} 的受控證據：{passage_id}"
+    if passage_kind == "metadata":
+        body = "\n".join(
+            (
+                f"movie_id: {movie_id}",
+                f"chinese_title: {chinese_title}",
+                f"english_title: {english_title}",
+                "release_date: 1978-10-05",
+                "production_region: Hong Kong",
+                "director: 測試導演",
+                "screenwriter: 測試編劇",
+                "cast: 測試演員",
+                "genre: 動作",
+                "runtime_minutes: 100",
+                "production_company: 測試公司",
+                "data_source: fixture",
+            )
+        )
     return {
         "passage_id": passage_id,
         "movie_id": movie_id,
         "passage_kind": passage_kind,
-        "body": f"{chinese_title} 的受控證據：{passage_id}",
+        "body": body,
         "page_number": page_number,
         "document_id": "deep-doc" if passage_kind == "pdf" else None,
         "source_filename": source_filename,
@@ -241,8 +259,7 @@ def test_exact_title_precedes_a_closer_vector_result() -> None:
     service.answer("Aces Go Places / 最佳拍檔的資料")
 
     assert [item.passage_id for item in generator.calls[0][1]] == [
-        "metadata:1982_ZJPD_001",
-        "metadata:other",
+        "metadata:1982_ZJPD_001"
     ]
 
 
@@ -325,6 +342,13 @@ def test_answer_rejects_uncited_generated_claim_line() -> None:
         "圖片位於 gs://private-bucket/poster.webp。[metadata:1978_ZQ_001]",
         "更多資料見 example.com/path。[metadata:1978_ZQ_001]",
         "圖片路徑 /api/posters/movie。[metadata:1978_ZQ_001]",
+        "路徑:/api/poster。[metadata:1978_ZQ_001]",
+        "路徑:../api/poster。[metadata:1978_ZQ_001]",
+        "路徑:./api/poster。[metadata:1978_ZQ_001]",
+        "路徑:(/api/poster)。[metadata:1978_ZQ_001]",
+        "路徑:/海報/醉拳。[metadata:1978_ZQ_001]",
+        "data:text/html,x。[metadata:1978_ZQ_001]",
+        '<a href="/api/poster">資料</a>。[metadata:1978_ZQ_001]',
     ],
 )
 def test_answer_rejects_urls_and_markdown_links(answer_markdown: str) -> None:
@@ -340,6 +364,28 @@ def test_answer_rejects_urls_and_markdown_links(answer_markdown: str) -> None:
 
     with pytest.raises(GroundingError, match="URL or Markdown link"):
         service.answer("問題")
+
+
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        "這是有效的普通句子，沒有外部連結。[metadata:1978_ZQ_001]",
+        "《醉拳》的類型是動作/喜劇。[metadata:1978_ZQ_001]",
+        "年份是 1978；片長是 100 分鐘。[metadata:1978_ZQ_001]",
+    ],
+)
+def test_answer_allows_plain_prose_and_punctuation(answer_markdown: str) -> None:
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, *_ = _service(
+        [passage], answer_markdown, ("metadata:1978_ZQ_001",)
+    )
+
+    assert service.answer("醉拳的基本資料").answer_markdown == answer_markdown
 
 
 def test_answer_rejects_citation_markers_without_substantive_text() -> None:
@@ -509,6 +555,109 @@ def test_exact_metadata_only_target_is_not_upgraded_by_unrelated_pdf(
     assert "目前只有結構化電影資料" in result.answer_markdown
     assert [citation.citation_id for citation in result.citations] == ["metadata:no-deep"]
     assert [movie.movie_id for movie in result.movies] == ["no-deep"]
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "無間道透過色彩傳達了甚麼？",
+        "無間道的畫面如何營造張力？",
+        "無間道導演用了甚麼手法？",
+        "How does Infernal Affairs use colour to convey emotion?",
+    ],
+)
+def test_metadata_only_exact_target_refuses_every_non_whitelisted_intent(
+    question: str,
+) -> None:
+    target_metadata = _passage(
+        "metadata:ia",
+        "2002_IA_001",
+        chinese_title="無間道",
+        english_title="Infernal Affairs",
+    )
+    unrelated_pdf = _passage(
+        "pdf:unrelated:p1",
+        "unrelated",
+        chinese_title="其他深度電影",
+        english_title="Unrelated Deep Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="unrelated.pdf",
+        distance=0.001,
+    )
+    service, _, _, generator = _service(
+        [unrelated_pdf, target_metadata],
+        "不應借用其他電影的內容。[pdf:unrelated:p1]",
+        ("pdf:unrelated:p1",),
+    )
+
+    result = service.answer(question)
+
+    assert "目前只有結構化電影資料" in result.answer_markdown
+    assert [citation.citation_id for citation in result.citations] == ["metadata:ia"]
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "無間道是哪一年上映？",
+        "無間道的導演是誰？",
+        "無間道的主演有哪些？",
+        "What is the runtime of Infernal Affairs?",
+        "Who stars in Infernal Affairs?",
+        "Tell me the basic information about Infernal Affairs.",
+    ],
+)
+def test_metadata_only_exact_target_allows_present_canonical_metadata_intents(
+    question: str,
+) -> None:
+    target_metadata = _passage(
+        "metadata:ia",
+        "2002_IA_001",
+        chinese_title="無間道",
+        english_title="Infernal Affairs",
+    )
+    unrelated_pdf = _passage(
+        "pdf:unrelated:p1",
+        "unrelated",
+        chinese_title="其他深度電影",
+        english_title="Unrelated Deep Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="unrelated.pdf",
+        distance=0.001,
+    )
+    service, _, _, generator = _service(
+        [unrelated_pdf, target_metadata],
+        "結構化資料可以回答。[metadata:ia]",
+        ("metadata:ia",),
+    )
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == "結構化資料可以回答。[metadata:ia]"
+    assert [item.passage_id for item in generator.calls[0][1]] == ["metadata:ia"]
+
+
+@pytest.mark.parametrize("question", ["無間道使用甚麼語言？", "What is its rating, 無間道?"])
+def test_metadata_whitelist_still_refuses_fields_absent_from_the_passage(question: str) -> None:
+    target_metadata = _passage(
+        "metadata:ia",
+        "2002_IA_001",
+        chinese_title="無間道",
+        english_title="Infernal Affairs",
+    )
+    service, _, _, generator = _service(
+        [target_metadata],
+        "模型不應補完缺失欄位。[metadata:ia]",
+        ("metadata:ia",),
+    )
+
+    result = service.answer(question)
+
+    assert "目前只有結構化電影資料" in result.answer_markdown
     assert generator.calls == []
 
 
