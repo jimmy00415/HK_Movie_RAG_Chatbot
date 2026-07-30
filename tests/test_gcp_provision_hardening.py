@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -191,9 +192,60 @@ responses = {
     },
 }
 
+if scenario == "secret_omitted_bindings":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
+        "etag": "ACAB"
+    }
+    responses[("secrets", "get-iam-policy", "hk-rag-demo-key")] = {
+        "etag": "ACAB"
+    }
+elif scenario == "all_null_bindings":
+    responses[("projects", "get-iam-policy", project)] = {
+        "etag": "ACAB", "bindings": None
+    }
+    responses[("storage", "buckets", "get-iam-policy", f"gs://{bucket}")] = {
+        "etag": "ACAB", "bindings": None
+    }
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
+        "etag": "ACAB", "bindings": None
+    }
+    responses[("secrets", "get-iam-policy", "hk-rag-demo-key")] = {
+        "etag": "ACAB", "bindings": None
+    }
+elif scenario == "bucket_extra_iam":
+    responses[("storage", "buckets", "get-iam-policy", f"gs://{bucket}")][
+        "bindings"
+    ].append({"role": "roles/storage.admin", "members": [member]})
+elif scenario == "bucket_conditional_iam":
+    responses[("storage", "buckets", "get-iam-policy", f"gs://{bucket}")][
+        "bindings"
+    ][0]["condition"] = {"title": "unexpected", "expression": "true"}
+elif scenario == "secret_extra_iam":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")][
+        "bindings"
+    ].append({"role": "roles/secretmanager.admin", "members": [member]})
+elif scenario == "secret_conditional_iam":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")][
+        "bindings"
+    ][0]["condition"] = {"title": "unexpected", "expression": "true"}
+elif scenario == "malformed_iam":
+    responses[("secrets", "get-iam-policy", "hk-rag-db-password")] = {
+        "etag": "ACAB", "bindings": [{"role": "roles/secretmanager.secretAccessor"}]
+    }
+
+mutating = {
+    ("projects", "add-iam-policy-binding"),
+    ("storage", "buckets", "add-iam-policy-binding"),
+    ("secrets", "add-iam-policy-binding"),
+}
+with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(args) + "\n")
+
 if key in responses:
     value = responses[key]
     print(value if isinstance(value, str) else json.dumps(value))
+elif any(key[:len(prefix)] == prefix for prefix in mutating):
+    print("{}")
 else:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
     raise SystemExit(9)
@@ -218,6 +270,7 @@ def _run_apply(
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_SCENARIO"] = scenario
     env["FAKE_SURVIVOR_MARKER"] = str(tmp_path / "survivor.txt")
+    env["FAKE_GCLOUD_LOG"] = str(tmp_path / "gcloud-log.jsonl")
     command = [
         _powershell(),
         "-NoLogo",
@@ -282,6 +335,69 @@ def _run_apply(
     ],
 )
 def test_apply_rejects_security_and_cloud_sql_drift(
+    tmp_path: Path,
+    scenario: str,
+    expected_error: str,
+) -> None:
+    result = _run_apply(tmp_path, scenario)
+
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert expected_error in combined
+    assert '"status":"applied"' not in result.stdout
+    assert _FAKE_SECRET not in combined
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_binding_count"),
+    [
+        ("secret_omitted_bindings", 2),
+        ("all_null_bindings", 5),
+    ],
+)
+def test_apply_treats_omitted_or_null_iam_bindings_as_empty_policy(
+    tmp_path: Path,
+    scenario: str,
+    expected_binding_count: int,
+) -> None:
+    result = _run_apply(tmp_path, scenario)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["status"] == "applied"
+    calls = [
+        json.loads(line)
+        for line in (tmp_path / "gcloud-log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    iam_adds = [
+        call
+        for call in calls
+        if call[:2] == ["projects", "add-iam-policy-binding"]
+        or call[:3] == ["storage", "buckets", "add-iam-policy-binding"]
+        or call[:2] == ["secrets", "add-iam-policy-binding"]
+    ]
+    assert len(iam_adds) == expected_binding_count
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("bucket_extra_iam", "release bucket IAM has extra or conditional runtime bindings"),
+        (
+            "bucket_conditional_iam",
+            "release bucket IAM has extra or conditional runtime bindings",
+        ),
+        (
+            "secret_extra_iam",
+            "secret hk-rag-db-password IAM has extra or conditional runtime bindings",
+        ),
+        (
+            "secret_conditional_iam",
+            "secret hk-rag-db-password IAM has extra or conditional runtime bindings",
+        ),
+        ("malformed_iam", "secret hk-rag-db-password IAM policy has malformed bindings"),
+    ],
+)
+def test_apply_rejects_present_extra_conditional_or_malformed_iam_bindings(
     tmp_path: Path,
     scenario: str,
     expected_error: str,

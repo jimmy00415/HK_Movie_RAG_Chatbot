@@ -501,6 +501,46 @@ function Ensure-Secret {
     }
 }
 
+function Get-IamPolicyBindings {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()][object]$Policy,
+        [Parameter(Mandatory = $true)][string]$PolicyName
+    )
+    if ($null -eq $Policy -or $Policy -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "$PolicyName IAM policy has malformed bindings"
+    }
+    $bindingsProperty = $Policy.PSObject.Properties['bindings']
+    if ($null -eq $bindingsProperty -or $null -eq $bindingsProperty.Value) {
+        return
+    }
+    $bindings = @($bindingsProperty.Value)
+    foreach ($binding in $bindings) {
+        if ($null -eq $binding) {
+            throw "$PolicyName IAM policy has malformed bindings"
+        }
+        $roleProperty = $binding.PSObject.Properties['role']
+        $membersProperty = $binding.PSObject.Properties['members']
+        if (
+            $null -eq $roleProperty -or
+            $roleProperty.Value -isnot [string] -or
+            [string]::IsNullOrWhiteSpace([string]$roleProperty.Value) -or
+            $null -eq $membersProperty
+        ) {
+            throw "$PolicyName IAM policy has malformed bindings"
+        }
+        $members = @($membersProperty.Value)
+        if (
+            $members.Count -eq 0 -or
+            @($members | Where-Object {
+                $_ -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$_)
+            }).Count -gt 0
+        ) {
+            throw "$PolicyName IAM policy has malformed bindings"
+        }
+    }
+    return $bindings
+}
+
 function Ensure-ProjectRoles {
     $requiredRoles = @('roles/aiplatform.user', 'roles/cloudsql.client')
     $member = "serviceAccount:$serviceAccount"
@@ -508,7 +548,9 @@ function Ensure-ProjectRoles {
         'projects', 'get-iam-policy', $ProjectId,
         "--project=$ProjectId"
     )
-    $memberBindings = @($policy.bindings | Where-Object { $_.members -contains $member })
+    $bindings = @(Get-IamPolicyBindings -Policy $policy `
+        -PolicyName 'runtime service account project')
+    $memberBindings = @($bindings | Where-Object { $_.members -contains $member })
     foreach ($binding in $memberBindings) {
         if (
             $binding.role -notin $requiredRoles -or
@@ -538,7 +580,8 @@ function Ensure-SecretRole {
         "--project=$ProjectId"
     )
     $member = "serviceAccount:$serviceAccount"
-    $memberBindings = @($policy.bindings | Where-Object { $_.members -contains $member })
+    $bindings = @(Get-IamPolicyBindings -Policy $policy -PolicyName "secret $Name")
+    $memberBindings = @($bindings | Where-Object { $_.members -contains $member })
     if ($memberBindings | Where-Object {
         $_.role -ne 'roles/secretmanager.secretAccessor' -or
         $null -ne $_.PSObject.Properties['condition']
@@ -563,7 +606,8 @@ function Ensure-BucketRole {
         "--project=$ProjectId"
     )
     $member = "serviceAccount:$serviceAccount"
-    $memberBindings = @($policy.bindings | Where-Object { $_.members -contains $member })
+    $bindings = @(Get-IamPolicyBindings -Policy $policy -PolicyName 'release bucket')
+    $memberBindings = @($bindings | Where-Object { $_.members -contains $member })
     if ($memberBindings | Where-Object {
         $_.role -ne 'roles/storage.objectViewer' -or
         $null -ne $_.PSObject.Properties['condition']
