@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hk-movie-rag"
+version = "0.1.0"
+description = "Governed Hong Kong movie RAG data foundation"
+requires-python = ">=3.11"
+dependencies = [
+  "google-auth>=2.26,<3",
+  "google-cloud-storage==3.13.0",
+  "openpyxl==3.1.5",
+  "Pillow==11.3.0",
+  "pydantic>=2.9",
+  "pyarrow==21.0.0",
+  "PyYAML>=6.0.2",
+  "jsonschema==4.25.1",
+]
+
+[project.scripts]
+hk-movie-rag = "hk_movie_rag.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "python-hcl2==8.1.2",
+  "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
