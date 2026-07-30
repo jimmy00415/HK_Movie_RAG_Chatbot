@@ -62,10 +62,12 @@ pwsh scripts/gcp/deploy-demo.ps1 `
 ```
 
 Provisioning is create-if-absent and fails on incompatible drift. It generates the database and
-demo secrets cryptographically, sends secret versions through stdin, creates no service-account
-key file, and prints no secret value. The database password is written through the official Cloud
-SQL Admin HTTPS API with an in-memory request body; it is never passed to `gcloud` or a child-process
-argument. Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, uploads
+demo secrets cryptographically and writes canonical 43-byte versions through the official Secret
+Manager HTTPS API with in-memory request bodies. Exact legacy CRLF versions are replaced only after
+read-back verification and then disabled, not destroyed. No service-account key file or secret
+value is printed. The database password is written through the official Cloud SQL Admin HTTPS API
+with an in-memory request body; it is never passed to `gcloud` or a child-process argument.
+Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, uploads
 only private release objects, and submits a commit-addressed image context extracted solely from
 `git archive HEAD` into a validated temporary directory. Untracked and ignored workspace files
 cannot enter Cloud Build. Before ingestion it rejects any active execution, starts exactly one Job
