@@ -1,17 +1,363 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
+import urllib.parse
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "scripts" / "gcp" / "deploy-demo.ps1"
+
+_V2_SERVICE_NAME = (
+    "projects/motionexpaiweb/locations/us-central1/services/hk-movie-rag-demo"
+)
+_V2_SERVICE_PATH = f"/v2/{_V2_SERVICE_NAME}"
+_V2_OPERATION_PREFIX = "/v2/projects/motionexpaiweb/locations/us-central1/operations/"
+_OLD_REVISION = "hk-movie-rag-demo-00004-old"
+_NEW_REVISION = "hk-movie-rag-demo-00006-new"
+_SERVICE_URL = "https://hk-movie-rag-demo-abc-uc.a.run.app"
+_TEST_BEARER = "offline-cloud-run-v2-test-token"
+
+
+class _FakeCloudRunV2:
+    """Real loopback HTTP boundary for the PowerShell Cloud Run v2 client."""
+
+    def __init__(self, scenario: str, event_log: Path) -> None:
+        self.scenario = scenario
+        self.event_log = event_log
+        self.state = "prior"
+        self.pending_target: str | None = None
+        self.service_get_count = 0
+        self.operation_get_counts: dict[str, int] = {}
+        self.concurrent_etag = False
+        controller = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                controller._handle_get(self)
+
+            def do_PATCH(self) -> None:
+                controller._handle_patch(self)
+
+            def log_message(self, _format: str, *args: object) -> None:
+                del args
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def origin(self) -> str:
+        host, port = self.server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _record(self, **values: object) -> None:
+        event = {"tool": "cloud_run_v2", **values}
+        with self.event_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+    @staticmethod
+    def _send(
+        handler: http.server.BaseHTTPRequestHandler,
+        status: int,
+        value: object,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        body = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        for name, header_value in (headers or {}).items():
+            handler.send_header(name, header_value)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def _authorized(self, handler: http.server.BaseHTTPRequestHandler) -> bool:
+        return handler.headers.get("Authorization") == f"Bearer {_TEST_BEARER}"
+
+    def _current_etag(self) -> str:
+        if self.concurrent_etag:
+            return "fixture-etag-concurrent"
+        if self.state == "prior":
+            return "fixture-etag-prior"
+        if self.state == "candidate":
+            return "fixture-etag-candidate"
+        return "fixture-etag-rollback"
+
+    def _service(self) -> dict[str, object]:
+        revision = _OLD_REVISION if self.state in {"prior", "rollback"} else _NEW_REVISION
+        generation = {"prior": "8", "candidate": "9", "rollback": "10"}[self.state]
+        target: dict[str, object] = {
+            "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+            "revision": revision,
+            "percent": 100,
+        }
+        value: dict[str, object] = {
+            "name": _V2_SERVICE_NAME,
+            "generation": generation,
+            "observedGeneration": generation,
+            "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
+            "latestCreatedRevision": f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}",
+            "latestReadyRevision": f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}",
+            "traffic": [dict(target)],
+            "trafficStatuses": [dict(target, uri=_SERVICE_URL)],
+            "uri": _SERVICE_URL,
+            "etag": self._current_etag(),
+        }
+        if self.service_get_count == 1 and self.state == "prior":
+            if self.scenario == "v2-pre-etag-missing":
+                value.pop("etag")
+            elif self.scenario == "v2-pre-etag-bool":
+                value["etag"] = True
+            elif self.scenario == "v2-pre-generation-mismatch":
+                value["observedGeneration"] = "7"
+            elif self.scenario == "v2-pre-reconciling":
+                value["reconciling"] = True
+            elif self.scenario == "v2-pre-reconciling-string":
+                value["reconciling"] = "false"
+            elif self.scenario == "v2-pre-terminal-failed":
+                value["terminalCondition"] = {"state": "CONDITION_FAILED"}
+            elif self.scenario == "v2-pre-traffic-object":
+                value["traffic"] = dict(target)
+            elif self.scenario == "v2-pre-status-object":
+                value["trafficStatuses"] = dict(target, uri=_SERVICE_URL)
+            elif self.scenario == "v2-pre-string-percent":
+                value["traffic"] = [dict(target, percent="100")]
+            elif self.scenario == "v2-pre-floating":
+                value["traffic"] = [
+                    {
+                        "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST",
+                        "revision": _OLD_REVISION,
+                        "percent": 100,
+                    }
+                ]
+            elif self.scenario == "v2-pre-tagged":
+                value["traffic"] = [dict(target, tag="stable")]
+            elif self.scenario == "v2-pre-status-mismatch":
+                value["trafficStatuses"] = [
+                    dict(target, revision=_NEW_REVISION, uri=_SERVICE_URL)
+                ]
+            elif self.scenario == "v2-pre-latest-mismatch":
+                value["latestReadyRevision"] = (
+                    f"{_V2_SERVICE_NAME}/revisions/hk-movie-rag-demo-00005-stale"
+                )
+            elif self.scenario == "v2-pre-url-mismatch":
+                value["uri"] = "https://changed-abc-uc.a.run.app"
+        if self.scenario == "v2-post-readback-etag-missing" and self.state == "candidate":
+            value.pop("etag")
+        if self.scenario == "rollback-verification-mismatch" and self.state == "rollback":
+            value["traffic"] = [dict(target, revision=_NEW_REVISION)]
+        return value
+
+    def _handle_get(self, handler: http.server.BaseHTTPRequestHandler) -> None:
+        if not self._authorized(handler):
+            self._record(method="GET", path=handler.path, auth_valid=False)
+            self._send(handler, 401, {"error": "unauthorized"})
+            return
+        parsed = urllib.parse.urlsplit(handler.path)
+        if parsed.path == _V2_SERVICE_PATH and not parsed.query:
+            self.service_get_count += 1
+            if (
+                self.scenario == "v2-concurrent-before-rollback"
+                and self.state == "candidate"
+                and self.service_get_count >= 3
+            ):
+                self.concurrent_etag = True
+            if (
+                self.scenario == "v2-promotion-same-state-etag-race"
+                and self.state == "candidate"
+                and self.service_get_count >= 2
+            ):
+                self.concurrent_etag = True
+            if (
+                self.scenario == "v2-post-validation-same-state-etag-race"
+                and self.state == "candidate"
+                and self.service_get_count >= 3
+            ):
+                self.concurrent_etag = True
+            if (
+                self.scenario == "v2-rollback-same-state-etag-race"
+                and self.state == "rollback"
+                and self.service_get_count >= 4
+            ):
+                self.concurrent_etag = True
+            if (
+                self.scenario == "v2-rollback-post-validation-same-state-etag-race"
+                and self.state == "rollback"
+                and self.service_get_count >= 5
+            ):
+                self.concurrent_etag = True
+            self._record(
+                method="GET",
+                resource="service",
+                state=self.state,
+                auth_valid=True,
+            )
+            self._send(handler, 200, self._service())
+            return
+        if parsed.path.startswith(_V2_OPERATION_PREFIX) and not parsed.query:
+            operation_id = parsed.path.removeprefix(_V2_OPERATION_PREFIX)
+            expected_id = "op-promote" if self.pending_target == _NEW_REVISION else "op-rollback"
+            count = self.operation_get_counts.get(operation_id, 0) + 1
+            self.operation_get_counts[operation_id] = count
+            self._record(
+                method="GET",
+                resource="operation",
+                operation=operation_id,
+                auth_valid=True,
+            )
+            if operation_id != expected_id or self.pending_target is None:
+                self._send(handler, 404, {"error": "unknown operation"})
+                return
+            if self.scenario == "v2-promotion-operation-timeout" and operation_id == "op-promote":
+                self._send(handler, 200, {"name": parsed.path.removeprefix("/v2/")})
+                return
+            if count == 1:
+                self._send(handler, 200, {"name": parsed.path.removeprefix("/v2/")})
+                return
+            if self.scenario == "v2-promotion-operation-failure" and operation_id == "op-promote":
+                self._send(
+                    handler,
+                    200,
+                    {
+                        "name": parsed.path.removeprefix("/v2/"),
+                        "done": True,
+                        "error": {
+                            "code": 13,
+                            "message": "LEAK-ME-operation fixture-etag-prior",
+                        },
+                    },
+                )
+                return
+            if self.scenario == "v2-promotion-operation-done-string" and operation_id == "op-promote":
+                self._send(
+                    handler,
+                    200,
+                    {"name": parsed.path.removeprefix("/v2/"), "done": "true"},
+                )
+                return
+            self.state = "candidate" if self.pending_target == _NEW_REVISION else "rollback"
+            self.pending_target = None
+            self._send(
+                handler,
+                200,
+                {
+                    "name": parsed.path.removeprefix("/v2/"),
+                    "done": True,
+                    "response": self._service(),
+                },
+            )
+            return
+        self._record(method="GET", path=handler.path, auth_valid=True)
+        self._send(handler, 404, {"error": "unexpected path"})
+
+    def _handle_patch(self, handler: http.server.BaseHTTPRequestHandler) -> None:
+        if not self._authorized(handler):
+            self._record(method="PATCH", auth_valid=False, accepted=False)
+            self._send(handler, 401, {"error": "unauthorized"})
+            return
+        parsed = urllib.parse.urlsplit(handler.path)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        try:
+            length = int(handler.headers.get("Content-Length", "0"))
+            if length < 1 or length > 16_384:
+                raise ValueError("invalid content length")
+            body = json.loads(handler.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            self._record(method="PATCH", auth_valid=True, accepted=False, request_valid=False)
+            self._send(handler, 400, {"error": "invalid JSON"})
+            return
+        body_keys = sorted(body) if isinstance(body, dict) else []
+        traffic = body.get("traffic") if isinstance(body, dict) else None
+        entry = traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
+        target_revision = entry.get("revision") if isinstance(entry, dict) else None
+        request_valid = (
+            parsed.path == _V2_SERVICE_PATH
+            and query
+            == {
+                "allowMissing": ["false"],
+                "forceNewRevision": ["false"],
+                "updateMask": ["traffic"],
+            }
+            and isinstance(body, dict)
+            and set(body) == {"name", "etag", "traffic"}
+            and body.get("name") == _V2_SERVICE_NAME
+            and body.get("etag") == self._current_etag()
+            and isinstance(entry, dict)
+            and set(entry) == {"type", "revision", "percent"}
+            and entry.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+            and target_revision in {_NEW_REVISION, _OLD_REVISION}
+            and type(entry.get("percent")) is int
+            and entry.get("percent") == 100
+        )
+        summary = {
+            "method": "PATCH",
+            "auth_valid": True,
+            "body_keys": body_keys,
+            "traffic_keys": sorted(entry) if isinstance(entry, dict) else [],
+            "target_revision": target_revision,
+            "percent": entry.get("percent") if isinstance(entry, dict) else None,
+            "allocation_type": entry.get("type") if isinstance(entry, dict) else None,
+            "etag_matched": body.get("etag") == self._current_etag()
+            if isinstance(body, dict)
+            else False,
+            "request_valid": request_valid,
+        }
+        if not request_valid:
+            self._record(**summary, accepted=False)
+            self._send(handler, 400, {"error": "invalid conditional traffic request"})
+            return
+        if self.scenario == "v2-promotion-redirect" and target_revision == _NEW_REVISION:
+            self._record(**summary, accepted=False, redirected=True)
+            self._send(
+                handler,
+                302,
+                {"error": "redirect forbidden"},
+                headers={"Location": "http://example.invalid/token-steal"},
+            )
+            return
+        if (
+            self.scenario in {"promotion-failure", "v2-promotion-conflict"}
+            and target_revision == _NEW_REVISION
+        ) or (
+            self.scenario in {"rollback-failure", "v2-concurrent-rollback-race"}
+            and target_revision == _OLD_REVISION
+        ):
+            self._record(**summary, accepted=False, conflict=True)
+            self._send(
+                handler,
+                409,
+                {
+                    "error": (
+                        "LEAK-ME-http-body offline-cloud-run-v2-test-token "
+                        "fixture-etag-candidate"
+                    )
+                },
+            )
+            return
+        self.pending_target = str(target_revision)
+        operation_id = "op-promote" if target_revision == _NEW_REVISION else "op-rollback"
+        operation_name = (
+            "projects/motionexpaiweb/locations/us-central1/operations/" + operation_id
+        )
+        self._record(**summary, accepted=True)
+        self._send(handler, 200, {"name": operation_name})
 
 
 def _powershell() -> str:
@@ -145,11 +491,14 @@ bundle_dir = pathlib.Path(os.environ["FAKE_BUNDLE_DIR"])
 manifest_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_release_manifest.json"
 bundle_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
 new_revision = "hk-movie-rag-demo-00006-new"
-default_revision = "hk-movie-rag-demo-00001-test"
 old_revision = "hk-movie-rag-demo-00004-old"
 immutable_image = (
     "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + "a" * 64
 )
+instance_connection = "motionexpaiweb:us-central1:hk-movie-rag-pg"
+service_account = "hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com"
+relevance_digest = "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+authority_digest = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
 
 def object_value(uri):
     local = bundle_dir / ("rag_release_manifest.json" if uri == manifest_uri else "rag_bundle.jsonl")
@@ -261,27 +610,52 @@ elif key[:2] == ("builds", "submit"):
 elif key[:4] == ("artifacts", "docker", "images", "describe"):
     value = {"image_summary": {"digest": "sha256:" + "a" * 64}}
 elif key[:3] == ("secrets", "versions", "list"):
-    if key[3] != "hk-rag-demo-key":
+    secret_name = key[3]
+    if secret_name not in {"hk-rag-db-password", "hk-rag-demo-key"}:
         print("unexpected secret inventory", file=sys.stderr)
         raise SystemExit(9)
+    list_count = sum(
+        event["tool"] == "gcloud"
+        and event["args"][:4] == ["secrets", "versions", "list", secret_name]
+        for event in prior
+    )
+    version_number = "5" if secret_name == "hk-rag-db-password" else "3"
+    if list_count > 0 and (
+        scenario == "db-secret-version-changed-before-promotion"
+        and secret_name == "hk-rag-db-password"
+        or scenario == "demo-secret-version-changed-before-promotion"
+        and secret_name == "hk-rag-demo-key"
+    ):
+        version_number = "6" if secret_name == "hk-rag-db-password" else "4"
     version = {
-        "name": "projects/880586285913/secrets/hk-rag-demo-key/versions/3",
+        "name": f"projects/880586285913/secrets/{secret_name}/versions/{version_number}",
         "state": "ENABLED",
     }
-    if scenario == "secret-version-ambiguous":
+    scenario_applies = (
+        scenario.startswith("db-secret-version-") and secret_name == "hk-rag-db-password"
+    ) or (
+        scenario.startswith("secret-version-") and secret_name == "hk-rag-demo-key"
+    )
+    if scenario_applies and scenario.endswith("ambiguous"):
         value = [
             version,
             {
-                "name": "projects/880586285913/secrets/hk-rag-demo-key/versions/4",
+                "name": f"projects/880586285913/secrets/{secret_name}/versions/9",
                 "state": "ENABLED",
             },
         ]
-    elif scenario == "secret-version-disabled":
+    elif scenario_applies and scenario.endswith("disabled"):
         version["state"] = "DISABLED"
         value = [version]
-    elif scenario == "secret-version-malformed":
-        version["name"] = "projects/880586285913/secrets/hk-rag-demo-key/versions/latest"
+    elif scenario_applies and scenario.endswith("malformed"):
+        version["name"] = f"projects/880586285913/secrets/{secret_name}/versions/latest"
         value = [version]
+    elif scenario_applies and scenario.endswith("object"):
+        value = version
+    elif scenario_applies and scenario.endswith("scalar"):
+        value = "not-an-array"
+    elif scenario_applies and scenario.endswith("null"):
+        value = None
     else:
         value = [version]
 elif key[:3] == ("sql", "instances", "describe"):
@@ -360,72 +734,402 @@ elif key[:2] == ("run", "deploy"):
             "--set-secrets",
         ):
             require_separate_argv(flag)
-    value = {}
-elif key[:3] == ("run", "services", "update-traffic"):
-    value = {}
-elif key[:3] == ("run", "services", "describe"):
-    annotations = {"run.googleapis.com/invoker-iam-disabled": "true"}
-    if scenario == "service-annotation-false":
-        annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
-    elif scenario == "service-annotation-missing":
-        annotations = {}
-    traffic_updated = any(
-        event["tool"] == "gcloud"
-        and event["args"][:4]
-        == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
-        and "--to-latest" in event["args"]
-        for event in prior
-    )
-    if scenario == "pinned-old-traffic" and not traffic_updated:
-        latest_created = new_revision
-        latest_ready = "hk-movie-rag-demo-00005-stale"
-        traffic = [{"revisionName": old_revision, "percent": 100}]
-    else:
-        latest_created = new_revision if scenario.startswith("service-") else default_revision
-        latest_ready = latest_created
-        traffic = [{"revisionName": latest_ready, "percent": 100}]
-    if scenario == "pinned-old-traffic" and traffic_updated:
-        latest_created = new_revision
-        latest_ready = new_revision
-        traffic = [{"revisionName": new_revision, "percent": 100}]
-    elif scenario == "service-latest-mismatch":
-        latest_created = new_revision
-        latest_ready = "hk-movie-rag-demo-00005-stale"
-        traffic = [{"revisionName": latest_created, "percent": 100}]
-    elif scenario == "service-traffic-old":
-        traffic = [{"revisionName": old_revision, "percent": 100}]
-    elif scenario == "service-traffic-split":
-        traffic = [
-            {"revisionName": latest_ready, "percent": 90},
-            {"revisionName": old_revision, "percent": 10},
-        ]
-    elif scenario == "service-traffic-tagged":
-        traffic = [{"revisionName": latest_ready, "percent": 100, "tag": "stable"}]
+    deploy_candidate = new_revision
+    if scenario == "deploy-candidate-equals-prior":
+        deploy_candidate = old_revision
+    elif scenario == "deploy-candidate-outside-service":
+        deploy_candidate = "other-service-00006-new"
+    elif scenario == "deploy-candidate-readback-mismatch":
+        deploy_candidate = "hk-movie-rag-demo-00007-output"
+    deploy_generation = 8
+    deploy_observed_generation = 8
+    deploy_ready = "True"
+    deploy_invoker_disabled = "true"
+    deploy_conditions: object = [{"type": "Ready", "status": deploy_ready}]
+    if scenario == "deploy-result-stale-generation":
+        deploy_observed_generation = 7
+    elif scenario == "deploy-result-not-ready":
+        deploy_conditions = [{"type": "Ready", "status": "False"}]
+    elif scenario == "deploy-result-ready-bool":
+        deploy_conditions = [{"type": "Ready", "status": True}]
+    elif scenario == "deploy-result-conditions-object":
+        deploy_conditions = {"type": "Ready", "status": "True"}
+    elif scenario == "deploy-result-annotation-bool":
+        deploy_invoker_disabled = True
     value = {
-        "metadata": {"annotations": annotations},
+        "metadata": {
+            "name": "hk-movie-rag-demo",
+            "generation": deploy_generation,
+            "annotations": {
+                "run.googleapis.com/invoker-iam-disabled": deploy_invoker_disabled,
+            },
+        },
         "status": {
             "url": "https://hk-movie-rag-demo-abc-uc.a.run.app",
+            "observedGeneration": deploy_observed_generation,
+            "conditions": deploy_conditions,
+            "latestCreatedRevisionName": deploy_candidate,
+        },
+    }
+    if scenario == "deploy-result-array-singleton":
+        value = [value]
+    elif scenario == "deploy-result-scalar":
+        value = "invalid-deploy-result"
+    elif scenario == "deploy-result-null":
+        value = None
+elif key[:3] == ("run", "services", "update-traffic"):
+    target = next((item for item in args if item.startswith("--to-revisions=")), "")
+    if scenario == "promotion-failure" and target == f"--to-revisions={new_revision}=100":
+        print("simulated promotion failure", file=sys.stderr)
+        raise SystemExit(8)
+    if scenario == "rollback-failure" and target == f"--to-revisions={old_revision}=100":
+        print("simulated rollback failure", file=sys.stderr)
+        raise SystemExit(8)
+    value = {}
+elif key[:3] == ("run", "services", "describe"):
+    describe_count = sum(
+        event["tool"] == "gcloud"
+        and event["args"][:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
+        for event in prior
+    )
+    deployed = any(
+        event["tool"] == "gcloud"
+        and event["args"][:3] == ["run", "deploy", "hk-movie-rag-demo"]
+        for event in prior
+    )
+    promoted = any(
+        (
+            event["tool"] == "gcloud"
+            and event["args"][:4]
+            == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+            and f"--to-revisions={new_revision}=100" in event["args"]
+        )
+        or (
+            event["tool"] == "cloud_run_v2"
+            and event.get("method") == "PATCH"
+            and event.get("target_revision") == new_revision
+            and event.get("accepted") is True
+        )
+        for event in prior
+    )
+    rolled_back = any(
+        (
+            event["tool"] == "gcloud"
+            and event["args"][:4]
+            == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+            and f"--to-revisions={old_revision}=100" in event["args"]
+        )
+        or (
+            event["tool"] == "cloud_run_v2"
+            and event.get("method") == "PATCH"
+            and event.get("target_revision") == old_revision
+            and event.get("accepted") is True
+        )
+        for event in prior
+    )
+    annotations = {"run.googleapis.com/invoker-iam-disabled": "true"}
+    if describe_count == 0 and scenario == "pre-service-annotation-false":
+        annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
+    elif describe_count == 0 and scenario == "pre-service-annotation-missing":
+        annotations = {}
+    if deployed and not promoted and scenario == "service-annotation-false":
+        annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
+    elif deployed and not promoted and scenario == "service-annotation-missing":
+        annotations = {}
+    url = "https://hk-movie-rag-demo-abc-uc.a.run.app"
+    if describe_count == 0 and scenario == "pre-service-url-path-spoof":
+        url = "https://evil.example/path.run.app"
+    if deployed and not promoted and scenario == "service-url-invalid":
+        url = "http://invalid.example"
+
+    if promoted and not rolled_back and scenario == "post-url-mismatch":
+        url = "https://changed-abc-uc.a.run.app"
+    if rolled_back and scenario == "rollback-url-mismatch":
+        url = "https://changed-abc-uc.a.run.app"
+
+    generation = 7 if describe_count == 0 else 8
+    observed_generation = generation
+    service_ready = "True"
+    if describe_count == 0 and scenario == "pre-service-stale-generation":
+        observed_generation = 6
+    elif describe_count == 0 and scenario == "pre-service-not-ready":
+        service_ready = "False"
+    elif deployed and not promoted and scenario == "candidate-service-stale-generation":
+        observed_generation = 7
+    elif deployed and not promoted and scenario == "candidate-service-not-ready":
+        service_ready = "False"
+    elif promoted and not rolled_back and scenario == "post-service-stale-generation":
+        observed_generation = 7
+    elif promoted and not rolled_back and scenario == "post-service-not-ready":
+        service_ready = "False"
+    elif rolled_back and scenario == "rollback-service-not-ready":
+        service_ready = "False"
+    if describe_count == 0 and scenario == "pre-service-ready-bool":
+        service_ready = True
+    if describe_count == 0 and scenario == "pre-service-annotation-bool":
+        annotations["run.googleapis.com/invoker-iam-disabled"] = True
+
+    if describe_count == 0:
+        latest_created = old_revision
+        latest_ready = old_revision
+        traffic = [{
+            "revisionName": old_revision,
+            "percent": 100,
+            "tag": None,
+            "latestRevision": None,
+        }]
+        if scenario == "prior-traffic-missing":
+            traffic = []
+        elif scenario == "prior-traffic-split":
+            traffic = [
+                {"revisionName": old_revision, "percent": 90},
+                {"revisionName": "hk-movie-rag-demo-00003-older", "percent": 10},
+            ]
+        elif scenario == "prior-traffic-tagged":
+            traffic = [{"revisionName": old_revision, "percent": 100, "tag": "stable"}]
+        elif scenario == "prior-traffic-non-100":
+            traffic = [{"revisionName": old_revision, "percent": 99}]
+        elif scenario == "prior-traffic-floating":
+            traffic = [{"revisionName": old_revision, "latestRevision": True, "percent": 100}]
+        elif scenario == "prior-traffic-latest-string":
+            traffic = [{"revisionName": old_revision, "latestRevision": "false", "percent": 100}]
+        elif scenario == "prior-traffic-string-percent":
+            traffic = [{"revisionName": old_revision, "percent": "100"}]
+        elif scenario == "prior-traffic-object":
+            traffic = {"revisionName": old_revision, "percent": 100}
+        elif scenario == "prior-latest-created-outside-service":
+            latest_created = "other-service-00004-old"
+    elif deployed and not promoted:
+        latest_created = new_revision
+        latest_ready = new_revision
+        traffic = [{"revisionName": old_revision, "percent": 100, "latestRevision": None}]
+        if scenario == "candidate-latest-mismatch":
+            latest_ready = "hk-movie-rag-demo-00005-stale"
+        elif scenario == "candidate-prior-traffic-changed":
+            traffic = [{"revisionName": new_revision, "percent": 100}]
+        elif scenario == "candidate-prior-traffic-floating":
+            traffic[0]["latestRevision"] = True
+    elif rolled_back:
+        latest_created = new_revision
+        latest_ready = new_revision
+        traffic = [{"revisionName": old_revision, "percent": 100, "latestRevision": None}]
+        if scenario == "rollback-verification-mismatch":
+            traffic = [{"revisionName": new_revision, "percent": 100}]
+    else:
+        latest_created = new_revision
+        latest_ready = new_revision
+        traffic = [{"revisionName": new_revision, "percent": 100, "latestRevision": None}]
+        if scenario in {
+            "post-state-mismatch",
+            "rollback-failure",
+            "rollback-verification-mismatch",
+            "rollback-url-mismatch",
+            "rollback-service-not-ready",
+            "v2-concurrent-before-rollback",
+            "v2-concurrent-rollback-race",
+            "v2-rollback-same-state-etag-race",
+            "v2-rollback-post-validation-same-state-etag-race",
+        }:
+            traffic = [{"revisionName": old_revision, "percent": 100}]
+        elif scenario == "post-traffic-floating":
+            traffic[0]["latestRevision"] = True
+    service_name = "hk-movie-rag-demo"
+    if describe_count == 0 and scenario == "pre-service-name-mismatch":
+        service_name = "other-service"
+    elif deployed and not promoted and scenario == "candidate-service-name-mismatch":
+        service_name = "other-service"
+    value = {
+        "metadata": {"name": service_name, "generation": generation, "annotations": annotations},
+        "status": {
+            "url": url,
+            "observedGeneration": observed_generation,
+            "conditions": [{"type": "Ready", "status": service_ready}],
             "latestCreatedRevisionName": latest_created,
             "latestReadyRevisionName": latest_ready,
             "traffic": traffic,
         },
     }
+    if describe_count == 0 and scenario == "pre-service-conditions-object":
+        value["status"]["conditions"] = {"type": "Ready", "status": "True"}
+    if describe_count == 0 and scenario == "pre-service-array-singleton":
+        value = [value]
+    elif describe_count == 0 and scenario == "pre-service-scalar":
+        value = "invalid-service"
+    elif deployed and not promoted and scenario == "candidate-service-array-singleton":
+        value = [value]
+    elif promoted and not rolled_back and scenario == "post-service-array-singleton":
+        value = [value]
 elif key[:3] == ("run", "revisions", "describe"):
     requested_revision = key[3]
     revision_name = requested_revision
     ready_status = "True"
     image = immutable_image
+    revision_service_account = service_account
+    cloudsql = instance_connection
+    concurrency = 20
+    timeout = 300
+    ports = [{"containerPort": 8080, "name": "http1"}]
+    resources = {"limits": {"cpu": "1", "memory": "1Gi"}}
+    revision_annotations = {
+        "run.googleapis.com/cloudsql-instances": cloudsql,
+        "autoscaling.knative.dev/maxScale": "3",
+    }
+    command = None
+    container_args = None
+    volume_mounts = None
+    volumes = None
+    plain_env = {
+        "GOOGLE_CLOUD_PROJECT": project,
+        "VERTEX_LOCATION": "global",
+        "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
+        "RAG_EMBEDDING_DIMENSION": "768",
+        "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
+        "RAG_RELEASE_BUCKET": bucket,
+        "RAG_RELEVANCE_POLICY_SHA256": relevance_digest,
+        "RAG_POSTER_AUTHORITY_SHA256": authority_digest,
+        "DB_NAME": "hk_movie_rag",
+        "DB_USER": "hk_rag_app",
+        "INSTANCE_CONNECTION_NAME": instance_connection,
+    }
+    secret_env = {
+        "DB_PASSWORD": {"name": "hk-rag-db-password", "key": "5"},
+        "RAG_DEMO_ACCESS_KEY": {"name": "hk-rag-demo-key", "key": "3"},
+    }
     if scenario == "revision-name-mismatch":
         revision_name = old_revision
     elif scenario == "revision-not-ready":
         ready_status = "False"
     elif scenario == "revision-image-mismatch":
         image = image.replace("a" * 64, "b" * 64)
+    elif scenario == "revision-service-account-mismatch":
+        revision_service_account = "wrong@motionexpaiweb.iam.gserviceaccount.com"
+    elif scenario == "revision-cloudsql-mismatch":
+        cloudsql = "motionexpaiweb:us-central1:wrong-instance"
+        revision_annotations["run.googleapis.com/cloudsql-instances"] = cloudsql
+    elif scenario == "revision-env-mismatch":
+        plain_env["RAG_RELEVANCE_POLICY_SHA256"] = "0" * 64
+    elif scenario == "revision-secret-mismatch":
+        secret_env["DB_PASSWORD"]["key"] = "latest"
+    elif scenario == "revision-concurrency-mismatch":
+        concurrency = 19
+    elif scenario == "revision-timeout-mismatch":
+        timeout = 299
+    elif scenario == "revision-port-mismatch":
+        ports = [{"containerPort": 8081, "name": "http1"}]
+    elif scenario == "revision-port-name-mismatch":
+        ports = [{"containerPort": 8080, "name": "wrong"}]
+    elif scenario == "revision-cpu-mismatch":
+        resources["limits"]["cpu"] = "1000m"
+    elif scenario == "revision-memory-mismatch":
+        resources["limits"]["memory"] = "2Gi"
+    elif scenario == "revision-max-scale-mismatch":
+        revision_annotations["autoscaling.knative.dev/maxScale"] = "4"
+    elif scenario == "revision-min-scale-present":
+        revision_annotations["autoscaling.knative.dev/minScale"] = "0"
+    elif scenario == "revision-secret-alias-present":
+        revision_annotations["run.googleapis.com/secrets"] = (
+            "alias:projects/880586285913/secrets/hk-rag-db-password"
+        )
+    elif scenario == "revision-secret-alias-null":
+        revision_annotations["run.googleapis.com/secrets"] = None
+    elif scenario == "revision-ready-bool":
+        ready_status = True
+    elif scenario == "revision-image-bool":
+        image = True
+    elif scenario == "revision-service-account-bool":
+        revision_service_account = True
+    elif scenario == "revision-cloudsql-bool":
+        revision_annotations["run.googleapis.com/cloudsql-instances"] = True
+    elif scenario == "revision-max-scale-bool":
+        revision_annotations["autoscaling.knative.dev/maxScale"] = True
+    elif scenario == "revision-cpu-bool":
+        resources["limits"]["cpu"] = True
+    elif scenario == "revision-memory-bool":
+        resources["limits"]["memory"] = True
+    elif scenario == "revision-port-name-bool":
+        ports = [{"containerPort": 8080, "name": True}]
+    elif scenario == "revision-plain-env-bool":
+        plain_env["GOOGLE_CLOUD_PROJECT"] = True
+    elif scenario == "revision-secret-name-bool":
+        secret_env["DB_PASSWORD"]["name"] = True
+    elif scenario == "revision-secret-key-number":
+        secret_env["DB_PASSWORD"]["key"] = 5
+    elif scenario == "revision-command-present":
+        command = ["python"]
+    elif scenario == "revision-args-present":
+        container_args = ["-m", "other"]
+    elif scenario == "revision-volume-present":
+        volumes = [{"name": "unexpected"}]
+    elif scenario == "revision-volume-mount-present":
+        volume_mounts = [{"name": "unexpected", "mountPath": "/unexpected"}]
+    revision_describe_count = sum(
+        event["tool"] == "gcloud"
+        and event["args"][:3] == ["run", "revisions", "describe"]
+        for event in prior
+    )
+    generation = 8
+    observed_generation = 8
+    if scenario == "revision-stale-generation":
+        observed_generation = 7
+    if scenario == "post-revision-config-mismatch" and revision_describe_count > 0:
+        resources["limits"]["memory"] = "2Gi"
+    env = [{"name": name, "value": value} for name, value in plain_env.items()]
+    env.extend(
+        {
+            "name": name,
+            "valueFrom": {"secretKeyRef": value},
+        }
+        for name, value in secret_env.items()
+    )
+    if scenario == "revision-plain-env-extra-property":
+        env[0]["unexpected"] = True
+    elif scenario == "revision-secret-entry-extra-property":
+        env[-1]["unexpected"] = True
+    elif scenario == "revision-valuefrom-extra-property":
+        env[-1]["valueFrom"]["unexpected"] = True
+    elif scenario == "revision-secretref-extra-property":
+        env[-1]["valueFrom"]["secretKeyRef"]["unexpected"] = True
+    elif scenario == "revision-resources-extra-property":
+        resources["unexpected"] = True
+    elif scenario == "revision-port-extra-property":
+        ports[0]["unexpected"] = True
     value = {
-        "metadata": {"name": revision_name},
-        "spec": {"containers": [{"image": image}]},
-        "status": {"conditions": [{"type": "Ready", "status": ready_status}]},
+        "metadata": {
+            "name": revision_name,
+            "generation": generation,
+            "annotations": revision_annotations,
+        },
+        "spec": {
+            "serviceAccountName": revision_service_account,
+            "containerConcurrency": concurrency,
+            "timeoutSeconds": timeout,
+            "containers": [{
+                "image": image,
+                "ports": ports,
+                "env": env,
+                "resources": resources,
+                **({"command": command} if command is not None else {}),
+                **({"args": container_args} if container_args is not None else {}),
+                **({"volumeMounts": volume_mounts} if volume_mounts is not None else {}),
+            }],
+            **({"volumes": volumes} if volumes is not None else {}),
+        },
+        "status": {
+            "observedGeneration": observed_generation,
+            "conditions": [{"type": "Ready", "status": ready_status}],
+        },
     }
+    if scenario == "revision-conditions-object":
+        value["status"]["conditions"] = {"type": "Ready", "status": "True"}
+    elif scenario == "revision-containers-object":
+        value["spec"]["containers"] = value["spec"]["containers"][0]
+    elif scenario == "revision-ports-object":
+        value["spec"]["containers"][0]["ports"] = ports[0]
+    if scenario == "revision-array-singleton":
+        value = [value]
+    elif scenario == "revision-scalar":
+        value = "invalid-revision"
 else:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
     raise SystemExit(9)
@@ -490,53 +1194,122 @@ def deploy_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object
 
 
 def _run_apply(
-    fixture: dict[str, object], scenario: str
+    fixture: dict[str, object],
+    scenario: str,
+    *,
+    exact_v2_test_sentinel: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
     temp = fixture["temp"]
     assert isinstance(temp, Path)
     log = temp / f"events-{scenario}.jsonl"
     log.unlink(missing_ok=True)
+    cloud_run_v2 = _FakeCloudRunV2(scenario, log)
+    cloud_run_v2.start()
     env = os.environ.copy()
     env["PATH"] = f"{fixture['bin']}{os.pathsep}{env['PATH']}"
     env["FAKE_DEPLOY_SCENARIO"] = scenario
     env["FAKE_EVENT_LOG"] = str(log)
     env["FAKE_BUNDLE_DIR"] = str(fixture["bundle_dir"])
     env["FAKE_REPO_ROOT"] = str(Path(fixture["script"]).parents[2])
-    env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
+    if exact_v2_test_sentinel:
+        env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
+    else:
+        env.pop("RAG_DEMO_TEST_MODE", None)
     env["GOOGLE_API_KEY"] = "must-not-reach-gcloud"
     env["GOOGLE_CLOUD_LOCATION"] = "wrong-location"
     env["GOOGLE_CLOUD_PROJECT"] = "wrong-project"
-    result = subprocess.run(
-        [
-            _powershell(),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(fixture["script"]),
-            "-ProjectId",
-            "motionexpaiweb",
-            "-Region",
-            "us-central1",
-            "-SourceRoot",
-            str(fixture["source"]),
-            "-BundleDirectory",
-            str(fixture["bundle_dir"]),
-            "-TestJobPollMilliseconds",
-            "10",
-            "-TestJobDeadlineSeconds",
-            "1",
-            "-Apply",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=120,
+    try:
+        command = [
+                _powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(fixture["script"]),
+                "-ProjectId",
+                "motionexpaiweb",
+                "-Region",
+                "us-central1",
+                "-SourceRoot",
+                str(fixture["source"]),
+                "-BundleDirectory",
+                str(fixture["bundle_dir"]),
+                "-TestCloudRunV2Origin",
+                cloud_run_v2.origin,
+                "-Apply",
+            ]
+        if exact_v2_test_sentinel:
+            apply_index = command.index("-Apply")
+            command[apply_index:apply_index] = [
+                "-TestJobPollMilliseconds",
+                "10",
+                "-TestJobDeadlineSeconds",
+                "1",
+            ]
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=120,
+        )
+    finally:
+        cloud_run_v2.close()
+    events = (
+        [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        if log.exists()
+        else []
     )
-    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     return result, events
+
+
+def _gcloud_calls(events: list[dict[str, object]]) -> list[list[str]]:
+    return [event["args"] for event in events if event["tool"] == "gcloud"]  # type: ignore[misc]
+
+
+def _traffic_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [
+        call
+        for call in calls
+        if call[:4] == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+    ]
+
+
+def _v2_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [event for event in events if event["tool"] == "cloud_run_v2"]
+
+
+def _v2_patches(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [event for event in _v2_events(events) if event.get("method") == "PATCH"]
+
+
+def _mutating_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [
+        call
+        for call in calls
+        if call[:2] in (["storage", "cp"], ["storage", "rsync"], ["builds", "submit"])
+        or call[:3] in (["run", "jobs", "deploy"], ["run", "jobs", "execute"])
+        or call[:2] == ["run", "deploy"]
+        or call[:3] == ["run", "services", "update-traffic"]
+    ]
+
+
+def test_cloud_run_v2_origin_override_requires_the_exact_offline_fixture_sentinel(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if a production credential can be redirected by an endpoint argument."""
+    result, events = _run_apply(
+        deploy_fixture,
+        "fresh",
+        exact_v2_test_sentinel=False,
+    )
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not events
+    assert _TEST_BEARER not in result.stderr
+    assert "fixture-etag" not in result.stderr
 
 
 def test_deploy_processes_have_bounded_redacted_deadlines() -> None:
@@ -780,84 +1553,412 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert verifier_execute_index < prefixes.index(
         ("run", "deploy", "hk-movie-rag-demo")
     )
-    assert prefixes.index(("run", "deploy", "hk-movie-rag-demo")) < prefixes.index(
-        ("run", "services", "describe")
+    service_describes = [
+        index
+        for index, call in enumerate(gcloud_calls)
+        if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
+    ]
+    assert len(service_describes) == 3
+    assert service_describes[0] < prefixes.index(
+        ("storage", "rsync", str(deploy_fixture["source"]) + "\\assets\\posters\\derived")
     )
+    assert prefixes.index(("run", "deploy", "hk-movie-rag-demo")) < service_describes[1]
 
 
-def test_deploy_routes_pinned_old_traffic_to_new_ready_revision(
+def test_deploy_validates_candidate_before_exact_revision_promotion(
     deploy_fixture: dict[str, object],
 ) -> None:
-    """Breaks if deploy trusts stale ready state instead of serving the new revision."""
-    result, events = _run_apply(deploy_fixture, "pinned-old-traffic")
+    """Breaks if any floating/latest or pre-validation promotion path returns."""
+    result, events = _run_apply(deploy_fixture, "fresh")
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout)
     assert report["revision"] == "hk-movie-rag-demo-00006-new"
 
-    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    calls = _gcloud_calls(events)
     deploy_index = next(
         index
         for index, call in enumerate(calls)
         if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
-    traffic_indexes = [
-        index
-        for index, call in enumerate(calls)
-        if call[:4] == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+    deploy_call = calls[deploy_index]
+    assert "--no-traffic" in deploy_call
+    assert "--to-latest" not in deploy_call
+
+    assert not _traffic_calls(calls)
+    assert not any("--to-latest" in call for call in calls)
+    patches = _v2_patches(events)
+    assert patches == [
+        {
+            "tool": "cloud_run_v2",
+            "method": "PATCH",
+            "auth_valid": True,
+            "body_keys": ["etag", "name", "traffic"],
+            "traffic_keys": ["percent", "revision", "type"],
+            "target_revision": _NEW_REVISION,
+            "percent": 100,
+            "allocation_type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+            "etag_matched": True,
+            "request_valid": True,
+            "accepted": True,
+        }
     ]
-    assert len(traffic_indexes) == 1
-    traffic_call = calls[traffic_indexes[0]]
-    assert traffic_call == [
-        "run",
-        "services",
-        "update-traffic",
-        "hk-movie-rag-demo",
-        "--to-latest",
-        "--region=us-central1",
-        "--project=motionexpaiweb",
-        "--quiet",
+    v2 = _v2_events(events)
+    assert [event.get("resource") for event in v2 if event.get("method") == "GET"] == [
+        "service",
+        "operation",
+        "operation",
+        "service",
+        "service",
     ]
-    service_index = next(
+    serialized_events = json.dumps(events)
+    assert _TEST_BEARER not in serialized_events
+    assert "fixture-etag" not in serialized_events
+    assert _TEST_BEARER not in result.stdout + result.stderr
+    assert "fixture-etag" not in result.stdout + result.stderr
+    assert not any(call[:3] == ["auth", "print-access-token"] for call in calls)
+
+    service_describes = [
         index
         for index, call in enumerate(calls)
         if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
-    )
-    revision_call = next(
-        call
-        for call in calls
+    ]
+    assert len(service_describes) == 3
+    first_mutation = calls.index(_mutating_calls(calls)[0])
+    revision_index = next(
+        index
+        for index, call in enumerate(calls)
         if call[:4]
         == ["run", "revisions", "describe", "hk-movie-rag-demo-00006-new"]
     )
-    assert "--region=us-central1" in revision_call
-    assert "--project=motionexpaiweb" in revision_call
-    assert deploy_index < traffic_indexes[0] < service_index
+    assert service_describes[0] < first_mutation
+    assert deploy_index < service_describes[1] < revision_index < service_describes[2]
+
+    version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
+    assert [call[3] for call in version_lists] == [
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+    ]
+
+    job_deploys = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
+    service_deploy = next(
+        call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    secret_bindings = [
+        call[call.index("--set-secrets") + 1] for call in [*job_deploys, service_deploy]
+    ]
+    assert secret_bindings == [
+        "DB_PASSWORD=hk-rag-db-password:5",
+        "DB_PASSWORD=hk-rag-db-password:5",
+        "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3",
+    ]
+    assert not any("latest" in binding.lower() for binding in secret_bindings)
+    service_env = service_deploy[service_deploy.index("--set-env-vars") + 1]
+    assert (
+        "RAG_RELEVANCE_POLICY_SHA256="
+        "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+    ) in service_env.split(",")
+    assert (
+        "RAG_POSTER_AUTHORITY_SHA256="
+        "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+    ) in service_env.split(",")
 
 
 @pytest.mark.parametrize(
-    ("scenario", "error_fragment"),
+    "scenario",
     [
-        ("service-latest-mismatch", "latest created revision"),
-        ("service-traffic-old", "traffic"),
-        ("service-traffic-split", "traffic"),
-        ("service-traffic-tagged", "traffic"),
-        ("revision-name-mismatch", "revision identity"),
-        ("revision-not-ready", "not Ready"),
-        ("revision-image-mismatch", "immutable image"),
+        "prior-traffic-missing",
+        "prior-traffic-split",
+        "prior-traffic-tagged",
+        "prior-traffic-non-100",
+        "prior-traffic-floating",
+        "prior-traffic-latest-string",
+        "prior-traffic-string-percent",
+        "prior-traffic-object",
+        "prior-latest-created-outside-service",
+        "pre-service-annotation-false",
+        "pre-service-annotation-missing",
+        "pre-service-annotation-bool",
+        "pre-service-stale-generation",
+        "pre-service-not-ready",
+        "pre-service-ready-bool",
+        "pre-service-conditions-object",
+        "pre-service-array-singleton",
+        "pre-service-scalar",
+        "pre-service-name-mismatch",
+        "pre-service-url-path-spoof",
     ],
 )
-def test_deploy_fails_closed_on_ambiguous_or_unserved_latest_revision(
-    deploy_fixture: dict[str, object], scenario: str, error_fragment: str
+def test_deploy_rejects_malformed_prior_traffic_before_every_mutation(
+    deploy_fixture: dict[str, object], scenario: str
 ) -> None:
-    """Breaks if final service and revision evidence can disagree with the deployment."""
+    """Breaks if prior traffic is read late or accepts a non-exact pinned revision."""
     result, events = _run_apply(deploy_fixture, scenario)
     assert result.returncode != 0
-    assert error_fragment in result.stderr
     assert not result.stdout.strip()
-    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
-    assert any(
-        call[:4] == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
-        for call in calls
+    calls = _gcloud_calls(events)
+    assert not _mutating_calls(calls)
+    assert len(
+        [
+            call
+            for call in calls
+            if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
+        ]
+    ) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "candidate-latest-mismatch",
+        "candidate-prior-traffic-changed",
+        "candidate-prior-traffic-floating",
+        "candidate-service-stale-generation",
+        "candidate-service-not-ready",
+        "candidate-service-array-singleton",
+        "candidate-service-name-mismatch",
+        "deploy-candidate-equals-prior",
+        "deploy-candidate-outside-service",
+        "deploy-candidate-readback-mismatch",
+        "deploy-result-array-singleton",
+        "deploy-result-scalar",
+        "deploy-result-null",
+        "deploy-result-stale-generation",
+        "deploy-result-not-ready",
+        "deploy-result-ready-bool",
+        "deploy-result-conditions-object",
+        "deploy-result-annotation-bool",
+        "service-annotation-false",
+        "service-annotation-missing",
+        "service-url-invalid",
+        "revision-name-mismatch",
+        "revision-not-ready",
+        "revision-image-mismatch",
+        "revision-service-account-mismatch",
+        "revision-cloudsql-mismatch",
+        "revision-env-mismatch",
+        "revision-secret-mismatch",
+        "revision-concurrency-mismatch",
+        "revision-timeout-mismatch",
+        "revision-port-mismatch",
+        "revision-port-name-mismatch",
+        "revision-cpu-mismatch",
+        "revision-memory-mismatch",
+        "revision-max-scale-mismatch",
+        "revision-min-scale-present",
+        "revision-secret-alias-present",
+        "revision-secret-alias-null",
+        "revision-ready-bool",
+        "revision-image-bool",
+        "revision-service-account-bool",
+        "revision-cloudsql-bool",
+        "revision-max-scale-bool",
+        "revision-cpu-bool",
+        "revision-memory-bool",
+        "revision-port-name-bool",
+        "revision-plain-env-bool",
+        "revision-secret-name-bool",
+        "revision-secret-key-number",
+        "revision-plain-env-extra-property",
+        "revision-secret-entry-extra-property",
+        "revision-valuefrom-extra-property",
+        "revision-secretref-extra-property",
+        "revision-resources-extra-property",
+        "revision-port-extra-property",
+        "revision-conditions-object",
+        "revision-containers-object",
+        "revision-ports-object",
+        "revision-command-present",
+        "revision-args-present",
+        "revision-volume-present",
+        "revision-volume-mount-present",
+        "revision-stale-generation",
+        "revision-array-singleton",
+        "revision-scalar",
+    ],
+)
+def test_deploy_rejects_every_candidate_config_drift_before_promotion(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if candidate validation is incomplete or occurs after a traffic command."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    calls = _gcloud_calls(events)
+    service_deploy = next(
+        call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
+    assert "--no-traffic" in service_deploy
+    assert not _traffic_calls(calls)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "v2-pre-etag-missing",
+        "v2-pre-etag-bool",
+        "v2-pre-generation-mismatch",
+        "v2-pre-reconciling",
+        "v2-pre-reconciling-string",
+        "v2-pre-terminal-failed",
+        "v2-pre-traffic-object",
+        "v2-pre-status-object",
+        "v2-pre-string-percent",
+        "v2-pre-floating",
+        "v2-pre-tagged",
+        "v2-pre-status-mismatch",
+        "v2-pre-latest-mismatch",
+        "v2-pre-url-mismatch",
+    ],
+)
+def test_deploy_rejects_malformed_v2_cas_snapshot_without_any_traffic_patch(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if an ambiguous desired/observed snapshot can authorize promotion."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not _traffic_calls(_gcloud_calls(events))
+    assert not _v2_patches(events)
+    service_reads = [
+        event
+        for event in _v2_events(events)
+        if event.get("method") == "GET" and event.get("resource") == "service"
+    ]
+    assert len(service_reads) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "promotion-failure",
+        "v2-promotion-conflict",
+        "v2-promotion-redirect",
+        "v2-promotion-operation-failure",
+        "v2-promotion-operation-done-string",
+        "v2-post-readback-etag-missing",
+        "v2-promotion-same-state-etag-race",
+        "v2-post-validation-same-state-etag-race",
+    ],
+)
+def test_deploy_never_rolls_back_an_unowned_or_uncertain_promotion(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if conflict, redirect, failed LRO, or bad readback triggers a blind rollback."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not _traffic_calls(_gcloud_calls(events))
+    patches = _v2_patches(events)
+    assert len(patches) == 1
+    assert patches[0]["target_revision"] == _NEW_REVISION
+    assert "rollback_skipped_unowned" in result.stderr
+    assert "rollback_verified" not in result.stderr
+    assert "rollback_failed_or_unverified" not in result.stderr
+    combined = result.stdout + result.stderr
+    for forbidden in (
+        _TEST_BEARER,
+        "fixture-etag-prior",
+        "fixture-etag-candidate",
+        "LEAK-ME-http-body",
+        "LEAK-ME-operation",
+    ):
+        assert forbidden not in combined
+
+
+def test_deploy_times_out_an_unowned_promotion_without_blind_rollback(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if an indeterminate long-running operation is treated as owned."""
+    result, events = _run_apply(deploy_fixture, "v2-promotion-operation-timeout")
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    patches = _v2_patches(events)
+    assert len(patches) == 1
+    assert patches[0]["target_revision"] == _NEW_REVISION
+    assert "rollback_skipped_unowned" in result.stderr
+    assert _TEST_BEARER not in result.stderr
+    assert "fixture-etag" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "post-state-mismatch",
+        "post-url-mismatch",
+        "post-traffic-floating",
+        "post-service-stale-generation",
+        "post-service-not-ready",
+        "post-service-array-singleton",
+        "post-revision-config-mismatch",
+        "rollback-failure",
+        "rollback-verification-mismatch",
+        "rollback-url-mismatch",
+        "rollback-service-not-ready",
+        "v2-concurrent-before-rollback",
+        "v2-concurrent-rollback-race",
+        "v2-rollback-same-state-etag-race",
+        "v2-rollback-post-validation-same-state-etag-race",
+    ],
+)
+def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if rollback is unconditional, retried, or can overwrite a concurrent owner."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    calls = _gcloud_calls(events)
+    assert not _traffic_calls(calls)
+    patches = _v2_patches(events)
+    if scenario == "v2-concurrent-before-rollback":
+        assert [patch["target_revision"] for patch in patches] == [_NEW_REVISION]
+    else:
+        assert [patch["target_revision"] for patch in patches] == [
+            _NEW_REVISION,
+            _OLD_REVISION,
+        ]
+    assert "hk-rag-db-password" not in result.stderr
+    assert "hk-rag-demo-key" not in result.stderr
+    rollback_unverified = {
+        "rollback-failure",
+        "rollback-verification-mismatch",
+        "rollback-url-mismatch",
+        "rollback-service-not-ready",
+        "v2-concurrent-rollback-race",
+        "v2-rollback-same-state-etag-race",
+        "v2-rollback-post-validation-same-state-etag-race",
+    }
+    if scenario == "v2-concurrent-before-rollback":
+        expected_status = "rollback_skipped_unowned"
+        unexpected_statuses = {"rollback_verified", "rollback_failed_or_unverified"}
+    elif scenario in rollback_unverified:
+        expected_status = "rollback_failed_or_unverified"
+        unexpected_statuses = {"rollback_verified", "rollback_skipped_unowned"}
+    else:
+        expected_status = "rollback_verified"
+        unexpected_statuses = {"rollback_failed_or_unverified", "rollback_skipped_unowned"}
+    assert expected_status in result.stderr
+    assert all(status not in result.stderr for status in unexpected_statuses)
+    assert _TEST_BEARER not in result.stderr
+    assert "fixture-etag" not in result.stderr
+    assert "LEAK-ME" not in result.stderr
+    service_describes = [
+        call
+        for call in calls
+        if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
+    ]
+    if scenario in {
+        "rollback-failure",
+        "rollback-verification-mismatch",
+        "v2-concurrent-before-rollback",
+        "v2-concurrent-rollback-race",
+        "v2-rollback-same-state-etag-race",
+    }:
+        assert len(service_describes) == 3
+    else:
+        assert len(service_describes) == 4
 
 
 def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_argv(
@@ -904,7 +2005,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             f"INSTANCE_CONNECTION_NAME={connection},"
             "RAG_GCP_PROJECT_ID=motionexpaiweb,RAG_VERTEX_LOCATION=global"
         ),
-        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:latest",
+        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:5",
         "--args": (
             "ingest-rag-bundle,gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
             "rag/v1.2-demo-mvp1/rag_release_manifest.json,"
@@ -919,7 +2020,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             f"INSTANCE_CONNECTION_NAME={connection},"
             "GOOGLE_CLOUD_PROJECT=motionexpaiweb"
         ),
-        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:latest",
+        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:5",
         "--args": (
             "verify-poster-fleet,--release-id,v1.2-demo,--bucket,"
             "motionexpaiweb-880586285913-hk-movie-rag-release,--workers,16"
@@ -933,11 +2034,15 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             "RAG_RELEASE_ID=v1.2-demo,RAG_EMBEDDING_MODEL=gemini-embedding-2,"
             "RAG_EMBEDDING_DIMENSION=768,RAG_GENERATION_MODEL=gemini-3.5-flash-lite,"
             "RAG_RELEASE_BUCKET=motionexpaiweb-880586285913-hk-movie-rag-release,"
+            "RAG_RELEVANCE_POLICY_SHA256="
+            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2,"
+            "RAG_POSTER_AUTHORITY_SHA256="
+            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4,"
             "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
             f"INSTANCE_CONNECTION_NAME={connection}"
         ),
         "--set-secrets": (
-            "DB_PASSWORD=hk-rag-db-password:latest,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"
+            "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"
         ),
     }
 
@@ -957,7 +2062,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     assert "--project=motionexpaiweb" in service_call
 
 
-def test_deploy_resolves_one_enabled_numeric_demo_secret_version_without_payload_access(
+def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_payload_access(
     deploy_fixture: dict[str, object],
 ) -> None:
     """Breaks if deployment binds latest, reads the code, or skips enabled-version ambiguity."""
@@ -965,33 +2070,78 @@ def test_deploy_resolves_one_enabled_numeric_demo_secret_version_without_payload
     assert result.returncode == 0, result.stdout + result.stderr
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
-    assert len(version_lists) == 1
-    assert version_lists[0][3] == "hk-rag-demo-key"
-    assert "--filter=state=ENABLED" in version_lists[0]
+    assert [call[3] for call in version_lists] == [
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+    ]
+    assert all("--filter=state=ENABLED" in call for call in version_lists)
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
+    jobs = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
     service = next(call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"])
+    assert all(
+        job[job.index("--set-secrets") + 1] == "DB_PASSWORD=hk-rag-db-password:5"
+        for job in jobs
+    )
     bindings = service[service.index("--set-secrets") + 1]
+    assert "DB_PASSWORD=hk-rag-db-password:5" in bindings.split(",")
     assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3" in bindings.split(",")
-    assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:latest" not in bindings
+    assert "latest" not in bindings.lower()
 
 
 @pytest.mark.parametrize(
     "scenario",
     [
+        "db-secret-version-ambiguous",
+        "db-secret-version-disabled",
+        "db-secret-version-malformed",
+        "db-secret-version-object",
+        "db-secret-version-scalar",
+        "db-secret-version-null",
         "secret-version-ambiguous",
         "secret-version-disabled",
         "secret-version-malformed",
+        "secret-version-object",
+        "secret-version-scalar",
+        "secret-version-null",
     ],
 )
-def test_deploy_fails_closed_on_ambiguous_disabled_or_malformed_demo_secret_version(
+def test_deploy_fails_closed_before_mutation_on_ambiguous_disabled_or_malformed_secret_version(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
     """Breaks if a non-unique enabled numeric code version can receive service traffic."""
     result, events = _run_apply(deploy_fixture, scenario)
     assert result.returncode != 0
-    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
-    assert not any(call[:2] == ["run", "deploy"] for call in calls)
+    calls = _gcloud_calls(events)
+    assert not _mutating_calls(calls)
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "db-secret-version-changed-before-promotion",
+        "demo-secret-version-changed-before-promotion",
+    ],
+)
+def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if a disabled/replaced secret version can receive candidate traffic."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    calls = _gcloud_calls(events)
+    assert [
+        call[3] for call in calls if call[:3] == ["secrets", "versions", "list"]
+    ] == [
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
+    ]
+    assert not _traffic_calls(calls)
 
 
 @pytest.mark.parametrize("scenario", ["drift", "prefix-extra"])

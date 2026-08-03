@@ -23,6 +23,9 @@ param(
     [ValidateRange(0, 86400)]
     [int]$TestJobDeadlineSeconds = 0,
 
+    [Parameter(DontShow = $true)]
+    [string]$TestCloudRunV2Origin = '',
+
     [Parameter(Mandatory = $true, ParameterSetName = 'Plan')]
     [switch]$PlanOnly,
 
@@ -105,6 +108,9 @@ function New-DeployPlan {
 }
 
 if ($PlanOnly) {
+    if (-not [string]::IsNullOrEmpty($TestCloudRunV2Origin)) {
+        throw 'Cloud Run v2 endpoint overrides are unavailable in plan mode'
+    }
     New-DeployPlan -Mode 'plan' | ConvertTo-Json -Depth 8 -Compress
     exit 0
 }
@@ -130,6 +136,8 @@ $gcloudCommand = Get-Command gcloud -ErrorAction Stop
 $script:Gcloud = $gcloudCommand.Source
 $jobPollMilliseconds = 15000
 $jobDeadlineSeconds = 86400
+$cloudRunV2PollMilliseconds = 1000
+$cloudRunV2DeadlineSeconds = 600
 if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
     if (
         $TestJobPollMilliseconds -eq 0 -or
@@ -142,6 +150,42 @@ if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
     }
     $jobPollMilliseconds = $TestJobPollMilliseconds
     $jobDeadlineSeconds = $TestJobDeadlineSeconds
+    $cloudRunV2PollMilliseconds = $TestJobPollMilliseconds
+    $cloudRunV2DeadlineSeconds = $TestJobDeadlineSeconds
+}
+
+$script:CloudRunV2Origin = 'https://run.googleapis.com'
+$script:CloudRunV2UsesTestCredential = $false
+if (-not [string]::IsNullOrEmpty($TestCloudRunV2Origin)) {
+    if (
+        $env:RAG_DEMO_TEST_MODE -cne 'offline-fake-gcloud' -or
+        [string]::IsNullOrWhiteSpace($env:PYTEST_CURRENT_TEST) -or
+        [System.IO.Path]::GetExtension($script:Gcloud) -cne '.ps1' -or
+        $TestJobPollMilliseconds -eq 0 -or
+        $TestJobDeadlineSeconds -eq 0
+    ) {
+        throw 'Cloud Run v2 endpoint overrides are restricted to the exact offline pytest fixture'
+    }
+    $testOrigin = $null
+    if (
+        -not [System.Uri]::TryCreate(
+            $TestCloudRunV2Origin,
+            [System.UriKind]::Absolute,
+            [ref]$testOrigin
+        ) -or
+        $testOrigin.Scheme -cne [System.Uri]::UriSchemeHttp -or
+        $testOrigin.Host -cne '127.0.0.1' -or
+        $testOrigin.IsDefaultPort -or
+        $testOrigin.Port -lt 1 -or
+        -not [string]::IsNullOrEmpty($testOrigin.UserInfo) -or
+        -not [string]::IsNullOrEmpty($testOrigin.Query) -or
+        -not [string]::IsNullOrEmpty($testOrigin.Fragment) -or
+        $testOrigin.AbsolutePath -cne '/'
+    ) {
+        throw 'Cloud Run v2 test endpoint is not one exact loopback HTTP origin'
+    }
+    $script:CloudRunV2Origin = $testOrigin.GetLeftPart([System.UriPartial]::Authority)
+    $script:CloudRunV2UsesTestCredential = $true
 }
 
 function New-GcloudStartInfo {
@@ -229,6 +273,61 @@ function Invoke-GcloudJson {
         throw 'gcloud returned no JSON result'
     }
     return ($text | ConvertFrom-Json)
+}
+
+function Invoke-GcloudObject {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600
+    )
+    $text = Invoke-Gcloud -Arguments ($Arguments + '--format=json') -TimeoutSeconds $TimeoutSeconds
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw 'gcloud returned no JSON object'
+    }
+    $document = [System.Text.Json.JsonDocument]::Parse($text)
+    try {
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+            throw 'gcloud result is not one exact JSON object'
+        }
+    }
+    finally {
+        $document.Dispose()
+    }
+    $value = ConvertFrom-Json -InputObject $text -NoEnumerate
+    if ($null -eq $value -or $value -isnot [pscustomobject]) {
+        throw 'gcloud result is not one exact JSON object'
+    }
+    return $value
+}
+
+function Invoke-GcloudArray {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600
+    )
+    $text = Invoke-Gcloud -Arguments ($Arguments + '--format=json') -TimeoutSeconds $TimeoutSeconds
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw 'gcloud returned no JSON array'
+    }
+    $document = [System.Text.Json.JsonDocument]::Parse($text)
+    try {
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) {
+            throw 'gcloud result is not one exact JSON array'
+        }
+    }
+    finally {
+        $document.Dispose()
+    }
+    $value = ConvertFrom-Json -InputObject $text -NoEnumerate
+    if ($null -eq $value -or $value -isnot [System.Array]) {
+        throw 'gcloud result is not one exact JSON array'
+    }
+    foreach ($item in $value) {
+        if ($null -eq $item -or $item -isnot [pscustomobject]) {
+            throw 'gcloud JSON array contains a non-object entry'
+        }
+    }
+    return $value
 }
 
 function Get-GcsObjectDescription {
@@ -500,19 +599,414 @@ function Get-ObjectProperty {
     if ($null -eq $property) {
         return $null
     }
-    return $property.Value
+    # Preserve a nested JSON array as an array even when it has one element.
+    # PowerShell otherwise enumerates function output and silently collapses it.
+    return ,$property.Value
+}
+
+function Test-ObjectProperty {
+    param(
+        [AllowNull()][object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    return $null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name]
+}
+
+function Test-ExactString {
+    param(
+        [AllowNull()][object]$Actual,
+        [Parameter(Mandatory = $true)][string]$Expected
+    )
+    return (
+        $Actual -is [string] -and
+        [string]::Equals(
+            [string]$Actual,
+            $Expected,
+            [System.StringComparison]::Ordinal
+        )
+    )
+}
+
+function Assert-ExactObjectProperties {
+    param(
+        [AllowNull()][object]$Object,
+        [Parameter(Mandatory = $true)][string[]]$Names,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    if ($Object -isnot [pscustomobject]) {
+        throw "$Context is not one exact JSON object"
+    }
+    $properties = @($Object.PSObject.Properties)
+    if ($properties.Count -ne $Names.Count) {
+        throw "$Context has unexpected properties"
+    }
+    $expected = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($name in $Names) {
+        $null = $expected.Add($name)
+    }
+    foreach ($property in $properties) {
+        if (-not $expected.Contains([string]$property.Name)) {
+            throw "$Context has unexpected properties"
+        }
+    }
+}
+
+function ConvertFrom-ExactJsonObject {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        throw "$Context returned no JSON object"
+    }
+    $document = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+            throw "$Context did not return one exact JSON object"
+        }
+    }
+    finally {
+        $document.Dispose()
+    }
+    $value = ConvertFrom-Json -InputObject $Text -NoEnumerate
+    if ($null -eq $value -or $value -isnot [pscustomobject]) {
+        throw "$Context did not return one exact JSON object"
+    }
+    return $value
+}
+
+function Get-CloudRunV2AccessToken {
+    if ($script:CloudRunV2UsesTestCredential) {
+        return 'offline-cloud-run-v2-test-token'
+    }
+    $result = Invoke-GcloudResult `
+        -Arguments @('auth', 'print-access-token', '--quiet') `
+        -AllowFailure `
+        -TimeoutSeconds 60
+    if ($result.ExitCode -ne 0) {
+        throw 'Cloud Run v2 authorization failed without exposing credential output'
+    }
+    $token = $result.Output.Trim()
+    if (
+        [string]::IsNullOrWhiteSpace($token) -or
+        $token.Length -gt 4096 -or
+        $token -match '[\s\x00-\x1f]'
+    ) {
+        throw 'Cloud Run v2 authorization returned a malformed in-memory credential'
+    }
+    return $token
+}
+
+function Invoke-CloudRunV2Request {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('GET', 'PATCH')]
+        [string]$Method,
+        [Parameter(Mandatory = $true)][string]$PathAndQuery,
+        [AllowNull()][object]$Body = $null
+    )
+    if (
+        -not $PathAndQuery.StartsWith('/v2/', [System.StringComparison]::Ordinal) -or
+        $PathAndQuery.Contains('#')
+    ) {
+        throw 'Cloud Run v2 request path is outside the fixed API boundary'
+    }
+    $requestUri = [System.Uri]::new("$($script:CloudRunV2Origin)$PathAndQuery")
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler, $true)
+    $client.Timeout = [System.TimeSpan]::FromSeconds(60)
+    $request = $null
+    $response = $null
+    $token = $null
+    try {
+        $token = Get-CloudRunV2AccessToken
+        $request = [System.Net.Http.HttpRequestMessage]::new(
+            [System.Net.Http.HttpMethod]::new($Method),
+            $requestUri
+        )
+        $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
+            'Bearer',
+            $token
+        )
+        $request.Headers.Accept.Add(
+            [System.Net.Http.Headers.MediaTypeWithQualityHeaderValue]::new('application/json')
+        )
+        if ($Method -ceq 'PATCH') {
+            if ($null -eq $Body) {
+                throw 'Cloud Run v2 PATCH body is missing'
+            }
+            $json = ConvertTo-Json -InputObject $Body -Depth 8 -Compress
+            $request.Content = [System.Net.Http.StringContent]::new(
+                $json,
+                [System.Text.Encoding]::UTF8,
+                'application/json'
+            )
+        }
+        elseif ($null -ne $Body) {
+            throw 'Cloud Run v2 GET cannot carry a request body'
+        }
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) {
+            throw 'Cloud Run v2 returned a non-success status'
+        }
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        return ConvertFrom-ExactJsonObject -Text $text -Context 'Cloud Run v2'
+    }
+    catch {
+        throw 'Cloud Run v2 request failed without exposing authorization or response data'
+    }
+    finally {
+        $token = $null
+        if ($null -ne $response) {
+            $response.Dispose()
+        }
+        if ($null -ne $request) {
+            $request.Dispose()
+        }
+        $client.Dispose()
+    }
+}
+
+function Assert-CloudRunV2Traffic {
+    param(
+        [AllowNull()][object]$Traffic,
+        [Parameter(Mandatory = $true)][string]$ExpectedRevision,
+        [AllowEmptyString()][string]$ExpectedUrl = '',
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    if ($Traffic -isnot [System.Array] -or $Traffic.Count -ne 1) {
+        throw "$Context is not one exact JSON traffic array"
+    }
+    $entry = $Traffic[0]
+    if (
+        $entry -isnot [pscustomobject] -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $entry -Name 'type') `
+            -Expected 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION') -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $entry -Name 'revision') `
+            -Expected $ExpectedRevision) -or
+        (Get-ObjectProperty -Object $entry -Name 'percent') -isnot [long] -or
+        (Get-ObjectProperty -Object $entry -Name 'percent') -ne 100
+    ) {
+        throw "$Context is not one exact pinned numeric 100-percent revision"
+    }
+    if (
+        (Test-ObjectProperty -Object $entry -Name 'tag') -and
+        $null -ne (Get-ObjectProperty -Object $entry -Name 'tag')
+    ) {
+        throw "$Context contains a traffic tag"
+    }
+    if (
+        -not [string]::IsNullOrEmpty($ExpectedUrl) -and
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $entry -Name 'uri') `
+            -Expected $ExpectedUrl)
+    ) {
+        throw "$Context does not match the exact stable service URL"
+    }
+}
+
+function Assert-CloudRunV2ServiceState {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedUrl,
+        [AllowEmptyString()][string]$ExpectedEtag = ''
+    )
+    $serviceName = "projects/$ProjectId/locations/$Region/services/$service"
+    $latestRevisionName = "$serviceName/revisions/$ExpectedLatestRevision"
+    $generation = Get-ObjectProperty -Object $Description -Name 'generation'
+    $observedGeneration = Get-ObjectProperty -Object $Description -Name 'observedGeneration'
+    $etag = Get-ObjectProperty -Object $Description -Name 'etag'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'name') `
+            -Expected $serviceName) -or
+        $generation -isnot [string] -or
+        $generation -cnotmatch '^[1-9][0-9]*$' -or
+        -not (Test-ExactString -Actual $observedGeneration -Expected $generation) -or
+        $etag -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($etag) -or
+        $etag.Length -gt 4096 -or
+        $etag -match '[\s\x00-\x1f]' -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'uri') `
+            -Expected $ExpectedUrl) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'latestCreatedRevision') `
+            -Expected $latestRevisionName) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'latestReadyRevision') `
+            -Expected $latestRevisionName)
+    ) {
+        throw 'Cloud Run v2 service identity, generation, URL, revision, or etag is not exact'
+    }
+    if (
+        -not [string]::IsNullOrEmpty($ExpectedEtag) -and
+        -not (Test-ExactString -Actual $etag -Expected $ExpectedEtag)
+    ) {
+        throw 'Cloud Run v2 service etag changed across the owned traffic boundary'
+    }
+    if (Test-ObjectProperty -Object $Description -Name 'reconciling') {
+        $reconciling = Get-ObjectProperty -Object $Description -Name 'reconciling'
+        if ($reconciling -isnot [bool] -or $reconciling) {
+            throw 'Cloud Run v2 service is reconciling or has malformed reconciliation state'
+        }
+    }
+    $terminalCondition = Get-ObjectProperty -Object $Description -Name 'terminalCondition'
+    if (
+        $terminalCondition -isnot [pscustomobject] -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $terminalCondition -Name 'state') `
+            -Expected 'CONDITION_SUCCEEDED')
+    ) {
+        throw 'Cloud Run v2 service terminal condition did not succeed'
+    }
+    Assert-CloudRunV2Traffic `
+        -Traffic (Get-ObjectProperty -Object $Description -Name 'traffic') `
+        -ExpectedRevision $ExpectedTrafficRevision `
+        -Context 'Cloud Run v2 desired traffic'
+    Assert-CloudRunV2Traffic `
+        -Traffic (Get-ObjectProperty -Object $Description -Name 'trafficStatuses') `
+        -ExpectedRevision $ExpectedTrafficRevision `
+        -ExpectedUrl $ExpectedUrl `
+        -Context 'Cloud Run v2 observed traffic'
+    return [pscustomobject]@{
+        Etag = [string]$etag
+        Generation = [string]$generation
+    }
+}
+
+function Get-CloudRunV2ServiceState {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedUrl,
+        [AllowEmptyString()][string]$ExpectedEtag = ''
+    )
+    $description = Invoke-CloudRunV2Request `
+        -Method 'GET' `
+        -PathAndQuery "/v2/projects/$ProjectId/locations/$Region/services/$service"
+    return Assert-CloudRunV2ServiceState `
+        -Description $description `
+        -ExpectedTrafficRevision $ExpectedTrafficRevision `
+        -ExpectedLatestRevision $ExpectedLatestRevision `
+        -ExpectedUrl $ExpectedUrl `
+        -ExpectedEtag $ExpectedEtag
+}
+
+function Wait-CloudRunV2Operation {
+    param([Parameter(Mandatory = $true)][pscustomobject]$InitialOperation)
+    $operation = $InitialOperation
+    $expectedName = $null
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $name = Get-ObjectProperty -Object $operation -Name 'name'
+        $pattern = (
+            '^projects/' + [regex]::Escape($ProjectId) +
+            '/locations/' + [regex]::Escape($Region) +
+            '/operations/[A-Za-z0-9_-]{1,256}$'
+        )
+        if ($name -isnot [string] -or $name -cnotmatch $pattern) {
+            throw 'Cloud Run v2 operation identity is outside the exact project and region'
+        }
+        if ($null -eq $expectedName) {
+            $expectedName = [string]$name
+        }
+        elseif (-not (Test-ExactString -Actual $name -Expected $expectedName)) {
+            throw 'Cloud Run v2 operation identity changed while polling'
+        }
+        $hasDone = Test-ObjectProperty -Object $operation -Name 'done'
+        $done = if ($hasDone) {
+            Get-ObjectProperty -Object $operation -Name 'done'
+        }
+        else {
+            $false
+        }
+        if ($done -isnot [bool]) {
+            throw 'Cloud Run v2 operation completion state is malformed'
+        }
+        $hasError = Test-ObjectProperty -Object $operation -Name 'error'
+        $hasResponse = Test-ObjectProperty -Object $operation -Name 'response'
+        if ($done) {
+            if ($hasError -or -not $hasResponse) {
+                throw 'Cloud Run v2 operation failed without exposing response data'
+            }
+            $response = Get-ObjectProperty -Object $operation -Name 'response'
+            if ($response -isnot [pscustomobject]) {
+                throw 'Cloud Run v2 operation response is not one exact service object'
+            }
+            return $response
+        }
+        if ($hasError -or $hasResponse) {
+            throw 'Cloud Run v2 pending operation contains a terminal result'
+        }
+        if ($stopwatch.Elapsed.TotalSeconds -ge $cloudRunV2DeadlineSeconds) {
+            throw 'Cloud Run v2 operation exceeded the controlled polling deadline'
+        }
+        Start-Sleep -Milliseconds $cloudRunV2PollMilliseconds
+        $operation = Invoke-CloudRunV2Request `
+            -Method 'GET' `
+            -PathAndQuery "/v2/$expectedName"
+    }
+}
+
+function Invoke-CloudRunV2TrafficCas {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExpectedEtag,
+        [Parameter(Mandatory = $true)][string]$TargetRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedUrl
+    )
+    $revisionPattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
+    if (
+        [string]::IsNullOrWhiteSpace($ExpectedEtag) -or
+        $TargetRevision -cnotmatch $revisionPattern
+    ) {
+        throw 'Cloud Run v2 traffic CAS input is outside the exact service scope'
+    }
+    $serviceName = "projects/$ProjectId/locations/$Region/services/$service"
+    $body = [ordered]@{
+        name = $serviceName
+        etag = $ExpectedEtag
+        traffic = @(
+            [ordered]@{
+                type = 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION'
+                revision = $TargetRevision
+                percent = 100
+            }
+        )
+    }
+    $operation = Invoke-CloudRunV2Request `
+        -Method 'PATCH' `
+        -PathAndQuery (
+            "/v2/$serviceName" +
+            '?updateMask=traffic&allowMissing=false&forceNewRevision=false'
+        ) `
+        -Body $body
+    $response = Wait-CloudRunV2Operation -InitialOperation $operation
+    return Assert-CloudRunV2ServiceState `
+        -Description $response `
+        -ExpectedTrafficRevision $TargetRevision `
+        -ExpectedLatestRevision $ExpectedLatestRevision `
+        -ExpectedUrl $ExpectedUrl
 }
 
 function Get-EnabledSecretVersion {
     param([Parameter(Mandatory = $true)][string]$Name)
-    $versions = @(Invoke-GcloudJson -Arguments @(
+    $versions = @(Invoke-GcloudArray -Arguments @(
         'secrets', 'versions', 'list', $Name,
         '--filter=state=ENABLED',
         '--limit=2',
         "--project=$ProjectId"
     ))
     if ($versions.Count -ne 1) {
-        throw 'demo access secret must have exactly one enabled numeric version'
+        throw 'deployment secret must have exactly one enabled numeric version'
     }
     $state = Get-ObjectProperty -Object $versions[0] -Name 'state'
     $versionName = Get-ObjectProperty -Object $versions[0] -Name 'name'
@@ -522,13 +1016,379 @@ function Get-EnabledSecretVersion {
         $versionName -isnot [string] -or
         -not $versionName.StartsWith($prefix, [System.StringComparison]::Ordinal)
     ) {
-        throw 'demo access secret enabled version metadata is invalid'
+        throw 'deployment secret enabled version metadata is invalid'
     }
     $version = $versionName.Substring($prefix.Length)
     if ($version -cnotmatch '^[1-9][0-9]*$') {
-        throw 'demo access secret enabled version is not numeric'
+        throw 'deployment secret enabled version is not numeric'
     }
     return $version
+}
+
+function Assert-ObservedResource {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][string]$ExpectedName,
+        [Parameter(Mandatory = $true)][string]$Kind
+    )
+    $metadata = Get-ObjectProperty -Object $Description -Name 'metadata'
+    $status = Get-ObjectProperty -Object $Description -Name 'status'
+    $name = Get-ObjectProperty -Object $metadata -Name 'name'
+    $generation = Get-ObjectProperty -Object $metadata -Name 'generation'
+    $observedGeneration = Get-ObjectProperty -Object $status -Name 'observedGeneration'
+    if (
+        $metadata -isnot [pscustomobject] -or
+        $status -isnot [pscustomobject] -or
+        -not (Test-ExactString -Actual $name -Expected $ExpectedName) -or
+        $generation -isnot [long] -or
+        $observedGeneration -isnot [long] -or
+        $generation -lt 1 -or
+        $generation -ne $observedGeneration
+    ) {
+        throw "$Kind identity or observed generation is not exact"
+    }
+    $conditions = Get-ObjectProperty -Object $status -Name 'conditions'
+    if ($conditions -isnot [System.Array]) {
+        throw "$Kind conditions are not an exact JSON array"
+    }
+    $ready = [System.Collections.Generic.List[object]]::new()
+    foreach ($condition in $conditions) {
+        if ($condition -isnot [pscustomobject]) {
+            throw "$Kind conditions contain a non-object entry"
+        }
+        $conditionType = Get-ObjectProperty -Object $condition -Name 'type'
+        if (Test-ExactString -Actual $conditionType -Expected 'Ready') {
+            $ready.Add($condition)
+        }
+    }
+    if (
+        $ready.Count -ne 1 -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $ready[0] -Name 'status') `
+            -Expected 'True')
+    ) {
+        throw "$Kind is not exactly Ready at the observed generation"
+    }
+    return [pscustomobject]@{
+        Metadata = $metadata
+        Status = $status
+    }
+}
+
+function Assert-ServiceObservation {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [AllowEmptyString()][string]$ExpectedUrl = ''
+    )
+    $observation = Assert-ObservedResource `
+        -Description $Description `
+        -ExpectedName $service `
+        -Kind 'Cloud Run service'
+    $annotations = Get-ObjectProperty -Object $observation.Metadata -Name 'annotations'
+    $invokerIamDisabled = Get-ObjectProperty `
+        -Object $annotations `
+        -Name 'run.googleapis.com/invoker-iam-disabled'
+    $url = Get-ObjectProperty -Object $observation.Status -Name 'url'
+    if (-not (Test-ExactString -Actual $invokerIamDisabled -Expected 'true')) {
+        throw 'Cloud Run service invoker IAM check is not disabled'
+    }
+    $parsedUrl = $null
+    if (
+        $url -isnot [string] -or
+        -not [System.Uri]::TryCreate(
+            [string]$url,
+            [System.UriKind]::Absolute,
+            [ref]$parsedUrl
+        ) -or
+        -not [string]::Equals(
+            $parsedUrl.Scheme,
+            [System.Uri]::UriSchemeHttps,
+            [System.StringComparison]::Ordinal
+        ) -or
+        $parsedUrl.HostNameType -ne [System.UriHostNameType]::Dns -or
+        -not $parsedUrl.DnsSafeHost.EndsWith(
+            '.run.app',
+            [System.StringComparison]::Ordinal
+        ) -or
+        -not $parsedUrl.IsDefaultPort -or
+        -not [string]::IsNullOrEmpty($parsedUrl.UserInfo) -or
+        -not [string]::IsNullOrEmpty($parsedUrl.Query) -or
+        -not [string]::IsNullOrEmpty($parsedUrl.Fragment) -or
+        $parsedUrl.AbsolutePath -cne '/'
+    ) {
+        throw 'Cloud Run service does not have an exact HTTPS URL'
+    }
+    if (
+        -not [string]::IsNullOrEmpty($ExpectedUrl) -and
+        -not (Test-ExactString -Actual $url -Expected $ExpectedUrl)
+    ) {
+        throw 'Cloud Run service URL changed across candidate promotion'
+    }
+    return [pscustomobject]@{
+        Metadata = $observation.Metadata
+        Status = $observation.Status
+        Url = $url
+    }
+}
+
+function Get-ServiceRevisionName {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Status,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    $revision = Get-ObjectProperty -Object $Status -Name $Name
+    $pattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
+    if ($revision -isnot [string] -or $revision -cnotmatch $pattern) {
+        throw "Cloud Run service $Name is outside the exact service revision scope"
+    }
+    return $revision
+}
+
+function Get-ExactPinnedTrafficRevision {
+    param([Parameter(Mandatory = $true)][pscustomobject]$Status)
+    $traffic = Get-ObjectProperty -Object $Status -Name 'traffic'
+    if ($traffic -isnot [System.Array]) {
+        throw 'Cloud Run service traffic is not an exact JSON array'
+    }
+    if ($traffic.Count -ne 1 -or $traffic[0] -isnot [pscustomobject]) {
+        throw 'Cloud Run service traffic is not one exact pinned revision'
+    }
+    $entry = $traffic[0]
+    $revision = Get-ObjectProperty -Object $entry -Name 'revisionName'
+    $percent = Get-ObjectProperty -Object $entry -Name 'percent'
+    $tag = Get-ObjectProperty -Object $entry -Name 'tag'
+    if (
+        $revision -isnot [string] -or
+        $percent -isnot [long] -or
+        $percent -ne 100 -or
+        $null -ne $tag
+    ) {
+        throw 'Cloud Run service traffic is not one exact untagged numeric 100-percent revision'
+    }
+    if (Test-ObjectProperty -Object $entry -Name 'latestRevision') {
+        $latestRevision = Get-ObjectProperty -Object $entry -Name 'latestRevision'
+        if (
+            $null -ne $latestRevision -and
+            ($latestRevision -isnot [bool] -or $latestRevision)
+        ) {
+            throw 'Cloud Run service traffic uses a floating or malformed latest revision target'
+        }
+    }
+    $pattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
+    if ($revision -cnotmatch $pattern) {
+        throw 'Cloud Run service traffic revision is outside the exact service scope'
+    }
+    return $revision
+}
+
+function Assert-AbsentOrEmptyArrayProperty {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    if (-not (Test-ObjectProperty -Object $Object -Name $Name)) {
+        return
+    }
+    $value = Get-ObjectProperty -Object $Object -Name $Name
+    if ($value -isnot [System.Array] -or $value.Count -ne 0) {
+        throw "$Context must be absent or an empty array"
+    }
+}
+
+function Assert-CandidateRevision {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][string]$Revision,
+        [Parameter(Mandatory = $true)][string]$ImmutableImage,
+        [Parameter(Mandatory = $true)][string]$InstanceConnection,
+        [Parameter(Mandatory = $true)][string]$DbSecretVersion,
+        [Parameter(Mandatory = $true)][string]$DemoSecretVersion
+    )
+    $observation = Assert-ObservedResource `
+        -Description $Description `
+        -ExpectedName $Revision `
+        -Kind 'Cloud Run revision'
+    $annotations = Get-ObjectProperty -Object $observation.Metadata -Name 'annotations'
+    $cloudSqlAnnotation = Get-ObjectProperty `
+        -Object $annotations `
+        -Name 'run.googleapis.com/cloudsql-instances'
+    $maxScaleAnnotation = Get-ObjectProperty `
+        -Object $annotations `
+        -Name 'autoscaling.knative.dev/maxScale'
+    if (
+        $annotations -isnot [pscustomobject] -or
+        -not (Test-ExactString -Actual $cloudSqlAnnotation -Expected $InstanceConnection) -or
+        -not (Test-ExactString -Actual $maxScaleAnnotation -Expected '3') -or
+        (Test-ObjectProperty -Object $annotations -Name 'autoscaling.knative.dev/minScale') -or
+        (Test-ObjectProperty -Object $annotations -Name 'run.googleapis.com/secrets')
+    ) {
+        throw 'Cloud Run revision annotations do not match the exact runtime contract'
+    }
+
+    $spec = Get-ObjectProperty -Object $Description -Name 'spec'
+    $revisionServiceAccount = Get-ObjectProperty -Object $spec -Name 'serviceAccountName'
+    if (
+        $spec -isnot [pscustomobject] -or
+        -not (Test-ExactString -Actual $revisionServiceAccount -Expected $serviceAccount) -or
+        (Get-ObjectProperty -Object $spec -Name 'containerConcurrency') -isnot [long] -or
+        (Get-ObjectProperty -Object $spec -Name 'containerConcurrency') -ne 20 -or
+        (Get-ObjectProperty -Object $spec -Name 'timeoutSeconds') -isnot [long] -or
+        (Get-ObjectProperty -Object $spec -Name 'timeoutSeconds') -ne 300
+    ) {
+        throw 'Cloud Run revision service account, concurrency, or timeout is not exact'
+    }
+    Assert-AbsentOrEmptyArrayProperty -Object $spec -Name 'volumes' -Context 'revision volumes'
+    $containers = Get-ObjectProperty -Object $spec -Name 'containers'
+    if ($containers -isnot [System.Array]) {
+        throw 'Cloud Run revision containers are not an exact JSON array'
+    }
+    if ($containers.Count -ne 1 -or $containers[0] -isnot [pscustomobject]) {
+        throw 'Cloud Run revision does not have exactly one container'
+    }
+    $container = $containers[0]
+    if (-not (Test-ExactString `
+        -Actual (Get-ObjectProperty -Object $container -Name 'image') `
+        -Expected $ImmutableImage)) {
+        throw 'Cloud Run revision does not use the exact immutable image'
+    }
+    Assert-AbsentOrEmptyArrayProperty -Object $container -Name 'command' -Context 'container command'
+    Assert-AbsentOrEmptyArrayProperty -Object $container -Name 'args' -Context 'container arguments'
+    Assert-AbsentOrEmptyArrayProperty `
+        -Object $container `
+        -Name 'volumeMounts' `
+        -Context 'container volume mounts'
+
+    $resources = Get-ObjectProperty -Object $container -Name 'resources'
+    Assert-ExactObjectProperties `
+        -Object $resources `
+        -Names @('limits') `
+        -Context 'Cloud Run revision resources'
+    $limits = Get-ObjectProperty -Object $resources -Name 'limits'
+    Assert-ExactObjectProperties `
+        -Object $limits `
+        -Names @('cpu', 'memory') `
+        -Context 'Cloud Run revision resource limits'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $limits -Name 'cpu') `
+            -Expected '1') -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $limits -Name 'memory') `
+            -Expected '1Gi')
+    ) {
+        throw 'Cloud Run revision CPU or memory limit is not exact'
+    }
+    $ports = Get-ObjectProperty -Object $container -Name 'ports'
+    if ($ports -isnot [System.Array]) {
+        throw 'Cloud Run revision ports are not an exact JSON array'
+    }
+    if (
+        $ports.Count -ne 1 -or
+        $ports[0] -isnot [pscustomobject] -or
+        (Get-ObjectProperty -Object $ports[0] -Name 'containerPort') -isnot [long] -or
+        (Get-ObjectProperty -Object $ports[0] -Name 'containerPort') -ne 8080
+    ) {
+        throw 'Cloud Run revision port is not the exact 8080 http1 contract'
+    }
+    Assert-ExactObjectProperties `
+        -Object $ports[0] `
+        -Names @('containerPort', 'name') `
+        -Context 'Cloud Run revision port'
+    if (-not (Test-ExactString `
+        -Actual (Get-ObjectProperty -Object $ports[0] -Name 'name') `
+        -Expected 'http1')) {
+        throw 'Cloud Run revision port is not the exact 8080 http1 contract'
+    }
+
+    $expectedPlainEnvironment = [ordered]@{
+        GOOGLE_CLOUD_PROJECT = $ProjectId
+        VERTEX_LOCATION = 'global'
+        RAG_RELEASE_ID = $releaseId
+        RAG_EMBEDDING_MODEL = 'gemini-embedding-2'
+        RAG_EMBEDDING_DIMENSION = '768'
+        RAG_GENERATION_MODEL = 'gemini-3.5-flash-lite'
+        RAG_RELEASE_BUCKET = $bucket
+        RAG_RELEVANCE_POLICY_SHA256 = '5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2'
+        RAG_POSTER_AUTHORITY_SHA256 = 'ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4'
+        DB_NAME = $database
+        DB_USER = $databaseUser
+        INSTANCE_CONNECTION_NAME = $InstanceConnection
+    }
+    $expectedSecrets = [ordered]@{
+        DB_PASSWORD = [ordered]@{ name = $dbSecret; key = $DbSecretVersion }
+        RAG_DEMO_ACCESS_KEY = [ordered]@{ name = $demoSecret; key = $DemoSecretVersion }
+    }
+    $environment = Get-ObjectProperty -Object $container -Name 'env'
+    if ($environment -isnot [System.Array]) {
+        throw 'Cloud Run revision environment is not an exact JSON array'
+    }
+    if ($environment.Count -ne ($expectedPlainEnvironment.Count + $expectedSecrets.Count)) {
+        throw 'Cloud Run revision environment does not have the exact variable count'
+    }
+    $actualEnvironment = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($entry in $environment) {
+        $name = Get-ObjectProperty -Object $entry -Name 'name'
+        if (
+            $entry -isnot [pscustomobject] -or
+            $name -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($name) -or
+            $actualEnvironment.ContainsKey($name)
+        ) {
+            throw 'Cloud Run revision environment contains an invalid or duplicate variable'
+        }
+        $actualEnvironment.Add($name, $entry)
+    }
+    foreach ($expected in $expectedPlainEnvironment.GetEnumerator()) {
+        if (-not $actualEnvironment.ContainsKey($expected.Key)) {
+            throw 'Cloud Run revision is missing a fixed plain environment variable'
+        }
+        $entry = $actualEnvironment[$expected.Key]
+        Assert-ExactObjectProperties `
+            -Object $entry `
+            -Names @('name', 'value') `
+            -Context "Cloud Run revision plain environment $($expected.Key)"
+        $actualValue = Get-ObjectProperty -Object $entry -Name 'value'
+        if (
+            -not (Test-ExactString -Actual $actualValue -Expected ([string]$expected.Value))
+        ) {
+            throw 'Cloud Run revision plain environment contract drifted'
+        }
+    }
+    foreach ($expected in $expectedSecrets.GetEnumerator()) {
+        if (-not $actualEnvironment.ContainsKey($expected.Key)) {
+            throw 'Cloud Run revision is missing an exact secret environment variable'
+        }
+        $entry = $actualEnvironment[$expected.Key]
+        Assert-ExactObjectProperties `
+            -Object $entry `
+            -Names @('name', 'valueFrom') `
+            -Context "Cloud Run revision secret environment $($expected.Key)"
+        $valueFrom = Get-ObjectProperty -Object $entry -Name 'valueFrom'
+        Assert-ExactObjectProperties `
+            -Object $valueFrom `
+            -Names @('secretKeyRef') `
+            -Context "Cloud Run revision secret valueFrom $($expected.Key)"
+        $secretKeyRef = Get-ObjectProperty -Object $valueFrom -Name 'secretKeyRef'
+        Assert-ExactObjectProperties `
+            -Object $secretKeyRef `
+            -Names @('name', 'key') `
+            -Context "Cloud Run revision secretKeyRef $($expected.Key)"
+        $actualSecretName = Get-ObjectProperty -Object $secretKeyRef -Name 'name'
+        $actualSecretKey = Get-ObjectProperty -Object $secretKeyRef -Name 'key'
+        if (
+            -not (Test-ExactString `
+                -Actual $actualSecretName `
+                -Expected ([string]$expected.Value.name)) -or
+            -not (Test-ExactString `
+                -Actual $actualSecretKey `
+                -Expected ([string]$expected.Value.key))
+        ) {
+            throw 'Cloud Run revision secret name or numeric version drifted'
+        }
+    }
 }
 
 function ConvertTo-ControlledExecutionId {
@@ -782,6 +1642,21 @@ Assert-ExactBundleContract -Verification $verification
 $derivedRoot = Assert-ExactPosterAllowlist -RagBundlePath $ragBundlePath
 Assert-GitSourcePinned -ExpectedCommit $gitCommit
 
+# Capture a restorable, non-floating production state before any cloud mutation.
+$priorServiceDescription = Invoke-GcloudObject -Arguments @(
+    'run', 'services', 'describe', $service,
+    "--region=$Region",
+    "--project=$ProjectId"
+)
+$priorService = Assert-ServiceObservation -Description $priorServiceDescription
+$priorServiceUrl = $priorService.Url
+$priorRevision = Get-ExactPinnedTrafficRevision -Status $priorService.Status
+$priorLatestCreatedRevision = Get-ServiceRevisionName `
+    -Status $priorService.Status `
+    -Name 'latestCreatedRevisionName'
+$dbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
+$demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
+
 # Fail closed if provisioning drifted before any release upload.
 $bucketDescription = Invoke-GcloudJson -Arguments @(
     'storage', 'buckets', 'describe', "gs://$bucket", "--project=$ProjectId"
@@ -898,7 +1773,7 @@ $null = Invoke-Gcloud -Arguments @(
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
     '--set-env-vars', $jobEnvironment,
-    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest",
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
     '--command=hk-movie-rag',
     '--args', "ingest-rag-bundle,$manifestUri,--require-existing-active,--require-embedded,0,--require-skipped,4664",
     '--tasks=1',
@@ -932,7 +1807,7 @@ $null = Invoke-Gcloud -Arguments @(
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
     '--set-env-vars', $posterVerifyEnvironment,
-    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest",
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
     '--command=hk-movie-rag',
     '--args', "verify-poster-fleet,--release-id,$releaseId,--bucket,$bucket,--workers,16",
     '--tasks=1',
@@ -965,19 +1840,20 @@ $serviceEnvironment = @(
     'RAG_EMBEDDING_DIMENSION=768',
     'RAG_GENERATION_MODEL=gemini-3.5-flash-lite',
     "RAG_RELEASE_BUCKET=$bucket",
+    'RAG_RELEVANCE_POLICY_SHA256=5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2',
+    'RAG_POSTER_AUTHORITY_SHA256=ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4',
     "DB_NAME=$database",
     "DB_USER=$databaseUser",
     "INSTANCE_CONNECTION_NAME=$instanceConnection"
 ) -join ','
-$demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
-$null = Invoke-Gcloud -Arguments @(
+$serviceDeployment = Invoke-GcloudObject -Arguments @(
     'run', 'deploy', $service,
     '--image', $immutableImage,
     "--region=$Region",
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
     '--set-env-vars', $serviceEnvironment,
-    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
     '--no-invoker-iam-check',
     '--port=8080',
     '--cpu=1',
@@ -986,94 +1862,187 @@ $null = Invoke-Gcloud -Arguments @(
     '--min-instances=0',
     '--max-instances=3',
     '--timeout=300s',
+    '--no-traffic',
     "--project=$ProjectId",
     '--quiet'
 )
-$null = Invoke-Gcloud -Arguments @(
-    'run', 'services', 'update-traffic', $service,
-    '--to-latest',
-    "--region=$Region",
-    "--project=$ProjectId",
-    '--quiet'
-)
-$serviceDescription = Invoke-GcloudJson -Arguments @(
+$deploymentObservation = Assert-ServiceObservation `
+    -Description $serviceDeployment `
+    -ExpectedUrl $priorServiceUrl
+$candidateRevision = Get-ServiceRevisionName `
+    -Status $deploymentObservation.Status `
+    -Name 'latestCreatedRevisionName'
+if ($candidateRevision -ceq $priorLatestCreatedRevision) {
+    throw 'Cloud Run deploy did not create a distinct candidate revision'
+}
+
+$candidateServiceDescription = Invoke-GcloudObject -Arguments @(
     'run', 'services', 'describe', $service,
     "--region=$Region",
     "--project=$ProjectId"
 )
-$serviceStatus = Get-ObjectProperty -Object $serviceDescription -Name 'status'
-$serviceUrl = Get-ObjectProperty -Object $serviceStatus -Name 'url'
-$latestCreatedRevision = Get-ObjectProperty `
-    -Object $serviceStatus `
+$candidateService = Assert-ServiceObservation `
+    -Description $candidateServiceDescription `
+    -ExpectedUrl $priorServiceUrl
+$latestCreatedRevision = Get-ServiceRevisionName `
+    -Status $candidateService.Status `
     -Name 'latestCreatedRevisionName'
-$latestReadyRevision = Get-ObjectProperty `
-    -Object $serviceStatus `
+$latestReadyRevision = Get-ServiceRevisionName `
+    -Status $candidateService.Status `
     -Name 'latestReadyRevisionName'
 if (
-    $latestCreatedRevision -isnot [string] -or
-    [string]::IsNullOrWhiteSpace($latestCreatedRevision) -or
-    $latestReadyRevision -isnot [string] -or
+    $latestCreatedRevision -cne $candidateRevision -or
     $latestCreatedRevision -cne $latestReadyRevision
 ) {
-    throw 'Cloud Run latest created revision is not the exact latest ready revision'
+    throw 'Cloud Run candidate is not the exact latest created and ready revision'
 }
-$revision = $latestCreatedRevision
-$traffic = @(Get-ObjectProperty -Object $serviceStatus -Name 'traffic')
-if ($traffic.Count -ne 1) {
-    throw 'Cloud Run service traffic is not one exact 100-percent revision'
+$unchangedPriorRevision = Get-ExactPinnedTrafficRevision -Status $candidateService.Status
+if ($unchangedPriorRevision -cne $priorRevision) {
+    throw 'Cloud Run no-traffic deploy changed the captured prior traffic'
 }
-$trafficRevision = Get-ObjectProperty -Object $traffic[0] -Name 'revisionName'
-$trafficPercent = Get-ObjectProperty -Object $traffic[0] -Name 'percent'
-$trafficTag = Get-ObjectProperty -Object $traffic[0] -Name 'tag'
-if (
-    $trafficRevision -isnot [string] -or
-    $trafficRevision -cne $revision -or
-    $trafficPercent -isnot [long] -or
-    $trafficPercent -ne 100 -or
-    -not [string]::IsNullOrWhiteSpace([string]$trafficTag)
-) {
-    throw 'Cloud Run service traffic is not one exact untagged 100-percent latest revision'
-}
-$serviceMetadata = Get-ObjectProperty -Object $serviceDescription -Name 'metadata'
-$serviceAnnotations = Get-ObjectProperty -Object $serviceMetadata -Name 'annotations'
-$invokerIamDisabled = Get-ObjectProperty `
-    -Object $serviceAnnotations `
-    -Name 'run.googleapis.com/invoker-iam-disabled'
-if ($invokerIamDisabled -cne 'true') {
-    throw 'Cloud Run service invoker IAM check is not disabled after deployment'
-}
-if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSpace($revision)) {
-    throw 'Cloud Run service did not become ready with a usable HTTPS URL'
-}
-$revisionDescription = Invoke-GcloudJson -Arguments @(
-    'run', 'revisions', 'describe', $revision,
+
+$candidateRevisionDescription = Invoke-GcloudObject -Arguments @(
+    'run', 'revisions', 'describe', $candidateRevision,
     "--region=$Region",
     "--project=$ProjectId"
 )
-$revisionMetadata = Get-ObjectProperty -Object $revisionDescription -Name 'metadata'
-$describedRevision = Get-ObjectProperty -Object $revisionMetadata -Name 'name'
-if ($describedRevision -isnot [string] -or $describedRevision -cne $revision) {
-    throw 'Cloud Run served revision identity does not match the exact latest revision'
-}
-$revisionStatus = Get-ObjectProperty -Object $revisionDescription -Name 'status'
-$readyConditions = @(
-    @(Get-ObjectProperty -Object $revisionStatus -Name 'conditions') |
-        Where-Object { (Get-ObjectProperty -Object $_ -Name 'type') -ceq 'Ready' }
-)
+Assert-CandidateRevision `
+    -Description $candidateRevisionDescription `
+    -Revision $candidateRevision `
+    -ImmutableImage $immutableImage `
+    -InstanceConnection $instanceConnection `
+    -DbSecretVersion $dbSecretVersion `
+    -DemoSecretVersion $demoSecretVersion
+
+# Re-resolve immediately before promotion so a disabled/replaced version cannot receive traffic.
+$freshDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
+$freshDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 if (
-    $readyConditions.Count -ne 1 -or
-    (Get-ObjectProperty -Object $readyConditions[0] -Name 'status') -cne 'True'
+    $freshDbSecretVersion -cne $dbSecretVersion -or
+    $freshDemoSecretVersion -cne $demoSecretVersion
 ) {
-    throw 'Cloud Run served revision is not Ready'
+    throw 'deployment secret versions changed before candidate promotion'
 }
-$revisionSpec = Get-ObjectProperty -Object $revisionDescription -Name 'spec'
-$revisionContainers = @(Get-ObjectProperty -Object $revisionSpec -Name 'containers')
-if (
-    $revisionContainers.Count -ne 1 -or
-    (Get-ObjectProperty -Object $revisionContainers[0] -Name 'image') -cne $immutableImage
-) {
-    throw 'Cloud Run served revision does not use the exact immutable image'
+
+$promotionOwned = $false
+$promotedEtag = ''
+try {
+    $prePromotionV2 = Get-CloudRunV2ServiceState `
+        -ExpectedTrafficRevision $priorRevision `
+        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedUrl $priorServiceUrl
+    $promotionCas = Invoke-CloudRunV2TrafficCas `
+        -ExpectedEtag $prePromotionV2.Etag `
+        -TargetRevision $candidateRevision `
+        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedUrl $priorServiceUrl
+    $promotedEtag = $promotionCas.Etag
+    $null = Get-CloudRunV2ServiceState `
+        -ExpectedTrafficRevision $candidateRevision `
+        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedEtag $promotedEtag
+    $promotionOwned = $true
+
+    $postServiceDescription = Invoke-GcloudObject -Arguments @(
+        'run', 'services', 'describe', $service,
+        "--region=$Region",
+        "--project=$ProjectId"
+    )
+    $postService = Assert-ServiceObservation `
+        -Description $postServiceDescription `
+        -ExpectedUrl $priorServiceUrl
+    $postCreatedRevision = Get-ServiceRevisionName `
+        -Status $postService.Status `
+        -Name 'latestCreatedRevisionName'
+    $postReadyRevision = Get-ServiceRevisionName `
+        -Status $postService.Status `
+        -Name 'latestReadyRevisionName'
+    $postTrafficRevision = Get-ExactPinnedTrafficRevision -Status $postService.Status
+    if (
+        $postCreatedRevision -cne $candidateRevision -or
+        $postReadyRevision -cne $candidateRevision -or
+        $postTrafficRevision -cne $candidateRevision
+    ) {
+        throw 'Cloud Run post-promotion state is not the exact candidate revision'
+    }
+    $postRevisionDescription = Invoke-GcloudObject -Arguments @(
+        'run', 'revisions', 'describe', $candidateRevision,
+        "--region=$Region",
+        "--project=$ProjectId"
+    )
+    Assert-CandidateRevision `
+        -Description $postRevisionDescription `
+        -Revision $candidateRevision `
+        -ImmutableImage $immutableImage `
+        -InstanceConnection $instanceConnection `
+        -DbSecretVersion $dbSecretVersion `
+        -DemoSecretVersion $demoSecretVersion
+    $null = Get-CloudRunV2ServiceState `
+        -ExpectedTrafficRevision $candidateRevision `
+        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedEtag $promotedEtag
 }
+catch {
+    $rollbackStatus = 'rollback_skipped_unowned'
+    if ($promotionOwned) {
+        $stillOwned = $false
+        try {
+            $null = Get-CloudRunV2ServiceState `
+                -ExpectedTrafficRevision $candidateRevision `
+                -ExpectedLatestRevision $candidateRevision `
+                -ExpectedUrl $priorServiceUrl `
+                -ExpectedEtag $promotedEtag
+            $stillOwned = $true
+        }
+        catch {
+            # Any state or etag drift belongs to another actor; never overwrite it.
+        }
+        if ($stillOwned) {
+            $rollbackStatus = 'rollback_failed_or_unverified'
+            try {
+                # At most one conditional rollback attempt is allowed.
+                $rollbackCas = Invoke-CloudRunV2TrafficCas `
+                    -ExpectedEtag $promotedEtag `
+                    -TargetRevision $priorRevision `
+                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedUrl $priorServiceUrl
+                $null = Get-CloudRunV2ServiceState `
+                    -ExpectedTrafficRevision $priorRevision `
+                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $rollbackCas.Etag
+                $rollbackServiceDescription = Invoke-GcloudObject -Arguments @(
+                    'run', 'services', 'describe', $service,
+                    "--region=$Region",
+                    "--project=$ProjectId"
+                )
+                $rollbackService = Assert-ServiceObservation `
+                    -Description $rollbackServiceDescription `
+                    -ExpectedUrl $priorServiceUrl
+                $rollbackTrafficRevision = Get-ExactPinnedTrafficRevision `
+                    -Status $rollbackService.Status
+                if ($rollbackTrafficRevision -cne $priorRevision) {
+                    throw 'Cloud Run rollback did not restore the captured prior traffic'
+                }
+                $null = Get-CloudRunV2ServiceState `
+                    -ExpectedTrafficRevision $priorRevision `
+                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $rollbackCas.Etag
+                $rollbackStatus = 'rollback_verified'
+            }
+            catch {
+                # Never retry a conditional rollback or expose HTTP, etag, or credential data.
+            }
+        }
+    }
+    throw "Cloud Run candidate promotion or post-verification failed; $rollbackStatus"
+}
+
+$serviceUrl = $priorServiceUrl
+$revision = $candidateRevision
 
 [ordered]@{
     schema_version = 'rag-demo-deployment-result/v1'
