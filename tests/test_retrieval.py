@@ -21,6 +21,31 @@ def test_english_movie_count_and_bare_from_year_are_bounded_constraints() -> Non
 
 
 @pytest.mark.parametrize(
+    ("question", "genres", "year_range"),
+    [
+        ("八十年代警匪片有哪些代表？", ("犯罪",), (1980, 1989)),
+        ("六七十年代的香港武俠片有什麼代表作品？", ("武俠",), (1960, 1979)),
+    ],
+)
+def test_chinese_decade_representative_lists_use_structured_retrieval(
+    question: str,
+    genres: tuple[str, ...],
+    year_range: tuple[int, int],
+) -> None:
+    """Breaks if representative works fall back to unsupported generic generation."""
+    plan = plan_recommendation(question, ())
+
+    assert plan is not None
+    assert plan.genres == genres
+    assert (plan.year_from, plan.year_to) == year_range
+
+
+def test_representative_characteristics_are_not_misread_as_a_movie_list() -> None:
+    """Breaks if a request for genre characteristics becomes a title recommendation."""
+    assert plan_recommendation("香港動作喜劇有什麼代表特色？", ()) is None
+
+
+@pytest.mark.parametrize(
     ("genre", "canonical"),
     [
         ("愛情", "愛情"),

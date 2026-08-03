@@ -17,7 +17,7 @@ _GENRE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("劇情", ("劇情", "剧情", "drama")),
     ("動作", ("動作", "动作", "action")),
     ("愛情", ("愛情", "爱情", "romance", "romantic")),
-    ("犯罪", ("犯罪", "crime")),
+    ("犯罪", ("犯罪", "警匪", "警匪片", "crime")),
     ("驚悚", ("驚悚", "惊悚", "thriller")),
     ("恐怖", ("恐怖", "horror")),
     ("懸疑", ("懸疑", "悬疑", "mystery")),
@@ -211,6 +211,13 @@ _BEFORE_YEAR_PATTERNS = (
 _DECADE_PATTERNS = (
     re.compile(r"(?P<decade>(?:18|19|20)\d0)\s*年?代"),
     re.compile(r"(?i)(?P<decade>(?:18|19|20)\d0)s"),
+)
+_CHINESE_DECADE_RANGE_PATTERN = re.compile(
+    r"(?P<start>[五六七八九])(?:(?:至|到|、|和|及)?(?P<end>[五六七八九]))?十年代"
+)
+_REPRESENTATIVE_WORK_LIST_PATTERN = re.compile(
+    r"(?:有什麼|有什么).{0,8}(?:代表作(?:品)?|經典作品|经典作品)"
+    r"(?:\s*[呢嗎吗？?。！!])?$"
 )
 _EXACT_YEAR_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?P<year>(?:18|19|20)\d{2})(?:\s*年)?(?![A-Za-z0-9_])"
@@ -466,7 +473,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     )
     continuation = any(word in folded for word in _CONTINUATION_WORDS)
     has_recommendation_word = any(word in folded for word in _RECOMMENDATION_WORDS)
-    has_list_word = any(word in folded for word in _LIST_WORDS)
+    has_list_word = has_controlled_movie_list_intent(question)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
     has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
     deep_analysis_intent = has_deep_analysis_intent(question)
@@ -553,9 +560,9 @@ def has_controlled_movie_list_intent(question: str) -> bool:
     if not isinstance(question, str) or not question.strip():
         return False
     folded = question.casefold()
-    return any(word in folded for word in _LIST_WORDS) or re.search(
-        r"(?:有什麼|有什么).{0,6}(?:代表|經典|经典)", folded
-    ) is not None
+    return any(word in folded for word in _LIST_WORDS) or (
+        _REPRESENTATIVE_WORK_LIST_PATTERN.search(folded) is not None
+    )
 
 
 def has_explicit_recommendation_intent(question: str) -> bool:
@@ -590,6 +597,11 @@ def _year_constraints(question: str) -> tuple[int | None, int | None, bool]:
         if match := pattern.search(question):
             decade = int(match.group("decade"))
             return decade, decade + 9, True
+    if match := _CHINESE_DECADE_RANGE_PATTERN.search(question):
+        start = 1900 + _CHINESE_NUMBERS[match.group("start")] * 10
+        end_token = match.group("end")
+        end = 1900 + _CHINESE_NUMBERS[end_token] * 10 if end_token else start
+        return min(start, end), max(start, end) + 9, True
     if match := _EXACT_YEAR_PATTERN.search(question):
         year = int(match.group("year"))
         return year, year, True

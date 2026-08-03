@@ -2429,6 +2429,44 @@ def test_comedy_recommendation_selects_requested_count_and_requires_all_citation
     )
 
 
+def test_representative_1980s_police_crime_query_uses_structured_metadata() -> None:
+    """Breaks if a bounded list query falls into generic/deep metadata refusal."""
+    passages = [
+        _passage(
+            f"metadata:police-{index}",
+            f"police-{index}",
+            chinese_title=f"八十年代警匪片{index}",
+            english_title=f"Police Crime Film {index}",
+            release_date=f"198{index}-01-01",
+            genre="犯罪 / 動作",
+        )
+        for index in range(1, 6)
+    ]
+    citation_ids = tuple(str(passage["passage_id"]) for passage in passages)
+    answer_markdown = "\n".join(
+        f"《八十年代警匪片{index}》：八十年代犯罪動作片。[metadata:police-{index}]"
+        for index in range(1, 6)
+    )
+    service, repository, _, generator = _service(
+        passages,
+        answer_markdown,
+        citation_ids,
+    )
+
+    result = service.answer("八十年代警匪片有哪些代表？")
+
+    assert [movie.movie_id for movie in result.movies] == [
+        f"police-{index}" for index in range(1, 6)
+    ]
+    assert repository.calls == []
+    assert repository.deep_recommendation_calls == []
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert plan.genres == ("犯罪",)
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert generator.calls[0][2] == "recommendation"
+
+
 def test_s_tier_follow_up_keeps_tier_and_excludes_prior_ids() -> None:
     passage = _passage(
         "metadata:s-two",
