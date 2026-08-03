@@ -2,8 +2,8 @@
 
 This branch adds one access-controlled Vertex AI chatbot vertical slice on top of the governed
 Release v1.2 data foundation. It is intentionally separate from any pre-existing movie product:
-one deterministic RAG bundle, Cloud SQL PostgreSQL/pgvector, one Cloud Run ingestion Job, and one
-Cloud Run API/UI service.
+one deterministic RAG bundle, Cloud SQL PostgreSQL/pgvector, ingestion and poster-verification
+Cloud Run Jobs, and one Cloud Run API/UI service.
 
 The slice proves these exact boundaries:
 
@@ -40,7 +40,33 @@ uv run hk-movie-rag verify-rag-bundle `
 Expected counts are 4,658 movies, 4,658 metadata passages, 4,658 primary poster-state rows,
 4,545 private poster objects, two documents, six PDF passages, and 4,664 total embeddings.
 
+The conversational layer supports structured genre, decade/year, and S/A/B tier facets. A request
+may return at most eight recommendation cards. Each browser tab supplies at most the last four
+conversation exchanges, bounded to 12,000 total history characters; history is not a server-side
+profile or durable user memory. Cards expose a same-origin poster path only when the governed row
+is approved, otherwise `poster_url` is `null`.
+
 ## Reproducible GCP deployment
+
+Run a redacted authentication preflight without printing account names or token material:
+
+```powershell
+$activeAccounts = @(gcloud auth list --filter=status:ACTIVE --format='value(account)')
+if ($activeAccounts.Count -ne 1) { throw 'exactly one active gcloud account is required' }
+$configuredProject = (gcloud config get-value project 2>$null).Trim()
+if ($configuredProject -cne 'motionexpaiweb') { throw 'gcloud project is not motionexpaiweb' }
+$adcProbe = gcloud auth application-default print-access-token 2>$null
+if ([string]::IsNullOrWhiteSpace($adcProbe)) { throw 'ADC token probe failed' }
+Remove-Variable activeAccounts, adcProbe
+gcloud services list --enabled --project=motionexpaiweb --limit=1 `
+  --format='value(config.name)' | Out-Null
+```
+
+Do not paste the captured account or ADC token into reports. Both GCP scripts pass project and
+region explicitly and remove ambient `GOOGLE_API_KEY`, `GOOGLE_CLOUD_LOCATION`, and
+`GOOGLE_CLOUD_PROJECT` only from gcloud child processes, preventing local shell overrides from
+silently retargeting a command. Test-only `RAG_DEMO_*` and pytest controls remain available to the
+offline fake-cloud gates.
 
 First inspect deterministic, non-mutating plans:
 
@@ -67,13 +93,17 @@ Manager HTTPS API with in-memory request bodies. Exact legacy CRLF versions are 
 read-back verification and then disabled, not destroyed. No service-account key file or secret
 value is printed. The database password is written through the official Cloud SQL Admin HTTPS API
 with an in-memory request body; it is never passed to `gcloud` or a child-process argument.
-Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, uploads
-only private release objects, and submits a commit-addressed image context extracted solely from
+Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, and uploads the
+upgraded manifest/bundle create-only beneath the new immutable `rag/v1.2-demo-mvp1/` prefix. It
+never overwrites the older `rag/v1.2-demo/` objects. It submits a commit-addressed image context extracted solely from
 `git archive HEAD` into a validated temporary directory. Untracked and ignored workspace files
-cannot enter Cloud Build. Before ingestion it rejects any active execution, starts exactly one Job
-without a client-side wait, and polls that named execution read-only for up to 24 hours. It then
-emits redacted JSON containing the URL, revision, image digest, and Job execution. Neither script
-deletes resources or makes GCS public.
+cannot enter Cloud Build. Before ingestion it rejects any active execution, applies migrations and
+facet reconciliation through the ingestion path, and requires the active-release resume result
+`embedded=0, skipped=4664`. It then runs `hk-movie-rag-poster-verify`: all 4,545 approved WebPs are
+fully streamed and checked against their canonical DB key, SHA-256, byte length, and MIME type,
+while all 113 unavailable rows must have no canonical object. The verifier uses at most 16 workers,
+closes every stream, and emits one redacted JSON report. Service deployment is blocked unless both
+Jobs succeed. Neither script deletes resources, weakens bucket IAM, or makes GCS public.
 
 The exact resources are:
 
@@ -84,7 +114,17 @@ The exact resources are:
 - Artifact Registry repository: `hk-movie-rag`.
 - Runtime identity: `hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com`.
 - Secrets: `hk-rag-db-password`, `hk-rag-demo-key`.
-- Cloud Run Job/service: `hk-movie-rag-ingest`, `hk-movie-rag-demo`.
+- Cloud Run Jobs/service: `hk-movie-rag-ingest`, `hk-movie-rag-poster-verify`,
+  `hk-movie-rag-demo`.
+
+The fleet verifier can also be executed directly in the configured runtime environment:
+
+```powershell
+uv run hk-movie-rag verify-poster-fleet `
+  --release-id v1.2-demo `
+  --bucket motionexpaiweb-880586285913-hk-movie-rag-release `
+  --workers 16
+```
 
 The service link is reachable because deployment disables the Cloud Run invoker IAM check and then
 verifies the resulting service annotation. This avoids a public IAM grant that the project's domain
@@ -107,10 +147,16 @@ uv run python scripts/gcp/live-smoke.py `
 Remove-Item Env:RAG_DEMO_ACCESS_KEY
 ```
 
-The smoke reports redacted JSON and verifies public `GET /health` liveness, unauthenticated
-rejection, login, active counts/models, one metadata answer, one page-cited answer per PDF, both
-known WebP posters, and logout. The URL is deliverable only after this live smoke passes and a
-second ingestion run proves the active release is idempotent.
+The smoke reports redacted JSON and retains public-health, authentication, active counts/models,
+metadata, both page-cited PDFs, known poster bytes, logout, and post-logout rejection checks. It
+also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
+prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
+behavior. The URL is deliverable only after this smoke and both deployment Jobs pass.
+
+This remains a demo-to-MVP acceptance slice, not production readiness: access is a shared demo
+code, tab history is bounded and non-durable, there is no per-user authorization, public poster
+CDN, online source refresh, production SLO/on-call contract, or evaluation proving model/embedding
+optimality. Real cloud execution and traffic acceptance are a separately reviewed deployment step.
 
 ## Cost and cleanup boundary
 

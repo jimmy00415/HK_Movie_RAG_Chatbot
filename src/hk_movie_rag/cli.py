@@ -41,6 +41,12 @@ from .gcs_archive import (
     report_to_json as archive_report_to_json,
 )
 from .inventory import build_inventory, write_inventory
+from .poster_fleet import (
+    GcsPosterFleetStorage,
+    PosterFleetFailure,
+    PosterFleetReport,
+    verify_poster_fleet,
+)
 from .posters import build_posters, load_release_ids
 from .rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
 from .rag_db import DatabaseSettings, RagDatabaseError, RagRepository, connect_db
@@ -70,8 +76,14 @@ def main() -> None:
     rag_verify_parser.add_argument("path", type=Path)
     rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
     rag_ingest_parser.add_argument("manifest")
+    rag_ingest_parser.add_argument("--require-embedded", type=int)
+    rag_ingest_parser.add_argument("--require-skipped", type=int)
     rag_stats_parser = subparsers.add_parser("rag-db-stats")
     rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
+    poster_fleet_parser = subparsers.add_parser("verify-poster-fleet")
+    poster_fleet_parser.add_argument("--release-id", default="v1.2-demo")
+    poster_fleet_parser.add_argument("--bucket", required=True)
+    poster_fleet_parser.add_argument("--workers", type=int, default=16)
     staging_parser = subparsers.add_parser("validate-staging")
     staging_parser.add_argument("--kind", choices=("poster", "analysis"), required=True)
     staging_parser.add_argument("path", type=Path)
@@ -210,6 +222,13 @@ def main() -> None:
             VertexEmbeddingError,
         ) as exc:
             parser.error(str(exc))
+        required = (args.require_embedded, args.require_skipped)
+        if (required[0] is None) != (required[1] is None):
+            parser.error("ingestion acceptance counts must be provided together")
+        if required[0] is not None and (
+            ingestion.embedded != required[0] or ingestion.skipped != required[1]
+        ):
+            parser.error("ingestion acceptance counts do not match")
         print(
             json.dumps(
                 {
@@ -223,6 +242,30 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
+        return
+    if args.command == "verify-poster-fleet":
+        try:
+            with _repository_from_env() as repository:
+                fleet = verify_poster_fleet(
+                    repository,
+                    GcsPosterFleetStorage(),
+                    args.release_id,
+                    args.bucket,
+                    workers=args.workers,
+                )
+        except Exception:  # noqa: BLE001 - the CLI must redact every provider/DB failure
+            fleet = PosterFleetReport(
+                args.release_id,
+                0,
+                0,
+                0,
+                0,
+                (PosterFleetFailure("[fleet]", "verification_unavailable"),),
+                False,
+            )
+        print(json.dumps(fleet.to_dict(), sort_keys=True, separators=(",", ":")))
+        if not fleet.passed:
+            raise SystemExit(1)
         return
     if args.command == "rag-db-stats":
         try:

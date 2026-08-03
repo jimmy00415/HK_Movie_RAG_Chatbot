@@ -1007,6 +1007,37 @@ class RagRepository:
             "rights_status": row[8],
         }
 
+    def poster_fleet_rows(self, release_id: str) -> list[dict[str, object]]:
+        """Read every release-scoped primary poster state in one SQL query."""
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT movie_id, derived_object_uri, derived_content_sha256,
+                       derived_byte_length, derived_mime_type,
+                       payload ->> 'quality_status' AS quality_status
+                FROM media_assets
+                WHERE release_id = %s AND asset_type = 'poster' AND is_primary
+                ORDER BY movie_id
+                """,
+                (release_id,),
+            )
+            rows = cursor.fetchall()
+        result: list[dict[str, object]] = []
+        for row in rows:
+            if len(row) != 6:
+                raise RagDatabaseError("poster fleet record is invalid")
+            result.append(
+                {
+                    "movie_id": row[0],
+                    "derived_object_uri": row[1],
+                    "derived_content_sha256": row[2],
+                    "derived_byte_length": row[3],
+                    "derived_mime_type": row[4],
+                    "quality_status": row[5],
+                }
+            )
+        return result
+
     def release_stats(self, release_id: str) -> ReleaseStats:
         with self._cursor() as cursor:
             return self._release_stats(cursor, release_id)

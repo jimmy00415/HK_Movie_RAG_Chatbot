@@ -35,6 +35,7 @@ $serviceAccount = "$serviceAccountName@$ProjectId.iam.gserviceaccount.com"
 $dbSecret = 'hk-rag-db-password'
 $demoSecret = 'hk-rag-demo-key'
 $job = 'hk-movie-rag-ingest'
+$posterVerifyJob = 'hk-movie-rag-poster-verify'
 $service = 'hk-movie-rag-demo'
 $apis = @(
     'run.googleapis.com',
@@ -93,6 +94,7 @@ function New-ProvisionPlan {
         runtime_service_account = $serviceAccount
         secrets = @($dbSecret, $demoSecret)
         cloud_run_job = $job
+        poster_verify_job = $posterVerifyJob
         cloud_run_service = $service
         commands = $commands
     }
@@ -177,6 +179,11 @@ $script:SecretManagerApiBaseUri = (Get-SecretManagerApiBaseUri).AbsoluteUri.Trim
 function New-GcloudStartInfo {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    foreach ($ambientGoogleVariable in @(
+        'GOOGLE_API_KEY', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_PROJECT'
+    )) {
+        $null = $startInfo.Environment.Remove($ambientGoogleVariable)
+    }
     if ([System.IO.Path]::GetExtension($script:Gcloud) -eq '.ps1') {
         $startInfo.FileName = (Get-Process -Id $PID).Path
         foreach ($hostArgument in @(

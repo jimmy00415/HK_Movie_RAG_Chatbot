@@ -45,9 +45,11 @@ $serviceAccount = "hk-rag-runtime@$ProjectId.iam.gserviceaccount.com"
 $dbSecret = 'hk-rag-db-password'
 $demoSecret = 'hk-rag-demo-key'
 $job = 'hk-movie-rag-ingest'
+$posterVerifyJob = 'hk-movie-rag-poster-verify'
 $service = 'hk-movie-rag-demo'
-$manifestObject = "rag/$releaseId/rag_release_manifest.json"
-$bundleObject = "rag/$releaseId/rag_bundle.jsonl"
+$bundlePrefix = 'rag/v1.2-demo-mvp1/'
+$manifestObject = "${bundlePrefix}rag_release_manifest.json"
+$bundleObject = "${bundlePrefix}rag_bundle.jsonl"
 $posterPrefix = 'assets/posters/derived/'
 
 function New-DeployPlan {
@@ -75,8 +77,13 @@ function New-DeployPlan {
             destination_prefix = $posterPrefix
             public = $false
         }
+        bundle_upload = [ordered]@{
+            destination_prefix = $bundlePrefix
+            immutable_create_only = $true
+        }
         image_template = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:<git-sha-12>"
         cloud_run_job = $job
+        poster_verify_job = $posterVerifyJob
         cloud_run_service = $service
         service_iam = 'invoker_iam_check_disabled_with_app_access_gate'
         gcs_publication = $false
@@ -88,6 +95,9 @@ function New-DeployPlan {
             'build_image',
             'deploy_ingest_job',
             'execute_and_wait_ingest_job',
+            'require_zero_embedded_and_4664_skipped',
+            'deploy_poster_verify_job',
+            'execute_and_wait_poster_verify_job',
             'deploy_access_gated_service',
             'emit_redacted_result'
         )
@@ -137,6 +147,11 @@ if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
 function New-GcloudStartInfo {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    foreach ($ambientGoogleVariable in @(
+        'GOOGLE_API_KEY', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_PROJECT'
+    )) {
+        $null = $startInfo.Environment.Remove($ambientGoogleVariable)
+    }
     if ([System.IO.Path]::GetExtension($script:Gcloud) -eq '.ps1') {
         $startInfo.FileName = (Get-Process -Id $PID).Path
         foreach ($hostArgument in @(
@@ -489,13 +504,16 @@ function Get-ObjectProperty {
 }
 
 function ConvertTo-ControlledExecutionId {
-    param([Parameter(Mandatory = $true)][string]$Name)
-    $shortPattern = '^' + [regex]::Escape($job) + '-[a-z0-9]{5}$'
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$JobName
+    )
+    $shortPattern = '^' + [regex]::Escape($JobName) + '-[a-z0-9]{5}$'
     if ($Name -cmatch $shortPattern) {
         return $Name
     }
 
-    $fullPrefix = "projects/$ProjectId/locations/$Region/jobs/$job/executions/"
+    $fullPrefix = "projects/$ProjectId/locations/$Region/jobs/$JobName/executions/"
     if (-not $Name.StartsWith($fullPrefix, [System.StringComparison]::Ordinal)) {
         throw 'Cloud Run Job returned an execution identity outside the exact job scope'
     }
@@ -507,7 +525,10 @@ function ConvertTo-ControlledExecutionId {
 }
 
 function Get-ControlledExecutionId {
-    param([Parameter(Mandatory = $true)][object]$Execution)
+    param(
+        [Parameter(Mandatory = $true)][object]$Execution,
+        [Parameter(Mandatory = $true)][string]$JobName
+    )
     $topLevelName = [string](Get-ObjectProperty -Object $Execution -Name 'name')
     $metadata = Get-ObjectProperty -Object $Execution -Name 'metadata'
     $metadataName = [string](Get-ObjectProperty -Object $metadata -Name 'name')
@@ -519,7 +540,7 @@ function Get-ControlledExecutionId {
     }
 
     $executionIds = @($names | ForEach-Object {
-        ConvertTo-ControlledExecutionId -Name $_
+        ConvertTo-ControlledExecutionId -Name $_ -JobName $JobName
     } | Select-Object -Unique)
     if ($executionIds.Count -ne 1) {
         throw 'Cloud Run Job returned ambiguous execution identities'
@@ -578,14 +599,15 @@ function Get-ExecutionCompletedStatus {
 }
 
 function Assert-NoActiveJobExecution {
+    param([Parameter(Mandatory = $true)][string]$JobName)
     $executions = @(Invoke-GcloudJson -Arguments @(
         'run', 'jobs', 'executions', 'list',
-        "--job=$job",
+        "--job=$JobName",
         "--region=$Region",
         "--project=$ProjectId"
     ) -TimeoutSeconds 300)
     foreach ($candidate in $executions) {
-        $candidateId = Get-ControlledExecutionId -Execution $candidate
+        $candidateId = Get-ControlledExecutionId -Execution $candidate -JobName $JobName
         if ((Get-ExecutionCompletedStatus -Execution $candidate) -eq 'Unknown') {
             throw "Cloud Run Job already has active execution $candidateId"
         }
@@ -593,7 +615,10 @@ function Assert-NoActiveJobExecution {
 }
 
 function Wait-JobExecution {
-    param([Parameter(Mandatory = $true)][string]$ExecutionId)
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutionId,
+        [Parameter(Mandatory = $true)][string]$JobName
+    )
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $execution = Invoke-GcloudJson -Arguments @(
@@ -601,7 +626,7 @@ function Wait-JobExecution {
             "--region=$Region",
             "--project=$ProjectId"
         ) -TimeoutSeconds 300
-        $observedId = Get-ControlledExecutionId -Execution $execution
+        $observedId = Get-ControlledExecutionId -Execution $execution -JobName $JobName
         if ($observedId -cne $ExecutionId) {
             throw "Cloud Run Job execution identity drifted from $ExecutionId"
         }
@@ -845,7 +870,7 @@ $null = Invoke-Gcloud -Arguments @(
     '--set-env-vars', $jobEnvironment,
     '--set-secrets', "DB_PASSWORD=$dbSecret`:latest",
     '--command=hk-movie-rag',
-    '--args', "ingest-rag-bundle,$manifestUri",
+    '--args', "ingest-rag-bundle,$manifestUri,--require-embedded,0,--require-skipped,4664",
     '--tasks=1',
     '--max-retries=1',
     '--task-timeout=86400s',
@@ -854,15 +879,53 @@ $null = Invoke-Gcloud -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
-Assert-NoActiveJobExecution
+Assert-NoActiveJobExecution -JobName $job
 $execution = Invoke-GcloudJson -Arguments @(
     'run', 'jobs', 'execute', $job,
     "--region=$Region",
     "--project=$ProjectId",
     '--quiet'
 )
-$executionId = Get-ControlledExecutionId -Execution $execution
-$null = Wait-JobExecution -ExecutionId $executionId
+$executionId = Get-ControlledExecutionId -Execution $execution -JobName $job
+$null = Wait-JobExecution -ExecutionId $executionId -JobName $job
+
+$posterVerifyEnvironment = @(
+    "DB_NAME=$database",
+    "DB_USER=$databaseUser",
+    "INSTANCE_CONNECTION_NAME=$instanceConnection",
+    "GOOGLE_CLOUD_PROJECT=$ProjectId"
+) -join ','
+$null = Invoke-Gcloud -Arguments @(
+    'run', 'jobs', 'deploy', $posterVerifyJob,
+    '--image', $image,
+    "--region=$Region",
+    "--service-account=$serviceAccount",
+    '--set-cloudsql-instances', $instanceConnection,
+    '--set-env-vars', $posterVerifyEnvironment,
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest",
+    '--command=hk-movie-rag',
+    '--args', "verify-poster-fleet,--release-id,$releaseId,--bucket,$bucket,--workers,16",
+    '--tasks=1',
+    '--max-retries=0',
+    '--task-timeout=86400s',
+    '--cpu=2',
+    '--memory=2Gi',
+    "--project=$ProjectId",
+    '--quiet'
+)
+Assert-NoActiveJobExecution -JobName $posterVerifyJob
+$posterVerifyExecution = Invoke-GcloudJson -Arguments @(
+    'run', 'jobs', 'execute', $posterVerifyJob,
+    "--region=$Region",
+    "--project=$ProjectId",
+    '--quiet'
+)
+$posterVerifyExecutionId = Get-ControlledExecutionId `
+    -Execution $posterVerifyExecution `
+    -JobName $posterVerifyJob
+$null = Wait-JobExecution `
+    -ExecutionId $posterVerifyExecutionId `
+    -JobName $posterVerifyJob
 
 $serviceEnvironment = @(
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
@@ -924,6 +987,7 @@ if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSp
     image = $image
     image_digest = $imageDigest
     job_execution = $executionId
+    poster_verify_execution = $posterVerifyExecutionId
     bundle_sha256 = $bundleSha
     manifest_sha256 = $manifestSha
     poster_object_count = 4545

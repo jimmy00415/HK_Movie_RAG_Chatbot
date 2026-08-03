@@ -129,13 +129,21 @@ prior = []
 if event_log.exists():
     prior = [json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()]
 with event_log.open("a", encoding="utf-8") as stream:
-    stream.write(json.dumps({"tool": "gcloud", "args": args}) + "\n")
+    stream.write(json.dumps({
+        "tool": "gcloud",
+        "args": args,
+        "ambient_google": {
+            name: os.environ.get(name)
+            for name in ("GOOGLE_API_KEY", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_PROJECT")
+        },
+        "test_mode": os.environ.get("RAG_DEMO_TEST_MODE"),
+    }) + "\n")
 
 project = "motionexpaiweb"
 bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
 bundle_dir = pathlib.Path(os.environ["FAKE_BUNDLE_DIR"])
-manifest_uri = f"gs://{bucket}/rag/v1.2-demo/rag_release_manifest.json"
-bundle_uri = f"gs://{bucket}/rag/v1.2-demo/rag_bundle.jsonl"
+manifest_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_release_manifest.json"
+bundle_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
 
 def object_value(uri):
     local = bundle_dir / ("rag_release_manifest.json" if uri == manifest_uri else "rag_bundle.jsonl")
@@ -249,9 +257,10 @@ elif key[:4] == ("artifacts", "docker", "images", "describe"):
 elif key[:3] == ("sql", "instances", "describe"):
     value = {"connectionName": f"{project}:us-central1:hk-movie-rag-pg"}
 elif key[:4] == ("run", "jobs", "executions", "list"):
+    job_name = next(item.split("=", 1)[1] for item in args if item.startswith("--job="))
     if scenario == "job-active":
         value = [{
-            "metadata": {"name": "hk-movie-rag-ingest-live1"},
+            "metadata": {"name": f"{job_name}-live1"},
             "completionStatus": "EXECUTION_RUNNING",
         }]
     else:
@@ -268,9 +277,10 @@ elif key[:3] == ("run", "jobs", "deploy"):
             require_separate_argv(flag)
     value = {}
 elif key[:3] == ("run", "jobs", "execute"):
-    execution_id = "hk-movie-rag-ingest-abcde"
+    job_name = key[3]
+    execution_id = f"{job_name}-abcde"
     full_name = "projects/motionexpaiweb/locations/us-central1/jobs/" \
-                f"hk-movie-rag-ingest/executions/{execution_id}"
+                f"{job_name}/executions/{execution_id}"
     if scenario == "existing":
         value = {"name": full_name}
     elif scenario == "job-wrong-name":
@@ -278,17 +288,22 @@ elif key[:3] == ("run", "jobs", "execute"):
     elif scenario == "job-ambiguous-name":
         value = {
             "name": full_name,
-            "metadata": {"name": "hk-movie-rag-ingest-fghij"},
+            "metadata": {"name": f"{job_name}-fghij"},
         }
     else:
         value = {"metadata": {"name": execution_id}}
 elif key[:4] == ("run", "jobs", "executions", "describe"):
+    execution_id = key[4]
+    job_name = execution_id.rsplit("-", 1)[0]
     prior_describes = sum(
         event["tool"] == "gcloud"
         and event["args"][:4] == ["run", "jobs", "executions", "describe"]
+        and event["args"][4] == execution_id
         for event in prior
     )
-    if scenario == "job-failure":
+    if scenario == "job-failure" and job_name == "hk-movie-rag-ingest":
+        status = "False"
+    elif scenario == "poster-job-failure" and job_name == "hk-movie-rag-poster-verify":
         status = "False"
     elif scenario == "job-timeout" or prior_describes == 0:
         status = "Unknown"
@@ -298,7 +313,7 @@ elif key[:4] == ("run", "jobs", "executions", "describe"):
         state = "CONDITION_SUCCEEDED" if status == "True" else "CONDITION_RECONCILING"
         value = {
             "name": "projects/motionexpaiweb/locations/us-central1/jobs/"
-                    f"hk-movie-rag-ingest/executions/{key[4]}",
+                    f"{job_name}/executions/{key[4]}",
             "conditions": [{"type": "Completed", "state": state}],
         }
     else:
@@ -406,6 +421,9 @@ def _run_apply(
     env["FAKE_BUNDLE_DIR"] = str(fixture["bundle_dir"])
     env["FAKE_REPO_ROOT"] = str(Path(fixture["script"]).parents[2])
     env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
+    env["GOOGLE_API_KEY"] = "must-not-reach-gcloud"
+    env["GOOGLE_CLOUD_LOCATION"] = "wrong-location"
+    env["GOOGLE_CLOUD_PROJECT"] = "wrong-project"
     result = subprocess.run(
         [
             _powershell(),
@@ -607,12 +625,18 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert report["poster_object_count"] == 4_545
     assert report["access_code"] == "[SECRET_MANAGER:hk-rag-demo-key]"
     assert report["job_execution"] == "hk-movie-rag-ingest-abcde"
+    assert report["poster_verify_execution"] == "hk-movie-rag-poster-verify-abcde"
     assert "secret" not in result.stderr.lower()
 
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    gcloud_events = [event for event in events if event["tool"] == "gcloud"]
+    assert all(set(event["ambient_google"].values()) == {None} for event in gcloud_events)
+    assert all(event["test_mode"] == "offline-fake-gcloud" for event in gcloud_events)
     cp_calls = [call for call in gcloud_calls if call[:2] == ["storage", "cp"]]
     assert len(cp_calls) == (2 if scenario == "fresh" else 0)
     assert all("--if-generation-match=0" in call for call in cp_calls)
+    assert all("/rag/v1.2-demo-mvp1/" in call[3] for call in cp_calls)
+    assert not any("/rag/v1.2-demo/" in argument for call in cp_calls for argument in call)
     rsync = next(call for call in gcloud_calls if call[:2] == ["storage", "rsync"])
     assert "--checksums-only" in rsync
     assert "--if-generation-match=0" in rsync
@@ -628,22 +652,30 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     build_context = Path(build_call[2])
     assert build_context != Path(deploy_fixture["script"]).parents[2]
     assert not build_context.exists()
-    execution_list_index = next(
-        index
-        for index, call in enumerate(gcloud_calls)
-        if call[:4] == ["run", "jobs", "executions", "list"]
-    )
-    execution_start_index = next(
-        index for index, call in enumerate(gcloud_calls) if call[:3] == ["run", "jobs", "execute"]
-    )
-    execute_call = gcloud_calls[execution_start_index]
-    assert execution_list_index < execution_start_index
-    assert "--wait" not in execute_call and "--async" not in execute_call
+    execute_calls = [call for call in gcloud_calls if call[:3] == ["run", "jobs", "execute"]]
+    assert [call[3] for call in execute_calls] == [
+        "hk-movie-rag-ingest",
+        "hk-movie-rag-poster-verify",
+    ]
+    for execute_call in execute_calls:
+        job_name = execute_call[3]
+        execution_list_index = next(
+            index
+            for index, call in enumerate(gcloud_calls)
+            if call[:4] == ["run", "jobs", "executions", "list"]
+            and f"--job={job_name}" in call
+        )
+        execution_start_index = gcloud_calls.index(execute_call)
+        assert execution_list_index < execution_start_index
+        assert "--wait" not in execute_call and "--async" not in execute_call
     describe_calls = [
         call for call in gcloud_calls if call[:4] == ["run", "jobs", "executions", "describe"]
     ]
-    assert len(describe_calls) == 2
-    assert all(call[4] == "hk-movie-rag-ingest-abcde" for call in describe_calls)
+    assert len(describe_calls) == 4
+    assert {call[4] for call in describe_calls} == {
+        "hk-movie-rag-ingest-abcde",
+        "hk-movie-rag-poster-verify-abcde",
+    }
 
     first_gcloud = next(index for index, event in enumerate(events) if event["tool"] == "gcloud")
     assert [event["args"][2] for event in events[:first_gcloud]] == [
@@ -658,7 +690,12 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert prefixes.index(("builds", "submit", str(build_context))) < prefixes.index(
         ("run", "jobs", "deploy")
     )
-    assert prefixes.index(("run", "jobs", "execute")) < prefixes.index(
+    verifier_execute_index = next(
+        index
+        for index, call in enumerate(gcloud_calls)
+        if call[:4] == ["run", "jobs", "execute", "hk-movie-rag-poster-verify"]
+    )
+    assert verifier_execute_index < prefixes.index(
         ("run", "deploy", "hk-movie-rag-demo")
     )
     assert prefixes.index(("run", "deploy", "hk-movie-rag-demo")) < prefixes.index(
@@ -685,7 +722,16 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     expected_image = "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo:" + commit[:12]
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
-    job_call = next(call for call in gcloud_calls if call[:3] == ["run", "jobs", "deploy"])
+    job_call = next(
+        call
+        for call in gcloud_calls
+        if call[:4] == ["run", "jobs", "deploy", "hk-movie-rag-ingest"]
+    )
+    verifier_job_call = next(
+        call
+        for call in gcloud_calls
+        if call[:4] == ["run", "jobs", "deploy", "hk-movie-rag-poster-verify"]
+    )
     service_call = next(
         call for call in gcloud_calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
@@ -701,7 +747,22 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         "--set-secrets": "DB_PASSWORD=hk-rag-db-password:latest",
         "--args": (
             "ingest-rag-bundle,gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
-            "rag/v1.2-demo/rag_release_manifest.json"
+            "rag/v1.2-demo-mvp1/rag_release_manifest.json,"
+            "--require-embedded,0,--require-skipped,4664"
+        ),
+    }
+    expected_verifier_job_values = {
+        "--image": expected_image,
+        "--set-cloudsql-instances": connection,
+        "--set-env-vars": (
+            "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
+            f"INSTANCE_CONNECTION_NAME={connection},"
+            "GOOGLE_CLOUD_PROJECT=motionexpaiweb"
+        ),
+        "--set-secrets": "DB_PASSWORD=hk-rag-db-password:latest",
+        "--args": (
+            "verify-poster-fleet,--release-id,v1.2-demo,--bucket,"
+            "motionexpaiweb-880586285913-hk-movie-rag-release,--workers,16"
         ),
     }
     expected_service_values = {
@@ -728,9 +789,11 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
 
     assert_separate_values(build_call, {"--tag": expected_image})
     assert_separate_values(job_call, expected_job_values)
+    assert_separate_values(verifier_job_call, expected_verifier_job_values)
     assert_separate_values(service_call, expected_service_values)
     assert "--project=motionexpaiweb" in build_call
     assert "--project=motionexpaiweb" in job_call
+    assert "--project=motionexpaiweb" in verifier_job_call
     assert "--project=motionexpaiweb" in service_call
 
 
@@ -811,6 +874,17 @@ def test_deploy_prevents_overlapping_job_and_fails_on_terminal_or_deadline(
         assert "outside the exact job scope" in result.stderr
     if scenario == "job-ambiguous-name":
         assert "ambiguous execution identities" in result.stderr
+    assert not any(call[:2] == ["run", "deploy"] for call in calls)
+
+
+def test_deploy_propagates_poster_verifier_failure_before_service_promotion(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if a failed exhaustive fleet job can still promote service traffic."""
+    result, events = _run_apply(deploy_fixture, "poster-job-failure")
+    assert result.returncode != 0
+    assert "hk-movie-rag-poster-verify-abcde" in result.stderr
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     assert not any(call[:2] == ["run", "deploy"] for call in calls)
 
 

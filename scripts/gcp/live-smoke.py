@@ -27,6 +27,13 @@ _EXPECTED_COUNTS = {
     "pdf_passages": 6,
     "embeddings": 4664,
 }
+_EXPECTED_FACETS = {
+    "total": 4658,
+    "tier_s": 50,
+    "tier_a": 313,
+    "tier_b": 4295,
+    "pilot_movies": 24,
+}
 _EXPECTED_POSTERS: dict[str, dict[str, object]] = {
     "1978_ZQ_001": {
         "sha256": "a968160d2bafc410199e326a6dba6e357606ca0de8c38e6d0d9afd9caf0f8b3d",
@@ -187,6 +194,52 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     )
     checks["deep_aces_go_places"] = True
 
+    comedy = _chat(authenticated, base_url, "請推薦三部喜劇電影。", timeout)
+    comedy_cards = _movie_cards(comedy)
+    if len(comedy_cards) != 3 or any("喜劇" not in card["genre"] for card in comedy_cards):
+        raise SmokeFailure("comedy recommendation contract failed")
+    comedy_ids = {card["movie_id"] for card in comedy_cards}
+    checks["comedy_exact_three"] = True
+    poster_states = [card["poster_url"] for card in comedy_cards]
+    if not any(value is None for value in poster_states) or not any(
+        isinstance(value, str) for value in poster_states
+    ):
+        raise SmokeFailure("recommendation poster/null contract failed")
+    checks["poster_and_null_cards"] = True
+
+    followup = _chat(
+        authenticated,
+        base_url,
+        "再推薦三部，不要重複。",
+        timeout,
+        history=[
+            {
+                "question": "請推薦三部喜劇電影。",
+                "answer": str(comedy["answer_markdown"]),
+                "movie_ids": sorted(comedy_ids),
+            }
+        ],
+    )
+    followup_cards = _movie_cards(followup)
+    followup_ids = {card["movie_id"] for card in followup_cards}
+    if (
+        not followup_cards
+        or any("喜劇" not in card["genre"] for card in followup_cards)
+        or comedy_ids.intersection(followup_ids)
+    ):
+        raise SmokeFailure("history follow-up contract failed")
+    checks["followup_inherits_comedy_and_excludes_prior"] = True
+
+    s_tier = _chat(authenticated, base_url, "只推薦 S 級電影三部。", timeout)
+    s_tier_cards = _movie_cards(s_tier)
+    if (
+        not s_tier_cards
+        or any(card["tier"] != "S" for card in s_tier_cards)
+        or any(card["movie_id"] == "2016_SFB_001" for card in s_tier_cards)
+    ):
+        raise SmokeFailure("S-tier recommendation contract failed")
+    checks["s_tier_only_excludes_b_tier"] = True
+
     _assert_poster(authenticated, base_url, "1978_ZQ_001", timeout)
     checks["poster_drunken_master"] = True
     _assert_poster(authenticated, base_url, "1982_ZJPD_001", timeout)
@@ -262,6 +315,7 @@ def _assert_config(result: HttpResult) -> None:
         or value.get("embedding_dimension") != 768
         or value.get("generation_model") != "gemini-3.5-flash-lite"
         or value.get("counts") != _EXPECTED_COUNTS
+        or value.get("facets") != _EXPECTED_FACETS
     ):
         raise SmokeFailure("deployed config does not match the release contract")
 
@@ -271,13 +325,14 @@ def _chat(
     base_url: str,
     question: str,
     timeout: float,
+    history: list[dict[str, object]] | None = None,
 ) -> Mapping[str, Any]:
     result = _request(
         opener,
         base_url,
         "POST",
         "/api/chat",
-        payload={"question": question},
+        payload={"question": question, "history": history or []},
         timeout=timeout,
     )
     if result.status != 200:
@@ -286,6 +341,37 @@ def _chat(
     if not isinstance(value.get("answer_markdown"), str) or not value["answer_markdown"].strip():
         raise SmokeFailure("chat answer is empty")
     return value
+
+
+def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
+    movies = answer.get("movies")
+    if not isinstance(movies, list) or not movies:
+        raise SmokeFailure("recommendation movie cards are missing")
+    cards: list[dict[str, Any]] = []
+    movie_ids: set[str] = set()
+    for movie in movies:
+        if not isinstance(movie, dict):
+            raise SmokeFailure("recommendation movie card is invalid")
+        movie_id = movie.get("movie_id")
+        genre = movie.get("genre")
+        tier = movie.get("tier")
+        poster_url = movie.get("poster_url")
+        if (
+            not isinstance(movie_id, str)
+            or not movie_id
+            or movie_id in movie_ids
+            or not isinstance(genre, str)
+            or not genre
+            or tier not in {"S", "A", "B"}
+            or (
+                poster_url is not None
+                and poster_url != f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
+            )
+        ):
+            raise SmokeFailure("recommendation movie card is invalid")
+        movie_ids.add(movie_id)
+        cards.append(movie)
+    return cards
 
 
 def _assert_citation(
@@ -387,16 +473,20 @@ def _validated_base_url(raw: str) -> str:
 def _empty_checks() -> dict[str, bool]:
     return {
         "authenticated_config": False,
+        "comedy_exact_three": False,
         "deep_aces_go_places": False,
         "deep_drunken_master": False,
+        "followup_inherits_comedy_and_excludes_prior": False,
         "login": False,
         "logout": False,
         "metadata_answer": False,
+        "poster_and_null_cards": False,
         "poster_aces_go_places": False,
         "poster_drunken_master": False,
         "post_logout_chat_rejected": False,
         "post_logout_config_rejected": False,
         "public_health": False,
+        "s_tier_only_excludes_b_tier": False,
         "unauthenticated_chat_rejected": False,
         "unauthenticated_poster_rejected": False,
     }

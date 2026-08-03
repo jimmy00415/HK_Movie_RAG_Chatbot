@@ -143,6 +143,7 @@ def test_provision_plan_is_deterministic_exact_and_non_mutating(tmp_path: Path) 
     )
     assert first["secrets"] == ["hk-rag-db-password", "hk-rag-demo-key"]
     assert first["cloud_run_job"] == "hk-movie-rag-ingest"
+    assert first["poster_verify_job"] == "hk-movie-rag-poster-verify"
     assert first["cloud_run_service"] == "hk-movie-rag-demo"
     commands = first["commands"]
     assert commands
@@ -409,7 +410,15 @@ if key[:3] == ("secrets", "versions", "add"):
     assert value and "\n" not in value and "\r" not in value
     stdin_kind = "secret-version"
 with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as stream:
-    stream.write(json.dumps({"args": args, "stdin_kind": stdin_kind}) + "\n")
+    stream.write(json.dumps({
+        "args": args,
+        "stdin_kind": stdin_kind,
+        "ambient_google": {
+            name: os.environ.get(name)
+            for name in ("GOOGLE_API_KEY", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_PROJECT")
+        },
+        "test_scenario": os.environ.get("FAKE_SCENARIO"),
+    }) + "\n")
 if key in responses:
     value = responses[key]
     print(value if isinstance(value, str) else json.dumps(value))
@@ -430,6 +439,9 @@ else:
     env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
     env["FAKE_GCLOUD_LOG"] = str(log)
     env["FAKE_SCENARIO"] = scenario
+    env["GOOGLE_API_KEY"] = "must-not-reach-gcloud"
+    env["GOOGLE_CLOUD_LOCATION"] = "wrong-location"
+    env["GOOGLE_CLOUD_PROJECT"] = "wrong-project"
     initial_payloads = {
         DB_SECRET: DEFAULT_DB_SECRET if scenario == "partial" else None,
         DEMO_SECRET: DEFAULT_DEMO_SECRET if scenario == "partial" else None,
@@ -468,6 +480,8 @@ else:
     assert database_password not in result.stdout + result.stderr
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     calls = [entry["args"] for entry in entries]
+    assert all(set(entry["ambient_google"].values()) == {None} for entry in entries)
+    assert all(entry["test_scenario"] == scenario for entry in entries)
     assert all(not arg.startswith("--password") for call in calls for arg in call)
     assert all(database_password not in arg for call in calls for arg in call)
     secret_version_list_calls = [
@@ -625,6 +639,10 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "destination_prefix": "assets/posters/derived/",
         "public": False,
     }
+    assert first["bundle_upload"] == {
+        "destination_prefix": "rag/v1.2-demo-mvp1/",
+        "immutable_create_only": True,
+    }
     assert first["image_template"] == (
         "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo:<git-sha-12>"
     )
@@ -636,10 +654,14 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "build_image",
         "deploy_ingest_job",
         "execute_and_wait_ingest_job",
+        "require_zero_embedded_and_4664_skipped",
+        "deploy_poster_verify_job",
+        "execute_and_wait_poster_verify_job",
         "deploy_access_gated_service",
         "emit_redacted_result",
     ]
     assert first["cloud_run_job"] == "hk-movie-rag-ingest"
+    assert first["poster_verify_job"] == "hk-movie-rag-poster-verify"
     assert first["cloud_run_service"] == "hk-movie-rag-demo"
     assert first["service_iam"] == "invoker_iam_check_disabled_with_app_access_gate"
     assert first["gcs_publication"] is False
@@ -659,7 +681,7 @@ def test_artifact_describe_matches_current_sdk_parser_and_has_no_location_flag()
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=30,
+        timeout=60,
     )
     assert help_result.returncode == 0, help_result.stderr
     synopsis = help_result.stdout.split("DESCRIPTION", 1)[0]
@@ -830,6 +852,13 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         "pdf_passages": 6,
                         "embeddings": 4664,
                     },
+                    "facets": {
+                        "total": 4658,
+                        "tier_s": 50,
+                        "tier_a": 313,
+                        "tier_b": 4295,
+                        "pilot_movies": 24,
+                    },
                 },
             )
             return
@@ -868,6 +897,37 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             question = str(payload.get("question", ""))
+            if "只推薦 S 級" in question:
+                self._recommendations(
+                    [
+                        ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
+                        ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
+                        ("S_WITHOUT_POSTER", "喜劇", "S", None),
+                    ]
+                )
+                return
+            if "再推薦" in question:
+                history = payload.get("history")
+                if not isinstance(history, list) or not history:
+                    self._json(422, {"detail": "history required"})
+                    return
+                self._recommendations(
+                    [
+                        ("FOLLOWUP_001", "喜劇", "A", None),
+                        ("FOLLOWUP_002", "動作 / 喜劇", "B", None),
+                        ("FOLLOWUP_003", "喜劇", "S", None),
+                    ]
+                )
+                return
+            if "推薦三部喜劇" in question:
+                self._recommendations(
+                    [
+                        ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
+                        ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
+                        ("2016_SFB_001", "喜劇", "B", None),
+                    ]
+                )
+                return
             if "最佳拍檔" in question:
                 citation_id = "pdf:aces-go-places-deep-analysis-v1:p2"
                 movie_id = "1982_ZJPD_001"
@@ -908,6 +968,43 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             )
             return
         self._json(404, {"detail": "not found"})
+
+    def _recommendations(
+        self, movies: list[tuple[str, str, str, str | None]]
+    ) -> None:
+        self._json(
+            200,
+            {
+                "answer_markdown": "受控推薦",
+                "citations": [
+                    {
+                        "citation_id": f"metadata:{movie_id}",
+                        "movie_id": movie_id,
+                        "movie_title": "測試電影",
+                        "source_kind": "movie_metadata",
+                        "page_number": None,
+                        "source_filename": None,
+                        "excerpt": "受控摘錄",
+                    }
+                    for movie_id, _genre, _tier, _poster in movies
+                ],
+                "movies": [
+                    {
+                        "movie_id": movie_id,
+                        "chinese_title": "測試電影",
+                        "english_title": "Fixture",
+                        "release_date": "2000-01-01",
+                        "director": "測試導演",
+                        "cast": "測試演員",
+                        "genre": genre,
+                        "tier": tier,
+                        "pilot_movie": False,
+                        "poster_url": poster,
+                    }
+                    for movie_id, genre, tier, poster in movies
+                ],
+            },
+        )
 
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
@@ -1021,16 +1118,20 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert report["access_code"] == "[REDACTED]"
     assert report["checks"] == {
         "authenticated_config": True,
+        "comedy_exact_three": True,
         "deep_aces_go_places": True,
         "deep_drunken_master": True,
+        "followup_inherits_comedy_and_excludes_prior": True,
         "login": True,
         "logout": True,
         "metadata_answer": True,
+        "poster_and_null_cards": True,
         "poster_aces_go_places": True,
         "poster_drunken_master": True,
         "post_logout_chat_rejected": True,
         "post_logout_config_rejected": True,
         "public_health": True,
+        "s_tier_only_excludes_b_tier": True,
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,
     }
