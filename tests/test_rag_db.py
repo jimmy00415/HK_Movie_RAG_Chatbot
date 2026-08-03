@@ -277,6 +277,65 @@ def test_reconcile_binds_sql_null_for_non_pilot_and_canonical_json_for_pilot(
     assert by_movie_id[records[-1]["movie_id"]].params[-1] is None
 
 
+def test_person_resolution_normalizes_only_the_query_and_selects_one_exact_credit_token(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if simplified input cannot resolve one release-scoped canonical actor token."""
+    connection.person_rows = [("周星馳", "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "推荐演员周星驰的电影"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == ("周星馳", "actor")
+    call = connection.calls[-1]
+    sql = " ".join(call.sql.split())
+    assert EXPECTED_RELEASE in call.params
+    assert "推薦演員周星馳的電影" in call.params
+    assert "release.status = 'active'" in sql
+    assert "movie.release_id = %s" in sql
+    assert "regexp_split_to_array( COALESCE(movie.payload ->> 'director', '')" in sql
+    assert "regexp_split_to_array( COALESCE(movie.payload ->> 'cast', '')" in sql
+    assert "char_length(name) BETWEEN 2 AND 64" in sql
+    assert "LIMIT 1" in sql
+
+
+@pytest.mark.parametrize(
+    ("method_name", "passage_kind"),
+    (
+        ("search_recommendations", "metadata"),
+        ("search_deep_recommendations", "pdf"),
+    ),
+)
+def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicates(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+    passage_kind: str,
+) -> None:
+    """Breaks if either recommendation path uses substring matching or omits the person AND."""
+    plan = replace(
+        RecommendationPlan(1, ("喜劇",), None, None, None, False, False, (), "周星馳喜劇"),
+        person_name="周星馳",
+        person_role="actor",
+    )
+
+    search = getattr(repository, method_name)
+    search(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    call = connection.calls[-1]
+    sql = " ".join(call.sql.split())
+    assert f"chunk.passage_kind = '{passage_kind}'" in sql
+    assert "regexp_split_to_array( COALESCE(movie.payload ->> 'director', '')" in sql
+    assert "regexp_split_to_array( COALESCE(movie.payload ->> 'cast', '')" in sql
+    assert "btrim(credit.name) = %s::text" in sql
+    assert "(%s::text IS NULL OR credit.role = %s::text)" in sql
+    assert "LIKE" not in sql.upper()
+    assert call.params.count("周星馳") == 2
+    assert call.params.count("actor") == 2
+
+
 def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -1241,6 +1300,7 @@ class RecordingConnection:
     search_rows: list[tuple[object, ...]] = field(default_factory=list)
     recommendation_rows: list[tuple[object, ...]] = field(default_factory=list)
     recommendation_rows_are_candidates: bool = False
+    person_rows: list[tuple[object, ...]] = field(default_factory=list)
     facet_rows: list[tuple[object, ...]] = field(default_factory=list)
     facet_stats_row: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
     poster_row: tuple[object, ...] | None = None
@@ -1358,6 +1418,8 @@ class RecordingCursor:
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "credit_tokens AS" in self.sql:
+            return self.connection.person_rows
         if "WITH persisted_records AS" in self.sql:
             return self.connection.active_bundle_rows
         if "FROM movie_facets" in self.sql and "content_sha256" in self.sql:

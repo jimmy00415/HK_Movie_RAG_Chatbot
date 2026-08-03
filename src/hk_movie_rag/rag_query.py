@@ -12,11 +12,15 @@ from .rag_db import RagDatabaseError
 from .retrieval import (
     TITLE_DELIMITERS,
     ConversationExchange,
+    PersonRole,
     RecommendationPlan,
     RecommendationSearch,
+    ResolvedPerson,
     _effective_recommendation_constraints,
     _merged_recommendation_constraints,
     _question_constraints,
+    infer_person_role,
+    normalize_query_text,
     normalize_title_text,
     plan_recommendation,
 )
@@ -33,6 +37,26 @@ _ENGLISH_ORDINAL_PATTERN = re.compile(
 )
 _ENGLISH_PRONOUN_PATTERN = re.compile(
     r"(?i)\b(?:it|its|this one|that one|this movie|that movie|this film|that film)\b"
+)
+_PERSON_POSSESSIVE_QUALIFIER = re.compile(
+    r"(?:推薦|推介|建議|列出|換成)\s*(?:\d{1,3}\s*部\s*)?"
+    r"(?P<name>[\u3400-\u9fff·]{2,12})\s*的\s*"
+    r"(?:好|經典|優秀|出色)?\s*(?:電影|影片|港片)"
+)
+_NON_PERSON_POSSESSIVE_QUALIFIERS = frozenset(
+    {
+        "香港",
+        "中國",
+        "中國內地",
+        "內地",
+        "大陸",
+        "台灣",
+        "澳門",
+        "韓國",
+        "日本",
+        "新加坡",
+        "馬來西亞",
+    }
 )
 _CHINESE_HISTORY_DEMONSTRATIVE_PATTERN = re.compile(
     r"^\s*(?:(?:請問|请问|我想知道|想知道|那麼|那么|所以|那)\s*)?"
@@ -364,6 +388,10 @@ class QueryRepository(Protocol):
         self, release_id: str, question: str
     ) -> tuple[str, ...]: ...
 
+    def resolve_recommendation_person(
+        self, release_id: str, question: str
+    ) -> ResolvedPerson | None: ...
+
     def search(
         self,
         release_id: str,
@@ -439,6 +467,52 @@ class QueryService:
         self.embedding_client = embedding_client
         self.generator = generator
 
+    def _resolved_recommendation_plan(
+        self,
+        question: str,
+        history: Sequence[ConversationExchange],
+        plan: RecommendationPlan,
+    ) -> tuple[RecommendationPlan, str | None]:
+        """Resolve current person first, then one newest explicit history qualifier."""
+        resolved = self.repository.resolve_recommendation_person(
+            self.release_id, question
+        )
+        if resolved is not None:
+            _validate_resolved_person(resolved)
+            return replace(
+                plan,
+                person_name=resolved.name,
+                person_role=resolved.role,
+            ), None
+        qualifier = _person_qualifier_label(question, plan)
+        if qualifier is not None:
+            return plan, qualifier
+        if not plan.continuation:
+            return plan, None
+
+        previous: tuple[str, str] | None = None
+        for exchange in reversed(tuple(history)):
+            history_plan = plan_recommendation(exchange.question, ()) or plan
+            history_qualifier = _person_qualifier_label(
+                exchange.question, history_plan
+            )
+            if history_qualifier is not None:
+                previous = (exchange.question, history_qualifier)
+                break
+        if previous is None:
+            return plan, None
+        resolved = self.repository.resolve_recommendation_person(
+            self.release_id, previous[0]
+        )
+        if resolved is None:
+            return plan, previous[1]
+        _validate_resolved_person(resolved)
+        return replace(
+            plan,
+            person_name=resolved.name,
+            person_role=resolved.role,
+        ), None
+
     def answer(
         self, question: str, history: Sequence[ConversationExchange] = ()
     ) -> ChatAnswer:
@@ -486,6 +560,30 @@ class QueryService:
             or release_state.embedding_dimension != embedding_dimension
         ):
             raise GroundingError("active release does not match query embedding contract")
+        active_recommendation_plan = (
+            deep_recommendation_plan
+            if deep_recommendation_plan is not None
+            else recommendation_plan
+        )
+        if active_recommendation_plan is not None:
+            resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
+                normalized,
+                bounded_history,
+                active_recommendation_plan,
+            )
+            if unresolved_qualifier is not None:
+                return ChatAnswer(
+                    answer_markdown=(
+                        f"無法在目前 Release 精確解析指定的{unresolved_qualifier}；"
+                        "為避免錯配，不會以向量搜尋替代。"
+                    ),
+                    citations=(),
+                    movies=(),
+                )
+            if deep_recommendation_plan is not None:
+                deep_recommendation_plan = resolved_plan
+            else:
+                recommendation_plan = resolved_plan
         context_text = (
             deep_recommendation_plan.context_text
             if deep_recommendation_plan is not None
@@ -635,6 +733,52 @@ def _validated_question(question: str) -> str:
     if len(normalized) > _MAX_QUESTION_CHARACTERS:
         raise QueryValidationError("question must contain at most 1000 characters")
     return normalized
+
+
+def _validate_resolved_person(person: ResolvedPerson) -> None:
+    if (
+        not isinstance(person, ResolvedPerson)
+        or not isinstance(person.name, str)
+        or not person.name.strip()
+        or person.role not in {None, "actor", "director"}
+    ):
+        raise GroundingError("resolved recommendation person is invalid")
+
+
+def _person_qualifier_label(
+    question: str, plan: RecommendationPlan
+) -> str | None:
+    role = infer_person_role(question)
+    if role is not None:
+        return _person_role_label(role)
+    normalized = normalize_query_text(question)
+    match = _PERSON_POSSESSIVE_QUALIFIER.search(normalized)
+    if match is None:
+        return None
+    candidate = match.group("name").strip()
+    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS:
+        return None
+    if not 3 <= len(candidate) <= 4:
+        return None
+    candidate_constraints = _question_constraints(candidate)
+    if (
+        candidate in plan.genres
+        or candidate_constraints.genres
+        or candidate_constraints.tier is not None
+        or candidate_constraints.has_year_constraint
+        or candidate_constraints.diversify_decades
+        or candidate_constraints.deep_analysis_intent
+    ):
+        return None
+    return "人物"
+
+
+def _person_role_label(role: PersonRole | None) -> str:
+    if role == "actor":
+        return "演員"
+    if role == "director":
+        return "導演"
+    return "人物"
 
 
 def _validated_history(
@@ -794,6 +938,10 @@ def _selected_recommendation_evidence(
         passage = _evidence_from_record(record)
         if passage.source_kind != "movie_metadata":
             raise GroundingError("recommendation evidence must be movie metadata")
+        if not _matches_person_constraint(passage.movie, plan):
+            raise GroundingError(
+                "person-qualified search returned an unrelated movie"
+            )
         if passage.passage_id in seen_passages or passage.movie_id in seen_movies:
             continue
         seen_passages.add(passage.passage_id)
@@ -894,6 +1042,8 @@ def _selected_deep_recommendation_evidence(
             raise GroundingError(
                 "deep recommendation evidence must be one PDF passage per movie"
             )
+        if not _matches_person_constraint(passage.movie, plan):
+            raise GroundingError("deep recommendation returned an unrelated person")
         seen_passages.add(passage.passage_id)
         seen_movies.add(passage.movie_id)
         candidates.append(passage)
@@ -937,8 +1087,11 @@ def _insufficient_deep_recommendation(
     plan: RecommendationPlan,
     total_matches: int,
 ) -> ChatAnswer:
+    person_detail = _person_plan_label(plan)
     if not evidence:
-        detail = "、".join(plan.genres) or "目前條件"
+        detail = "、".join(
+            (*((person_detail,) if person_detail is not None else ()), *plan.genres)
+        ) or "目前條件"
         return ChatAnswer(
             answer_markdown=(
                 f"目前沒有符合{detail}的深度文檔證據，不能以結構化資料或其他電影的"
@@ -950,9 +1103,11 @@ def _insufficient_deep_recommendation(
     citation_ids = tuple(passage.passage_id for passage in evidence)
     citations = _build_citations(citation_ids, evidence)
     markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
+    person_prefix = f"符合{person_detail}條件的" if person_detail else ""
     return ChatAnswer(
         answer_markdown=(
-            f"目前只有 {total_matches} 部電影具備符合條件的深度文檔證據，少於要求的 "
+            f"目前{person_prefix}只有 "
+            f"{total_matches} 部電影具備符合條件的深度文檔證據，少於要求的 "
             f"{plan.requested_count} 部；不會用其他電影或結構化資料補足。{markers}"
         ),
         citations=citations,
@@ -967,10 +1122,41 @@ def _movie_decade(movie: Mapping[str, object]) -> int | None:
     return int(release_date[:4]) // 10 * 10
 
 
+def _matches_person_constraint(
+    movie: Mapping[str, object], plan: RecommendationPlan
+) -> bool:
+    if plan.person_name is None:
+        return True
+    keys = (
+        ("cast",)
+        if plan.person_role == "actor"
+        else ("director",)
+        if plan.person_role == "director"
+        else ("cast", "director")
+    )
+    return any(
+        plan.person_name
+        in {
+            token.strip()
+            for token in re.split(r"[、,，/;；]", _movie_text(movie, key))
+            if token.strip()
+        }
+        for key in keys
+    )
+
+
+def _person_plan_label(plan: RecommendationPlan) -> str | None:
+    if plan.person_name is None:
+        return None
+    return f"{_person_role_label(plan.person_role)}{plan.person_name}"
+
+
 def _insufficient_recommendation_matches(
     plan: RecommendationPlan, *, total_matches: int, available_count: int
 ) -> str:
     constraints: list[str] = []
+    if person_detail := _person_plan_label(plan):
+        constraints.append(person_detail)
     constraints.extend(plan.genres)
     if plan.tier is not None:
         constraints.append(f"{plan.tier}級")

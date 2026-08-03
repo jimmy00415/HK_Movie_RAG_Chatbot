@@ -11,15 +11,19 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import psycopg
 from pgvector import Vector
 
 from .retrieval import (
     TITLE_DELIMITERS,
+    PersonRole,
     RecommendationPlan,
     RecommendationSearch,
+    ResolvedPerson,
+    infer_person_role,
+    normalize_query_text,
     sql_title_normalization,
 )
 
@@ -38,6 +42,28 @@ _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
+_CREDIT_TOKEN_PREDICATE = """
+                      AND (
+                          %s::text IS NULL OR EXISTS (
+                              SELECT 1
+                              FROM (
+                                  SELECT 'director'::text AS role, credit.name
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'director', ''),
+                                      '[、,，/;；]'
+                                  )) AS credit(name)
+                                  UNION ALL
+                                  SELECT 'actor'::text AS role, credit.name
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'cast', ''),
+                                      '[、,，/;；]'
+                                  )) AS credit(name)
+                              ) AS credit
+                              WHERE btrim(credit.name) = %s::text
+                                AND (%s::text IS NULL OR credit.role = %s::text)
+                          )
+                      )
+"""
 
 
 def _exact_position_lateral_sql(
@@ -824,6 +850,79 @@ class RagRepository:
         with self._cursor() as cursor:
             return self._facet_stats(cursor, release_id)
 
+    def resolve_recommendation_person(
+        self, release_id: str, question: str
+    ) -> ResolvedPerson | None:
+        """Resolve one canonical release credit named by normalized query text."""
+        if not isinstance(release_id, str) or not release_id.strip():
+            raise RagDatabaseError("person resolution release ID must be non-empty")
+        if not isinstance(question, str) or not question.strip():
+            raise RagDatabaseError("person resolution question must be non-empty")
+        normalized_question = normalize_query_text(question.strip())
+        requested_role = infer_person_role(normalized_question)
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                WITH credit_tokens AS (
+                    SELECT 'director'::text AS role, btrim(credit.name) AS name
+                    FROM movies AS movie
+                    JOIN rag_releases AS release
+                      ON release.release_id = movie.release_id
+                     AND release.status = 'active'
+                    CROSS JOIN LATERAL unnest(regexp_split_to_array(
+                        COALESCE(movie.payload ->> 'director', ''), '[、,，/;；]'
+                    )) AS credit(name)
+                    WHERE movie.release_id = %s
+                    UNION ALL
+                    SELECT 'actor'::text AS role, btrim(credit.name) AS name
+                    FROM movies AS movie
+                    JOIN rag_releases AS release
+                      ON release.release_id = movie.release_id
+                     AND release.status = 'active'
+                    CROSS JOIN LATERAL unnest(regexp_split_to_array(
+                        COALESCE(movie.payload ->> 'cast', ''), '[、,，/;；]'
+                    )) AS credit(name)
+                    WHERE movie.release_id = %s
+                ), matching_tokens AS (
+                    SELECT name, MIN(strpos(%s::text, name)) AS query_position
+                    FROM credit_tokens
+                    WHERE name <> ''
+                      AND char_length(name) BETWEEN 2 AND 64
+                      AND strpos(%s::text, name) > 0
+                      AND (%s::text IS NULL OR role = %s::text)
+                    GROUP BY name
+                )
+                SELECT name,
+                       CASE WHEN %s::text IS NULL THEN NULL ELSE %s::text END AS role
+                FROM matching_tokens
+                ORDER BY query_position, char_length(name) DESC, name
+                LIMIT 1
+                """,
+                (
+                    release_id,
+                    release_id,
+                    normalized_question,
+                    normalized_question,
+                    requested_role,
+                    requested_role,
+                    requested_role,
+                    requested_role,
+                ),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1 or len(rows[0]) != 2:
+            raise RagDatabaseError("person resolution result is invalid")
+        name, role = rows[0]
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or role not in {None, "actor", "director"}
+        ):
+            raise RagDatabaseError("person resolution result is invalid")
+        return ResolvedPerson(name.strip(), cast(PersonRole | None, role))
+
     def search_deep_recommendations(
         self,
         release_id: str,
@@ -839,7 +938,7 @@ class RagRepository:
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
-                """
+                f"""
                 WITH candidates AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
                            chunk.page_number, chunk.document_id, document.source_filename,
@@ -894,6 +993,7 @@ class RagRepository:
                       )
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      {_CREDIT_TOKEN_PREDICATE}
                       AND NOT (chunk.movie_id = ANY(%s::text[]))
                 ), deduplicated AS (
                     SELECT *, ROW_NUMBER() OVER (
@@ -925,6 +1025,10 @@ class RagRepository:
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
+                    plan.person_name,
+                    plan.person_name,
+                    plan.person_role,
+                    plan.person_role,
                     list(plan.excluded_movie_ids),
                     candidate_limit,
                 ),
@@ -944,7 +1048,7 @@ class RagRepository:
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
-                """
+                f"""
                 WITH candidates AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
                            chunk.page_number, chunk.document_id, document.source_filename,
@@ -998,6 +1102,7 @@ class RagRepository:
                       )
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      {_CREDIT_TOKEN_PREDICATE}
                       AND NOT (chunk.movie_id = ANY(%s::text[]))
                 ), deduplicated AS (
                     SELECT *, ROW_NUMBER() OVER (
@@ -1029,6 +1134,10 @@ class RagRepository:
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
+                    plan.person_name,
+                    plan.person_name,
+                    plan.person_role,
+                    plan.person_role,
                     list(plan.excluded_movie_ids),
                     plan.requested_count,
                 ),
@@ -1645,6 +1754,13 @@ class RagRepository:
             raise RagDatabaseError("recommendation genres are invalid")
         if any(not isinstance(movie_id, str) or not movie_id for movie_id in plan.excluded_movie_ids):
             raise RagDatabaseError("recommendation exclusions are invalid")
+        if plan.person_name is None:
+            if plan.person_role is not None:
+                raise RagDatabaseError("recommendation person role requires a person")
+        elif not isinstance(plan.person_name, str) or not plan.person_name.strip():
+            raise RagDatabaseError("recommendation person is invalid")
+        if plan.person_role not in {None, "actor", "director"}:
+            raise RagDatabaseError("recommendation person role is invalid")
         for year in (plan.year_from, plan.year_to):
             if year is not None and (
                 not isinstance(year, int) or isinstance(year, bool) or not 1888 <= year <= 2100

@@ -44,6 +44,8 @@ def _passage(
     tier: str = "B",
     tier_reason: str = "fixture tier",
     pilot_movie: bool = False,
+    director: str = "測試導演",
+    cast: str = "測試演員",
 ) -> dict[str, object]:
     body = f"{chinese_title} 的受控證據：{passage_id}"
     if passage_kind == "metadata":
@@ -54,9 +56,9 @@ def _passage(
                 f"english_title: {english_title}",
                 f"release_date: {release_date}",
                 "production_region: Hong Kong",
-                "director: 測試導演",
+                f"director: {director}",
                 "screenwriter: 測試編劇",
-                "cast: 測試演員",
+                f"cast: {cast}",
                 f"genre: {genre}",
                 "runtime_minutes: 100",
                 "production_company: 測試公司",
@@ -76,8 +78,8 @@ def _passage(
             "chinese_title": chinese_title,
             "english_title": english_title,
             "release_date": release_date,
-            "director": "測試導演",
-            "cast": "測試演員",
+            "director": director,
+            "cast": cast,
             "genre": genre,
             "tier": tier,
             "tier_reason": tier_reason,
@@ -102,6 +104,8 @@ class FakeRepository:
     query_ready: bool = True
     readiness_calls: list[str] = field(default_factory=list)
     explicit_target_calls: list[tuple[str, str]] = field(default_factory=list)
+    person_resolutions: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    person_resolution_calls: list[tuple[str, str]] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.state_calls.append(release_id)
@@ -123,6 +127,13 @@ class FakeRepository:
         self.explicit_target_calls.append((release_id, question))
         evidence = tuple(_evidence_from_record(passage) for passage in self.passages)
         return _exact_target_movie_ids(question, evidence)
+
+    def resolve_recommendation_person(
+        self, release_id: str, question: str
+    ) -> object | None:
+        self.person_resolution_calls.append((release_id, question))
+        resolved = self.person_resolutions.get(question)
+        return retrieval.ResolvedPerson(*resolved) if resolved is not None else None
 
     def search(
         self,
@@ -1117,6 +1128,230 @@ def test_title_s_storm_is_not_misread_as_an_s_tier_recommendation() -> None:
     assert _exact_target_movie_ids("S风暴是什么电影？", evidence) == (
         "2016_SFB_001",
     )
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推荐周星驰的好电影",
+        "推薦周星馳的好電影",
+    ),
+)
+def test_simplified_and_traditional_person_requests_resolve_one_canonical_name(
+    question: str,
+) -> None:
+    """Breaks if query normalization cannot bind both scripts to the governed credit token."""
+    passage = _passage(
+        "metadata:kung-fu",
+        "movie-kung-fu",
+        chinese_title="功夫",
+        english_title="Kung Fu Hustle",
+        cast="周星馳、黃聖依",
+    )
+    service, repository, _, generator = _service([passage], "must not be used", ())
+    repository.person_resolutions[question] = ("周星馳", None)
+
+    result = service.answer(question)
+
+    assert repository.recommendation_calls[0].person_name == "周星馳"
+    assert repository.recommendation_calls[0].person_role is None
+    assert repository.calls == []
+    assert generator.calls == []
+    assert result.movies == ()
+
+
+@pytest.mark.parametrize(
+    ("question", "role", "director", "cast"),
+    (
+        ("推薦1部演員周星馳的電影", "actor", "測試導演", "周星馳、黃聖依"),
+        ("推薦1部周星馳導演的電影", "director", "周星馳", "測試演員"),
+    ),
+)
+def test_actor_only_and_director_only_requests_preserve_the_resolved_role(
+    question: str,
+    role: str,
+    director: str,
+    cast: str,
+) -> None:
+    """Breaks if an explicit role qualifier is widened to the other credit column."""
+    passage = _passage(
+        "metadata:role-match",
+        "movie-role-match",
+        chinese_title="角色命中",
+        english_title="Role Match",
+        director=director,
+        cast=cast,
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        "《角色命中》符合指定人物。[metadata:role-match]",
+        ("metadata:role-match",),
+    )
+    repository.person_resolutions[question] = ("周星馳", role)
+
+    result = service.answer(question)
+
+    assert repository.recommendation_calls[0].person_name == "周星馳"
+    assert repository.recommendation_calls[0].person_role == role
+    assert [movie.movie_id for movie in result.movies] == ["movie-role-match"]
+    assert [passage.movie_id for passage in generator.calls[0][1]] == [
+        "movie-role-match"
+    ]
+
+
+def test_person_genre_year_filter_rejects_an_unrelated_repository_candidate() -> None:
+    """Breaks if a vector-near non-credit movie can reach generation or movie cards."""
+    unrelated = _passage(
+        "metadata:unrelated",
+        "movie-unrelated",
+        chinese_title="無關喜劇",
+        english_title="Unrelated Comedy",
+        release_date="1992-01-01",
+        genre="喜劇",
+        cast="其他演員",
+        distance=0.01,
+    )
+    matching = _passage(
+        "metadata:matching",
+        "movie-matching",
+        chinese_title="人物喜劇",
+        english_title="Person Comedy",
+        release_date="1993-01-01",
+        genre="喜劇",
+        cast="周星馳、吳孟達",
+        distance=0.20,
+    )
+    question = "推薦1部1990年代周星馳主演的喜劇電影"
+    service, repository, _, generator = _service(
+        [unrelated, matching],
+        "《人物喜劇》符合全部條件。[metadata:matching]",
+        ("metadata:matching",),
+    )
+    repository.person_resolutions[question] = ("周星馳", "actor")
+
+    with pytest.raises(GroundingError, match="person-qualified search"):
+        service.answer(question)
+
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", "actor")
+    assert plan.genres == ("喜劇",)
+    assert (plan.year_from, plan.year_to) == (1990, 1999)
+    assert generator.calls == []
+
+
+def test_person_continuation_inherits_the_newest_resolvable_history_turn() -> None:
+    """Breaks if continuation loses its person or scans unrelated answer text."""
+    current = "還有別的嗎？"
+    previous = "推薦1部周星馳主演的電影"
+    passage = _passage(
+        "metadata:next-stephen-chow",
+        "movie-next-stephen-chow",
+        chinese_title="下一部周星馳電影",
+        english_title="Another Stephen Chow Film",
+        cast="周星馳、吳孟達",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "下一部是《下一部周星馳電影》。[metadata:next-stephen-chow]",
+        ("metadata:next-stephen-chow",),
+    )
+    repository.person_resolutions[previous] = ("周星馳", "actor")
+    history = (ConversationExchange(previous, "上一輪。", ("old-movie",)),)
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, previous),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", "actor")
+    assert plan.excluded_movie_ids == ("old-movie",)
+
+
+def test_current_actor_switch_wins_without_resolving_an_older_person() -> None:
+    """Breaks if a continuation actor switch is overwritten by prior-person inheritance."""
+    current = "換成1部成龍主演的電影"
+    previous = "推薦1部周星馳主演的電影"
+    passage = _passage(
+        "metadata:jackie-chan",
+        "movie-jackie-chan",
+        chinese_title="成龍電影",
+        english_title="Jackie Chan Film",
+        cast="成龍、元彪",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "改為《成龍電影》。[metadata:jackie-chan]",
+        ("metadata:jackie-chan",),
+    )
+    repository.person_resolutions[current] = ("成龍", "actor")
+    repository.person_resolutions[previous] = ("周星馳", "actor")
+    history = (ConversationExchange(previous, "上一輪。", ("old-movie",)),)
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [(RELEASE_ID, current)]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_role"),
+    (
+        ("推薦不存在演員的好電影", "演員"),
+        ("推薦假人物的好電影", "人物"),
+    ),
+)
+def test_unresolved_explicit_person_fails_closed_before_embedding_or_vector_fallback(
+    question: str,
+    expected_role: str,
+) -> None:
+    """Breaks if an unresolved explicit person silently degrades to semantic retrieval."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert expected_role in result.answer_markdown
+    assert "精確解析" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize("question", ("推薦香港的好電影", "推薦新加坡的好電影"))
+def test_region_possessive_recommendation_is_not_misread_as_an_unresolved_person(
+    question: str,
+) -> None:
+    """Breaks if a common region qualifier is blocked by the person fallback heuristic."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "精確解析" not in result.answer_markdown
+    assert "沒有符合目前條件的結果" in result.answer_markdown
+    assert len(repository.recommendation_calls) == 1
+    assert len(embedder.calls) == 1
+    assert generator.calls == []
+
+
+def test_resolved_person_with_no_matches_names_the_person_and_role_without_fallback() -> None:
+    """Breaks if an empty person-qualified result hides which hard predicate was applied."""
+    question = "推薦3部周星馳主演的電影"
+    service, repository, _, generator = _service([], "must not be used", ())
+    repository.person_resolutions[question] = ("周星馳", "actor")
+
+    result = service.answer(question)
+
+    assert "周星馳" in result.answer_markdown
+    assert "演員" in result.answer_markdown
+    assert result.movies == ()
+    assert repository.calls == []
+    assert generator.calls == []
 
 
 def test_comedy_recommendation_selects_requested_count_and_requires_all_citations() -> None:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
+
 import pytest
 
+from hk_movie_rag import retrieval
 from hk_movie_rag.retrieval import ConversationExchange, plan_recommendation
 
 
@@ -132,3 +135,32 @@ def test_standalone_four_digit_year_is_an_exact_filter(question: str) -> None:
     assert plan.requested_count == 3
     assert plan.year_from == 2010
     assert plan.year_to == 2010
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推荐周星驰的好电影",
+        "推薦周星馳的好電影",
+    ),
+)
+def test_person_wording_routes_to_a_plan_with_backward_compatible_defaults(
+    question: str,
+) -> None:
+    """Breaks if a person-qualified request bypasses deterministic recommendation planning."""
+    plan = plan_recommendation(question, ())
+
+    assert plan is not None
+    assert plan.person_name is None
+    assert plan.person_role is None
+
+
+def test_resolved_person_is_an_immutable_typed_value() -> None:
+    """Breaks if repository resolution can return an untyped or mutable person result."""
+    resolved_type = getattr(retrieval, "ResolvedPerson", None)
+
+    assert resolved_type is not None
+    person = resolved_type("周星馳", "actor")
+    assert (person.name, person.role) == ("周星馳", "actor")
+    with pytest.raises(FrozenInstanceError):
+        person.name = "成龍"

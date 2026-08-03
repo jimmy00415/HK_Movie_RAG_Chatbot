@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
+
+from opencc import OpenCC
 
 _DEFAULT_RECOMMENDATION_COUNT = 5
 _MAX_RECOMMENDATION_COUNT = 8
@@ -148,6 +151,23 @@ _DEEP_ANALYSIS_ENGLISH_ALIASES = (
     "fight choreography",
     "stunt choreography",
 )
+_ACTOR_ROLE_WORDS = (
+    "演員",
+    "演员",
+    "主演",
+    "actor",
+    "actress",
+    "cast",
+    "starring",
+)
+_DIRECTOR_ROLE_WORDS = (
+    "導演",
+    "导演",
+    "執導",
+    "执导",
+    "director",
+    "directed by",
+)
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
 )
@@ -230,6 +250,9 @@ TITLE_DELIMITERS: tuple[tuple[str, str], ...] = (
     ("【", "】"),
 )
 _TITLE_TRANSLATION_TABLE = str.maketrans(dict(TITLE_NORMALIZATION_REPLACEMENTS))
+_QUERY_CONVERTER = OpenCC("s2hk")
+
+PersonRole = Literal["actor", "director"]
 
 
 @dataclass(frozen=True)
@@ -237,6 +260,14 @@ class ConversationExchange:
     question: str
     answer: str
     movie_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ResolvedPerson:
+    """One canonical governed credit token resolved from query text."""
+
+    name: str
+    role: PersonRole | None
 
 
 @dataclass(frozen=True)
@@ -250,6 +281,8 @@ class RecommendationPlan:
     continuation: bool
     excluded_movie_ids: tuple[str, ...]
     context_text: str
+    person_name: str | None = None
+    person_role: PersonRole | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +516,23 @@ def _year_constraints(question: str) -> tuple[int | None, int | None, bool]:
 def normalize_title_text(text: str) -> str:
     """Normalize only the conservative title characters shared with SQL ranking."""
     return text.casefold().translate(_TITLE_TRANSLATION_TABLE)
+
+
+def normalize_query_text(text: str) -> str:
+    """Convert only user query text to governed Hong Kong traditional characters."""
+    return _QUERY_CONVERTER.convert(text)
+
+
+def infer_person_role(text: str) -> PersonRole | None:
+    """Infer a single explicit credit role; no role means match actor or director."""
+    folded = normalize_query_text(text).casefold()
+    actor = any(_contains_alias(folded, word.casefold()) for word in _ACTOR_ROLE_WORDS)
+    director = any(
+        _contains_alias(folded, word.casefold()) for word in _DIRECTOR_ROLE_WORDS
+    )
+    if actor == director:
+        return None
+    return "actor" if actor else "director"
 
 
 def sql_title_normalization(
