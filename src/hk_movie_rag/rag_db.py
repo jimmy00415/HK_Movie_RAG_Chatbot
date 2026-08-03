@@ -210,6 +210,38 @@ class RagRepository:
                     ) AS schema_ready,
                     to_regclass('public.movie_facets') IS NOT NULL AS facets_exists,
                     to_regclass('public.movie_facets') IS NOT NULL
+                    AND (
+                        SELECT COUNT(*) = 8
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'movie_facets'
+                          AND column_name IN (
+                              'release_id', 'movie_id', 'content_sha256', 'tier',
+                              'tier_reason', 'human_review', 'pilot_movie', 'pilot_evidence'
+                          )
+                    )
+                    AND (
+                        SELECT COUNT(*) = 1
+                        FROM pg_constraint
+                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'p'
+                    )
+                    AND (
+                        SELECT COUNT(*) = 1
+                        FROM pg_constraint
+                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'f'
+                    )
+                    AND (
+                        SELECT COUNT(*) = 5
+                        FROM pg_constraint
+                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'c'
+                    )
+                    AND (
+                        SELECT COUNT(*) = 2
+                        FROM pg_indexes
+                        WHERE schemaname = 'public' AND tablename = 'movie_facets'
+                          AND indexname IN (
+                              'movie_facets_release_tier', 'movie_facets_release_pilot'
+                          )
+                    )
                     AND EXISTS (
                         SELECT 1
                         FROM pg_trigger AS database_trigger
@@ -511,19 +543,43 @@ class RagRepository:
                 raise RagDatabaseError("release is not loading or active")
             cursor.execute(
                 """
-                SELECT movie_id, content_sha256
+                SELECT movie_id, content_sha256, tier, tier_reason, human_review,
+                       pilot_movie, pilot_evidence
                 FROM movie_facets
                 WHERE release_id = %s
                 FOR UPDATE
                 """,
                 (release_id,),
             )
-            stored = {str(row[0]): str(row[1]) for row in cursor.fetchall()}
+            stored: dict[str, tuple[str, dict[str, object]]] = {}
+            for row in cursor.fetchall():
+                if len(row) != 7 or not isinstance(row[0], str) or not isinstance(row[1], str):
+                    raise RagDatabaseError("stored facet record is invalid")
+                stored[row[0]] = (
+                    row[1],
+                    {
+                        "movie_id": row[0],
+                        "tier": row[2],
+                        "tier_reason": row[3],
+                        "human_review": row[4],
+                        "pilot_movie": row[5],
+                        "pilot_evidence": row[6],
+                    },
+                )
             unexpected = sorted(set(stored) - set(facets))
             if unexpected:
                 raise RagDatabaseError("facet coverage conflict")
-            for movie_id, content_sha256 in stored.items():
-                if facets[movie_id]["content_sha256"] != content_sha256:
+            for movie_id, (content_sha256, stored_body) in stored.items():
+                facet_body = self._facet_body(facets[movie_id])
+                try:
+                    stored_body_hash = self._facet_content_sha256(stored_body)
+                except (TypeError, ValueError):
+                    raise RagDatabaseError("facet content conflict") from None
+                if (
+                    facets[movie_id]["content_sha256"] != content_sha256
+                    or stored_body_hash != content_sha256
+                    or stored_body != facet_body
+                ):
                     raise RagDatabaseError("facet content conflict")
             for movie_id in sorted(set(facets) - set(stored)):
                 facet = facets[movie_id]
@@ -606,17 +662,26 @@ class RagRepository:
                           cardinality(%s::text[]) = 0 OR EXISTS (
                               SELECT 1
                               FROM unnest(%s::text[]) AS requested(genre)
-                              WHERE requested.genre = ANY(regexp_split_to_array(
-                                  COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
-                              ))
+                              WHERE lower(btrim(requested.genre)) IN (
+                                  SELECT lower(btrim(stored.genre))
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
+                                  )) AS stored(genre)
+                              )
                           )
                       )
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
                       AND NOT (chunk.movie_id = ANY(%s::text[]))
+                ), deduplicated AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY movie_id ORDER BY distance, passage_id
+                    ) AS movie_position
+                    FROM candidates
                 ), ranked AS (
                     SELECT *, COUNT(*) OVER() AS total_matches
-                    FROM candidates
+                    FROM deduplicated
+                    WHERE movie_position = 1
                 )
                 SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
                        source_filename, payload, tier, tier_reason, human_review, pilot_movie,
@@ -632,8 +697,8 @@ class RagRepository:
                     release_id,
                     plan.tier,
                     plan.tier,
-                    list(plan.genres),
-                    list(plan.genres),
+                    list(self._normalized_genres(plan.genres)),
+                    list(self._normalized_genres(plan.genres)),
                     plan.year_from,
                     plan.year_from,
                     plan.year_to,
@@ -998,17 +1063,42 @@ class RagRepository:
                 if pilot_evidence is not None:
                     raise RagDatabaseError("facet has unexpected pilot evidence")
                 normalized_pilot_evidence = None
-            facets[movie_id] = {
-                "content_sha256": content_sha256,
+            facet = {
+                "movie_id": movie_id,
                 "tier": tier,
                 "tier_reason": RagRepository._text(record, "tier_reason"),
                 "human_review": RagRepository._text(record, "human_review"),
                 "pilot_movie": pilot_movie,
                 "pilot_evidence": normalized_pilot_evidence,
             }
+            if content_sha256 != RagRepository._facet_content_sha256(facet):
+                raise RagDatabaseError("facet content hash is invalid")
+            facets[movie_id] = {"content_sha256": content_sha256, **facet}
         if not facets:
             raise RagDatabaseError("facet records are missing")
         return facets
+
+    @staticmethod
+    def _facet_body(facet: Mapping[str, object]) -> dict[str, object]:
+        return {
+            key: facet[key]
+            for key in (
+                "movie_id",
+                "tier",
+                "tier_reason",
+                "human_review",
+                "pilot_movie",
+                "pilot_evidence",
+            )
+        }
+
+    @staticmethod
+    def _facet_content_sha256(facet: Mapping[str, object]) -> str:
+        body = RagRepository._facet_body(facet)
+        canonical = json.dumps(
+            body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
 
     @staticmethod
     def _facet_stats_from_records(records: Iterable[Mapping[str, object]]) -> FacetStats:
@@ -1056,7 +1146,7 @@ class RagRepository:
             raise RagDatabaseError("recommendation count must be between 1 and 50")
         if plan.tier is not None and plan.tier not in {"S", "A", "B"}:
             raise RagDatabaseError("recommendation tier is invalid")
-        if any(not isinstance(genre, str) or not genre for genre in plan.genres):
+        if any(not isinstance(genre, str) or not genre.strip() for genre in plan.genres):
             raise RagDatabaseError("recommendation genres are invalid")
         if any(not isinstance(movie_id, str) or not movie_id for movie_id in plan.excluded_movie_ids):
             raise RagDatabaseError("recommendation exclusions are invalid")
@@ -1067,6 +1157,10 @@ class RagRepository:
                 raise RagDatabaseError("recommendation year is invalid")
         if plan.year_from is not None and plan.year_to is not None and plan.year_from > plan.year_to:
             raise RagDatabaseError("recommendation year range is invalid")
+
+    @staticmethod
+    def _normalized_genres(genres: Sequence[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(genre.strip() for genre in genres))
 
     @staticmethod
     def _recommendation_total(rows: Sequence[Sequence[object]]) -> int:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -31,25 +33,30 @@ def _facet_records() -> tuple[dict[str, object], ...]:
     records: list[dict[str, object]] = []
     for index in range(4658):
         tier = "S" if index < 50 else "A" if index < 363 else "B"
+        body = {
+            "movie_id": f"movie-{index:04d}",
+            "tier": tier,
+            "tier_reason": f"reason {index}",
+            "human_review": "reviewed",
+            "pilot_movie": index < 24,
+            "pilot_evidence": (
+                {
+                    "handbook_genre": "喜劇",
+                    "evidence_note": "pilot evidence",
+                    "evidence_url": "https://example.test/evidence",
+                    "source_record_id": f"source-{index}",
+                }
+                if index < 24
+                else None
+            ),
+        }
         records.append(
             {
                 "record_kind": "facet",
-                "movie_id": f"movie-{index:04d}",
-                "tier": tier,
-                "tier_reason": f"reason {index}",
-                "human_review": "reviewed",
-                "pilot_movie": index < 24,
-                "pilot_evidence": (
-                    {
-                        "handbook_genre": "喜劇",
-                        "evidence_note": "pilot evidence",
-                        "evidence_url": "https://example.test/evidence",
-                        "source_record_id": f"source-{index}",
-                    }
-                    if index < 24
-                    else None
-                ),
-                "content_sha256": f"{index + 1:064x}",
+                **body,
+                "content_sha256": hashlib.sha256(
+                    json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest(),
             }
         )
     return tuple(records)
@@ -187,7 +194,18 @@ def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
 ) -> None:
     """Breaks if a resumed active release can skip, duplicate, or mutate a facet."""
     records = _facet_records()
-    connection.facet_rows = {record["movie_id"]: record["content_sha256"] for record in records}
+    connection.facet_rows = [
+        (
+            record["movie_id"],
+            record["content_sha256"],
+            record["tier"],
+            record["tier_reason"],
+            record["human_review"],
+            record["pilot_movie"],
+            record["pilot_evidence"],
+        )
+        for record in records
+    ]
     connection.facet_stats_row = (4658, 50, 313, 4295, 24)
 
     repository.reconcile_facets(EXPECTED_RELEASE, records)
@@ -195,9 +213,32 @@ def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
 
     assert repository.facet_stats(EXPECTED_RELEASE) == FacetStats(4658, 50, 313, 4295, 24)
     conflicting = list(records)
-    conflicting[0] = {**conflicting[0], "content_sha256": "f" * 64}
+    changed_body = {
+        **{key: value for key, value in conflicting[0].items() if key not in {"record_kind", "content_sha256"}},
+        "tier_reason": "valid but conflicting replacement",
+    }
+    conflicting[0] = {
+        "record_kind": "facet",
+        **changed_body,
+        "content_sha256": hashlib.sha256(
+            json.dumps(changed_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
     with pytest.raises(RagDatabaseError, match="facet content conflict"):
         repository.reconcile_facets(EXPECTED_RELEASE, conflicting)
+
+
+def test_reconcile_rejects_changed_facet_body_even_when_its_old_hash_is_reused(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if caller-provided hashes can conceal a changed immutable facet field."""
+    records = _facet_records()
+    changed = list(records)
+    changed[0] = {**changed[0], "tier_reason": "tampered while retaining old hash"}
+    connection.facet_rows = []
+
+    with pytest.raises(RagDatabaseError, match="facet content hash is invalid"):
+        repository.reconcile_facets(EXPECTED_RELEASE, changed)
 
 
 def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
@@ -252,6 +293,49 @@ def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
     assert "release_date.release_year" in call.sql
     assert call.params[-1] == 3
     assert call.params[-2] == ["1982_ZJPD_001"]
+
+
+def test_recommendation_search_counts_unique_movies_and_normalizes_genre_whitespace(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if two metadata chunks inflate the movie total or whitespace blocks a genre match."""
+    first = (
+        "metadata:1984_XJ_001:a", "1984_XJ_001", "metadata", "first body", 0, None, None,
+        {"movie_id": "1984_XJ_001", "genre": "喜劇, 愛情", "release_date": "1984-01-01"},
+        "S", "reason", "reviewed", False, None, "a" * 64, True, 0.12, 99,
+    )
+    duplicate = (
+        "metadata:1984_XJ_001:b", "1984_XJ_001", "metadata", "duplicate body", 0, None, None,
+        {"movie_id": "1984_XJ_001", "genre": "喜劇, 愛情", "release_date": "1984-01-01"},
+        "S", "reason", "reviewed", False, None, "a" * 64, True, 0.20, 99,
+    )
+    connection.recommendation_rows = [first, duplicate]
+    connection.recommendation_rows_are_candidates = True
+    plan = RecommendationPlan(3, (" 愛情 ",), "S", 1980, 1989, False, False, (), "愛情")
+
+    result = repository.search_recommendations(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    assert result.total_matches == 1
+    assert [record["passage_id"] for record in result.records] == ["metadata:1984_XJ_001:a"]
+    call = connection.calls[-1]
+    assert "ROW_NUMBER() OVER" in call.sql
+    assert "PARTITION BY movie_id" in call.sql
+    assert "btrim(requested.genre)" in call.sql
+    assert "btrim(stored.genre)" in call.sql
+    assert call.params[4] == ["愛情"]
+
+
+def test_ensure_schema_verifies_facet_columns_constraints_and_indexes(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a table/trigger lookalike can satisfy the 0002 readiness gate."""
+    repository.ensure_schema()
+
+    readiness_query = connection.calls[-1].sql
+    assert "table_name = 'movie_facets'" in readiness_query
+    assert "pg_constraint" in readiness_query
+    assert "movie_facets_release_tier" in readiness_query
+    assert "movie_facets_release_pilot" in readiness_query
 
 
 def test_settings_use_cloud_run_socket_and_do_not_echo_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -851,7 +935,8 @@ class RecordingConnection:
     pending_rows: list[tuple[object, ...]] = field(default_factory=list)
     search_rows: list[tuple[object, ...]] = field(default_factory=list)
     recommendation_rows: list[tuple[object, ...]] = field(default_factory=list)
-    facet_rows: dict[object, object] = field(default_factory=dict)
+    recommendation_rows_are_candidates: bool = False
+    facet_rows: list[tuple[object, ...]] = field(default_factory=list)
     facet_stats_row: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
     poster_row: tuple[object, ...] | None = None
     rolled_back: bool = False
@@ -949,8 +1034,15 @@ class RecordingCursor:
 
     def fetchall(self) -> list[tuple[object, ...]]:
         if "FROM movie_facets" in self.sql and "content_sha256" in self.sql:
-            return [(movie_id, content_sha256) for movie_id, content_sha256 in self.connection.facet_rows.items()]
+            return self.connection.facet_rows
         if "FROM ranked" in self.sql:
+            if self.connection.recommendation_rows_are_candidates and "movie_position = 1" in self.sql:
+                unique: dict[object, tuple[object, ...]] = {}
+                for row in sorted(
+                    self.connection.recommendation_rows, key=lambda item: (item[15], item[0])
+                ):
+                    unique.setdefault(row[1], row)
+                return [row[:-1] + (len(unique),) for row in unique.values()]
             return self.connection.recommendation_rows
         if "embedding IS NULL" in self.sql:
             return self.connection.pending_rows
