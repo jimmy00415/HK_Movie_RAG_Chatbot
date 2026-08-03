@@ -950,6 +950,37 @@ def test_explicit_recommendation_can_contain_aesthetic_wording_without_deep_rout
     assert plan.genres == ("喜劇",)
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "list the themes in comedy movies",
+        "list common narratives in crime movies",
+        "list the aesthetics and visual style of action films",
+        "list the cinematography and lighting in comedy films",
+        "list symbolism in crime movies",
+    ],
+)
+def test_english_deep_analysis_aliases_suppress_list_recommendation_routing(
+    question: str,
+) -> None:
+    """Breaks if English analytical nouns are treated as structured movie filters."""
+    assert retrieval.plan_recommendation(question, ()) is None
+
+
+def test_english_deep_aliases_are_boundary_aware_and_explicit_recommendation_wins() -> None:
+    substring_control = retrieval.plan_recommendation(
+        "list comedy movies tagged themepark", ()
+    )
+    explicit_recommendation = retrieval.plan_recommendation(
+        "recommend comedy movies with a distinctive visual style", ()
+    )
+
+    assert substring_control is not None
+    assert substring_control.genres == ("喜劇",)
+    assert explicit_recommendation is not None
+    assert explicit_recommendation.genres == ("喜劇",)
+
+
 def test_continuation_chain_reconstructs_filters_and_accumulates_exclusions() -> None:
     """Breaks if the newest continuation erases constraints from the original request."""
     history = (

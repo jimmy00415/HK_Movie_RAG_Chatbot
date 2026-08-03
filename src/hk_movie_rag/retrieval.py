@@ -101,6 +101,36 @@ _DEEP_ANALYSIS_WORDS = (
     "表达",
     "手法",
 )
+_DEEP_ANALYSIS_ENGLISH_ALIASES = (
+    "theme",
+    "themes",
+    "narrative",
+    "narratives",
+    "storytelling",
+    "aesthetic",
+    "aesthetics",
+    "visual style",
+    "visual styles",
+    "cinematography",
+    "camera work",
+    "camerawork",
+    "lighting",
+    "symbolism",
+    "symbolic meaning",
+    "metaphor",
+    "metaphors",
+    "motif",
+    "motifs",
+    "character development",
+    "characterization",
+    "colour palette",
+    "color palette",
+    "use of colour",
+    "use of color",
+    "mise-en-scène",
+    "mise-en-scene",
+    "filmmaking style",
+)
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
 )
@@ -337,7 +367,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     has_list_word = any(word in folded for word in _LIST_WORDS)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
     has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
-    deep_analysis_intent = any(word in folded for word in _DEEP_ANALYSIS_WORDS)
+    deep_analysis_intent = _has_deep_analysis_intent(folded)
     recommendation_intent = (
         has_recommendation_word
         or (has_list_word and (has_movie_word or has_filter))
@@ -364,6 +394,17 @@ def _contains_alias(text: str, alias: str) -> bool:
     if alias.isascii():
         return re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", text) is not None
     return alias in text
+
+
+def _has_deep_analysis_intent(folded_question: str) -> bool:
+    return any(word in folded_question for word in _DEEP_ANALYSIS_WORDS) or any(
+        re.search(
+            rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])",
+            folded_question,
+        )
+        is not None
+        for alias in _DEEP_ANALYSIS_ENGLISH_ALIASES
+    )
 
 
 def _count_value(raw: str) -> int:
