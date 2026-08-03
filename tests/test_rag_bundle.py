@@ -135,9 +135,13 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
                 "artifacts": [
                     {
                         "relative_path": path.relative_to(root).as_posix(),
-                        "row_count": 3
-                        if path.name in {"movies.csv", "movies.parquet", "poster_manifest.parquet"}
-                        else 0,
+                        "row_count": {
+                            "movies.csv": 3,
+                            "movies.parquet": 3,
+                            "movie_tiers.parquet": 3,
+                            "pilot_movies.parquet": 1,
+                            "poster_manifest.parquet": 3,
+                        }.get(path.name, 0),
                         "schema_path": "schemas/movie.schema.json",
                         "size_bytes": path.stat().st_size,
                         "sha256": _sha256(path),
@@ -244,6 +248,23 @@ def test_bundle_includes_one_authoritative_facet_per_movie(
             facet_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
     ).hexdigest()
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["facet_artifacts"] == {
+        "movie_tiers": {
+            "relative_path": "data/release/vtest/movie_tiers.parquet",
+            "sha256": _sha256(
+                rag_source.root / "data/release/vtest/movie_tiers.parquet"
+            ),
+            "row_count": 3,
+        },
+        "pilot_movies": {
+            "relative_path": "data/release/vtest/pilot_movies.parquet",
+            "sha256": _sha256(
+                rag_source.root / "data/release/vtest/pilot_movies.parquet"
+            ),
+            "row_count": 1,
+        },
+    }
 
 
 def test_bundle_rejects_tier_or_pilot_membership_drift(
@@ -264,6 +285,22 @@ def test_bundle_rejects_pilot_agreement_drift(
 
     with pytest.raises(RagBundleError, match="facet pilot membership"):
         build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_verifier_rejects_facet_artifact_count_drift(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if a manifest can claim facet evidence from a differently sized child artifact."""
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    manifest["facet_artifacts"]["movie_tiers"]["row_count"] = 2
+    result.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RagBundleError, match="facet artifact counts"):
+        verify_rag_bundle(result.manifest_path)
 
 
 def test_bundle_derives_one_primary_rag_poster_per_movie_and_preserves_source_state(

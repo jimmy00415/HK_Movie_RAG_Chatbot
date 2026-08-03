@@ -54,6 +54,22 @@ _V12_DERIVED_INVENTORY_SHA256 = (
 )
 _V12_POSTER_SEMANTICS = (4658, 4545, 113)
 _V12_FACET_SEMANTICS = (4658, 50, 313, 4295, 24)
+_V12_FACET_ARTIFACTS = {
+    "movie_tiers": {
+        "relative_path": "data/release/v1.2/movie_tiers.parquet",
+        "sha256": "d9bb0ddd8ab7269bb9b3948be7e34f4a032dc2fe7d59a134df02b5b2ff3c4256",
+        "row_count": 4658,
+    },
+    "pilot_movies": {
+        "relative_path": "data/release/v1.2/pilot_movies.parquet",
+        "sha256": "ad2e8cf500a70f2f2d8e063aacb6ea26643d75268046de8ce2076e54fdd07565",
+        "row_count": 24,
+    },
+}
+_FACET_ARTIFACT_FILENAMES = {
+    "movie_tiers": "movie_tiers.parquet",
+    "pilot_movies": "pilot_movies.parquet",
+}
 _POSTER_DERIVATION_POLICY = {
     "derived_is_primary": True,
     "mode": _RAG_PRIMARY_POLICY,
@@ -157,7 +173,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     release_dir = manifest_path.parent
     movies = _read_movies(root, release_dir, parent)
     posters = _read_posters(root, release_dir, parent)
-    facets = _read_facets(root, release_dir, parent, movies)
+    facets, facet_artifacts = _read_facets(root, release_dir, parent, movies)
     expected_movies = _required_int(config, "expected_movies")
     expected_posters = _required_int(config, "expected_poster_rows")
     expected_approved = _required_int(config, "expected_approved_poster_objects")
@@ -206,6 +222,9 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     ):
         raise RagBundleError("facet semantic counts do not match configuration")
     _require_v12_facet_semantics(_required_text(config, "rag_release_id"), counts)
+    _require_facet_artifacts(
+        facet_artifacts, counts, _required_text(config, "rag_release_id")
+    )
     derived_inventory_sha256 = _derived_inventory_sha256(records)
     if derived_inventory_sha256 != expected_derived_inventory_sha256:
         raise RagBundleError("derived poster inventory does not match configuration")
@@ -221,6 +240,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
             "size_bytes": len(bundle_bytes),
         },
         "counts": counts,
+        "facet_artifacts": facet_artifacts,
         "poster_derivation": {
             **_POSTER_DERIVATION_POLICY,
             "expected_approved_poster_objects": expected_approved,
@@ -307,6 +327,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         raise RagBundleError("v1.2 poster semantics mismatch")
     _require_v12_inventory(rag_release_id, derived_inventory_sha256)
     _require_v12_facet_semantics(rag_release_id, observed)
+    _require_facet_artifacts(_mapping(manifest, "facet_artifacts"), observed, rag_release_id)
     models = _mapping(manifest, "models")
     return VerifiedRagBundle(
         manifest_path=manifest_path,
@@ -365,13 +386,15 @@ def _read_facets(
     release_dir: Path,
     parent: Mapping[str, object],
     movies: Mapping[str, object],
-) -> dict[str, dict[str, object]]:
-    tier_rows = pq.read_table(
-        _declared_path(root, release_dir, parent, "movie_tiers.parquet")
-    ).to_pylist()
-    pilot_rows = pq.read_table(
-        _declared_path(root, release_dir, parent, "pilot_movies.parquet")
-    ).to_pylist()
+) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    tier_path, tier_artifact = _declared_artifact_binding(
+        root, release_dir, parent, "movie_tiers.parquet"
+    )
+    pilot_path, pilot_artifact = _declared_artifact_binding(
+        root, release_dir, parent, "pilot_movies.parquet"
+    )
+    tier_rows = pq.read_table(tier_path).to_pylist()
+    pilot_rows = pq.read_table(pilot_path).to_pylist()
     tiers: dict[str, dict[str, object]] = {}
     for row in tier_rows:
         movie_id = _required_text(row, "movie_id")
@@ -406,10 +429,13 @@ def _read_facets(
         movie_id for movie_id, row in tiers.items() if row["pilot_movie"] is True
     }:
         raise RagBundleError("facet pilot membership does not match tier flags")
-    return {
-        movie_id: {**row, "pilot_evidence": pilots.get(movie_id)}
-        for movie_id, row in sorted(tiers.items())
-    }
+    return (
+        {
+            movie_id: {**row, "pilot_evidence": pilots.get(movie_id)}
+            for movie_id, row in sorted(tiers.items())
+        },
+        {"movie_tiers": tier_artifact, "pilot_movies": pilot_artifact},
+    )
 
 
 def _declared_documents(
@@ -646,6 +672,32 @@ def _require_facet_derivation(records: Sequence[Mapping[str, object]]) -> None:
             raise RagBundleError("bundle facet content hash is invalid")
 
 
+def _require_facet_artifacts(
+    artifacts: Mapping[str, object], counts: Mapping[str, int], rag_release_id: str
+) -> None:
+    if set(artifacts) != set(_FACET_ARTIFACT_FILENAMES):
+        raise RagBundleError("facet artifact identities are invalid")
+    normalized: dict[str, dict[str, object]] = {}
+    for name, filename in _FACET_ARTIFACT_FILENAMES.items():
+        artifact = _mapping(artifacts, name)
+        relative_path = _required_text(artifact, "relative_path")
+        sha256 = _required_text(artifact, "sha256")
+        if Path(relative_path).name != filename or not _valid_sha256(sha256):
+            raise RagBundleError("facet artifact identities are invalid")
+        normalized[name] = {
+            "relative_path": relative_path,
+            "sha256": sha256,
+            "row_count": _required_int(artifact, "row_count"),
+        }
+    if (
+        normalized["movie_tiers"]["row_count"] != counts["facet_count"]
+        or normalized["pilot_movies"]["row_count"] != counts["pilot_count"]
+    ):
+        raise RagBundleError("facet artifact counts do not match bundle facets")
+    if rag_release_id == _V12_RAG_RELEASE_ID and normalized != _V12_FACET_ARTIFACTS:
+        raise RagBundleError("v1.2 facet artifact provenance mismatch")
+
+
 def _derived_poster_identity(
     root: Path, movie_id: str, poster: Mapping[str, object]
 ) -> dict[str, object]:
@@ -775,9 +827,30 @@ def _positive_integer(value: object) -> int:
     return value
 
 
+def _declared_artifact_binding(
+    root: Path, release_dir: Path, parent: Mapping[str, object], filename: str
+) -> tuple[Path, dict[str, object]]:
+    path = _declared_path(root, release_dir, parent, filename)
+    entry = _declared_artifact_entry(parent, filename)
+    return path, {
+        "relative_path": _required_text(entry, "relative_path"),
+        "sha256": _required_text(entry, "sha256"),
+        "row_count": _required_int(entry, "row_count"),
+    }
+
+
 def _declared_path(
     root: Path, release_dir: Path, parent: Mapping[str, object], filename: str
 ) -> Path:
+    entry = _declared_artifact_entry(parent, filename)
+    path = root / _required_text(entry, "relative_path")
+    _require_under(root, path, filename)
+    if path.parent != release_dir or sha256_file(path) != _required_text(entry, "sha256"):
+        raise RagBundleError(f"parent artifact mismatch: {filename}")
+    return path
+
+
+def _declared_artifact_entry(parent: Mapping[str, object], filename: str) -> Mapping[str, object]:
     artifacts = parent.get("artifacts")
     if not isinstance(artifacts, list):
         raise RagBundleError("parent release manifest has no artifacts")
@@ -791,11 +864,7 @@ def _declared_path(
     )
     if entry is None:
         raise RagBundleError(f"parent release manifest does not declare {filename}")
-    path = root / str(entry["relative_path"])
-    _require_under(root, path, filename)
-    if path.parent != release_dir or sha256_file(path) != str(entry.get("sha256", "")):
-        raise RagBundleError(f"parent artifact mismatch: {filename}")
-    return path
+    return entry
 
 
 def _load_config(path: Path) -> Mapping[str, object]:

@@ -45,6 +45,7 @@ def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable
     first = build_rag_bundle(source_root, config_path, tmp_path / "one")
     second = build_rag_bundle(source_root, config_path, tmp_path / "two")
     verified = verify_rag_bundle(first.manifest_path)
+    manifest = json.loads(first.manifest_path.read_text(encoding="utf-8"))
     records = list(verified.iter_records())
     posters = [record for record in records if record.get("record_kind") == "poster"]
     facets = [record for record in records if record.get("record_kind") == "facet"]
@@ -59,6 +60,18 @@ def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
     assert verified.movie_count == 4658
+    assert manifest["facet_artifacts"] == {
+        "movie_tiers": {
+            "relative_path": "data/release/v1.2/movie_tiers.parquet",
+            "sha256": "d9bb0ddd8ab7269bb9b3948be7e34f4a032dc2fe7d59a134df02b5b2ff3c4256",
+            "row_count": 4658,
+        },
+        "pilot_movies": {
+            "relative_path": "data/release/v1.2/pilot_movies.parquet",
+            "sha256": "ad2e8cf500a70f2f2d8e063aacb6ea26643d75268046de8ce2076e54fdd07565",
+            "row_count": 24,
+        },
+    }
     assert first.facet_count == 4658
     assert (first.tier_s_count, first.tier_a_count, first.tier_b_count) == (50, 313, 4295)
     assert first.pilot_count == 24
