@@ -47,6 +47,9 @@ _EXPECTED_FACETS = {
     "tier_b": 4295,
     "pilot_movies": 24,
 }
+_EXPECTED_POSTER_AUTHORITY_SHA256 = (
+    "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+)
 _EXPECTED_POSTERS: dict[str, dict[str, object]] = {
     "1978_ZQ_001": {
         "sha256": "a968160d2bafc410199e326a6dba6e357606ca0de8c38e6d0d9afd9caf0f8b3d",
@@ -418,6 +421,7 @@ def _assert_config(result: HttpResult) -> None:
         or value.get("embedding_model") != "gemini-embedding-2"
         or value.get("embedding_dimension") != 768
         or value.get("generation_model") != "gemini-3.5-flash-lite"
+        or value.get("poster_authority_sha256") != _EXPECTED_POSTER_AUTHORITY_SHA256
         or value.get("counts") != _EXPECTED_COUNTS
         or value.get("facets") != _EXPECTED_FACETS
     ):

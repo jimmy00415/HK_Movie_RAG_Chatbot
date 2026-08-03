@@ -14,8 +14,10 @@ The slice proves these exact boundaries:
 - All 4,658 RAG poster-state rows are derived as `is_primary=true`; the original source value is
   retained as `source_is_primary` for audit. Exactly 4,545 canonical WebPs are available and 113
   rows deliberately have no object.
-- The operator has confirmed poster-use permission for this demo. Objects still remain in private
-  GCS and are returned only through the authenticated same-origin proxy; no raw GCS URL is exposed.
+- The operator has authorized restricted poster serving for this demo. The immutable source-rights
+  status remains `unknown`: this operational authorization is not legal clearance and never mutates
+  source provenance. Objects remain in private GCS and are returned only through the authenticated
+  same-origin proxy; no raw GCS URL is exposed.
 - Generation uses `gemini-3.5-flash-lite`; embeddings use `gemini-embedding-2` at 768 dimensions.
 
 This is a minimum verifiable product slice, not a production-readiness, public-CDN, end-user auth,
@@ -65,6 +67,15 @@ only for HTTP `408`, `429`, `500`, `502`, `503`, and `504`; permanent and exhaus
 one fixed redacted error. Runtime startup also requires `RAG_RELEVANCE_POLICY_SHA256` to equal the
 packaged release/model/dimension/metric/cutoff/golden policy digest; `/api/config` exposes that
 non-secret digest for verification.
+
+Poster serving has a separate machine-readable authority at
+`src/hk_movie_rag/authorities/poster_serving_authority_v1.json`. Startup requires
+`RAG_POSTER_AUTHORITY_SHA256=ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4`
+to match the exact packaged canonical artifact, and `/api/config` exposes the same non-secret
+digest. The authority permits only `authenticated_same_origin_private_proxy` delivery for this
+restricted demo: 4,658 primary poster rows comprise 4,545 approved private objects and 113
+unavailable rows. Its `source_rights_status` remains `unknown`; operator confirmation authorizes
+this technical demo boundary but is not a legal-rights determination.
 
 Run the immutable 30-calibration/10-holdout domain evaluation offline:
 

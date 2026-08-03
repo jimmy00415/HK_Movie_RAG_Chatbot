@@ -854,6 +854,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     "embedding_model": "gemini-embedding-2",
                     "embedding_dimension": 768,
                     "generation_model": "gemini-3.5-flash-lite",
+                    "poster_authority_sha256": (
+                        "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+                    ),
                     "counts": {
                         "movies": 4658,
                         "media_assets": 4658,
@@ -1166,6 +1169,45 @@ def test_live_smoke_request_casefolds_success_and_error_headers_without_changing
     assert result.headers["x-case-probe"] == "MiXeD Value, 123"
     assert result.headers["content-type"] == "application/octet-stream"
     assert all(name == name.casefold() for name in result.headers)
+
+
+@pytest.mark.parametrize("configured", [None, "0" * 64])
+def test_live_smoke_requires_exact_poster_authority_digest(configured: str | None) -> None:
+    """Breaks if live acceptance can approve an unreviewed poster-serving decision."""
+    module_spec = importlib.util.spec_from_file_location("authority_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload: dict[str, object] = {
+        "access_mode": "restricted_demo",
+        "rag_release_id": "v1.2-demo",
+        "status": "active",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "counts": {
+            "movies": 4658,
+            "media_assets": 4658,
+            "metadata_passages": 4658,
+            "movie_documents": 2,
+            "pdf_passages": 6,
+            "embeddings": 4664,
+        },
+        "facets": {
+            "total": 4658,
+            "tier_s": 50,
+            "tier_a": 313,
+            "tier_b": 4295,
+            "pilot_movies": 24,
+        },
+    }
+    if configured is not None:
+        payload["poster_authority_sha256"] = configured
+    result = module.HttpResult(200, {}, json.dumps(payload).encode("utf-8"))
+
+    with pytest.raises(module.SmokeFailure, match="release contract"):
+        module._assert_config(result)
 
 
 def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_requests(

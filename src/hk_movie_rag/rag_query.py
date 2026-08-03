@@ -733,7 +733,7 @@ class QueryService:
         try:
             self.repository.assert_query_ready(self.release_id)
         except RagDatabaseError as exc:
-            raise GroundingError("active release facet contract is incomplete") from exc
+            raise GroundingError("active release contract is incomplete") from exc
         release_state = self.repository.release_state(self.release_id)
         if (
             release_state.status != "active"

@@ -31,6 +31,7 @@ hk-movie-rag = "hk_movie_rag.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/hk_movie_rag"]
 include = [
+  "src/hk_movie_rag/authorities/*.json",
   "src/hk_movie_rag/migrations/*.sql",
   "src/hk_movie_rag/policies/*.json",
   "src/hk_movie_rag/policies/*.jsonl",

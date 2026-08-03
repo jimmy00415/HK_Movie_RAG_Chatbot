@@ -21,6 +21,11 @@ from google.cloud import storage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .demo_auth import SessionAuth
+from .poster_authority import (
+    POSTER_SERVING_AUTHORITY_SHA256,
+    PosterAuthorityError,
+    load_poster_serving_authority,
+)
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -48,7 +53,6 @@ _POSTER_CHUNK_BYTES = 64 * 1024
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_HEADER_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
 _REQUIRED_FACET_COUNTS = FacetStats(4658, 50, 313, 4295, 24)
 _LOGGER = logging.getLogger(__name__)
@@ -84,6 +88,7 @@ class DemoSettings:
     generation_model: str
     poster_bucket: str
     relevance_policy_sha256: str
+    poster_authority_sha256: str
     access_key: str = field(repr=False)
     session_ttl_seconds: int = 3600
 
@@ -96,6 +101,7 @@ class DemoSettings:
             "RAG_GENERATION_MODEL": self.generation_model,
             "RAG_RELEASE_BUCKET": self.poster_bucket,
             "RAG_RELEVANCE_POLICY_SHA256": self.relevance_policy_sha256,
+            "RAG_POSTER_AUTHORITY_SHA256": self.poster_authority_sha256,
             "RAG_DEMO_ACCESS_KEY": self.access_key,
         }
         missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
@@ -109,6 +115,24 @@ class DemoSettings:
             raise DemoConfigurationError("generation model is not approved for this demo")
         if self.relevance_policy_sha256 != GENERAL_RELEVANCE_POLICY_SHA256:
             raise DemoConfigurationError("relevance policy digest is invalid")
+        try:
+            authority = load_poster_serving_authority()
+        except PosterAuthorityError:
+            raise DemoConfigurationError("poster authority digest is invalid") from None
+        if (
+            self.poster_authority_sha256 != POSTER_SERVING_AUTHORITY_SHA256
+            or authority.artifact_sha256 != self.poster_authority_sha256
+            or authority.rag_release_id != self.release_id
+            or authority.access_mode != "restricted_demo"
+            or authority.delivery_scope != "authenticated_same_origin_private_proxy"
+            or authority.primary_poster_rows != 4658
+            or authority.approved_poster_objects != 4545
+            or authority.unavailable_poster_rows != 113
+            or authority.operator_permission_confirmed is not True
+            or authority.source_rights_mutation != "forbidden"
+            or authority.source_rights_status != "unknown"
+        ):
+            raise DemoConfigurationError("poster authority digest is invalid")
         if self.session_ttl_seconds < 1:
             raise DemoConfigurationError("session TTL must be positive")
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", self.poster_bucket):
@@ -126,12 +150,15 @@ class DemoSettings:
             "RAG_GENERATION_MODEL",
             "RAG_RELEASE_BUCKET",
             "RAG_RELEVANCE_POLICY_SHA256",
+            "RAG_POSTER_AUTHORITY_SHA256",
             "RAG_DEMO_ACCESS_KEY",
         )
         missing = [name for name in required if not values.get(name)]
         if missing:
             if "RAG_RELEVANCE_POLICY_SHA256" in missing:
                 raise DemoConfigurationError("relevance policy digest is invalid")
+            if "RAG_POSTER_AUTHORITY_SHA256" in missing:
+                raise DemoConfigurationError("poster authority digest is invalid")
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         try:
             dimension = int(values["RAG_EMBEDDING_DIMENSION"])
@@ -147,6 +174,7 @@ class DemoSettings:
             generation_model=values["RAG_GENERATION_MODEL"],
             poster_bucket=values["RAG_RELEASE_BUCKET"],
             relevance_policy_sha256=values["RAG_RELEVANCE_POLICY_SHA256"],
+            poster_authority_sha256=values["RAG_POSTER_AUTHORITY_SHA256"],
             access_key=values["RAG_DEMO_ACCESS_KEY"],
             session_ttl_seconds=ttl,
         )
@@ -170,6 +198,8 @@ class DemoQueryService(Protocol):
 
 
 class DemoRepository(Protocol):
+    def assert_query_ready(self, release_id: str) -> None: ...
+
     def release_state(self, release_id: str) -> ReleaseState: ...
 
     def release_stats(self, release_id: str) -> ReleaseStats: ...
@@ -457,6 +487,7 @@ def create_app(
     @application.get("/api/config")
     def config(services: _DemoServices = session_dependency) -> dict[str, object]:
         try:
+            services.repository.assert_query_ready(services.settings.release_id)
             release = services.repository.release_state(services.settings.release_id)
             counts = services.repository.release_stats(services.settings.release_id)
             facets = services.repository.facet_stats(services.settings.release_id)
@@ -489,6 +520,7 @@ def create_app(
             "embedding_dimension": release.embedding_dimension,
             "generation_model": services.settings.generation_model,
             "relevance_policy_sha256": services.settings.relevance_policy_sha256,
+            "poster_authority_sha256": services.settings.poster_authority_sha256,
             "facets": {
                 "total": facets.total,
                 "tier_s": facets.tier_s,
@@ -702,8 +734,7 @@ def _approved_poster_identity(
     if (
         asset_movie_id != requested_movie_id
         or quality_status not in _APPROVED_POSTER_STATES
-        or not isinstance(rights_status, str)
-        or _SAFE_HEADER_VALUE.fullmatch(rights_status) is None
+        or rights_status != "unknown"
         or not isinstance(derived_content_sha256, str)
         or _SHA256.fullmatch(derived_content_sha256) is None
         or not isinstance(derived_byte_length, int)
@@ -815,6 +846,10 @@ class _OfflineQueryService:
 
 
 class _OfflineRepository:
+    def assert_query_ready(self, release_id: str) -> None:
+        if release_id != "v1.2-demo":
+            raise RagDatabaseError("active release contract is unavailable")
+
     def release_state(self, release_id: str) -> ReleaseState:
         del release_id
         return ReleaseState("active", "gemini-embedding-2", 768, 4664)
@@ -895,6 +930,7 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             generation_model="gemini-3.5-flash-lite",
             poster_bucket="offline-private-bucket",
             relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
+            poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
             access_key=access_key,
         ),
         query_service=_OfflineQueryService(),

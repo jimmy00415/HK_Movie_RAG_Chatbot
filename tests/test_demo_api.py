@@ -23,6 +23,7 @@ from hk_movie_rag.demo_api import (
     create_offline_app,
 )
 from hk_movie_rag.demo_auth import SessionAuth
+from hk_movie_rag.poster_authority import PosterAuthorityError
 from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
 from hk_movie_rag.relevance import load_general_relevance_policy
@@ -32,6 +33,7 @@ _ACCESS_CODE = "correct-demo-code"
 _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 _ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
+_POSTER_AUTHORITY_SHA256 = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
 
 
 @dataclass(frozen=True)
@@ -49,9 +51,9 @@ def _poster_asset(
     derived_content_sha256: str = _POSTER_SHA256,
     derived_byte_length: int = len(_POSTER_BYTES),
     derived_mime_type: str = "image/webp",
-    rights_status: str = "unknown",
+    rights_status: str | None = "unknown",
 ) -> dict[str, object]:
-    return {
+    asset: dict[str, object] = {
         "asset_id": f"poster:{movie_id}:v1",
         "movie_id": movie_id,
         "derived_object_uri": (
@@ -64,8 +66,10 @@ def _poster_asset(
         "derived_byte_length": derived_byte_length,
         "derived_mime_type": derived_mime_type,
         "quality_status": quality_status,
-        "rights_status": rights_status,
     }
+    if rights_status is not None:
+        asset["rights_status"] = rights_status
+    return asset
 
 
 @dataclass
@@ -116,20 +120,33 @@ class FakeQueryService:
 @dataclass
 class FakeRepository:
     assets: dict[str, dict[str, object] | None] = field(default_factory=dict)
+    readiness_failure: Exception | None = None
+    readiness_calls: list[str] = field(default_factory=list)
+    operation_order: list[str] = field(default_factory=list)
+
+    def assert_query_ready(self, release_id: str) -> None:
+        self.operation_order.append("assert_query_ready")
+        self.readiness_calls.append(release_id)
+        if self.readiness_failure is not None:
+            raise self.readiness_failure
 
     def release_state(self, release_id: str) -> ReleaseState:
+        self.operation_order.append("release_state")
         assert release_id == "v1.2-demo"
         return ReleaseState("active", "gemini-embedding-2", 768, 4664)
 
     def release_stats(self, release_id: str) -> ReleaseStats:
+        self.operation_order.append("release_stats")
         assert release_id == "v1.2-demo"
         return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
 
     def facet_stats(self, release_id: str) -> FacetStats:
+        self.operation_order.append("facet_stats")
         assert release_id == "v1.2-demo"
         return FacetStats(4658, 50, 313, 4295, 24)
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
+        self.operation_order.append("get_poster_asset")
         assert release_id == "v1.2-demo"
         return self.assets.get(movie_id)
 
@@ -179,6 +196,7 @@ def settings() -> DemoSettings:
         generation_model="gemini-3.5-flash-lite",
         poster_bucket="private-demo-bucket",
         relevance_policy_sha256=policy_sha256,
+        poster_authority_sha256=_POSTER_AUTHORITY_SHA256,
         access_key=_ACCESS_CODE,
         session_ttl_seconds=3600,
     )
@@ -193,8 +211,16 @@ def repository() -> FakeRepository:
             "manual_movie": _poster_asset(
                 "manual_movie",
                 quality_status="manual_approved",
-                rights_status="restricted",
             ),
+            "rights_restricted": _poster_asset(
+                "rights_restricted", rights_status="restricted"
+            ),
+            "rights_cleared": _poster_asset("rights_cleared", rights_status="cleared"),
+            "rights_forbidden": _poster_asset(
+                "rights_forbidden", rights_status="forbidden"
+            ),
+            "rights_empty": _poster_asset("rights_empty", rights_status=""),
+            "rights_missing": _poster_asset("rights_missing", rights_status=None),
             "conflicted_movie": _poster_asset(
                 "conflicted_movie", quality_status="content_conflict"
             ),
@@ -339,15 +365,19 @@ def test_malformed_unicode_session_token_is_rejected_without_an_exception() -> N
     assert not auth.is_valid_token(f"☃.{signature}")
 
 
-def test_chat_config_and_poster_require_demo_session(client: TestClient) -> None:
+def test_chat_config_and_poster_require_demo_session(
+    client: TestClient, repository: FakeRepository
+) -> None:
     """Breaks if any data-bearing route becomes reachable without the access gate."""
     assert client.get("/api/config").status_code == 401
     assert client.post("/api/chat", json={"question": "醉拳導演是誰？"}).status_code == 401
     assert client.get("/api/posters/1978_ZQ_001").status_code == 401
+    assert repository.readiness_calls == []
+    assert repository.operation_order == []
 
 
 def test_authenticated_config_returns_active_counts_without_infrastructure_or_secrets(
-    client: TestClient, login: Any
+    client: TestClient, login: Any, repository: FakeRepository
 ) -> None:
     """Breaks if config omits the active release proof or serializes deployment secrets."""
     assert login().status_code == 204
@@ -363,6 +393,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
         "embedding_dimension": 768,
         "generation_model": "gemini-3.5-flash-lite",
         "relevance_policy_sha256": load_general_relevance_policy().artifact_sha256,
+        "poster_authority_sha256": _POSTER_AUTHORITY_SHA256,
         "facets": {
             "total": 4658,
             "tier_s": 50,
@@ -382,6 +413,34 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
     assert _ACCESS_CODE not in response.text
     assert "private-demo-bucket" not in response.text
     assert "motionexpaiweb" not in response.text
+    assert repository.readiness_calls == ["v1.2-demo"]
+    assert repository.operation_order == [
+        "assert_query_ready",
+        "release_state",
+        "release_stats",
+        "facet_stats",
+    ]
+
+
+def test_config_shared_readiness_failure_is_controlled_and_redacted(
+    client: TestClient,
+    login: Any,
+    repository: FakeRepository,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Breaks if config skips the query gate or exposes repository failure details."""
+    secret = "postgresql://rag_user:secret@private-host/rag"
+    repository.readiness_failure = RagDatabaseError(secret)
+    login()
+
+    with caplog.at_level(logging.WARNING):
+        response = client.get("/api/config")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "configuration temporarily unavailable"}
+    assert repository.readiness_calls == ["v1.2-demo"]
+    assert secret not in response.text
+    assert secret not in caplog.text
 
 
 def test_config_refuses_an_inactive_or_model_mismatched_release(
@@ -563,6 +622,7 @@ def _runtime_environ() -> dict[str, str]:
         "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
         "RAG_RELEASE_BUCKET": "private-demo-bucket",
         "RAG_RELEVANCE_POLICY_SHA256": load_general_relevance_policy().artifact_sha256,
+        "RAG_POSTER_AUTHORITY_SHA256": _POSTER_AUTHORITY_SHA256,
         "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
         "DB_NAME": "rag",
         "DB_USER": "rag_user",
@@ -584,6 +644,98 @@ def test_demo_settings_require_exact_packaged_relevance_policy_digest(
 
     with pytest.raises(DemoConfigurationError, match="relevance policy"):
         DemoSettings.from_env(environ)
+
+
+@pytest.mark.parametrize("configured", [None, "0" * 64, _POSTER_AUTHORITY_SHA256.upper()])
+def test_demo_settings_require_exact_lowercase_poster_authority_digest(
+    configured: str | None,
+) -> None:
+    """Breaks if a revision can start without the exact reviewed poster authority."""
+    environ = _runtime_environ()
+    if configured is None:
+        environ.pop("RAG_POSTER_AUTHORITY_SHA256")
+    else:
+        environ["RAG_POSTER_AUTHORITY_SHA256"] = configured
+
+    with pytest.raises(DemoConfigurationError, match="poster authority"):
+        DemoSettings.from_env(environ)
+
+
+@pytest.mark.parametrize("configured", [None, "0" * 64, _POSTER_AUTHORITY_SHA256.upper()])
+def test_invalid_poster_authority_refuses_lifespan_before_external_factories(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str | None,
+) -> None:
+    """Breaks if invalid authority opens DB, GCS, or Vertex resources before refusal."""
+    environ = _runtime_environ()
+    if configured is None:
+        environ.pop("RAG_POSTER_AUTHORITY_SHA256")
+    else:
+        environ["RAG_POSTER_AUTHORITY_SHA256"] = configured
+    calls: list[str] = []
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    monkeypatch.setattr(
+        demo_api,
+        "create_db_pool",
+        lambda *_args: calls.append("db_pool") or Pool(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: calls.append("generation") or object(),
+    )
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: object())
+
+    application = create_app(environ=environ)
+    with (
+        pytest.raises(DemoConfigurationError, match="poster authority"),
+        TestClient(application, base_url="https://testserver"),
+    ):
+        pass
+
+    assert calls == []
+
+
+def test_tampered_packaged_authority_refuses_lifespan_before_database_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if a configured digest can self-approve a changed packaged authority."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        demo_api,
+        "load_poster_serving_authority",
+        lambda: (_ for _ in ()).throw(PosterAuthorityError("tampered-secret-detail")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "create_db_pool",
+        lambda *_args: calls.append("db_pool") or object(),
+    )
+
+    application = create_app(environ=_runtime_environ())
+    with (
+        pytest.raises(DemoConfigurationError, match="poster authority") as raised,
+        TestClient(application, base_url="https://testserver"),
+    ):
+        pass
+
+    assert calls == []
+    assert "tampered-secret-detail" not in str(raised.value)
 
 
 def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
@@ -921,7 +1073,7 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     assert response.headers["content-type"] == "image/webp"
     assert response.headers["etag"] == '"poster-etag"'
     assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["x-rag-rights-status"] in {"unknown", "restricted"}
+    assert response.headers["x-rag-rights-status"] == "unknown"
     expected_name = f"assets/posters/derived/{movie_id}.webp"
     assert storage.calls[-1] == (
         "private-demo-bucket",
@@ -936,6 +1088,25 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
     assert asset["content_sha256"] == _ORIGINAL_POSTER_SHA256
     assert asset["derived_content_sha256"] == _POSTER_SHA256
     assert "gs://" not in str(response.headers)
+
+
+@pytest.mark.parametrize(
+    "rights_status", ["missing", "empty", "restricted", "cleared", "forbidden"]
+)
+def test_poster_proxy_rejects_every_non_unknown_rights_status_before_storage(
+    client: TestClient,
+    login: Any,
+    storage: FakePosterStorage,
+    rights_status: str,
+) -> None:
+    """Breaks if a header-safe but unauthorized source-rights state can serve bytes."""
+    login()
+
+    response = client.get(f"/api/posters/rights_{rights_status}")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "poster not found"}
+    assert storage.calls == []
 
 
 @pytest.mark.parametrize(
@@ -1078,11 +1249,14 @@ def test_explicit_offline_factory_runs_same_auth_chat_and_poster_contract_withou
             == 204
         )
         answer = test_client.post("/api/chat", json={"question": "醉拳的視覺美學？"})
+        config = test_client.get("/api/config")
         drunken_poster = test_client.get("/api/posters/1978_ZQ_001")
         aces_poster = test_client.get("/api/posters/1982_ZJPD_001")
         unavailable = test_client.get("/api/posters/unavailable_movie")
 
     assert answer.status_code == 200
+    assert config.status_code == 200
+    assert config.json()["poster_authority_sha256"] == _POSTER_AUTHORITY_SHA256
     assert answer.json()["citations"][0]["page_number"] == 2
     assert drunken_poster.status_code == 200
     assert aces_poster.status_code == 200

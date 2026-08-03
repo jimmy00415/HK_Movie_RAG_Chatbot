@@ -1283,7 +1283,7 @@ def test_activate_release_requires_exact_persisted_poster_semantics(
 ) -> None:
     """Breaks if 4,658 assets with a falsified approved/unavailable split can activate."""
     repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
-    repository.connection.poster_semantic_counts = (4658, 0)
+    repository.connection.poster_semantic_counts = (4658, 4658, 0)
 
     with pytest.raises(
         RagDatabaseError, match="approved poster objects: expected 4545, got 4658"
@@ -1293,6 +1293,190 @@ def test_activate_release_requires_exact_persisted_poster_semantics(
             embedding_model="gemini-embedding-2",
             embedding_dimension=768,
         )
+
+
+def test_activate_release_does_not_substitute_total_assets_for_primary_posters(
+    repository: RagRepository,
+) -> None:
+    """Breaks if one non-primary asset can conceal a missing primary poster row."""
+    repository.connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
+    repository.connection.poster_semantic_counts = (4657, 4545, 113)
+
+    with pytest.raises(RagDatabaseError, match="primary poster rows: expected 4658, got 4657"):
+        repository.activate_release(
+            EXPECTED_RELEASE,
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+        )
+
+
+def _configure_query_ready(connection: RecordingConnection) -> None:
+    connection.release_status = "active"
+    connection.expected_counts = (4658, 4658, 4658, 2, 6)
+    connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
+    connection.facet_stats_row = (4658, 50, 313, 4295, 24)
+    connection.poster_semantic_counts = (4658, 4545, 113)
+    connection.release_embedding_model = "gemini-embedding-2"
+    connection.release_embedding_dimension = 768
+    connection.release_generation_model = "gemini-3.5-flash-lite"
+    connection.release_access_mode = "restricted_demo"
+
+
+@pytest.mark.parametrize(
+    ("index", "observed", "message"),
+    [
+        (0, 4657, "movies: expected 4658, got 4657"),
+        (1, 4659, "assets: expected 4658, got 4659"),
+        (2, 4657, "metadata passages: expected 4658, got 4657"),
+        (3, 1, "documents: expected 2, got 1"),
+        (4, 7, "pdf passages: expected 6, got 7"),
+        (5, 4663, "embeddings: expected 4664, got 4663"),
+    ],
+)
+def test_assert_query_ready_rejects_each_release_count_tamper(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    index: int,
+    observed: int,
+    message: str,
+) -> None:
+    """Breaks if one partial or surplus release count can remain queryable."""
+    _configure_query_ready(connection)
+    counts = list(connection.actual_counts)
+    counts[index] = observed
+    connection.actual_counts = tuple(counts)  # type: ignore[assignment]
+
+    with pytest.raises(RagDatabaseError, match=re.escape(message)):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+
+@pytest.mark.parametrize(
+    ("index", "observed", "message"),
+    [
+        (0, 4657, "facets: expected 4658, got 4657"),
+        (1, 49, "tier S: expected 50, got 49"),
+        (2, 314, "tier A: expected 313, got 314"),
+        (3, 4294, "tier B: expected 4295, got 4294"),
+        (4, 23, "pilot facets: expected 24, got 23"),
+    ],
+)
+def test_assert_query_ready_rejects_each_facet_count_tamper(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    index: int,
+    observed: int,
+    message: str,
+) -> None:
+    """Breaks if one facet census drift can remain queryable."""
+    _configure_query_ready(connection)
+    counts = list(connection.facet_stats_row)
+    counts[index] = observed
+    connection.facet_stats_row = tuple(counts)  # type: ignore[assignment]
+
+    with pytest.raises(RagDatabaseError, match=re.escape(message)):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+
+@pytest.mark.parametrize(
+    ("index", "observed", "message"),
+    [
+        (0, 4657, "primary poster rows: expected 4658, got 4657"),
+        (1, 4544, "approved poster objects: expected 4545, got 4544"),
+        (2, 114, "unavailable poster rows: expected 113, got 114"),
+    ],
+)
+def test_assert_query_ready_rejects_each_poster_semantic_tamper(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    index: int,
+    observed: int,
+    message: str,
+) -> None:
+    """Breaks if primary, approved, or unavailable poster semantics drift."""
+    _configure_query_ready(connection)
+    counts = list(connection.poster_semantic_counts)
+    counts[index] = observed
+    connection.poster_semantic_counts = tuple(counts)  # type: ignore[assignment]
+
+    with pytest.raises(RagDatabaseError, match=re.escape(message)):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("expected_counts", (4658, 4658, 4657, 2, 6)),
+        ("release_embedding_model", "gemini-embedding-001"),
+        ("release_embedding_dimension", 1536),
+        ("release_generation_model", "gemini-other"),
+        ("release_access_mode", "public"),
+    ],
+)
+def test_assert_query_ready_rejects_persisted_release_contract_drift(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    field_name: str,
+    value: object,
+) -> None:
+    """Breaks if a same-count release with a different model or serving scope is accepted."""
+    _configure_query_ready(connection)
+    setattr(connection, field_name, value)
+
+    with pytest.raises(RagDatabaseError, match="active release contract is unavailable"):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+
+def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transaction(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if READ COMMITTED can mix release, facet, and poster count snapshots."""
+    _configure_query_ready(connection)
+
+    repository.assert_query_ready(EXPECTED_RELEASE)
+
+    assert len(connection.transactions) == 1
+    statements = connection.transactions[0]
+    assert len(statements) == 2
+    assert "FOR SHARE" in statements[0].sql
+    assert "readiness_movies" in statements[1].sql
+    assert "readiness_facets" in statements[1].sql
+    assert "readiness_primary_posters" in statements[1].sql
+    assert "payload ->> 'rights_status' = 'unknown'" in statements[1].sql
+
+
+def test_assert_query_ready_checks_out_one_pool_connection_on_success_and_failure() -> None:
+    """Breaks if one readiness call can consume multiple pool slots or leak a failed checkout."""
+    pool = ExclusivePool(size=1)
+    connection = pool.connections[0]
+    _configure_query_ready(connection)
+    repository = RagRepository.from_pool(pool)
+
+    repository.assert_query_ready(EXPECTED_RELEASE)
+    assert pool.checkout_count == 1
+    assert pool.active == 0
+
+    connection.actual_counts = (4658, 4658, 4658, 2, 6, 4663)
+    with pytest.raises(RagDatabaseError, match="embeddings"):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+    assert pool.checkout_count == 2
+    assert pool.active == 0
+
+
+def test_assert_query_ready_stops_after_inactive_lock_before_count_snapshot(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if an inactive release performs or trusts later count work."""
+    _configure_query_ready(connection)
+    connection.release_status = "loading"
+
+    with pytest.raises(RagDatabaseError, match="active release is unavailable"):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+    assert len(connection.transactions) == 1
+    assert len(connection.transactions[0]) == 1
+    assert "FOR SHARE" in connection.transactions[0][0].sql
 
 
 def test_activate_release_uses_one_release_lock_transaction_for_counts_and_transition(
@@ -1552,6 +1736,9 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
     assert "derived_byte_length > 0" in call.sql
     assert "derived_mime_type = 'image/webp'" in call.sql
+    assert "payload ->> 'rights_status' AS rights_status" in call.sql
+    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+    assert "COALESCE" not in call.sql
 
 
 @dataclass(frozen=True)
@@ -1588,7 +1775,7 @@ class RecordingConnection:
     calls: list[SqlCall] = field(default_factory=list)
     expected_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     actual_counts: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
-    poster_semantic_counts: tuple[int, int] = (4545, 113)
+    poster_semantic_counts: tuple[int, int, int] = (4658, 4545, 113)
     pending_rows: list[tuple[object, ...]] = field(default_factory=list)
     search_rows: list[tuple[object, ...]] = field(default_factory=list)
     recommendation_rows: list[tuple[object, ...]] = field(default_factory=list)
@@ -1602,6 +1789,8 @@ class RecordingConnection:
     release_status: str = "loading"
     release_embedding_model: str = "gemini-embedding-2"
     release_embedding_dimension: int = 768
+    release_generation_model: str = "gemini-3.5-flash-lite"
+    release_access_mode: str = "restricted_demo"
     release_embeddings: int = 0
     schema_ready: bool = True
     schema_exists: bool = True
@@ -1670,11 +1859,24 @@ class RecordingCursor:
                 self.connection.facets_exists,
                 self.connection.facets_ready,
             )
+        if "readiness_movies" in self.sql:
+            return (
+                *self.connection.actual_counts,
+                *self.connection.facet_stats_row,
+                *self.connection.poster_semantic_counts,
+            )
         if "FROM movie_facets" in self.sql and "COUNT(*) AS total" in self.sql:
             return self.connection.facet_stats_row
         if "status = 'active'" in self.sql and "FOR SHARE" in self.sql:
             return (
-                ("release",)
+                (
+                    EXPECTED_RELEASE,
+                    *self.connection.expected_counts,
+                    self.connection.release_embedding_model,
+                    self.connection.release_embedding_dimension,
+                    self.connection.release_generation_model,
+                    self.connection.release_access_mode,
+                )
                 if self.connection.release_status == "active"
                 else None
             )

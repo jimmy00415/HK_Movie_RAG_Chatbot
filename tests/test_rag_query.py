@@ -334,12 +334,12 @@ def test_answer_rejects_empty_or_overlong_questions_before_remote_calls(question
     assert generator.calls == []
 
 
-def test_answer_fails_facet_health_before_embedding_or_retrieval() -> None:
-    """Breaks if the query service can run after a facet row is missing or reclassified."""
+def test_answer_fails_release_readiness_before_embedding_or_retrieval() -> None:
+    """Breaks if queries run while any part of the active release contract is invalid."""
     service, repository, embedder, generator = _service([], "", ())
     repository.query_ready = False
 
-    with pytest.raises(GroundingError, match="facet contract"):
+    with pytest.raises(GroundingError, match="active release contract"):
         service.answer("推薦三部喜劇")
 
     assert repository.readiness_calls == [RELEASE_ID]

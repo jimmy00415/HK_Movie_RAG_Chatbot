@@ -32,8 +32,14 @@ from .retrieval import (
     sql_title_normalization,
 )
 
+_REQUIRED_RELEASE_ID = "v1.2-demo"
 _REQUIRED_COUNTS = (4658, 4658, 4658, 2, 6)
 _COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
+_REQUIRED_EMBEDDINGS = 4664
+_REQUIRED_EMBEDDING_MODEL = "gemini-embedding-2"
+_REQUIRED_EMBEDDING_DIMENSION = 768
+_REQUIRED_GENERATION_MODEL = "gemini-3.5-flash-lite"
+_REQUIRED_ACCESS_MODE = "restricted_demo"
 _REQUIRED_POSTER_SEMANTICS = (4658, 4545, 113)
 _POSTER_SEMANTIC_LABELS = (
     "primary poster rows",
@@ -581,10 +587,25 @@ class RagRepository:
             raise RagDatabaseError("active bundle content conflict")
 
     def assert_query_ready(self, release_id: str) -> None:
-        """Fail closed unless the active release has the exact governed facet census."""
+        """Fail closed unless one active-release snapshot matches the complete query contract."""
         with self._cursor() as cursor:
             self._lock_active_release(cursor, release_id)
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            release, facets, posters = self._query_readiness_stats(cursor, release_id)
+            self._assert_literal_counts(
+                (
+                    release.movies,
+                    release.assets,
+                    release.metadata_passages,
+                    release.documents,
+                    release.pdf_passages,
+                )
+            )
+            if release.embeddings != _REQUIRED_EMBEDDINGS:
+                raise RagDatabaseError(
+                    f"embeddings: expected {_REQUIRED_EMBEDDINGS}, got {release.embeddings}"
+                )
+            self._assert_facet_counts(facets)
+            self._assert_bundle_poster_semantics(posters)
 
     def start_ingestion_run(self, release_id: str, run_id: str) -> None:
         if not run_id:
@@ -734,16 +755,11 @@ class RagRepository:
                     actual.pdf_passages,
                 )
             )
-            approved_posters, unavailable_posters = self._poster_semantic_counts(
-                cursor, release_id
-            )
-            self._assert_bundle_poster_semantics(
-                (actual.assets, approved_posters, unavailable_posters)
-            )
-            expected_embeddings = _REQUIRED_COUNTS[2] + _REQUIRED_COUNTS[4]
-            if actual.embeddings != expected_embeddings:
+            poster_semantics = self._poster_semantic_counts(cursor, release_id)
+            self._assert_bundle_poster_semantics(poster_semantics)
+            if actual.embeddings != _REQUIRED_EMBEDDINGS:
                 raise RagDatabaseError(
-                    f"embeddings: expected {expected_embeddings}, got {actual.embeddings}"
+                    f"embeddings: expected {_REQUIRED_EMBEDDINGS}, got {actual.embeddings}"
                 )
             cursor.execute(
                 """
@@ -1472,8 +1488,7 @@ class RagRepository:
                 SELECT asset_id, movie_id, derived_object_uri, content_sha256,
                        derived_content_sha256, derived_byte_length, derived_mime_type,
                        payload ->> 'quality_status' AS quality_status,
-                       COALESCE(NULLIF(payload ->> 'rights_status', ''), 'unknown')
-                           AS rights_status
+                       payload ->> 'rights_status' AS rights_status
                 FROM media_assets
                 WHERE release_id = %s AND movie_id = %s
                       AND asset_type = 'poster' AND is_primary
@@ -1484,6 +1499,7 @@ class RagRepository:
                       AND derived_mime_type = 'image/webp'
                       AND payload ->> 'quality_status'
                           IN ('machine_passed', 'manual_approved')
+                      AND payload ->> 'rights_status' = 'unknown'
                 """,
                 (release_id, movie_id),
             )
@@ -1561,14 +1577,18 @@ class RagRepository:
         return ReleaseStats(*(int(value) for value in row))
 
     @staticmethod
-    def _poster_semantic_counts(cursor: Any, release_id: str) -> tuple[int, int]:
+    def _poster_semantic_counts(cursor: Any, release_id: str) -> tuple[int, int, int]:
         cursor.execute(
             """
             SELECT
                 COUNT(*) FILTER (
                     WHERE asset_type = 'poster' AND is_primary
+                ) AS primary_poster_rows,
+                COUNT(*) FILTER (
+                    WHERE asset_type = 'poster' AND is_primary
                       AND payload ->> 'quality_status'
                           IN ('machine_passed', 'manual_approved')
+                      AND payload ->> 'rights_status' = 'unknown'
                       AND payload ->> 'source_is_primary' = 'false'
                       AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
                       AND content_sha256 ~ '^[0-9a-f]{64}$'
@@ -1582,6 +1602,7 @@ class RagRepository:
                     WHERE asset_type = 'poster' AND is_primary
                       AND payload ->> 'quality_status'
                           IN ('content_conflict', 'missing', 'placeholder')
+                      AND payload ->> 'rights_status' = 'unknown'
                       AND payload ->> 'source_is_primary' = 'false'
                       AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
                       AND derived_object_uri = ''
@@ -1595,9 +1616,82 @@ class RagRepository:
             (release_id,),
         )
         row = cursor.fetchone()
-        if row is None or len(row) != 2:
+        if row is None or len(row) != 3:
             raise RagDatabaseError("poster semantic counts are unavailable")
-        return int(row[0]), int(row[1])
+        return int(row[0]), int(row[1]), int(row[2])
+
+    @staticmethod
+    def _query_readiness_stats(
+        cursor: Any, release_id: str
+    ) -> tuple[ReleaseStats, FacetStats, tuple[int, int, int]]:
+        cursor.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM movies
+                 WHERE release_id = target.release_id) AS readiness_movies,
+                (SELECT COUNT(*) FROM media_assets
+                 WHERE release_id = target.release_id) AS readiness_assets,
+                (SELECT COUNT(*) FROM document_chunks
+                 WHERE release_id = target.release_id
+                   AND passage_kind = 'metadata') AS readiness_metadata_passages,
+                (SELECT COUNT(*) FROM movie_documents
+                 WHERE release_id = target.release_id) AS readiness_documents,
+                (SELECT COUNT(*) FROM document_chunks
+                 WHERE release_id = target.release_id
+                   AND passage_kind = 'pdf') AS readiness_pdf_passages,
+                (SELECT COUNT(*) FROM document_chunks
+                 WHERE release_id = target.release_id
+                   AND embedding IS NOT NULL) AS readiness_embeddings,
+                (SELECT COUNT(*) FROM movie_facets
+                 WHERE release_id = target.release_id) AS readiness_facets,
+                (SELECT COUNT(*) FROM movie_facets
+                 WHERE release_id = target.release_id AND tier = 'S') AS readiness_tier_s,
+                (SELECT COUNT(*) FROM movie_facets
+                 WHERE release_id = target.release_id AND tier = 'A') AS readiness_tier_a,
+                (SELECT COUNT(*) FROM movie_facets
+                 WHERE release_id = target.release_id AND tier = 'B') AS readiness_tier_b,
+                (SELECT COUNT(*) FROM movie_facets
+                 WHERE release_id = target.release_id AND pilot_movie) AS readiness_pilots,
+                (SELECT COUNT(*) FROM media_assets
+                 WHERE release_id = target.release_id
+                   AND asset_type = 'poster' AND is_primary) AS readiness_primary_posters,
+                (SELECT COUNT(*) FROM media_assets
+                 WHERE release_id = target.release_id
+                   AND asset_type = 'poster' AND is_primary
+                   AND payload ->> 'quality_status' IN ('machine_passed', 'manual_approved')
+                   AND payload ->> 'rights_status' = 'unknown'
+                   AND payload ->> 'source_is_primary' = 'false'
+                   AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
+                   AND content_sha256 ~ '^[0-9a-f]{64}$'
+                   AND derived_object_uri = 'assets/posters/derived/' || movie_id || '.webp'
+                   AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                   AND derived_byte_length > 0
+                   AND derived_mime_type = 'image/webp') AS readiness_approved_posters,
+                (SELECT COUNT(*) FROM media_assets
+                 WHERE release_id = target.release_id
+                   AND asset_type = 'poster' AND is_primary
+                   AND payload ->> 'quality_status'
+                       IN ('content_conflict', 'missing', 'placeholder')
+                   AND payload ->> 'rights_status' = 'unknown'
+                   AND payload ->> 'source_is_primary' = 'false'
+                   AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
+                   AND derived_object_uri = ''
+                   AND derived_content_sha256 = ''
+                   AND derived_byte_length IS NULL
+                   AND derived_mime_type = '') AS readiness_unavailable_posters
+            FROM (VALUES (%s::text)) AS target(release_id)
+            """,
+            (release_id,),
+        )
+        row = cursor.fetchone()
+        if row is None or len(row) != 14:
+            raise RagDatabaseError("query readiness statistics are unavailable")
+        values = tuple(int(value) for value in row)
+        return (
+            ReleaseStats(*values[:6]),
+            FacetStats(*values[6:11]),
+            cast(tuple[int, int, int], values[11:14]),
+        )
 
     @staticmethod
     def _assert_literal_counts(counts: tuple[int, int, int, int, int]) -> None:
@@ -1927,17 +2021,33 @@ class RagRepository:
 
     @staticmethod
     def _lock_active_release(cursor: Any, release_id: str) -> None:
+        if release_id != _REQUIRED_RELEASE_ID:
+            raise RagDatabaseError("active release contract is unavailable")
         cursor.execute(
             """
-            SELECT release_id
+            SELECT release_id,
+                   expected_movies, expected_assets, expected_metadata_passages,
+                   expected_documents, expected_pdf_passages,
+                   embedding_model, embedding_dimension, generation_model, access_mode
             FROM rag_releases
             WHERE release_id = %s AND status = 'active'
             FOR SHARE
             """,
             (release_id,),
         )
-        if cursor.fetchone() is None:
+        row = cursor.fetchone()
+        if row is None:
             raise RagDatabaseError("active release is unavailable")
+        expected = (
+            _REQUIRED_RELEASE_ID,
+            *_REQUIRED_COUNTS,
+            _REQUIRED_EMBEDDING_MODEL,
+            _REQUIRED_EMBEDDING_DIMENSION,
+            _REQUIRED_GENERATION_MODEL,
+            _REQUIRED_ACCESS_MODE,
+        )
+        if tuple(row) != expected:
+            raise RagDatabaseError("active release contract is unavailable")
 
     @staticmethod
     def _lock_loading_embedding_contract(
