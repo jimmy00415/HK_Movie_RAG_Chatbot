@@ -95,6 +95,7 @@ class FakeRepository:
     embedding_dimension: int = 768
     calls: list[dict[str, object]] = field(default_factory=list)
     recommendation_calls: list[RecommendationPlan] = field(default_factory=list)
+    deep_recommendation_calls: list[RecommendationPlan] = field(default_factory=list)
     recommendation_total_matches: int | None = None
     state_calls: list[str] = field(default_factory=list)
     query_ready: bool = True
@@ -157,6 +158,55 @@ class FakeRepository:
             else self.recommendation_total_matches
         )
         return RecommendationSearch(tuple(self.passages), total_matches)
+
+    def search_deep_recommendations(
+        self,
+        release_id: str,
+        embedding: list[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch:
+        self.deep_recommendation_calls.append(plan)
+        matching: list[dict[str, object]] = []
+        seen_movies: set[str] = set()
+        requested_genres = {genre.strip() for genre in plan.genres}
+        for passage in self.passages:
+            if passage.get("passage_kind") != "pdf":
+                continue
+            movie = passage.get("movie")
+            if not isinstance(movie, dict):
+                continue
+            movie_id = passage.get("movie_id")
+            if not isinstance(movie_id, str) or movie_id in seen_movies:
+                continue
+            if movie_id in plan.excluded_movie_ids:
+                continue
+            if plan.tier is not None and movie.get("tier") != plan.tier:
+                continue
+            stored_genres = {
+                token.strip()
+                for token in re.split(r"[、,，/;；]", str(movie.get("genre", "")))
+                if token.strip()
+            }
+            if requested_genres and requested_genres.isdisjoint(stored_genres):
+                continue
+            release_date = str(movie.get("release_date", ""))
+            release_year = (
+                int(release_date[:4])
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", release_date)
+                else None
+            )
+            if plan.year_from is not None and (
+                release_year is None or release_year < plan.year_from
+            ):
+                continue
+            if plan.year_to is not None and (
+                release_year is None or release_year > plan.year_to
+            ):
+                continue
+            seen_movies.add(movie_id)
+            matching.append(passage)
+        candidate_limit = 8 if plan.diversify_decades else plan.requested_count
+        return RecommendationSearch(tuple(matching[:candidate_limit]), len(matching))
 
 
 @dataclass
@@ -1338,6 +1388,47 @@ def test_delimited_explicit_title_suppresses_generic_pronoun_resolution(
     assert [item.movie_id for item in result.movies] == ["drunken"]
 
 
+@pytest.mark.parametrize(
+    "question",
+    (
+        "醉拳这部电影的导演是谁？",
+        "醉拳，它的导演是谁？",
+        "Who directed Drunken Master, this movie?",
+        "Drunken Master, what is its director?",
+    ),
+)
+def test_undelimited_explicit_title_wins_over_history_demonstrative(
+    question: str,
+) -> None:
+    drunken = _passage(
+        "metadata:drunken",
+        "drunken",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    unrelated = _passage(
+        "metadata:unrelated",
+        "unrelated",
+        chinese_title="其他片",
+        english_title="Other Film",
+        distance=0.001,
+    )
+    service, repository, _, generator = _service(
+        [unrelated, drunken],
+        "《醉拳》導演有新鮮資料。[metadata:drunken]",
+        ("metadata:drunken",),
+    )
+    history = (
+        ConversationExchange("上一輪選了別片", "上一輪。", ("unrelated",)),
+    )
+
+    result = service.answer(question, history)
+
+    assert repository.calls[0]["target_movie_ids"] == ()
+    assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
+    assert [item.movie_id for item in result.movies] == ["drunken"]
+
+
 def test_ambiguous_multi_movie_pronoun_returns_uncited_clarification_without_remote_calls() -> None:
     """Breaks if a singular pronoun arbitrarily selects one movie from a multi-card turn."""
     service, repository, embedder, generator = _service(
@@ -1443,11 +1534,21 @@ def test_generic_deep_recommendation_uses_only_matching_genre_pdf_evidence() -> 
     result = service.answer("推荐3部摄影风格鲜明的喜剧")
 
     assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert repository.deep_recommendation_calls == [
+        RecommendationPlan(3, ("喜劇",), None, None, None, False, False, (), "推荐3部摄影风格鲜明的喜剧")
+    ]
     assert [item.passage_id for item in generator.calls[0][1]] == [
         "pdf:comedy-1:p1",
         "pdf:comedy-2:p1",
         "pdf:comedy-3:p1",
     ]
+    assert generator.calls[0][2] == "deep_recommendation"
+    assert generator.calls[0][4] == (
+        "pdf:comedy-1:p1",
+        "pdf:comedy-2:p1",
+        "pdf:comedy-3:p1",
+    )
     assert [item.citation_id for item in result.citations] == [
         "pdf:comedy-1:p1",
         "pdf:comedy-2:p1",
@@ -1526,10 +1627,265 @@ def test_generic_deep_recommendation_without_matching_pdf_fails_closed() -> None
     result = service.answer("推荐3部摄影风格鲜明的喜剧")
 
     assert repository.recommendation_calls == []
+    assert len(repository.deep_recommendation_calls) == 1
+    assert repository.calls == []
     assert "深度文檔證據" in result.answer_markdown
     assert result.citations == ()
     assert result.movies == ()
     assert generator.calls == []
+
+
+def test_deep_recommendation_uses_pdf_sql_boundary_before_generic_top_eight() -> None:
+    """Breaks if metadata/unrelated crowding can hide eligible PDF movies before LIMIT."""
+    crowded = [
+        _passage(
+            f"metadata:crowd-{index}",
+            f"crowd-{index}",
+            chinese_title=f"擁擠資料{index}",
+            english_title=f"Crowding {index}",
+            genre="喜劇",
+            distance=0.001 + index / 1000,
+        )
+        for index in range(9)
+    ]
+    eligible = [
+        _passage(
+            f"pdf:eligible-{index}:p1",
+            f"eligible-{index}",
+            chinese_title=f"深度喜劇{index}",
+            english_title=f"Deep Comedy {index}",
+            genre="喜劇",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"eligible-{index}.pdf",
+            distance=0.5 + index / 100,
+        )
+        for index in range(1, 3)
+    ]
+    service, repository, _, generator = _service(
+        [*crowded, *eligible],
+        "深度一。[pdf:eligible-1:p1]\n深度二。[pdf:eligible-2:p1]",
+        ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
+    )
+
+    result = service.answer("推荐2部摄影风格鲜明的喜剧")
+
+    assert repository.calls == []
+    assert len(repository.deep_recommendation_calls) == 1
+    assert [passage.passage_id for passage in generator.calls[0][1]] == [
+        "pdf:eligible-1:p1",
+        "pdf:eligible-2:p1",
+    ]
+    assert [citation.citation_id for citation in result.citations] == [
+        "pdf:eligible-1:p1",
+        "pdf:eligible-2:p1",
+    ]
+
+
+def test_unfiltered_deep_recommendation_uses_pdf_boundary_and_default_count() -> None:
+    passages = [
+        _passage(
+            f"pdf:deep-{index}:p1",
+            f"deep-{index}",
+            chinese_title=f"深度片{index}",
+            english_title=f"Deep Film {index}",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"deep-{index}.pdf",
+        )
+        for index in range(1, 6)
+    ]
+    citation_ids = tuple(str(passage["passage_id"]) for passage in passages)
+    service, repository, _, generator = _service(
+        passages,
+        "\n".join(
+            f"深度推薦{index}。[pdf:deep-{index}:p1]" for index in range(1, 6)
+        ),
+        citation_ids,
+    )
+
+    service.answer("推荐摄影出色的电影")
+
+    assert repository.calls == []
+    assert repository.deep_recommendation_calls[0].requested_count == 5
+    assert repository.deep_recommendation_calls[0].genres == ()
+    assert generator.calls[0][2] == "deep_recommendation"
+
+
+def test_deep_recommendation_preserves_all_structured_plan_constraints() -> None:
+    eligible = [
+        _passage(
+            f"pdf:eligible-{index}:p1",
+            f"eligible-{index}",
+            chinese_title=f"八十年代深度片{index}",
+            english_title=f"Eighties Deep {index}",
+            genre="喜劇",
+            tier="S",
+            release_date=f"198{index}-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"eligible-{index}.pdf",
+        )
+        for index in range(1, 3)
+    ]
+    ineligible = [
+        _passage(
+            "pdf:wrong-tier:p1",
+            "wrong-tier",
+            chinese_title="錯誤級別",
+            english_title="Wrong Tier",
+            genre="喜劇",
+            tier="A",
+            release_date="1984-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="wrong-tier.pdf",
+        ),
+        _passage(
+            "pdf:wrong-year:p1",
+            "wrong-year",
+            chinese_title="錯誤年份",
+            english_title="Wrong Year",
+            genre="喜劇",
+            tier="S",
+            release_date="1994-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="wrong-year.pdf",
+        ),
+    ]
+    service, repository, _, _ = _service(
+        [*ineligible, *eligible],
+        "一。[pdf:eligible-1:p1]\n二。[pdf:eligible-2:p1]",
+        ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
+    )
+
+    service.answer("推荐2部1980年代S级摄影出色的喜剧")
+
+    assert repository.deep_recommendation_calls == [
+        RecommendationPlan(
+            2,
+            ("喜劇",),
+            "S",
+            1980,
+            1989,
+            False,
+            False,
+            (),
+            "推荐2部1980年代S级摄影出色的喜剧",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_years", "expected_citation"),
+    [
+        ("推荐1部1994年摄影出色的剧情片", (1994, 1994), "pdf:1994:p1"),
+        ("推荐1部2000年以前摄影出色的剧情片", (None, 2000), "pdf:1994:p1"),
+        ("推荐1部2000年以后摄影出色的剧情片", (2000, None), "pdf:2004:p1"),
+    ],
+)
+def test_deep_recommendation_preserves_exact_before_and_after_years(
+    question: str,
+    expected_years: tuple[int | None, int | None],
+    expected_citation: str,
+) -> None:
+    passages = [
+        _passage(
+            f"pdf:{year}:p1",
+            str(year),
+            chinese_title=f"{year}深度片",
+            english_title=f"Deep Film {year}",
+            genre="劇情",
+            release_date=f"{year}-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"{year}.pdf",
+        )
+        for year in (1994, 2004)
+    ]
+    service, repository, _, _ = _service(
+        passages,
+        f"有深度證據。[{expected_citation}]",
+        (expected_citation,),
+    )
+
+    service.answer(question)
+
+    plan = repository.deep_recommendation_calls[0]
+    assert (plan.year_from, plan.year_to) == expected_years
+    assert plan.requested_count == 1
+    assert plan.genres == ("劇情",)
+
+
+def test_deep_recommendation_continuation_preserves_diversity_and_exclusions() -> None:
+    passages = [
+        _passage(
+            "pdf:old:p1",
+            "old",
+            chinese_title="已推薦",
+            english_title="Already Recommended",
+            genre="劇情",
+            release_date="1984-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="old.pdf",
+        ),
+        _passage(
+            "pdf:new:p1",
+            "new",
+            chinese_title="新推薦",
+            english_title="New Recommendation",
+            genre="劇情",
+            release_date="1994-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="new.pdf",
+        ),
+    ]
+    service, repository, _, _ = _service(
+        passages,
+        "新的深度推薦。[pdf:new:p1]",
+        ("pdf:new:p1",),
+    )
+    history = (
+        ConversationExchange("推薦一部劇情片", "已推薦。", ("old",)),
+    )
+
+    service.answer("再推荐1部不同年代摄影出色的剧情片", history)
+
+    plan = repository.deep_recommendation_calls[0]
+    assert plan.requested_count == 1
+    assert plan.diversify_decades is True
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("old",)
+    assert plan.context_text == (
+        "推薦一部劇情片\n再推荐1部不同年代摄影出色的剧情片"
+    )
+
+
+def test_deep_recommendation_requires_every_selected_pdf_citation_in_order() -> None:
+    passages = [
+        _passage(
+            f"pdf:deep-{index}:p1",
+            f"deep-{index}",
+            chinese_title=f"深度片{index}",
+            english_title=f"Deep Film {index}",
+            genre="喜劇",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"deep-{index}.pdf",
+        )
+        for index in range(1, 3)
+    ]
+    service, _, _, _ = _service(
+        passages,
+        "只引用第一部。[pdf:deep-1:p1]",
+        ("pdf:deep-1:p1",),
+    )
+
+    with pytest.raises(GroundingError, match="required recommendation citations"):
+        service.answer("推荐2部摄影出色的喜剧")
 
 
 def test_different_decades_selects_ranked_candidates_from_distinct_decades_first() -> None:
@@ -1672,6 +2028,39 @@ def test_generic_movie_word_never_exact_matches_one_character_title() -> None:
     assert _exact_target_movie_ids("影", evidence) == ("ying",)
 
 
+def test_short_ascii_titles_require_token_boundaries_in_python_policy() -> None:
+    evidence = (
+        EvidencePassage(
+            passage_id="metadata:ex",
+            movie_id="ex-movie",
+            source_kind="movie_metadata",
+            body="movie_id: ex-movie\nenglish_title: EX",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "ex-movie", "english_title": "EX"},
+            poster_available=False,
+        ),
+        EvidencePassage(
+            passage_id="metadata:av",
+            movie_id="av-movie",
+            source_kind="movie_metadata",
+            body="movie_id: av-movie\nenglish_title: AV",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "av-movie", "english_title": "AV"},
+            poster_available=False,
+        ),
+    )
+
+    assert _exact_target_movie_ids("please explain the ending", evidence) == ()
+    assert _exact_target_movie_ids("what movies have this style", evidence) == ()
+    assert _exact_target_movie_ids("EX", evidence) == ("ex-movie",)
+    assert _exact_target_movie_ids("比较《AV》与《EX》", evidence) == (
+        "av-movie",
+        "ex-movie",
+    )
+
+
 class _GenerationModels:
     def __init__(self, response: object | None = None) -> None:
         self.calls: list[dict[str, object]] = []
@@ -1774,6 +2163,106 @@ def test_vertex_rejects_deep_criteria_in_recommendation_mode_before_generation(
             mode="recommendation",
             conversation_context=(),
             required_citation_ids=("metadata:movie",),
+        )
+
+    assert models.calls == []
+
+
+def test_vertex_deep_recommendation_mode_requires_all_ordered_pdf_passages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = tuple(
+        EvidencePassage(
+            passage_id=f"pdf:movie-{index}:p1",
+            movie_id=f"movie-{index}",
+            source_kind="pdf_page",
+            body=f"第 {index} 部的深度文檔證據",
+            page_number=1,
+            source_filename=f"movie-{index}.pdf",
+            movie={"movie_id": f"movie-{index}", "chinese_title": f"電影{index}"},
+            poster_available=False,
+        )
+        for index in range(1, 3)
+    )
+    response = SimpleNamespace(
+        parsed={
+            "answer_markdown": (
+                "第一部。[pdf:movie-1:p1]\n第二部。[pdf:movie-2:p1]"
+            ),
+            "citation_ids": ["pdf:movie-1:p1", "pdf:movie-2:p1"],
+        },
+        text=None,
+    )
+    models = _GenerationModels(response)
+    monkeypatch.setattr(
+        "hk_movie_rag.vertex_clients.genai.Client",
+        lambda **_kwargs: SimpleNamespace(models=models),
+    )
+    client = VertexGenerationClient(
+        "motionexpaiweb", "global", "gemini-3.5-flash-lite"
+    )
+
+    result = client.generate_grounded(
+        "推荐2部摄影风格鲜明的喜剧",
+        evidence,
+        mode="deep_recommendation",
+        conversation_context=(),
+        required_citation_ids=("pdf:movie-1:p1", "pdf:movie-2:p1"),
+    )
+
+    assert result.citation_ids == ("pdf:movie-1:p1", "pdf:movie-2:p1")
+    payload = json.loads(str(models.calls[0]["contents"]))
+    assert payload["answer_mode"] == "deep_recommendation"
+    assert payload["required_citation_ids"] == [
+        "pdf:movie-1:p1",
+        "pdf:movie-2:p1",
+    ]
+    assert "深度文檔" in models.calls[0]["config"].system_instruction
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "required_ids"),
+    [
+        ("推荐2部喜剧", "pdf", ("pdf:movie-1:p1", "pdf:movie-2:p1")),
+        ("推荐2部摄影出色的喜剧", "metadata", ("metadata:movie",)),
+        ("推荐2部摄影出色的喜剧", "pdf", ("pdf:movie-1:p1",)),
+    ],
+)
+def test_vertex_rejects_invalid_deep_recommendation_mode_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    question: str,
+    evidence: str,
+    required_ids: tuple[str, ...],
+) -> None:
+    models = _GenerationModels()
+    monkeypatch.setattr(
+        "hk_movie_rag.vertex_clients.genai.Client",
+        lambda **_kwargs: SimpleNamespace(models=models),
+    )
+    client = VertexGenerationClient(
+        "motionexpaiweb", "global", "gemini-3.5-flash-lite"
+    )
+    pdf_evidence = tuple(
+        EvidencePassage(
+            passage_id=f"pdf:movie-{index}:p1",
+            movie_id=f"movie-{index}",
+            source_kind="pdf_page",
+            body="深度證據",
+            page_number=1,
+            source_filename=f"movie-{index}.pdf",
+            movie={"movie_id": f"movie-{index}"},
+            poster_available=False,
+        )
+        for index in range(1, 3)
+    )
+
+    with pytest.raises(VertexGenerationError, match="deep recommendation"):
+        client.generate_grounded(
+            question,
+            pdf_evidence if evidence == "pdf" else _vertex_evidence(),
+            mode="deep_recommendation",
+            conversation_context=(),
+            required_citation_ids=required_ids,
         )
 
     assert models.calls == []

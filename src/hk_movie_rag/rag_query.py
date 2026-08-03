@@ -15,7 +15,6 @@ from .retrieval import (
     RecommendationPlan,
     RecommendationSearch,
     _question_constraints,
-    has_deep_analysis_intent,
     normalize_title_text,
     plan_recommendation,
 )
@@ -32,6 +31,18 @@ _ENGLISH_ORDINAL_PATTERN = re.compile(
 )
 _ENGLISH_PRONOUN_PATTERN = re.compile(
     r"(?i)\b(?:it|its|this one|that one|this movie|that movie|this film|that film)\b"
+)
+_CHINESE_HISTORY_DEMONSTRATIVE_PATTERN = re.compile(
+    r"^\s*(?:(?:請問|请问|我想知道|想知道|那麼|那么|所以|那)\s*)?"
+    r"(?:這部|这部|該片|该片)(?:電影|电影|影片)?"
+)
+_CHINESE_HISTORY_BARE_PREFIX = re.compile(
+    r"^\s*(?:(?:請問|请问|我想知道|想知道|那麼|那么|所以|那|"
+    r"可以告訴我|可以告诉我)\s*)?$"
+)
+_ENGLISH_HISTORY_DEMONSTRATIVE_PREFIX = re.compile(
+    r"(?i)^(?:please\s+)?(?:what about|tell me about|can you tell me about|"
+    r"who directed|who stars in|what is|what was|how is|how was|is|was)?$"
 )
 _ORDINAL_INDEX = {
     "一": 0,
@@ -363,6 +374,13 @@ class QueryRepository(Protocol):
         plan: RecommendationPlan,
     ) -> RecommendationSearch: ...
 
+    def search_deep_recommendations(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch: ...
+
 
 class QueryReleaseState(Protocol):
     """Minimum active-release contract needed before query embedding."""
@@ -389,7 +407,7 @@ class GenerationClient(Protocol):
         question: str,
         passages: tuple[EvidencePassage, ...],
         *,
-        mode: Literal["general", "recommendation"],
+        mode: Literal["general", "recommendation", "deep_recommendation"],
         conversation_context: tuple[str, ...],
         required_citation_ids: tuple[str, ...],
     ) -> GeneratedAnswer: ...
@@ -428,9 +446,14 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
-        recommendation_plan = (
+        deep_recommendation_plan = (
             None
             if target_movie_ids
+            else _deep_recommendation_plan(normalized, bounded_history)
+        )
+        recommendation_plan = (
+            None
+            if target_movie_ids or deep_recommendation_plan is not None
             else plan_recommendation(normalized, bounded_history)
         )
         embedding_model, embedding_dimension = _validated_query_contract(
@@ -448,12 +471,48 @@ class QueryService:
         ):
             raise GroundingError("active release does not match query embedding contract")
         context_text = (
-            recommendation_plan.context_text
+            deep_recommendation_plan.context_text
+            if deep_recommendation_plan is not None
+            else recommendation_plan.context_text
             if recommendation_plan is not None
             else "\n".join((*conversation_context, normalized))
         )
         query_text = f"task: search result | query: {context_text}"
         query_embedding = self.embedding_client.embed_query(query_text)
+        if deep_recommendation_plan is not None:
+            deep_search = self.repository.search_deep_recommendations(
+                self.release_id, query_embedding, deep_recommendation_plan
+            )
+            evidence = _selected_deep_recommendation_evidence(
+                deep_search, deep_recommendation_plan
+            )
+            if len(evidence) < deep_recommendation_plan.requested_count:
+                return _insufficient_deep_recommendation(
+                    evidence,
+                    plan=deep_recommendation_plan,
+                    total_matches=deep_search.total_matches,
+                )
+            required_citation_ids = tuple(
+                passage.passage_id for passage in evidence
+            )
+            generated = self.generator.generate_grounded(
+                normalized,
+                evidence,
+                mode="deep_recommendation",
+                conversation_context=conversation_context,
+                required_citation_ids=required_citation_ids,
+            )
+            answer_markdown, citation_ids = _validated_generated_answer(
+                generated,
+                evidence,
+                required_citation_ids=required_citation_ids,
+            )
+            citations = _build_citations(citation_ids, evidence)
+            return ChatAnswer(
+                answer_markdown=answer_markdown,
+                citations=citations,
+                movies=_build_movie_cards(citations, evidence),
+            )
         if recommendation_plan is not None:
             search_plan = recommendation_plan
             if recommendation_plan.diversify_decades:
@@ -534,19 +593,6 @@ class QueryService:
                 citations=citations,
                 movies=_build_movie_cards(citations, blocked_evidence),
             )
-
-        deep_recommendation = _deep_recommendation_constraints(normalized)
-        if deep_recommendation is not None:
-            requested_count, requested_genres = deep_recommendation
-            evidence = _matching_deep_recommendation_evidence(
-                evidence, requested_genres, requested_count
-            )
-            if len(evidence) < requested_count:
-                return _insufficient_deep_recommendation(
-                    evidence,
-                    requested_count=requested_count,
-                    requested_genres=requested_genres,
-                )
 
         generated = self.generator.generate_grounded(
             normalized,
@@ -645,13 +691,19 @@ def _history_target_movie_ids(
 
 
 def _has_singular_history_pronoun(question: str) -> bool:
-    if any(phrase in question for phrase in ("這部", "这部", "該片", "该片")):
+    if _CHINESE_HISTORY_DEMONSTRATIVE_PATTERN.search(question) is not None:
         return True
     if "它" in question and not any(
         phrase in question for phrase in ("其它", "它們", "它们")
     ):
-        return True
-    return _ENGLISH_PRONOUN_PATTERN.search(question) is not None
+        position = question.find("它")
+        prefix = question[:position].strip(" \t\r\n,，:：;；!?！？")
+        return _CHINESE_HISTORY_BARE_PREFIX.fullmatch(prefix) is not None
+    match = _ENGLISH_PRONOUN_PATTERN.search(question)
+    if match is None:
+        return False
+    prefix = question[: match.start()].strip(" \t\r\n,，:：;；!?！？")
+    return _ENGLISH_HISTORY_DEMONSTRATIVE_PREFIX.fullmatch(prefix) is not None
 
 
 def _without_history_reference(text: str) -> str:
@@ -743,51 +795,107 @@ def _selected_recommendation_evidence(
     return tuple(selected)
 
 
-def _deep_recommendation_constraints(
-    question: str,
-) -> tuple[int, tuple[str, ...]] | None:
-    if not has_deep_analysis_intent(question):
-        return None
+def _deep_recommendation_plan(
+    question: str, history: Sequence[ConversationExchange]
+) -> RecommendationPlan | None:
     constraints = _question_constraints(question)
-    if not constraints.recommendation_intent:
+    if not constraints.deep_analysis_intent or not constraints.recommendation_intent:
         return None
-    requested_count = constraints.requested_count or 5
-    return max(1, min(_MAX_PASSAGES, requested_count)), constraints.genres
+    bounded_history = tuple(history)[-4:]
+    excluded_movie_ids: tuple[str, ...] = ()
+    if constraints.continuation:
+        excluded_movie_ids = tuple(
+            dict.fromkeys(
+                movie_id
+                for exchange in bounded_history
+                for movie_id in exchange.movie_ids
+            )
+        )
+    requested_count = max(1, min(_MAX_PASSAGES, constraints.requested_count or 5))
+    context_text = "\n".join(
+        [*(exchange.question.strip() for exchange in bounded_history), question]
+    )
+    return RecommendationPlan(
+        requested_count=requested_count,
+        genres=constraints.genres,
+        tier=constraints.tier,
+        year_from=constraints.year_from,
+        year_to=constraints.year_to,
+        diversify_decades=constraints.diversify_decades,
+        continuation=constraints.continuation,
+        excluded_movie_ids=excluded_movie_ids,
+        context_text=context_text,
+    )
 
 
-def _matching_deep_recommendation_evidence(
-    evidence: Sequence[EvidencePassage],
-    requested_genres: Sequence[str],
-    requested_count: int,
+def _selected_deep_recommendation_evidence(
+    search: RecommendationSearch, plan: RecommendationPlan
 ) -> tuple[EvidencePassage, ...]:
-    matching: list[EvidencePassage] = []
+    if (
+        not isinstance(search, RecommendationSearch)
+        or not isinstance(search.total_matches, int)
+        or isinstance(search.total_matches, bool)
+        or search.total_matches < len(search.records)
+    ):
+        raise GroundingError("deep recommendation search response is invalid")
+    candidates: list[EvidencePassage] = []
+    seen_passages: set[str] = set()
     seen_movies: set[str] = set()
-    requested = set(requested_genres)
-    for passage in evidence:
-        if passage.source_kind != "pdf_page" or passage.movie_id in seen_movies:
-            continue
-        stored_genres = {
-            token.strip()
-            for token in re.split(r"[、,，/;；]", _movie_text(passage.movie, "genre"))
-            if token.strip()
-        }
-        if requested and requested.isdisjoint(stored_genres):
-            continue
+    for record in search.records:
+        passage = _evidence_from_record(record)
+        if (
+            passage.source_kind != "pdf_page"
+            or passage.passage_id in seen_passages
+            or passage.movie_id in seen_movies
+        ):
+            raise GroundingError(
+                "deep recommendation evidence must be one PDF passage per movie"
+            )
+        seen_passages.add(passage.passage_id)
         seen_movies.add(passage.movie_id)
-        matching.append(passage)
-        if len(matching) == requested_count:
+        candidates.append(passage)
+        if len(candidates) > _MAX_PASSAGES:
+            raise GroundingError("deep recommendation search returned too many records")
+    if search.total_matches < plan.requested_count:
+        if len(candidates) != search.total_matches:
+            raise GroundingError(
+                "deep recommendation partial result does not match authoritative total"
+            )
+        return tuple(candidates)
+    if len(candidates) < plan.requested_count:
+        raise GroundingError("deep recommendation search omitted eligible candidates")
+    if not plan.diversify_decades:
+        return tuple(candidates[: plan.requested_count])
+
+    selected: list[EvidencePassage] = []
+    selected_ids: set[str] = set()
+    decades: set[int] = set()
+    for passage in candidates:
+        decade = _movie_decade(passage.movie)
+        if decade is None or decade in decades:
+            continue
+        decades.add(decade)
+        selected.append(passage)
+        selected_ids.add(passage.passage_id)
+        if len(selected) == plan.requested_count:
+            return tuple(selected)
+    for passage in candidates:
+        if passage.passage_id in selected_ids:
+            continue
+        selected.append(passage)
+        if len(selected) == plan.requested_count:
             break
-    return tuple(matching)
+    return tuple(selected)
 
 
 def _insufficient_deep_recommendation(
     evidence: Sequence[EvidencePassage],
     *,
-    requested_count: int,
-    requested_genres: Sequence[str],
+    plan: RecommendationPlan,
+    total_matches: int,
 ) -> ChatAnswer:
     if not evidence:
-        detail = "、".join(requested_genres) or "目前條件"
+        detail = "、".join(plan.genres) or "目前條件"
         return ChatAnswer(
             answer_markdown=(
                 f"目前沒有符合{detail}的深度文檔證據，不能以結構化資料或其他電影的"
@@ -801,8 +909,8 @@ def _insufficient_deep_recommendation(
     markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
     return ChatAnswer(
         answer_markdown=(
-            f"目前只有 {len(evidence)} 部電影具備符合條件的深度文檔證據，少於要求的 "
-            f"{requested_count} 部；不會用其他電影或結構化資料補足。{markers}"
+            f"目前只有 {total_matches} 部電影具備符合條件的深度文檔證據，少於要求的 "
+            f"{plan.requested_count} 部；不會用其他電影或結構化資料補足。{markers}"
         ),
         citations=citations,
         movies=_build_movie_cards(citations, evidence),
@@ -1240,6 +1348,17 @@ def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
     normalized_term = _normalized_domain_text(term)
     if not normalized_term:
         return -1
+    if (
+        is_title
+        and normalized_term.isascii()
+        and normalized_term.isalnum()
+        and len(normalized_term) <= 2
+    ):
+        match = re.search(
+            rf"(?<![a-z0-9]){re.escape(normalized_term)}(?![a-z0-9])",
+            normalized_question,
+        )
+        return match.start() if match is not None else -1
     if is_title and len(normalized_term) == 1 and _is_cjk(normalized_term):
         if normalized_question.strip(" \t\r\n。！？!?，,") == normalized_term:
             return 0

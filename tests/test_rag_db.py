@@ -361,6 +361,99 @@ def test_recommendation_search_counts_unique_movies_and_normalizes_genre_whitesp
     assert call.params[4] == ["愛情"]
 
 
+def test_deep_recommendation_sql_filters_pdf_before_limit_and_preserves_plan(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if generic top-K crowding or lost constraints can select deep evidence."""
+    connection.recommendation_rows = [
+        (
+            "pdf:1984_XJ_001:p1",
+            "1984_XJ_001",
+            "pdf",
+            "verified deep-analysis body",
+            1,
+            "deep-doc",
+            "deep.pdf",
+            {"movie_id": "1984_XJ_001", "genre": "喜劇", "release_date": "1984-01-01"},
+            "S",
+            "high cultural value",
+            "reviewed",
+            True,
+            {"source_record_id": "pilot-1"},
+            "a" * 64,
+            True,
+            0.12,
+            2,
+        )
+    ]
+    plan = RecommendationPlan(
+        2,
+        ("喜劇",),
+        "S",
+        1980,
+        1989,
+        True,
+        True,
+        ("1978_ZQ_001",),
+        "1980年代S級深度喜劇",
+    )
+
+    result = repository.search_deep_recommendations(
+        EXPECTED_RELEASE, [0.1] * 768, plan
+    )
+
+    assert result.total_matches == 2
+    assert result.records[0]["passage_kind"] == "pdf"
+    call = connection.calls[-1]
+    assert "chunk.passage_kind = 'pdf'" in call.sql
+    assert call.sql.index("chunk.passage_kind = 'pdf'") < call.sql.index("LIMIT %s")
+    assert "PARTITION BY movie_id" in call.sql
+    assert "COUNT(*) OVER() AS total_matches" in call.sql
+    assert "facet.tier = %s::text" in call.sql
+    assert "btrim(requested.genre)" in call.sql
+    assert "release_date.release_year >= %s::integer" in call.sql
+    assert "release_date.release_year <= %s::integer" in call.sql
+    assert call.params[2:4] == ("S", "S")
+    assert call.params[4:6] == (["喜劇"], ["喜劇"])
+    assert call.params[6:10] == (1980, 1980, 1989, 1989)
+    assert call.params[-2] == ["1978_ZQ_001"]
+    assert call.params[-1] == 8
+
+
+def test_deep_recommendation_search_returns_one_pdf_per_movie_and_unique_total(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if multiple PDF pages inflate either candidates or availability."""
+    first = (
+        "pdf:movie-1:p1", "movie-1", "pdf", "first page", 1, "doc-1", "one.pdf",
+        {"movie_id": "movie-1", "genre": "喜劇", "release_date": "1981-01-01"},
+        "S", "reason", "reviewed", True, None, "a" * 64, True, 0.10, 99,
+    )
+    duplicate = (
+        "pdf:movie-1:p2", "movie-1", "pdf", "second page", 2, "doc-1", "one.pdf",
+        {"movie_id": "movie-1", "genre": "喜劇", "release_date": "1981-01-01"},
+        "S", "reason", "reviewed", True, None, "a" * 64, True, 0.20, 99,
+    )
+    second = (
+        "pdf:movie-2:p1", "movie-2", "pdf", "other movie", 1, "doc-2", "two.pdf",
+        {"movie_id": "movie-2", "genre": "喜劇", "release_date": "1991-01-01"},
+        "A", "reason", "reviewed", True, None, "b" * 64, False, 0.30, 99,
+    )
+    connection.recommendation_rows = [first, duplicate, second]
+    connection.recommendation_rows_are_candidates = True
+    plan = RecommendationPlan(3, ("喜劇",), None, None, None, False, False, (), "深度喜劇")
+
+    result = repository.search_deep_recommendations(
+        EXPECTED_RELEASE, [0.1] * 768, plan
+    )
+
+    assert result.total_matches == 2
+    assert [record["passage_id"] for record in result.records] == [
+        "pdf:movie-1:p1",
+        "pdf:movie-2:p1",
+    ]
+
+
 def test_ensure_schema_verifies_facet_columns_constraints_and_indexes(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -373,6 +466,7 @@ def test_ensure_schema_verifies_facet_columns_constraints_and_indexes(
     assert "movie_facets_release_tier" in readiness_query
     assert "movie_facets_release_pilot" in readiness_query
     assert "database_trigger.tgtype" in readiness_query
+    assert "database_trigger.tgenabled = 'O'" in readiness_query
 
 
 def test_ensure_schema_upgrades_a_pre_0002_database_without_missing_regclass_cast(

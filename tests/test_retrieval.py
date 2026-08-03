@@ -116,3 +116,19 @@ def test_count_only_history_turn_updates_the_effective_continuation_count() -> N
     assert plan.requested_count == 2
     assert plan.genres == ("喜劇",)
     assert plan.excluded_movie_ids == ("a", "b", "c", "d", "e")
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推荐3部2010电影",
+        "recommend 3 movies 2010",
+    ),
+)
+def test_standalone_four_digit_year_is_an_exact_filter(question: str) -> None:
+    plan = plan_recommendation(question, ())
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.year_from == 2010
+    assert plan.year_to == 2010

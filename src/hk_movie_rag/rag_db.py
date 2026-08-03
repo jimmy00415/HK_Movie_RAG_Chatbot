@@ -260,6 +260,7 @@ class RagRepository:
                           AND (database_trigger.tgtype & 2) = 2
                           AND (database_trigger.tgtype & 8) = 8
                           AND (database_trigger.tgtype & 16) = 16
+                          AND database_trigger.tgenabled = 'O'
                           AND trigger_function.proname = 'reject_movie_facet_change'
                     ) AS facets_ready
                 """
@@ -744,6 +745,114 @@ class RagRepository:
         with self._cursor() as cursor:
             return self._facet_stats(cursor, release_id)
 
+    def search_deep_recommendations(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch:
+        """Select one PDF passage per eligible movie before applying the result limit."""
+        if len(embedding) != 768:
+            raise RagDatabaseError("embedding must contain 768 values")
+        self._validate_recommendation_plan(plan)
+        genres = list(self._normalized_genres(plan.genres))
+        candidate_limit = 8 if plan.diversify_decades else plan.requested_count
+        with self._cursor() as cursor:
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            cursor.execute(
+                """
+                WITH candidates AS (
+                    SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
+                           chunk.page_number, chunk.document_id, document.source_filename,
+                           movie.payload, facet.tier, facet.tier_reason, facet.human_review,
+                           facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
+                           EXISTS (
+                               SELECT 1 FROM media_assets AS asset
+                               WHERE asset.release_id = chunk.release_id
+                                 AND asset.movie_id = chunk.movie_id
+                                 AND asset.asset_type = 'poster' AND asset.is_primary
+                                 AND asset.derived_object_uri =
+                                     'assets/posters/derived/' || asset.movie_id || '.webp'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                                 AND asset.derived_byte_length > 0
+                                 AND asset.derived_mime_type = 'image/webp'
+                                 AND asset.payload ->> 'quality_status'
+                                     IN ('machine_passed', 'manual_approved')
+                           ) AS poster_available,
+                           chunk.embedding <=> %s::vector AS distance,
+                           release_date.release_year
+                    FROM document_chunks AS chunk
+                    JOIN rag_releases AS release
+                      ON release.release_id = chunk.release_id AND release.status = 'active'
+                    JOIN movies AS movie
+                      ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                    JOIN movie_facets AS facet
+                      ON facet.release_id = movie.release_id AND facet.movie_id = movie.movie_id
+                    JOIN movie_documents AS document
+                      ON document.release_id = chunk.release_id
+                     AND document.document_id = chunk.document_id
+                     AND document.movie_id = chunk.movie_id
+                    CROSS JOIN LATERAL (
+                        SELECT CASE
+                            WHEN movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'
+                            THEN left(movie.payload ->> 'release_date', 4)::integer
+                        END AS release_year
+                    ) AS release_date
+                    WHERE chunk.release_id = %s AND chunk.passage_kind = 'pdf'
+                      AND chunk.embedding IS NOT NULL
+                      AND (%s::text IS NULL OR facet.tier = %s::text)
+                      AND (
+                          cardinality(%s::text[]) = 0 OR EXISTS (
+                              SELECT 1
+                              FROM unnest(%s::text[]) AS requested(genre)
+                              WHERE lower(btrim(requested.genre)) IN (
+                                  SELECT lower(btrim(stored.genre))
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
+                                  )) AS stored(genre)
+                              )
+                          )
+                      )
+                      AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
+                      AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      AND NOT (chunk.movie_id = ANY(%s::text[]))
+                ), deduplicated AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY movie_id ORDER BY distance, passage_id
+                    ) AS movie_position
+                    FROM candidates
+                ), ranked AS (
+                    SELECT *, COUNT(*) OVER() AS total_matches
+                    FROM deduplicated
+                    WHERE movie_position = 1
+                )
+                SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
+                       source_filename, payload, tier, tier_reason, human_review, pilot_movie,
+                       pilot_evidence, content_sha256, poster_available, distance, total_matches
+                FROM ranked
+                ORDER BY CASE tier WHEN 'S' THEN 0 WHEN 'A' THEN 1 ELSE 2 END,
+                         CASE WHEN pilot_movie THEN 0 ELSE 1 END,
+                         distance, release_year NULLS LAST, movie_id
+                LIMIT %s
+                """,
+                (
+                    self._vector(embedding),
+                    release_id,
+                    plan.tier,
+                    plan.tier,
+                    genres,
+                    genres,
+                    plan.year_from,
+                    plan.year_from,
+                    plan.year_to,
+                    plan.year_to,
+                    list(plan.excluded_movie_ids),
+                    candidate_limit,
+                ),
+            )
+            rows = cursor.fetchall()
+        return self._recommendation_search(rows, expected_passage_kind="pdf")
+
     def search_recommendations(
         self,
         release_id: str,
@@ -846,39 +955,7 @@ class RagRepository:
                 ),
             )
             rows = cursor.fetchall()
-        if not rows:
-            return RecommendationSearch((), 0)
-        total_matches = self._recommendation_total(rows)
-        records: list[dict[str, object]] = []
-        for row in rows:
-            if len(row) != 17 or not isinstance(row[7], Mapping):
-                raise RagDatabaseError("recommendation search result is invalid")
-            movie = dict(row[7])
-            movie.update(
-                {
-                    "tier": row[8],
-                    "tier_reason": row[9],
-                    "human_review": row[10],
-                    "pilot_movie": row[11],
-                    "pilot_evidence": row[12],
-                    "facet_content_sha256": row[13],
-                }
-            )
-            records.append(
-                {
-                    "passage_id": row[0],
-                    "movie_id": row[1],
-                    "passage_kind": row[2],
-                    "body": row[3],
-                    "page_number": row[4],
-                    "document_id": row[5],
-                    "source_filename": row[6],
-                    "movie": movie,
-                    "poster_available": row[14],
-                    "distance": row[15],
-                }
-            )
-        return RecommendationSearch(tuple(records), total_matches)
+        return self._recommendation_search(rows, expected_passage_kind="metadata")
 
     def search(
         self,
@@ -1507,6 +1584,54 @@ class RagRepository:
     @staticmethod
     def _normalized_genres(genres: Sequence[str]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(genre.strip() for genre in genres))
+
+    @classmethod
+    def _recommendation_search(
+        cls,
+        rows: Sequence[Sequence[object]],
+        *,
+        expected_passage_kind: str,
+    ) -> RecommendationSearch:
+        if not rows:
+            return RecommendationSearch((), 0)
+        total_matches = cls._recommendation_total(rows)
+        records: list[dict[str, object]] = []
+        seen_movies: set[object] = set()
+        for row in rows:
+            if (
+                len(row) != 17
+                or not isinstance(row[7], Mapping)
+                or row[2] != expected_passage_kind
+                or row[1] in seen_movies
+            ):
+                raise RagDatabaseError("recommendation search result is invalid")
+            seen_movies.add(row[1])
+            movie = dict(row[7])
+            movie.update(
+                {
+                    "tier": row[8],
+                    "tier_reason": row[9],
+                    "human_review": row[10],
+                    "pilot_movie": row[11],
+                    "pilot_evidence": row[12],
+                    "facet_content_sha256": row[13],
+                }
+            )
+            records.append(
+                {
+                    "passage_id": row[0],
+                    "movie_id": row[1],
+                    "passage_kind": row[2],
+                    "body": row[3],
+                    "page_number": row[4],
+                    "document_id": row[5],
+                    "source_filename": row[6],
+                    "movie": movie,
+                    "poster_available": row[14],
+                    "distance": row[15],
+                }
+            )
+        return RecommendationSearch(tuple(records), total_matches)
 
     @staticmethod
     def _recommendation_total(rows: Sequence[Sequence[object]]) -> int:

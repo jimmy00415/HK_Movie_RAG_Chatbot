@@ -125,6 +125,9 @@ movie_metadata，必須回答
 每部電影一行，只可依據該片的 metadata、tier、pilot_movie、年份、導演、演員及類型給出
 簡潔推薦理由。推薦模式不可套用「不能提供沒有深度文檔支持的分析」的拒絕句，也不可
 臆測評分、口碑、主題、美學、敘事或觀眾共識。
+當 answer_mode 是 deep_recommendation，每個 supplied_evidence 都是已篩選的 PDF 深度文檔
+段落；必須按 required_citation_ids 原順序每部電影恰好一行，且該行只能依據該片對應段落
+說明它如何符合問題中的深度條件，不可遺漏、合併或借用其他電影的證據。
 輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"""
 _GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -179,7 +182,7 @@ class VertexGenerationClient:
         """Generate strict JSON from only the supplied repository evidence."""
         if not question.strip() or not passages:
             raise VertexGenerationError("grounded generation requires a question and evidence")
-        if mode not in {"general", "recommendation"}:
+        if mode not in {"general", "recommendation", "deep_recommendation"}:
             raise VertexGenerationError("grounded generation mode is invalid")
         if mode == "recommendation" and has_deep_analysis_intent(question):
             raise VertexGenerationError(
@@ -195,6 +198,14 @@ class VertexGenerationClient:
         ):
             raise VertexGenerationError("grounded conversation context is invalid")
         passage_ids = tuple(passage.passage_id for passage in passages)
+        if mode == "deep_recommendation" and (
+            not has_deep_analysis_intent(question)
+            or any(passage.source_kind != "pdf_page" for passage in passages)
+            or not isinstance(required_citation_ids, tuple)
+            or required_citation_ids != passage_ids
+            or len(set(required_citation_ids)) != len(required_citation_ids)
+        ):
+            raise VertexGenerationError("deep recommendation contract is invalid")
         if (
             not isinstance(required_citation_ids, tuple)
             or len(set(required_citation_ids)) != len(required_citation_ids)

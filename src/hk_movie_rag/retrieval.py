@@ -177,7 +177,9 @@ _DECADE_PATTERNS = (
     re.compile(r"(?P<decade>(?:18|19|20)\d0)\s*年?代"),
     re.compile(r"(?i)(?P<decade>(?:18|19|20)\d0)s"),
 )
-_EXACT_YEAR_PATTERN = re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年")
+_EXACT_YEAR_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<year>(?:18|19|20)\d{2})(?:\s*年)?(?![A-Za-z0-9_])"
+)
 _CHINESE_NUMBERS = {
     "一": 1,
     "二": 2,
