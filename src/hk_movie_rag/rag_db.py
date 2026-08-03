@@ -24,6 +24,8 @@ from .retrieval import (
     RecommendationPlan,
     RecommendationSearch,
     ResolvedPerson,
+    controlled_credit_group,
+    controlled_title_policy,
     credit_equivalence_key,
     credit_query_alias,
     infer_person_role,
@@ -75,6 +77,56 @@ _CREDIT_TOKEN_PREDICATE = """
                               ) AS credit
                               WHERE btrim(credit.name) = ANY(%s::text[])
                                 AND (%s::text IS NULL OR credit.role = %s::text)
+                          )
+                      )
+"""
+_GENRE_ANY_PREDICATE = """
+                      AND (
+                          cardinality(%s::text[]) = 0 OR EXISTS (
+                              SELECT 1
+                              FROM unnest(%s::text[]) AS requested(genre)
+                              WHERE EXISTS (
+                                  SELECT 1
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'genre', ''),
+                                      '[、,，/;；]'
+                                  )) AS stored(genre)
+                                  WHERE lower(btrim(stored.genre)) =
+                                        lower(btrim(requested.genre))
+                              )
+                          )
+                      )
+"""
+_GENRE_ALL_PREDICATE = """
+                      AND (
+                          cardinality(%s::text[]) = 0 OR NOT EXISTS (
+                              SELECT 1
+                              FROM unnest(%s::text[]) AS requested(genre)
+                              WHERE NOT EXISTS (
+                                  SELECT 1
+                                  FROM unnest(regexp_split_to_array(
+                                      COALESCE(movie.payload ->> 'genre', ''),
+                                      '[、,，/;；]'
+                                  )) AS stored(genre)
+                                  WHERE lower(btrim(stored.genre)) =
+                                        lower(btrim(requested.genre))
+                              )
+                          )
+                      )
+"""
+_TITLE_TERMS_ANY_PREDICATE = """
+                      AND (
+                          cardinality(%s::text[]) = 0 OR EXISTS (
+                              SELECT 1
+                              FROM unnest(%s::text[]) AS requested(term)
+                              WHERE strpos(lower(COALESCE(
+                                  movie.payload ->> 'chinese_title', '')),
+                                  lower(btrim(requested.term))
+                              ) > 0
+                                 OR strpos(lower(COALESCE(
+                                  movie.payload ->> 'english_title', '')),
+                                  lower(btrim(requested.term))
+                              ) > 0
                           )
                       )
 """
@@ -1006,8 +1058,9 @@ class RagRepository:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
-        genres = list(self._normalized_genres(plan.genres))
-        person_exact_names = list(self._plan_person_exact_names(plan))
+        genres_all, genres_any = self._plan_genres(plan)
+        title_terms_any = list(self._normalized_values(plan.title_terms_any))
+        credit_exact_names, credit_role = self._plan_credit_constraint(plan)
         candidate_limit = 8 if plan.diversify_decades else plan.requested_count
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
@@ -1053,20 +1106,11 @@ class RagRepository:
                     WHERE chunk.release_id = %s AND chunk.passage_kind = 'pdf'
                       AND chunk.embedding IS NOT NULL
                       AND (%s::text IS NULL OR facet.tier = %s::text)
-                      AND (
-                          cardinality(%s::text[]) = 0 OR EXISTS (
-                              SELECT 1
-                              FROM unnest(%s::text[]) AS requested(genre)
-                              WHERE lower(btrim(requested.genre)) IN (
-                                  SELECT lower(btrim(stored.genre))
-                                  FROM unnest(regexp_split_to_array(
-                                      COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
-                                  )) AS stored(genre)
-                              )
-                          )
-                      )
+                      {_GENRE_ANY_PREDICATE}
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      {_GENRE_ALL_PREDICATE}
+                      {_TITLE_TERMS_ANY_PREDICATE}
                       {_CREDIT_TOKEN_PREDICATE}
                       AND NOT (chunk.movie_id = ANY(%s::text[]))
                 ), deduplicated AS (
@@ -1093,16 +1137,20 @@ class RagRepository:
                     release_id,
                     plan.tier,
                     plan.tier,
-                    genres,
-                    genres,
+                    list(genres_any),
+                    list(genres_any),
                     plan.year_from,
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
-                    person_exact_names,
-                    person_exact_names,
-                    plan.person_role,
-                    plan.person_role,
+                    list(genres_all),
+                    list(genres_all),
+                    title_terms_any,
+                    title_terms_any,
+                    list(credit_exact_names),
+                    list(credit_exact_names),
+                    credit_role,
+                    credit_role,
                     list(plan.excluded_movie_ids),
                     candidate_limit,
                 ),
@@ -1119,7 +1167,9 @@ class RagRepository:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
-        person_exact_names = list(self._plan_person_exact_names(plan))
+        genres_all, genres_any = self._plan_genres(plan)
+        title_terms_any = list(self._normalized_values(plan.title_terms_any))
+        credit_exact_names, credit_role = self._plan_credit_constraint(plan)
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
@@ -1163,20 +1213,11 @@ class RagRepository:
                     WHERE chunk.release_id = %s AND chunk.passage_kind = 'metadata'
                       AND chunk.embedding IS NOT NULL
                       AND (%s::text IS NULL OR facet.tier = %s::text)
-                      AND (
-                          cardinality(%s::text[]) = 0 OR EXISTS (
-                              SELECT 1
-                              FROM unnest(%s::text[]) AS requested(genre)
-                              WHERE lower(btrim(requested.genre)) IN (
-                                  SELECT lower(btrim(stored.genre))
-                                  FROM unnest(regexp_split_to_array(
-                                      COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
-                                  )) AS stored(genre)
-                              )
-                          )
-                      )
+                      {_GENRE_ANY_PREDICATE}
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      {_GENRE_ALL_PREDICATE}
+                      {_TITLE_TERMS_ANY_PREDICATE}
                       {_CREDIT_TOKEN_PREDICATE}
                       AND NOT (chunk.movie_id = ANY(%s::text[]))
                 ), deduplicated AS (
@@ -1203,16 +1244,20 @@ class RagRepository:
                     release_id,
                     plan.tier,
                     plan.tier,
-                    list(self._normalized_genres(plan.genres)),
-                    list(self._normalized_genres(plan.genres)),
+                    list(genres_any),
+                    list(genres_any),
                     plan.year_from,
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
-                    person_exact_names,
-                    person_exact_names,
-                    plan.person_role,
-                    plan.person_role,
+                    list(genres_all),
+                    list(genres_all),
+                    title_terms_any,
+                    title_terms_any,
+                    list(credit_exact_names),
+                    list(credit_exact_names),
+                    credit_role,
+                    credit_role,
                     list(plan.excluded_movie_ids),
                     plan.requested_count,
                 ),
@@ -1905,8 +1950,35 @@ class RagRepository:
             raise RagDatabaseError("recommendation count must be between 1 and 50")
         if plan.tier is not None and plan.tier not in {"S", "A", "B"}:
             raise RagDatabaseError("recommendation tier is invalid")
-        if any(not isinstance(genre, str) or not genre.strip() for genre in plan.genres):
-            raise RagDatabaseError("recommendation genres are invalid")
+        for genres in (plan.genres, plan.genres_all, plan.genres_any):
+            if not isinstance(genres, tuple) or any(
+                not isinstance(genre, str) or not genre.strip() for genre in genres
+            ):
+                raise RagDatabaseError("recommendation genres are invalid")
+            if len(set(genres)) != len(genres):
+                raise RagDatabaseError("recommendation genres are invalid")
+        if not isinstance(plan.title_terms_any, tuple) or any(
+            not isinstance(term, str)
+            or not term.strip()
+            for term in plan.title_terms_any
+        ):
+            raise RagDatabaseError("recommendation title terms are invalid")
+        title_policy = (
+            controlled_title_policy(plan.title_terms_any)
+            if plan.title_terms_any
+            else None
+        )
+        if plan.title_terms_any and title_policy is None:
+            raise RagDatabaseError("recommendation title terms are invalid")
+        if title_policy is not None and (
+            plan.genres_all,
+            plan.genres_any,
+        ) != title_policy:
+            raise RagDatabaseError("recommendation title proxy constraints are invalid")
+        if len(set(plan.title_terms_any)) != len(plan.title_terms_any):
+            raise RagDatabaseError("recommendation title terms are invalid")
+        if bool(plan.title_terms_any) != (plan.scope_label == "title_keyword_proxy"):
+            raise RagDatabaseError("recommendation title terms require title proxy scope")
         if any(not isinstance(movie_id, str) or not movie_id for movie_id in plan.excluded_movie_ids):
             raise RagDatabaseError("recommendation exclusions are invalid")
         if plan.person_name is None:
@@ -1928,6 +2000,34 @@ class RagRepository:
             raise RagDatabaseError("recommendation person exact names are invalid")
         if plan.person_role not in {None, "actor", "director"}:
             raise RagDatabaseError("recommendation person role is invalid")
+        if plan.credit_group_id is None:
+            if plan.credit_role is not None or plan.credit_exact_names:
+                raise RagDatabaseError("recommendation credit group is invalid")
+        elif not isinstance(plan.credit_group_id, str) or not plan.credit_group_id.strip():
+            raise RagDatabaseError("recommendation credit group is invalid")
+        if plan.credit_group_id is not None:
+            controlled = controlled_credit_group(plan.credit_group_id)
+            if (
+                controlled is None
+                or (plan.credit_role, plan.credit_exact_names) != controlled
+                or plan.person_name is not None
+            ):
+                raise RagDatabaseError("recommendation credit group is invalid")
+        if plan.scope_label not in {
+            "metadata",
+            "title_keyword_proxy",
+            "controlled_credit_group",
+            "family_genre_proxy",
+        }:
+            raise RagDatabaseError("recommendation scope is invalid")
+        if (plan.credit_group_id is not None) != (
+            plan.scope_label == "controlled_credit_group"
+        ):
+            raise RagDatabaseError("recommendation credit group scope is invalid")
+        if plan.scope_label == "family_genre_proxy" and (
+            plan.genres_all != ("家庭",) or plan.genres_any
+        ):
+            raise RagDatabaseError("recommendation family genre scope is invalid")
         for year in (plan.year_from, plan.year_to):
             if year is not None and (
                 not isinstance(year, int) or isinstance(year, bool) or not 1888 <= year <= 2100
@@ -1942,9 +2042,27 @@ class RagRepository:
             return ()
         return plan.person_exact_names or (plan.person_name,)
 
+    @classmethod
+    def _plan_credit_constraint(
+        cls, plan: RecommendationPlan
+    ) -> tuple[tuple[str, ...], PersonRole | None]:
+        if plan.credit_group_id is not None:
+            return plan.credit_exact_names, plan.credit_role
+        return cls._plan_person_exact_names(plan), plan.person_role
+
+    @classmethod
+    def _plan_genres(
+        cls, plan: RecommendationPlan
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        genres_all = cls._normalized_values(plan.genres_all)
+        genres_any = cls._normalized_values(plan.genres_any)
+        if not genres_all and not genres_any:
+            genres_any = cls._normalized_values(plan.genres)
+        return genres_all, genres_any
+
     @staticmethod
-    def _normalized_genres(genres: Sequence[str]) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(genre.strip() for genre in genres))
+    def _normalized_values(values: Sequence[str]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(value.strip() for value in values))
 
     @classmethod
     def _recommendation_search(

@@ -184,6 +184,237 @@ def test_person_wording_routes_to_a_plan_with_backward_compatible_defaults(
 @pytest.mark.parametrize(
     ("question", "expected"),
     [
+        (
+            "哪些電影適合喜歡武打喜劇的觀眾？",
+            {
+                "genres_all": ("喜劇",),
+                "genres_any": ("動作", "功夫", "武俠"),
+                "title_terms_any": (),
+                "credit_group_id": None,
+                "credit_role": None,
+                "credit_exact_names": (),
+                "scope_label": "metadata",
+            },
+        ),
+        (
+            "有什麼關於兄弟情的香港電影？",
+            {
+                "genres_all": (),
+                "genres_any": ("劇情", "動作", "犯罪"),
+                "title_terms_any": ("兄弟", "手足"),
+                "credit_group_id": None,
+                "credit_role": None,
+                "credit_exact_names": (),
+                "scope_label": "title_keyword_proxy",
+            },
+        ),
+        (
+            "有沒有女性導演的香港電影？",
+            {
+                "genres_all": (),
+                "genres_any": (),
+                "title_terms_any": (),
+                "credit_group_id": "female_directors_v1",
+                "credit_role": "director",
+                "credit_exact_names": (
+                    "許鞍華",
+                    "張婉婷",
+                    "张婉婷",
+                    "羅卓瑤",
+                    "麥曦茵",
+                    "麦曦茵",
+                    "黃真真",
+                    "岸西",
+                ),
+                "scope_label": "controlled_credit_group",
+            },
+        ),
+        (
+            "香港電影裡的殭屍題材",
+            {
+                "genres_all": (),
+                "genres_any": ("恐怖", "喜劇"),
+                "title_terms_any": ("殭屍", "僵屍"),
+                "credit_group_id": None,
+                "credit_role": None,
+                "credit_exact_names": (),
+                "scope_label": "title_keyword_proxy",
+            },
+        ),
+        (
+            "港片中的賭片有哪些？",
+            {
+                "genres_all": (),
+                "genres_any": (),
+                "title_terms_any": ("賭", "千王", "雀聖", "麻雀", "撲克"),
+                "credit_group_id": None,
+                "credit_role": None,
+                "credit_exact_names": (),
+                "scope_label": "title_keyword_proxy",
+            },
+        ),
+        (
+            "想找一部由女演員擔綱主角的劇情片。",
+            {
+                "genres_all": ("劇情",),
+                "genres_any": (),
+                "title_terms_any": (),
+                "credit_group_id": "female_actors_v1",
+                "credit_role": "actor",
+                "credit_exact_names": (
+                    "張曼玉",
+                    "林青霞",
+                    "梅艷芳",
+                    "蕭芳芳",
+                    "鄭秀文",
+                    "惠英紅",
+                    "楊紫瓊",
+                    "袁詠儀",
+                    "舒淇",
+                    "王祖賢",
+                    "鍾楚紅",
+                ),
+                "scope_label": "controlled_credit_group",
+            },
+        ),
+        (
+            "哪幾部港片適合全家觀看？",
+            {
+                "genres_all": ("家庭",),
+                "genres_any": (),
+                "title_terms_any": (),
+                "credit_group_id": None,
+                "credit_role": None,
+                "credit_exact_names": (),
+                "scope_label": "family_genre_proxy",
+            },
+        ),
+    ],
+)
+def test_bounded_discovery_queries_emit_exact_typed_constraints(
+    question: str, expected: dict[str, object]
+) -> None:
+    """Breaks if a governed discovery query can reach unconstrained vector search."""
+    plan = plan_recommendation(question, ())
+
+    assert plan is not None
+    assert {
+        key: getattr(plan, key)
+        for key in (
+            "genres_all",
+            "genres_any",
+            "title_terms_any",
+            "credit_group_id",
+            "credit_role",
+            "credit_exact_names",
+            "scope_label",
+        )
+    } == expected
+
+
+@pytest.mark.parametrize(
+    ("traditional", "simplified"),
+    [
+        (
+            "哪些電影適合喜歡武打喜劇的觀眾？",
+            "哪些电影适合喜欢武打喜剧的观众？",
+        ),
+        (
+            "有什麼關於兄弟情的香港電影？",
+            "有什么关于兄弟情的香港电影？",
+        ),
+        ("有沒有女性導演的香港電影？", "有没有女性导演的香港电影？"),
+        ("香港電影裡的殭屍題材", "香港电影里的僵尸题材"),
+        ("港片中的賭片有哪些？", "港片中的赌片有哪些？"),
+        (
+            "想找一部由女演員擔綱主角的劇情片。",
+            "想找一部由女演员担纲主角的剧情片。",
+        ),
+        ("哪幾部港片適合全家觀看？", "哪几部港片适合全家观看？"),
+    ],
+)
+def test_simplified_discovery_queries_share_canonical_typed_constraints(
+    traditional: str, simplified: str
+) -> None:
+    """Breaks if script variants produce different SQL-bound policy values."""
+    traditional_plan = plan_recommendation(traditional, ())
+    simplified_plan = plan_recommendation(simplified, ())
+
+    assert traditional_plan is not None
+    assert simplified_plan is not None
+    fields = (
+        "genres_all",
+        "genres_any",
+        "title_terms_any",
+        "credit_group_id",
+        "credit_role",
+        "credit_exact_names",
+        "scope_label",
+    )
+    assert tuple(getattr(simplified_plan, field) for field in fields) == tuple(
+        getattr(traditional_plan, field) for field in fields
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "想看喜劇電影",
+        "想找一部喜劇電影",
+        "哪些電影適合喜歡喜劇的觀眾？",
+        "哪幾部港片是喜劇？",
+        "有什麼電影是喜劇？",
+    ),
+)
+def test_bounded_discovery_wording_is_structured_intent(question: str) -> None:
+    """Breaks if common discovery wording silently falls into generic retrieval."""
+    assert plan_recommendation(question, ()) is not None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "想看節奏明快的香港動作片",
+        "想看节奏明快的香港动作片",
+        "想找一部快節奏的犯罪電影",
+    ),
+)
+def test_discovery_wording_does_not_drop_unsupported_pace_criteria(
+    question: str,
+) -> None:
+    """Breaks if a missing pace facet is silently weakened to a genre-only query."""
+    assert plan_recommendation(question, ()) is None
+
+
+def test_continuation_inherits_or_explicitly_replaces_typed_constraints() -> None:
+    """Breaks if a follow-up loses its proxy policy or keeps it after a new filter."""
+    history = (
+        ConversationExchange(
+            "有什麼關於兄弟情的香港電影？",
+            "第一輪。",
+            ("brother-1", "brother-2"),
+        ),
+    )
+
+    inherited = plan_recommendation("還有別的嗎？", history)
+    replaced = plan_recommendation("換成喜劇電影", history)
+
+    assert inherited is not None
+    assert inherited.title_terms_any == ("兄弟", "手足")
+    assert inherited.genres_any == ("劇情", "動作", "犯罪")
+    assert inherited.scope_label == "title_keyword_proxy"
+    assert inherited.excluded_movie_ids == ("brother-1", "brother-2")
+    assert replaced is not None
+    assert replaced.genres == ("喜劇",)
+    assert replaced.genres_all == ()
+    assert replaced.genres_any == ()
+    assert replaced.title_terms_any == ()
+    assert replaced.scope_label == "metadata"
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
         ("香港動作喜劇有什麼代表特色？", True),
         ("經典武俠片有哪些？", True),
         ("推薦一本小說", False),

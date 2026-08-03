@@ -514,6 +514,150 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
     assert call.params.count("actor") == 2
 
 
+@pytest.mark.parametrize(
+    "method_name", ("search_recommendations", "search_deep_recommendations")
+)
+def test_typed_genre_and_title_proxy_sql_uses_parameterized_all_any_and_strpos(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+) -> None:
+    """Breaks if typed semantics collapse to genre OR or interpolate query prose."""
+    raw_genre_question = "哪些電影適合喜歡武打喜劇的觀眾？"
+    genre_plan = replace(
+        RecommendationPlan(
+            2, (), None, None, None, False, False, (), raw_genre_question
+        ),
+        genres_all=("喜劇",),
+        genres_any=("動作", "功夫", "武俠"),
+    )
+
+    search = getattr(repository, method_name)
+    search(EXPECTED_RELEASE, [0.1] * 768, genre_plan)
+
+    genre_call = connection.calls[-1]
+    sql = " ".join(genre_call.sql.split())
+    assert "cardinality(%s::text[]) = 0 OR NOT EXISTS" in sql
+    assert "WHERE NOT EXISTS" in sql
+    assert "cardinality(%s::text[]) = 0 OR EXISTS" in sql
+    assert genre_call.params.count(["喜劇"]) == 2
+    assert genre_call.params.count(["動作", "功夫", "武俠"]) == 2
+    assert raw_genre_question not in genre_call.params
+
+    raw_title_question = "有什麼關於兄弟情的香港電影？"
+    title_plan = replace(
+        RecommendationPlan(
+            2, (), None, None, None, False, False, (), raw_title_question
+        ),
+        genres_any=("劇情", "動作", "犯罪"),
+        title_terms_any=("兄弟", "手足"),
+        scope_label="title_keyword_proxy",
+    )
+    search(EXPECTED_RELEASE, [0.1] * 768, title_plan)
+
+    title_call = connection.calls[-1]
+    sql = " ".join(title_call.sql.split())
+    assert re.search(r"strpos\s*\(\s*lower\s*\(\s*COALESCE\s*\([^)]*chinese_title", sql)
+    assert re.search(r"strpos\s*\(\s*lower\s*\(\s*COALESCE\s*\([^)]*english_title", sql)
+    assert title_call.params.count(["劇情", "動作", "犯罪"]) == 2
+    assert title_call.params.count(["兄弟", "手足"]) == 2
+    assert raw_title_question not in title_call.params
+
+
+@pytest.mark.parametrize(
+    "method_name", ("search_recommendations", "search_deep_recommendations")
+)
+def test_controlled_credit_group_sql_is_separate_from_specific_person(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+) -> None:
+    """Breaks if a demographic phrase is treated as one fuzzy person name."""
+    exact_names = (
+        "許鞍華",
+        "張婉婷",
+        "张婉婷",
+        "羅卓瑤",
+        "麥曦茵",
+        "麦曦茵",
+        "黃真真",
+        "岸西",
+    )
+    plan = replace(
+        RecommendationPlan(2, (), None, None, None, False, False, (), "女性導演"),
+        credit_group_id="female_directors_v1",
+        credit_role="director",
+        credit_exact_names=exact_names,
+        scope_label="controlled_credit_group",
+    )
+
+    search = getattr(repository, method_name)
+    search(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    call = connection.calls[-1]
+    assert call.params.count(list(exact_names)) == 2
+    assert call.params.count("director") == 2
+    assert "女性導演" not in call.params
+    assert plan.person_name is None
+    assert plan.person_exact_names == ()
+
+
+def test_recommendation_sql_rejects_uncontrolled_title_or_credit_constraints(
+    repository: RagRepository,
+) -> None:
+    """Breaks if arbitrary user-derived strings can become SQL constraints."""
+    uncontrolled_title = replace(
+        RecommendationPlan(1, (), None, None, None, False, False, (), "raw query"),
+        title_terms_any=("raw query",),
+        scope_label="title_keyword_proxy",
+    )
+    uncontrolled_group = replace(
+        RecommendationPlan(1, (), None, None, None, False, False, (), "raw query"),
+        credit_group_id="raw query",
+        credit_role="director",
+        credit_exact_names=("raw query",),
+        scope_label="controlled_credit_group",
+    )
+    mixed_controlled_proxies = replace(
+        RecommendationPlan(1, (), None, None, None, False, False, (), "raw query"),
+        title_terms_any=("兄弟", "賭"),
+        scope_label="title_keyword_proxy",
+    )
+    forged_title_proxy_semantics = replace(
+        RecommendationPlan(1, (), None, None, None, False, False, (), "raw query"),
+        genres_any=("恐怖",),
+        title_terms_any=("兄弟", "手足"),
+        scope_label="title_keyword_proxy",
+    )
+    forged_family_scope = replace(
+        RecommendationPlan(1, (), None, None, None, False, False, (), "raw query"),
+        genres_all=("家庭",),
+        genres_any=("動作",),
+        scope_label="family_genre_proxy",
+    )
+
+    with pytest.raises(RagDatabaseError, match="title terms"):
+        repository.search_recommendations(
+            EXPECTED_RELEASE, [0.1] * 768, uncontrolled_title
+        )
+    with pytest.raises(RagDatabaseError, match="credit group"):
+        repository.search_recommendations(
+            EXPECTED_RELEASE, [0.1] * 768, uncontrolled_group
+        )
+    with pytest.raises(RagDatabaseError, match="title terms"):
+        repository.search_recommendations(
+            EXPECTED_RELEASE, [0.1] * 768, mixed_controlled_proxies
+        )
+    with pytest.raises(RagDatabaseError, match="title proxy"):
+        repository.search_recommendations(
+            EXPECTED_RELEASE, [0.1] * 768, forged_title_proxy_semantics
+        )
+    with pytest.raises(RagDatabaseError, match="family genre"):
+        repository.search_recommendations(
+            EXPECTED_RELEASE, [0.1] * 768, forged_family_scope
+        )
+
+
 def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:

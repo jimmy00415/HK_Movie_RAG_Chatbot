@@ -87,6 +87,17 @@ _LIST_WORDS = (
     "which movies",
     "list",
 )
+_DISCOVERY_WORDS = (
+    "想看",
+    "想找",
+    "哪些電影適合",
+    "哪些电影适合",
+    "哪幾部",
+    "哪几部",
+    "有什麼電影",
+    "有什么电影",
+)
+_UNSUPPORTED_STRUCTURED_FILTERS = ("節奏明快", "快節奏")
 _MOVIE_WORDS = ("電影", "电影", "影片", "港片", "movie", "movies", "film", "films")
 _CONTINUATION_WORDS = (
     "還有",
@@ -277,6 +288,75 @@ _CREDIT_ALIAS_CONVERTER = OpenCC("hk2s")
 _CREDIT_EQUIVALENCE_CONVERTER = OpenCC("hk2t")
 
 PersonRole = Literal["actor", "director"]
+RecommendationScope = Literal[
+    "metadata",
+    "title_keyword_proxy",
+    "controlled_credit_group",
+    "family_genre_proxy",
+]
+
+_FEMALE_DIRECTOR_EXACT_NAMES = (
+    "許鞍華",
+    "張婉婷",
+    "张婉婷",
+    "羅卓瑤",
+    "麥曦茵",
+    "麦曦茵",
+    "黃真真",
+    "岸西",
+)
+_FEMALE_ACTOR_EXACT_NAMES = (
+    "張曼玉",
+    "林青霞",
+    "梅艷芳",
+    "蕭芳芳",
+    "鄭秀文",
+    "惠英紅",
+    "楊紫瓊",
+    "袁詠儀",
+    "舒淇",
+    "王祖賢",
+    "鍾楚紅",
+)
+_CONTROLLED_CREDIT_GROUPS: tuple[
+    tuple[str, PersonRole, tuple[str, ...]], ...
+] = (
+    ("female_directors_v1", "director", _FEMALE_DIRECTOR_EXACT_NAMES),
+    ("female_actors_v1", "actor", _FEMALE_ACTOR_EXACT_NAMES),
+)
+_CONTROLLED_TITLE_POLICIES = (
+    (("兄弟", "手足"), (), ("劇情", "動作", "犯罪")),
+    (("殭屍", "僵屍"), (), ("恐怖", "喜劇")),
+    (("賭", "千王", "雀聖", "麻雀", "撲克"), (), ()),
+)
+
+
+def controlled_credit_group(
+    group_id: str,
+) -> tuple[PersonRole, tuple[str, ...]] | None:
+    """Return one release-bounded credit group without consulting user text."""
+    return next(
+        (
+            (role, exact_names)
+            for candidate_id, role, exact_names in _CONTROLLED_CREDIT_GROUPS
+            if candidate_id == group_id
+        ),
+        None,
+    )
+
+
+def controlled_title_policy(
+    terms: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Return canonical all/any genres for one complete title-proxy policy."""
+    return next(
+        (
+            (genres_all, genres_any)
+            for policy_terms, genres_all, genres_any in _CONTROLLED_TITLE_POLICIES
+            if tuple(terms) == policy_terms
+        ),
+        None,
+    )
 
 
 @dataclass(frozen=True)
@@ -317,6 +397,13 @@ class RecommendationPlan:
     person_name: str | None = None
     person_role: PersonRole | None = None
     person_exact_names: tuple[str, ...] = ()
+    genres_all: tuple[str, ...] = ()
+    genres_any: tuple[str, ...] = ()
+    title_terms_any: tuple[str, ...] = ()
+    credit_group_id: str | None = None
+    credit_role: PersonRole | None = None
+    credit_exact_names: tuple[str, ...] = ()
+    scope_label: RecommendationScope = "metadata"
 
 
 @dataclass(frozen=True)
@@ -337,6 +424,25 @@ class _QuestionConstraints:
     continuation: bool
     recommendation_intent: bool
     deep_analysis_intent: bool
+    genres_all: tuple[str, ...]
+    genres_any: tuple[str, ...]
+    title_terms_any: tuple[str, ...]
+    credit_group_id: str | None
+    credit_role: PersonRole | None
+    credit_exact_names: tuple[str, ...]
+    scope_label: RecommendationScope
+
+
+@dataclass(frozen=True)
+class _StructuredQueryPolicy:
+    genres_all: tuple[str, ...] = ()
+    genres_any: tuple[str, ...] = ()
+    title_terms_any: tuple[str, ...] = ()
+    credit_group_id: str | None = None
+    credit_role: PersonRole | None = None
+    credit_exact_names: tuple[str, ...] = ()
+    scope_label: RecommendationScope = "metadata"
+    force_recommendation: bool = False
 
 
 def plan_recommendation(
@@ -386,6 +492,13 @@ def plan_recommendation(
         continuation=continuation,
         excluded_movie_ids=excluded_movie_ids,
         context_text=context_text,
+        genres_all=effective.genres_all,
+        genres_any=effective.genres_any,
+        title_terms_any=effective.title_terms_any,
+        credit_group_id=effective.credit_group_id,
+        credit_role=effective.credit_role,
+        credit_exact_names=effective.credit_exact_names,
+        scope_label=effective.scope_label,
     )
 
 
@@ -430,6 +543,29 @@ def _merged_recommendation_constraints(
         year_from, year_to = previous.year_from, previous.year_to
     else:
         year_from, year_to = None, None
+    replaces_typed_constraints = bool(
+        current.genres
+        or current.genres_all
+        or current.genres_any
+        or current.title_terms_any
+        or current.credit_group_id
+    )
+    if replaces_typed_constraints or previous is None:
+        genres_all = current.genres_all
+        genres_any = current.genres_any
+        title_terms_any = current.title_terms_any
+        credit_group_id = current.credit_group_id
+        credit_role = current.credit_role
+        credit_exact_names = current.credit_exact_names
+        scope_label = current.scope_label
+    else:
+        genres_all = previous.genres_all
+        genres_any = previous.genres_any
+        title_terms_any = previous.title_terms_any
+        credit_group_id = previous.credit_group_id
+        credit_role = previous.credit_role
+        credit_exact_names = previous.credit_exact_names
+        scope_label = previous.scope_label
     return _QuestionConstraints(
         requested_count=requested_count,
         genres=genres,
@@ -443,11 +579,20 @@ def _merged_recommendation_constraints(
         continuation=current.continuation,
         recommendation_intent=True,
         deep_analysis_intent=current.deep_analysis_intent,
+        genres_all=genres_all,
+        genres_any=genres_any,
+        title_terms_any=title_terms_any,
+        credit_group_id=credit_group_id,
+        credit_role=credit_role,
+        credit_exact_names=credit_exact_names,
+        scope_label=scope_label,
     )
 
 
 def _question_constraints(question: str) -> _QuestionConstraints:
     folded = question.casefold()
+    canonical = _QUERY_CONVERTER.convert(question).casefold()
+    structured_policy = _structured_query_policy(question)
     count_match = _COUNT_PATTERN.search(question)
     if count_match is None:
         count_match = next(
@@ -464,6 +609,8 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         for canonical, aliases in _GENRE_ALIASES
         if any(_contains_alias(folded, alias.casefold()) for alias in aliases)
     )
+    if not genres:
+        genres = structured_policy.genres_all or structured_policy.genres_any
     tier_match = _TIER_PATTERN.search(question)
     tier = tier_match.group("tier").upper() if tier_match else None
     year_from, year_to, has_year_constraint = _year_constraints(question)
@@ -472,17 +619,31 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         for phrase in ("不同年代", "跨年代", "different decades", "across decades")
     )
     continuation = any(word in folded for word in _CONTINUATION_WORDS)
-    has_recommendation_word = any(word in folded for word in _RECOMMENDATION_WORDS)
+    has_recommendation_word = any(
+        word in folded for word in (*_RECOMMENDATION_WORDS, *_DISCOVERY_WORDS)
+    )
     has_list_word = has_controlled_movie_list_intent(question)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
-    has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
+    has_filter = bool(
+        genres
+        or structured_policy.genres_all
+        or structured_policy.genres_any
+        or structured_policy.title_terms_any
+        or structured_policy.credit_group_id
+        or tier
+        or has_year_constraint
+        or diversify_decades
+    )
     deep_analysis_intent = has_deep_analysis_intent(question)
     recommendation_intent = (
         has_recommendation_word
         or (has_list_word and (has_movie_word or has_filter))
         or (continuation and (has_movie_word or has_filter))
+        or structured_policy.force_recommendation
     )
     if deep_analysis_intent and not has_recommendation_word:
+        recommendation_intent = False
+    if any(term in canonical for term in _UNSUPPORTED_STRUCTURED_FILTERS):
         recommendation_intent = False
     return _QuestionConstraints(
         requested_count=requested_count,
@@ -495,7 +656,68 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         continuation=continuation,
         recommendation_intent=recommendation_intent,
         deep_analysis_intent=deep_analysis_intent,
+        genres_all=structured_policy.genres_all,
+        genres_any=structured_policy.genres_any,
+        title_terms_any=structured_policy.title_terms_any,
+        credit_group_id=structured_policy.credit_group_id,
+        credit_role=structured_policy.credit_role,
+        credit_exact_names=structured_policy.credit_exact_names,
+        scope_label=structured_policy.scope_label,
     )
+
+
+def _structured_query_policy(question: str) -> _StructuredQueryPolicy:
+    canonical = _QUERY_CONVERTER.convert(question).casefold()
+    if "喜劇" in canonical and any(term in canonical for term in ("武打", "功夫")):
+        return _StructuredQueryPolicy(
+            genres_all=("喜劇",),
+            genres_any=("動作", "功夫", "武俠"),
+            force_recommendation=True,
+        )
+    if any(term in canonical for term in ("兄弟情", "手足情")):
+        return _StructuredQueryPolicy(
+            genres_any=("劇情", "動作", "犯罪"),
+            title_terms_any=("兄弟", "手足"),
+            scope_label="title_keyword_proxy",
+            force_recommendation=True,
+        )
+    if any(term in canonical for term in ("女性導演", "女導演")):
+        return _StructuredQueryPolicy(
+            credit_group_id="female_directors_v1",
+            credit_role="director",
+            credit_exact_names=_FEMALE_DIRECTOR_EXACT_NAMES,
+            scope_label="controlled_credit_group",
+            force_recommendation=True,
+        )
+    if any(term in canonical for term in ("殭屍", "僵屍")):
+        return _StructuredQueryPolicy(
+            genres_any=("恐怖", "喜劇"),
+            title_terms_any=("殭屍", "僵屍"),
+            scope_label="title_keyword_proxy",
+            force_recommendation=True,
+        )
+    if "賭片" in canonical:
+        return _StructuredQueryPolicy(
+            title_terms_any=("賭", "千王", "雀聖", "麻雀", "撲克"),
+            scope_label="title_keyword_proxy",
+            force_recommendation=True,
+        )
+    if any(term in canonical for term in ("女演員", "女主角", "女性主演")):
+        return _StructuredQueryPolicy(
+            genres_all=("劇情",) if "劇情" in canonical else (),
+            credit_group_id="female_actors_v1",
+            credit_role="actor",
+            credit_exact_names=_FEMALE_ACTOR_EXACT_NAMES,
+            scope_label="controlled_credit_group",
+            force_recommendation=True,
+        )
+    if any(term in canonical for term in ("全家觀看", "全家觀賞", "親子")):
+        return _StructuredQueryPolicy(
+            genres_all=("家庭",),
+            scope_label="family_genre_proxy",
+            force_recommendation=True,
+        )
+    return _StructuredQueryPolicy()
 
 
 def _contains_alias(text: str, alias: str) -> bool:
