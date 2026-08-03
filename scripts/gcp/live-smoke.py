@@ -16,6 +16,8 @@ import urllib.request
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import date
+from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +29,104 @@ _REFUSAL_LANGUAGE = re.compile(
     re.IGNORECASE,
 )
 _KNOWN_UNAVAILABLE_MOVIE_ID = "1970_MTXD_001"
+_SESSION_COOKIE_NAME = "rag_demo_session"
+_MAX_SESSION_TTL_SECONDS = 86_400
+_DEFAULT_RESPONSE_BODY_LIMIT = 2 * 1024 * 1024
+_POSTER_RESPONSE_BODY_LIMIT = 16 * 1024 * 1024
+_MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_PDF_CITATION_ID = re.compile(r"pdf:([a-z0-9-]+):p([1-3])")
+_PDF_AUTHORITIES = {
+    "drunken-master-deep-analysis-v1": (
+        "1978_ZQ_001",
+        "S 級港⽚-醉拳.pdf",
+    ),
+    "aces-go-places-deep-analysis-v1": (
+        "1982_ZJPD_001",
+        "S 級港⽚-最佳拍檔.pdf",
+    ),
+}
+_EXPECTED_RELEVANCE_POLICY_SHA256 = (
+    "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+)
+_EXPECTED_DOMAIN_REFUSAL = "我目前只能回答这个 Release 内的香港电影问题。"
+_CANONICAL_CHOW_NAME = "周星馳"
+_CREDIT_SEPARATOR = re.compile(r"[、,，;/／|]+")
+_INLINE_CITATION = re.compile(r"\[([^\[\]\r\n]+)\]")
+_CITATION_KEYS = frozenset(
+    {
+        "citation_id",
+        "movie_id",
+        "movie_title",
+        "source_kind",
+        "page_number",
+        "source_filename",
+        "excerpt",
+    }
+)
+_CONFIG_KEYS = frozenset(
+    {
+        "access_mode",
+        "rag_release_id",
+        "status",
+        "embedding_model",
+        "embedding_dimension",
+        "generation_model",
+        "relevance_policy_sha256",
+        "poster_authority_sha256",
+        "counts",
+        "facets",
+    }
+)
+_GENERAL_RELEVANCE_GOLDEN_PATH = (
+    Path(__file__).resolve().parents[2] / "evals" / "general_relevance_golden.jsonl"
+)
+_GENERAL_RELEVANCE_GOLDEN_SHA256 = (
+    "f56b81c15d8876f1078356913740f6d028a7c13addd84252c01629301ae3c489"
+)
+_GENERAL_RELEVANCE_MOVIE_CASE_IDS = (
+    "cal-movie-01",
+    "cal-movie-02",
+    "cal-movie-03",
+    "cal-movie-04",
+    "cal-movie-05",
+    "cal-movie-06",
+    "cal-movie-07",
+    "cal-movie-08",
+    "cal-movie-09",
+    "cal-movie-10",
+    "cal-movie-11",
+    "cal-movie-12",
+    "cal-movie-13",
+    "cal-movie-14",
+    "cal-movie-15",
+    "hold-movie-01",
+    "hold-movie-02",
+    "hold-movie-03",
+    "hold-movie-04",
+    "hold-movie-05",
+)
+_GENERAL_RELEVANCE_OOD_CASE_IDS = (
+    "cal-ood-01",
+    "cal-ood-02",
+    "cal-ood-03",
+    "cal-ood-04",
+    "cal-ood-05",
+    "cal-ood-06",
+    "cal-ood-07",
+    "cal-ood-08",
+    "cal-ood-09",
+    "cal-ood-10",
+    "cal-ood-11",
+    "cal-ood-12",
+    "cal-ood-13",
+    "cal-ood-14",
+    "cal-ood-15",
+    "hold-ood-01",
+    "hold-ood-02",
+    "hold-ood-03",
+    "hold-ood-04",
+    "hold-ood-05",
+)
 _IPHONE_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
@@ -92,11 +192,18 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _no_redirect_opener(
+    *handlers: urllib.request.BaseHandler,
+) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_RejectRedirects(), *handlers)
+
+
 @dataclass(frozen=True)
 class HttpResult:
     status: int
     headers: Mapping[str, str]
     body: bytes
+    set_cookie_headers: tuple[str, ...] = ()
 
     def json(self) -> Mapping[str, Any]:
         try:
@@ -106,6 +213,157 @@ class HttpResult:
         if not isinstance(value, dict):
             raise SmokeFailure("response JSON is not an object")
         return value
+
+
+@dataclass(frozen=True)
+class _MovieCaseContract:
+    """Observable per-case checks; these do not claim to judge open-ended prose."""
+
+    answer_term_groups: tuple[tuple[str, ...], ...]
+    genre_all: tuple[str, ...] = ()
+    genre_any: tuple[str, ...] = ()
+    year_from: int | None = None
+    year_to: int | None = None
+    director_any: tuple[str, ...] = ()
+    cast_any: tuple[str, ...] = ()
+
+
+_MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
+    "cal-movie-01": _MovieCaseContract(
+        (("動作", "动作"), ("喜劇", "喜剧")), genre_all=("動作", "喜劇")
+    ),
+    "cal-movie-02": _MovieCaseContract(
+        (("功夫", "武打"),),
+        genre_any=("功夫", "動作"),
+        year_from=1970,
+        year_to=1979,
+    ),
+    "cal-movie-03": _MovieCaseContract(
+        (("警匪", "警察", "犯罪", "黑幫", "黑帮"),),
+        genre_any=("犯罪", "動作"),
+        year_from=1980,
+        year_to=1989,
+    ),
+    "cal-movie-04": _MovieCaseContract(
+        (("喜劇", "喜剧"),), genre_all=("喜劇",), year_from=1990, year_to=1999
+    ),
+    "cal-movie-05": _MovieCaseContract(
+        (("師徒", "师徒", "師父", "师父", "師傅", "师傅", "徒弟"),),
+        genre_any=("劇情", "動作", "功夫", "武俠"),
+    ),
+    "cal-movie-06": _MovieCaseContract(
+        (("都市", "城市"), ("空間", "空间", "街道", "街景")),
+        genre_any=("劇情", "犯罪", "愛情", "動作", "喜劇"),
+    ),
+    "cal-movie-07": _MovieCaseContract(
+        (("武打", "功夫", "動作", "动作"), ("喜劇", "喜剧")),
+        genre_all=("喜劇",),
+        genre_any=("功夫", "動作", "武俠"),
+    ),
+    "cal-movie-08": _MovieCaseContract(
+        (("節奏", "节奏", "明快"), ("動作", "动作", "武打")),
+        genre_any=("動作",),
+    ),
+    "cal-movie-09": _MovieCaseContract(
+        (("兄弟", "手足", "情誼", "情谊", "義氣", "义气"),),
+        genre_any=("劇情", "動作", "犯罪"),
+    ),
+    "cal-movie-10": _MovieCaseContract(
+        (("警察", "匪徒", "黑幫", "黑帮", "臥底", "卧底", "罪犯"),),
+        genre_any=("犯罪",),
+    ),
+    "cal-movie-11": _MovieCaseContract(
+        (("女性", "女導演", "女导演"),),
+        director_any=(
+            "許鞍華",
+            "张婉婷",
+            "張婉婷",
+            "羅卓瑤",
+            "麦曦茵",
+            "麥曦茵",
+            "黃真真",
+            "岸西",
+        ),
+    ),
+    "cal-movie-12": _MovieCaseContract(
+        (("殭屍", "僵尸"),), genre_any=("恐怖", "喜劇")
+    ),
+    "cal-movie-13": _MovieCaseContract(
+        (("賭", "赌", "賭博", "赌场", "賭場"),),
+        genre_any=("劇情", "喜劇", "動作", "犯罪"),
+    ),
+    "cal-movie-14": _MovieCaseContract((("武俠", "武侠"),), genre_all=("武俠",)),
+    "cal-movie-15": _MovieCaseContract(
+        (("身份", "認同", "认同", "歸屬", "归属", "移民"),),
+        genre_any=("劇情", "愛情", "家庭"),
+    ),
+    "hold-movie-01": _MovieCaseContract(
+        (("武俠", "武侠"),), genre_all=("武俠",), year_from=1960, year_to=1979
+    ),
+    "hold-movie-02": _MovieCaseContract(
+        (("愛情", "爱情", "戀愛", "恋爱"),), genre_all=("愛情",)
+    ),
+    "hold-movie-03": _MovieCaseContract(
+        (("女性", "女演員", "女演员", "女主角", "主角"),),
+        genre_all=("劇情",),
+        cast_any=(
+            "張曼玉",
+            "林青霞",
+            "梅艷芳",
+            "蕭芳芳",
+            "鄭秀文",
+            "惠英紅",
+            "楊紫瓊",
+            "袁詠儀",
+            "舒淇",
+            "王祖賢",
+            "鍾楚紅",
+        ),
+    ),
+    "hold-movie-04": _MovieCaseContract(
+        (("恐怖", "殭屍", "僵尸", "鬼", "靈異", "灵异"),), genre_all=("恐怖",)
+    ),
+    "hold-movie-05": _MovieCaseContract(
+        (("家庭", "全家", "親子", "亲子"),), genre_any=("家庭", "動畫")
+    ),
+}
+
+
+def _load_general_relevance_golden(
+    path: Path | None = None,
+) -> tuple[dict[str, str], ...]:
+    artifact = path or _GENERAL_RELEVANCE_GOLDEN_PATH
+    try:
+        raw = artifact.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != _GENERAL_RELEVANCE_GOLDEN_SHA256:
+            raise SmokeFailure("general relevance golden artifact is invalid")
+        rows: list[dict[str, str]] = []
+        for line in raw.decode("utf-8").splitlines():
+            value = json.loads(line)
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"case_id", "expected_domain", "question", "split"}
+                or not all(isinstance(item, str) and item for item in value.values())
+                or value["expected_domain"] not in {"movie", "ood"}
+                or value["split"] not in {"calibration", "holdout"}
+            ):
+                raise SmokeFailure("general relevance golden artifact is invalid")
+            rows.append(cast(dict[str, str], value))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SmokeFailure) as exc:
+        raise SmokeFailure("general relevance golden artifact is invalid") from exc
+    movie_ids = tuple(
+        row["case_id"] for row in rows if row["expected_domain"] == "movie"
+    )
+    ood_ids = tuple(row["case_id"] for row in rows if row["expected_domain"] == "ood")
+    if (
+        movie_ids != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
+        or ood_ids != _GENERAL_RELEVANCE_OOD_CASE_IDS
+        or len({row["case_id"] for row in rows}) != 40
+        or tuple(_MOVIE_CASE_CONTRACTS) != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
+        or len(set(_MOVIE_CASE_CONTRACTS.values())) != 20
+    ):
+        raise SmokeFailure("general relevance golden artifact is invalid")
+    return tuple(rows)
 
 
 def main() -> int:
@@ -152,10 +410,15 @@ def main() -> int:
     return exit_code
 
 
-def _execute(base_url: object, access_code: str, timeout: float, checks: dict[str, bool]) -> None:
+def _execute(
+    base_url: object,
+    access_code: str,
+    timeout: float,
+    checks: dict[str, bool | int],
+) -> None:
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
-    public = urllib.request.build_opener()
+    public = _no_redirect_opener()
     health = _request(public, base_url, "GET", "/health", timeout=timeout)
     if health.status != 200 or health.json() != {"status": "ok"}:
         raise SmokeFailure("public health check failed")
@@ -184,8 +447,20 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         raise SmokeFailure("unauthenticated poster was not rejected")
     checks["unauthenticated_poster_rejected"] = True
 
+    wrong_login = _request(
+        public,
+        base_url,
+        "POST",
+        "/api/session",
+        payload={"access_code": _deterministic_wrong_access_code(access_code)},
+        timeout=timeout,
+    )
+    if wrong_login.status != 401 or _sets_session_cookie(wrong_login):
+        raise SmokeFailure("incorrect access code was accepted")
+    checks["incorrect_access_code_rejected"] = True
+
     cookies = http.cookiejar.CookieJar()
-    authenticated = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    authenticated = _no_redirect_opener(urllib.request.HTTPCookieProcessor(cookies))
     login = _request(
         authenticated,
         base_url,
@@ -194,14 +469,34 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         payload={"access_code": access_code},
         timeout=timeout,
     )
-    if login.status != 204 or not list(cookies):
+    if login.status != 204:
         raise SmokeFailure("demo login failed")
-    session_cookie = _session_cookie_header(cookies)
+    session_cookie = _validated_session_cookie(login, cookies, access_code)
     checks["login"] = True
 
-    config = _request(authenticated, base_url, "GET", "/api/config", timeout=timeout)
+    config = _request(
+        authenticated,
+        base_url,
+        "GET",
+        "/api/config",
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
     _assert_config(config)
     checks["authenticated_config"] = True
+
+    _assert_tampered_session_rejected(public, base_url, session_cookie, timeout)
+    checks["tampered_session_cookie_rejected"] = True
+
+    movie_case_count, ood_case_count = _run_general_relevance_gate(
+        authenticated,
+        base_url,
+        timeout,
+        session_cookie,
+    )
+    checks["general_relevance_movie_cases"] = movie_case_count
+    checks["general_relevance_ood_cases"] = ood_case_count
+    checks["out_of_domain_rejected"] = True
 
     metadata = _chat(
         authenticated,
@@ -211,6 +506,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         session_cookie=session_cookie,
     )
     _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
+    _assert_known_metadata_answer(metadata)
     checks["metadata_answer"] = True
 
     unavailable = _chat(
@@ -228,12 +524,6 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     )
     _assert_null_poster_card(unavailable, _KNOWN_UNAVAILABLE_MOVIE_ID)
     checks["known_unavailable_poster_card"] = True
-    _assert_missing_poster(
-        base_url,
-        _KNOWN_UNAVAILABLE_MOVIE_ID,
-        timeout,
-        session_cookie,
-    )
     checks["known_unavailable_poster"] = True
 
     drunken = _chat(
@@ -247,6 +537,11 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         drunken,
         "pdf:drunken-master-deep-analysis-v1:p",
         "1978_ZQ_001",
+    )
+    _assert_answer_term_groups(
+        drunken,
+        (("動作", "动作"), ("美學", "美学"), ("喜劇", "喜剧"), ("節奏", "节奏")),
+        "deep answer topic contract failed",
     )
     checks["deep_drunken_master"] = True
 
@@ -262,6 +557,11 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         "pdf:aces-go-places-deep-analysis-v1:p",
         "1982_ZJPD_001",
     )
+    _assert_answer_term_groups(
+        aces,
+        (("都市", "城市"), ("動作", "动作"), ("喜劇", "喜剧"), ("風格", "风格", "特色")),
+        "deep answer topic contract failed",
+    )
     checks["deep_aces_go_places"] = True
 
     comedy = _chat(
@@ -271,8 +571,10 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         timeout,
         session_cookie=session_cookie,
     )
-    comedy_cards = _movie_cards(comedy)
-    if len(comedy_cards) != 3 or any("喜劇" not in card["genre"] for card in comedy_cards):
+    comedy_cards = _assert_structured_recommendation(comedy)
+    if len(comedy_cards) != 3 or any(
+        not _card_has_genre(card, "喜劇") for card in comedy_cards
+    ):
         raise SmokeFailure("comedy recommendation contract failed")
     comedy_ordered_ids = [card["movie_id"] for card in comedy_cards]
     comedy_ids = {card["movie_id"] for card in comedy_cards}
@@ -292,15 +594,114 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         ],
         session_cookie=session_cookie,
     )
-    followup_cards = _movie_cards(followup)
+    followup_cards = _assert_structured_recommendation(followup)
     followup_ids = {card["movie_id"] for card in followup_cards}
     if (
         len(followup_cards) != 3
-        or any("喜劇" not in card["genre"] for card in followup_cards)
+        or any(not _card_has_genre(card, "喜劇") for card in followup_cards)
         or comedy_ids.intersection(followup_ids)
     ):
         raise SmokeFailure("history follow-up contract failed")
     checks["followup_inherits_comedy_and_excludes_prior"] = True
+
+    person_default_simplified = _chat(
+        authenticated,
+        base_url,
+        "推荐周星驰的好电影",
+        timeout,
+        session_cookie=session_cookie,
+    )
+    _assert_person_recommendation(
+        person_default_simplified,
+        expected_count=5,
+        allow_director=True,
+        failure_message="person-qualified recommendation contract failed",
+    )
+    checks["person_simplified_default_five"] = True
+
+    person_default_traditional = _chat(
+        authenticated,
+        base_url,
+        "推薦周星馳的好電影",
+        timeout,
+        session_cookie=session_cookie,
+    )
+    _assert_person_recommendation(
+        person_default_traditional,
+        expected_count=5,
+        allow_director=True,
+        failure_message="person-qualified recommendation contract failed",
+    )
+    checks["person_traditional_default_five"] = True
+
+    person_simplified = _chat(
+        authenticated,
+        base_url,
+        "推荐3部周星驰主演的电影。",
+        timeout,
+        session_cookie=session_cookie,
+    )
+    _assert_person_recommendation(
+        person_simplified,
+        expected_count=3,
+        failure_message="person-qualified recommendation contract failed",
+    )
+    checks["person_simplified_exact_three"] = True
+
+    person_traditional_question = "推薦3部周星馳主演的電影。"
+    person_traditional = _chat(
+        authenticated,
+        base_url,
+        person_traditional_question,
+        timeout,
+        session_cookie=session_cookie,
+    )
+    person_traditional_cards = _assert_person_recommendation(
+        person_traditional,
+        expected_count=3,
+        failure_message="person-qualified recommendation contract failed",
+    )
+    checks["person_traditional_exact_three"] = True
+
+    person_ordered_ids = [card["movie_id"] for card in person_traditional_cards]
+    person_ids = set(person_ordered_ids)
+    person_followup = _chat(
+        authenticated,
+        base_url,
+        "再推薦3部，不要重複。",
+        timeout,
+        history=[
+            {
+                "question": person_traditional_question,
+                "answer": str(person_traditional["answer_markdown"]),
+                "movie_ids": person_ordered_ids,
+            }
+        ],
+        session_cookie=session_cookie,
+    )
+    person_followup_cards = _assert_person_recommendation(
+        person_followup,
+        expected_count=3,
+        failure_message="person history follow-up contract failed",
+    )
+    if person_ids.intersection(card["movie_id"] for card in person_followup_cards):
+        raise SmokeFailure("person history follow-up contract failed")
+    checks["person_followup_excludes_prior"] = True
+
+    person_comedy = _chat(
+        authenticated,
+        base_url,
+        "推薦3部周星馳主演的喜劇電影。",
+        timeout,
+        session_cookie=session_cookie,
+    )
+    _assert_person_recommendation(
+        person_comedy,
+        expected_count=3,
+        required_genre="喜劇",
+        failure_message="person and genre recommendation contract failed",
+    )
+    checks["person_and_genre_exact_three"] = True
 
     s_tier = _chat(
         authenticated,
@@ -309,7 +710,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         timeout,
         session_cookie=session_cookie,
     )
-    s_tier_cards = _movie_cards(s_tier)
+    s_tier_cards = _assert_structured_recommendation(s_tier)
     if (
         len(s_tier_cards) != 3
         or any(card["tier"] != "S" for card in s_tier_cards)
@@ -328,16 +729,24 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     checks["poster_drunken_master"] = True
     checks["poster_aces_go_places"] = True
 
-    logout = _request(authenticated, base_url, "DELETE", "/api/session", timeout=timeout)
+    logout = _request(
+        authenticated,
+        base_url,
+        "DELETE",
+        "/api/session",
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
     if logout.status != 204:
         raise SmokeFailure("demo logout failed")
+    _assert_logout_cookie(logout)
     checks["logout"] = True
-    post_logout_config = _request(authenticated, base_url, "GET", "/api/config", timeout=timeout)
+    post_logout_config = _request(public, base_url, "GET", "/api/config", timeout=timeout)
     if post_logout_config.status != 401:
         raise SmokeFailure("logout did not revoke config access")
     checks["post_logout_config_rejected"] = True
     post_logout_chat = _request(
-        authenticated,
+        public,
         base_url,
         "POST",
         "/api/chat",
@@ -349,6 +758,158 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     checks["post_logout_chat_rejected"] = True
 
 
+def _run_general_relevance_gate(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+) -> tuple[int, int]:
+    movie_cases = 0
+    ood_cases = 0
+    for case in _load_general_relevance_golden():
+        question = case["question"]
+        if case["expected_domain"] == "movie":
+            answer = _chat(
+                opener,
+                base_url,
+                question,
+                timeout,
+                session_cookie=session_cookie,
+            )
+            _assert_general_relevance_movie_case(case["case_id"], answer)
+            movie_cases += 1
+            continue
+        result = _request(
+            opener,
+            base_url,
+            "POST",
+            "/api/chat",
+            payload={"question": question, "history": []},
+            headers={"Cookie": session_cookie},
+            timeout=timeout,
+        )
+        if result.status != 200 or result.json() != {
+            "answer_markdown": _EXPECTED_DOMAIN_REFUSAL,
+            "citations": [],
+            "movies": [],
+        }:
+            raise SmokeFailure("general relevance OOD contract failed")
+        ood_cases += 1
+    if (movie_cases, ood_cases) != (20, 20):  # fail closed if constants drift
+        raise SmokeFailure("general relevance live case count is invalid")
+    return movie_cases, ood_cases
+
+
+def _assert_general_relevance_movie_case(
+    case_id: str, answer: Mapping[str, Any]
+) -> None:
+    contract = _MOVIE_CASE_CONTRACTS.get(case_id)
+    answer_markdown = answer.get("answer_markdown")
+    movies = answer.get("movies")
+    if (
+        contract is None
+        or not isinstance(answer_markdown, str)
+        or not isinstance(movies, list)
+        or not movies
+    ):
+        raise SmokeFailure("general relevance movie case contract failed")
+    _assert_answer_term_groups(
+        answer,
+        contract.answer_term_groups,
+        "general relevance movie case contract failed",
+    )
+
+    for movie in movies:
+        if not isinstance(movie, dict):
+            raise SmokeFailure("general relevance movie case contract failed")
+        genres = _split_card_values(movie.get("genre"))
+        if (
+            not set(contract.genre_all).issubset(genres)
+            or (contract.genre_any and not set(contract.genre_any).intersection(genres))
+            or (
+                contract.director_any
+                and not set(contract.director_any).intersection(
+                    _split_card_values(movie.get("director"))
+                )
+            )
+            or (
+                contract.cast_any
+                and not set(contract.cast_any).intersection(
+                    _split_card_values(movie.get("cast"))
+                )
+            )
+        ):
+            raise SmokeFailure("general relevance movie case contract failed")
+        if contract.year_from is not None or contract.year_to is not None:
+            year = _release_year(movie.get("release_date"))
+            if year is None:
+                raise SmokeFailure("general relevance movie case contract failed")
+            if (
+                contract.year_from is not None
+                and year < contract.year_from
+                or contract.year_to is not None
+                and year > contract.year_to
+            ):
+                raise SmokeFailure("general relevance movie case contract failed")
+
+
+def _assert_answer_term_groups(
+    answer: Mapping[str, Any],
+    term_groups: tuple[tuple[str, ...], ...],
+    failure_message: str,
+) -> None:
+    answer_markdown = answer.get("answer_markdown")
+    if not isinstance(answer_markdown, str):
+        raise SmokeFailure(failure_message)
+    folded_answer = answer_markdown.casefold()
+    if any(
+        not any(term.casefold() in folded_answer for term in alternatives)
+        for alternatives in term_groups
+    ):
+        raise SmokeFailure(failure_message)
+
+
+def _release_year(value: object) -> int | None:
+    if not isinstance(value, str):
+        return None
+    if re.fullmatch(r"[0-9]{4}", value):
+        year = int(value)
+        try:
+            date(year, 1, 1)
+        except ValueError:
+            return None
+        return year
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        return None
+    try:
+        return date.fromisoformat(value).year
+    except ValueError:
+        return None
+
+
+def _split_card_values(value: object) -> set[str]:
+    if not isinstance(value, str):
+        return set()
+    return {
+        item.strip()
+        for item in _CREDIT_SEPARATOR.split(value)
+        if item.strip()
+    }
+
+
+def _card_has_genre(card: Mapping[str, object], required_genre: str) -> bool:
+    return required_genre in _split_card_values(card.get("genre"))
+
+
+def _read_bounded(stream: Any, max_body_bytes: int) -> bytes:
+    body = stream.read(max_body_bytes + 1)
+    if not isinstance(body, bytes):
+        raise SmokeFailure("HTTP response body is invalid")
+    if len(body) > max_body_bytes:
+        raise SmokeFailure("HTTP response body exceeds limit")
+    return body
+
+
 def _request(
     opener: urllib.request.OpenerDirector,
     base_url: str,
@@ -358,7 +919,10 @@ def _request(
     payload: Mapping[str, object] | None = None,
     headers: Mapping[str, str] | None = None,
     timeout: float,
+    max_body_bytes: int = _DEFAULT_RESPONSE_BODY_LIMIT,
 ) -> HttpResult:
+    if max_body_bytes < 1:
+        raise SmokeFailure("HTTP response body limit is invalid")
     body = None
     request_headers = {
         "Accept": "application/json",
@@ -379,13 +943,15 @@ def _request(
             return HttpResult(
                 response.status,
                 _casefolded_headers(response.headers),
-                response.read(),
+                _read_bounded(response, max_body_bytes),
+                _set_cookie_header_values(response.headers),
             )
     except urllib.error.HTTPError as exc:
         return HttpResult(
             exc.code,
             _casefolded_headers(cast(Mapping[str, str], exc.headers)),
-            exc.read(),
+            _read_bounded(exc, max_body_bytes),
+            _set_cookie_header_values(exc.headers),
         )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SmokeFailure(f"HTTP request failed: {method} {path}") from exc
@@ -395,19 +961,188 @@ def _casefolded_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {name.casefold(): value for name, value in headers.items()}
 
 
-def _session_cookie_header(cookies: http.cookiejar.CookieJar) -> str:
+def _set_cookie_header_values(headers: object) -> tuple[str, ...]:
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all("Set-Cookie")
+        if values:
+            return tuple(str(value) for value in values)
+    if isinstance(headers, Mapping):
+        value = next(
+            (
+                item
+                for name, item in headers.items()
+                if isinstance(name, str) and name.casefold() == "set-cookie"
+            ),
+            None,
+        )
+        if isinstance(value, str) and value:
+            return (value,)
+    return ()
+
+
+def _response_set_cookie_headers(result: HttpResult) -> tuple[str, ...]:
+    if result.set_cookie_headers:
+        return result.set_cookie_headers
+    raw_cookie = result.headers.get("set-cookie")
+    return (raw_cookie,) if raw_cookie else ()
+
+
+def _deterministic_wrong_access_code(access_code: str) -> str:
+    # A credential-derived digest would be an offline verifier for a low-entropy
+    # demo code if request bodies were logged. Use fixed probes only.
+    candidates = (
+        "__invalid_rag_demo_access_code_probe_1__",
+        "__invalid_rag_demo_access_code_probe_2__",
+    )
+    return candidates[1] if access_code == candidates[0] else candidates[0]
+
+
+def _sets_session_cookie(result: HttpResult) -> bool:
+    return any(
+        re.search(
+            rf"(?:^|[,;\s]){re.escape(_SESSION_COOKIE_NAME)}\s*=",
+            raw_cookie,
+            re.IGNORECASE,
+        )
+        is not None
+        for raw_cookie in _response_set_cookie_headers(result)
+    )
+
+
+def _session_cookie_morsel(
+    result: HttpResult, failure_message: str
+) -> Morsel[str]:
+    session_morsels: list[Morsel[str]] = []
+    session_assignments = 0
+    for raw_cookie in _response_set_cookie_headers(result):
+        session_assignments += len(
+            re.findall(
+                rf"(?:^|[,;\s]){re.escape(_SESSION_COOKIE_NAME)}\s*=",
+                raw_cookie,
+                re.IGNORECASE,
+            )
+        )
+        parsed = SimpleCookie()
+        try:
+            parsed.load(raw_cookie)
+        except CookieError as exc:
+            raise SmokeFailure(failure_message) from exc
+        morsel = parsed.get(_SESSION_COOKIE_NAME)
+        if morsel is not None:
+            session_morsels.append(morsel)
+    if session_assignments != 1 or len(session_morsels) != 1:
+        raise SmokeFailure(failure_message)
+    return session_morsels[0]
+
+
+def _has_required_cookie_attributes(morsel: Morsel[str]) -> bool:
+    return (
+        morsel["secure"] is True
+        and morsel["httponly"] is True
+        and morsel["samesite"].casefold() == "strict"
+        and morsel["path"] == "/"
+        and not morsel["domain"]
+    )
+
+
+def _validated_session_cookie(
+    result: HttpResult,
+    cookies: http.cookiejar.CookieJar,
+    access_code: str,
+) -> str:
+    failure_message = "demo session cookie attributes are invalid"
+    morsel = _session_cookie_morsel(result, failure_message)
+    value = morsel.value
+    try:
+        max_age = int(morsel["max-age"])
+    except (TypeError, ValueError) as exc:
+        raise SmokeFailure(failure_message) from exc
+    if (
+        not value
+        or value == access_code
+        or any(character in value for character in "\r\n;")
+        or not _has_required_cookie_attributes(morsel)
+        or not 0 < max_age <= _MAX_SESSION_TTL_SECONDS
+    ):
+        raise SmokeFailure(failure_message)
+
     session_cookies = [
         cookie
         for cookie in cookies
-        if cookie.name == "rag_demo_session" and cookie.value
+        if cookie.name == _SESSION_COOKIE_NAME and cookie.value
     ]
     if len(session_cookies) != 1:
-        raise SmokeFailure("demo session cookie is invalid")
+        raise SmokeFailure(failure_message)
     cookie = session_cookies[0]
-    value = cookie.value
-    if not value or any(character in value for character in "\r\n;"):
-        raise SmokeFailure("demo session cookie is invalid")
+    if (
+        cookie.value != value
+        or cookie.domain_specified
+        or cookie.domain_initial_dot
+        or not cookie.secure
+        or cookie.path != "/"
+    ):
+        raise SmokeFailure(failure_message)
     return f"{cookie.name}={value}"
+
+
+def _tampered_session_cookies(session_cookie: str) -> tuple[str, ...]:
+    name, separator, value = session_cookie.partition("=")
+    if name != _SESSION_COOKIE_NAME or separator != "=" or not value:
+        raise SmokeFailure("demo session cookie attributes are invalid")
+    first_replacement = "y" if value[0] == "x" else "x"
+    last_replacement = "b" if value[-1] == "a" else "a"
+    tampered_values = (
+        f"{value}-tampered",
+        f"tampered-{value}",
+        f"{first_replacement}{value[1:]}",
+        f"{value[:-1]}{last_replacement}",
+        value[:-1],
+    )
+    if len(set(tampered_values)) != len(tampered_values):
+        raise SmokeFailure("demo session cookie attributes are invalid")
+    return tuple(f"{name}={tampered}" for tampered in tampered_values)
+
+
+def _assert_tampered_session_rejected(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    session_cookie: str,
+    timeout: float,
+) -> None:
+    requests: tuple[tuple[str, str, Mapping[str, object] | None], ...] = (
+        ("GET", "/api/config", None),
+        ("POST", "/api/chat", {"question": "醉拳是哪一年上映？"}),
+        ("GET", "/api/posters/1978_ZQ_001", None),
+    )
+    for tampered_cookie in _tampered_session_cookies(session_cookie):
+        for method, path, payload in requests:
+            result = _request(
+                opener,
+                base_url,
+                method,
+                path,
+                payload=payload,
+                headers={"Cookie": tampered_cookie},
+                timeout=timeout,
+            )
+            if result.status != 401:
+                raise SmokeFailure("tampered session cookie was not rejected")
+
+
+def _assert_logout_cookie(result: HttpResult) -> None:
+    failure_message = "logout session cookie is invalid"
+    morsel = _session_cookie_morsel(result, failure_message)
+    try:
+        max_age = int(morsel["max-age"])
+    except (TypeError, ValueError) as exc:
+        raise SmokeFailure(failure_message) from exc
+    if (
+        morsel.value
+        or max_age != 0
+        or not _has_required_cookie_attributes(morsel)
+    ):
+        raise SmokeFailure(failure_message)
 
 
 def _assert_config(result: HttpResult) -> None:
@@ -415,12 +1150,14 @@ def _assert_config(result: HttpResult) -> None:
         raise SmokeFailure("authenticated config request failed")
     value = result.json()
     if (
-        value.get("access_mode") != "restricted_demo"
+        set(value) != _CONFIG_KEYS
+        or value.get("access_mode") != "restricted_demo"
         or value.get("rag_release_id") != "v1.2-demo"
         or value.get("status") != "active"
         or value.get("embedding_model") != "gemini-embedding-2"
         or value.get("embedding_dimension") != 768
         or value.get("generation_model") != "gemini-3.5-flash-lite"
+        or value.get("relevance_policy_sha256") != _EXPECTED_RELEVANCE_POLICY_SHA256
         or value.get("poster_authority_sha256") != _EXPECTED_POSTER_AUTHORITY_SHA256
         or value.get("counts") != _EXPECTED_COUNTS
         or value.get("facets") != _EXPECTED_FACETS
@@ -443,6 +1180,7 @@ def _chat(
         "POST",
         "/api/chat",
         payload={"question": question, "history": history or []},
+        headers={"Cookie": session_cookie} if session_cookie else None,
         timeout=timeout,
     )
     if result.status != 200:
@@ -457,22 +1195,118 @@ def _chat(
     return value
 
 
+def _valid_movie_id(value: object) -> bool:
+    return isinstance(value, str) and _MOVIE_ID.fullmatch(value) is not None
+
+
+def _valid_pdf_citation_binding(
+    citation_id: object,
+    movie_id: object,
+    page_number: object,
+    source_filename: object,
+) -> bool:
+    if (
+        not isinstance(citation_id, str)
+        or not _valid_movie_id(movie_id)
+        or not isinstance(page_number, int)
+        or isinstance(page_number, bool)
+        or not isinstance(source_filename, str)
+    ):
+        return False
+    match = _PDF_CITATION_ID.fullmatch(citation_id)
+    if match is None:
+        return False
+    authority = _PDF_AUTHORITIES.get(match.group(1))
+    return (
+        authority is not None
+        and page_number == int(match.group(2))
+        and movie_id == authority[0]
+        and source_filename == authority[1]
+    )
+
+
 def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
     citations = answer.get("citations")
     movies = answer.get("movies")
-    if not isinstance(citations, list) or not isinstance(movies, list) or not citations or not movies:
+    answer_markdown = answer.get("answer_markdown")
+    if (
+        not isinstance(citations, list)
+        or not isinstance(movies, list)
+        or not isinstance(answer_markdown, str)
+        or not citations
+        or not movies
+    ):
         raise SmokeFailure("ordered citation/card evidence is missing")
     citation_movie_ids: list[str] = []
+    citation_ids: list[str] = []
+    titles_by_movie: dict[str, str] = {}
     card_movie_ids: list[str] = []
     for citation in citations:
-        if not isinstance(citation, dict) or not isinstance(citation.get("movie_id"), str):
-            raise SmokeFailure("ordered citation/card evidence is invalid")
-        citation_movie_ids.append(citation["movie_id"])
+        if not isinstance(citation, dict) or set(citation) != _CITATION_KEYS:
+            raise SmokeFailure("grounded answer contract failed")
+        citation_id = citation.get("citation_id")
+        movie_id = citation.get("movie_id")
+        movie_title = citation.get("movie_title")
+        source_kind = citation.get("source_kind")
+        page_number = citation.get("page_number")
+        source_filename = citation.get("source_filename")
+        excerpt = citation.get("excerpt")
+        if (
+            not isinstance(citation_id, str)
+            or not citation_id
+            or not _valid_movie_id(movie_id)
+            or not isinstance(movie_title, str)
+            or not movie_title
+            or not isinstance(excerpt, str)
+            or not excerpt
+            or source_kind not in {"movie_metadata", "pdf_page"}
+            or (
+                source_kind == "movie_metadata"
+                and (
+                    citation_id != f"metadata:{movie_id}"
+                    or page_number is not None
+                    or source_filename is not None
+                )
+            )
+            or (
+                source_kind == "pdf_page"
+                and not _valid_pdf_citation_binding(
+                    citation_id,
+                    movie_id,
+                    page_number,
+                    source_filename,
+                )
+            )
+        ):
+            raise SmokeFailure("grounded answer contract failed")
+        if movie_id in titles_by_movie and titles_by_movie[movie_id] != movie_title:
+            raise SmokeFailure("grounded answer contract failed")
+        titles_by_movie[movie_id] = movie_title
+        citation_ids.append(citation_id)
+        citation_movie_ids.append(movie_id)
     for movie in movies:
-        if not isinstance(movie, dict) or not isinstance(movie.get("movie_id"), str):
-            raise SmokeFailure("ordered citation/card evidence is invalid")
-        card_movie_ids.append(movie["movie_id"])
-    if list(dict.fromkeys(citation_movie_ids)) != card_movie_ids:
+        if not isinstance(movie, dict):
+            raise SmokeFailure("grounded answer contract failed")
+        movie_id = movie.get("movie_id")
+        chinese_title = movie.get("chinese_title")
+        if (
+            not _valid_movie_id(movie_id)
+            or not isinstance(chinese_title, str)
+            or not chinese_title
+            or titles_by_movie.get(movie_id) != chinese_title
+        ):
+            raise SmokeFailure("grounded answer contract failed")
+        card_movie_ids.append(movie_id)
+    inline_ids = _INLINE_CITATION.findall(answer_markdown)
+    if (
+        len(set(citation_ids)) != len(citation_ids)
+        or list(dict.fromkeys(inline_ids)) != citation_ids
+    ):
+        raise SmokeFailure("grounded answer contract failed")
+    if (
+        len(set(card_movie_ids)) != len(card_movie_ids)
+        or list(dict.fromkeys(citation_movie_ids)) != card_movie_ids
+    ):
         raise SmokeFailure("ordered citation/card equality failed")
 
 
@@ -486,23 +1320,27 @@ def _assert_returned_posters(
     if not isinstance(movies, list):  # guarded by ordered equality; retained fail-closed
         raise SmokeFailure("returned movie cards are invalid")
     poster_paths: list[str] = []
+    expected_available: list[bool] = []
     for movie in movies:
         if not isinstance(movie, dict):
             raise SmokeFailure("returned movie card is invalid")
         movie_id = movie.get("movie_id")
         poster_url = movie.get("poster_url")
-        if not isinstance(movie_id, str) or not movie_id:
+        if not _valid_movie_id(movie_id):
             raise SmokeFailure("returned movie card is invalid")
-        if poster_url is None:
-            continue
         expected_url = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
-        if poster_url != expected_url:
+        if poster_url is not None and poster_url != expected_url:
             raise SmokeFailure("returned poster URL is invalid")
         poster_paths.append(expected_url)
-    for result in _parallel_mobile_poster_requests(
+        expected_available.append(poster_url is not None)
+    results = _parallel_mobile_poster_requests(
         base_url, poster_paths, timeout, session_cookie
-    ):
-        _assert_webp_response(result)
+    )
+    for available, result in zip(expected_available, results, strict=True):
+        if available:
+            _assert_webp_response(result)
+        elif result.status != 404:
+            raise SmokeFailure("null poster endpoint was not absent")
 
 
 def _parallel_mobile_poster_requests(
@@ -517,7 +1355,7 @@ def _parallel_mobile_poster_requests(
         raise SmokeFailure("demo session cookie is invalid")
 
     def fetch(path: str) -> HttpResult:
-        opener = urllib.request.build_opener(_RejectRedirects())
+        opener = _no_redirect_opener()
         result = _request(
             opener,
             base_url,
@@ -525,6 +1363,7 @@ def _parallel_mobile_poster_requests(
             path,
             headers={"Cookie": session_cookie, "User-Agent": _IPHONE_USER_AGENT},
             timeout=timeout,
+            max_body_bytes=_POSTER_RESPONSE_BODY_LIMIT,
         )
         if 300 <= result.status < 400:
             raise SmokeFailure("poster redirect is forbidden")
@@ -560,8 +1399,7 @@ def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
         tier = movie.get("tier")
         poster_url = movie.get("poster_url")
         if (
-            not isinstance(movie_id, str)
-            or not movie_id
+            not _valid_movie_id(movie_id)
             or movie_id in movie_ids
             or not isinstance(genre, str)
             or not genre
@@ -584,6 +1422,104 @@ def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
     if citation_movie_ids != [card["movie_id"] for card in cards]:
         raise SmokeFailure("recommendation citation/card equality failed")
     return cards
+
+
+def _assert_structured_recommendation(
+    answer: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    cards = _movie_cards(answer)
+    citations = answer.get("citations")
+    answer_markdown = answer.get("answer_markdown")
+    if not isinstance(citations, list) or not isinstance(answer_markdown, str):
+        raise SmokeFailure("structured recommendation answer contract failed")
+    lines = [line.strip() for line in answer_markdown.splitlines() if line.strip()]
+    if len(lines) != len(cards) or len(citations) != len(cards):
+        raise SmokeFailure("structured recommendation answer contract failed")
+    for line, citation, card in zip(lines, citations, cards, strict=True):
+        if not isinstance(citation, dict):  # guarded by grounded validation
+            raise SmokeFailure("structured recommendation answer contract failed")
+        movie_id = card["movie_id"]
+        chinese_title = card.get("chinese_title")
+        expected_citation = f"metadata:{movie_id}"
+        if (
+            not isinstance(chinese_title, str)
+            or not chinese_title
+            or f"《{chinese_title}》" not in line
+            or _INLINE_CITATION.findall(line) != [expected_citation]
+            or citation.get("citation_id") != expected_citation
+            or citation.get("movie_id") != movie_id
+            or citation.get("movie_title") != chinese_title
+            or citation.get("source_kind") != "movie_metadata"
+            or citation.get("page_number") is not None
+            or citation.get("source_filename") is not None
+        ):
+            raise SmokeFailure("structured recommendation answer contract failed")
+    return cards
+
+
+def _assert_person_recommendation(
+    answer: Mapping[str, Any],
+    *,
+    expected_count: int,
+    failure_message: str,
+    required_genre: str | None = None,
+    allow_director: bool = False,
+) -> list[dict[str, Any]]:
+    cards = _assert_structured_recommendation(answer)
+    if len(cards) != expected_count:
+        raise SmokeFailure(failure_message)
+    for card in cards:
+        cast_value = card.get("cast")
+        cast_credits = (
+            {
+                credit.strip()
+                for credit in _CREDIT_SEPARATOR.split(cast_value)
+                if credit.strip()
+            }
+            if isinstance(cast_value, str)
+            else set()
+        )
+        director_value = card.get("director")
+        director_credits = (
+            {
+                credit.strip()
+                for credit in _CREDIT_SEPARATOR.split(director_value)
+                if credit.strip()
+            }
+            if isinstance(director_value, str)
+            else set()
+        )
+        person_matches = _CANONICAL_CHOW_NAME in cast_credits or (
+            allow_director and _CANONICAL_CHOW_NAME in director_credits
+        )
+        if not person_matches or (
+            required_genre is not None
+            and not _card_has_genre(card, required_genre)
+        ):
+            raise SmokeFailure(failure_message)
+    return cards
+
+
+def _assert_known_metadata_answer(answer: Mapping[str, Any]) -> None:
+    answer_markdown = answer.get("answer_markdown")
+    movies = answer.get("movies")
+    answer_prose = (
+        _INLINE_CITATION.sub("", answer_markdown)
+        if isinstance(answer_markdown, str)
+        else ""
+    )
+    if (
+        not isinstance(answer_markdown, str)
+        or re.search(r"(?<![0-9])1978(?![0-9])", answer_prose) is None
+        or "袁和平" not in answer_prose
+        or not isinstance(movies, list)
+        or len(movies) != 1
+        or not isinstance(movies[0], dict)
+        or movies[0].get("movie_id") != "1978_ZQ_001"
+        or movies[0].get("release_date") != "1978-10-05"
+        or movies[0].get("director") != "袁和平"
+    ):
+        raise SmokeFailure("known metadata answer contract failed")
 
 
 def _assert_citation(
@@ -644,23 +1580,9 @@ def _assert_webp_response(result: HttpResult) -> None:
         or result.body[:4] != b"RIFF"
         or result.body[8:12] != b"WEBP"
         or cache_directives != {"private", "no-store"}
-        or re.fullmatch(r"[\x20-\x7e]{1,128}", rights_status) is None
+        or rights_status != "unknown"
     ):
         raise SmokeFailure("returned poster proxy contract failed")
-
-
-def _assert_missing_poster(
-    base_url: str,
-    movie_id: str,
-    timeout: float,
-    session_cookie: str,
-) -> None:
-    path = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
-    result = _parallel_mobile_poster_requests(
-        base_url, [path], timeout, session_cookie
-    )[0]
-    if result.status != 404:
-        raise SmokeFailure("known unavailable poster was not absent")
 
 
 def _assert_expected_posters(
@@ -669,6 +1591,8 @@ def _assert_expected_posters(
     timeout: float,
     session_cookie: str,
 ) -> None:
+    if any(not _valid_movie_id(movie_id) for movie_id in movie_ids):
+        raise SmokeFailure("poster expectation movie ID is invalid")
     paths = [
         f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
         for movie_id in movie_ids
@@ -709,13 +1633,16 @@ def _validated_base_url(raw: str) -> str:
     return raw.strip().rstrip("/")
 
 
-def _empty_checks() -> dict[str, bool]:
+def _empty_checks() -> dict[str, bool | int]:
     return {
         "authenticated_config": False,
         "comedy_exact_three": False,
         "deep_aces_go_places": False,
         "deep_drunken_master": False,
         "followup_inherits_comedy_and_excludes_prior": False,
+        "general_relevance_movie_cases": 0,
+        "general_relevance_ood_cases": 0,
+        "incorrect_access_code_rejected": False,
         "login": False,
         "logout": False,
         "metadata_answer": False,
@@ -723,11 +1650,19 @@ def _empty_checks() -> dict[str, bool]:
         "known_unavailable_poster_card": False,
         "poster_aces_go_places": False,
         "poster_drunken_master": False,
+        "person_and_genre_exact_three": False,
+        "person_followup_excludes_prior": False,
+        "person_simplified_exact_three": False,
+        "person_simplified_default_five": False,
+        "person_traditional_exact_three": False,
+        "person_traditional_default_five": False,
         "returned_posters": False,
+        "out_of_domain_rejected": False,
         "post_logout_chat_rejected": False,
         "post_logout_config_rejected": False,
         "public_health": False,
         "s_tier_only_excludes_b_tier": False,
+        "tampered_session_cookie_rejected": False,
         "unauthenticated_chat_rejected": False,
         "unauthenticated_poster_rejected": False,
     }

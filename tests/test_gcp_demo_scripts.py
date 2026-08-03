@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.cookiejar
 import importlib.util
 import io
 import json
@@ -9,13 +10,15 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 import pytest
 from _gcp_secret_manager_fake import (
@@ -32,6 +35,222 @@ ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
 DEPLOY = ROOT / "scripts" / "gcp" / "deploy-demo.ps1"
 SMOKE = ROOT / "scripts" / "gcp" / "live-smoke.py"
+GENERAL_RELEVANCE_GOLDEN = ROOT / "evals" / "general_relevance_golden.jsonl"
+GENERAL_RELEVANCE_ROWS = tuple(
+    json.loads(line)
+    for line in GENERAL_RELEVANCE_GOLDEN.read_text(encoding="utf-8").splitlines()
+)
+GENERAL_RELEVANCE_MOVIE_QUESTIONS = frozenset(
+    str(row["question"])
+    for row in GENERAL_RELEVANCE_ROWS
+    if row["expected_domain"] == "movie"
+)
+GENERAL_RELEVANCE_OOD_QUESTIONS = frozenset(
+    str(row["question"])
+    for row in GENERAL_RELEVANCE_ROWS
+    if row["expected_domain"] == "ood"
+)
+GENERAL_RELEVANCE_MOVIE_CASE_BY_QUESTION = {
+    str(row["question"]): str(row["case_id"])
+    for row in GENERAL_RELEVANCE_ROWS
+    if row["expected_domain"] == "movie"
+}
+GENERAL_RELEVANCE_MOVIE_FIXTURES = {
+    "cal-movie-01": (
+        "GOLDEN_CAL_01",
+        "動作喜劇代表",
+        "動作與喜劇結合快節奏笑料",
+        "1985-01-01",
+        "測試導演",
+        "測試演員",
+        "動作 / 喜劇",
+    ),
+    "cal-movie-02": (
+        "GOLDEN_CAL_02",
+        "七十年代功夫片",
+        "功夫電影常以武打與師門衝突推進",
+        "1975-01-01",
+        "測試導演",
+        "測試演員",
+        "功夫 / 動作",
+    ),
+    "cal-movie-03": (
+        "GOLDEN_CAL_03",
+        "八十年代警匪片",
+        "警匪對立與犯罪追查是代表元素",
+        "1986-01-01",
+        "測試導演",
+        "測試演員",
+        "犯罪 / 動作",
+    ),
+    "cal-movie-04": (
+        "GOLDEN_CAL_04",
+        "九十年代喜劇",
+        "喜劇以都市生活與明星表演形成特色",
+        "1994-01-01",
+        "測試導演",
+        "測試演員",
+        "喜劇",
+    ),
+    "cal-movie-05": (
+        "GOLDEN_CAL_05",
+        "師徒電影",
+        "師徒關係透過傳承與衝突呈現",
+        "1980-01-01",
+        "測試導演",
+        "測試演員",
+        "劇情",
+    ),
+    "cal-movie-06": (
+        "GOLDEN_CAL_06",
+        "都市空間電影",
+        "都市空間透過街道與密集城市景觀呈現",
+        "1988-01-01",
+        "測試導演",
+        "測試演員",
+        "劇情",
+    ),
+    "cal-movie-07": (
+        "GOLDEN_CAL_07",
+        "武打喜劇",
+        "功夫武打與喜劇節奏適合相關觀眾",
+        "1978-01-01",
+        "測試導演",
+        "測試演員",
+        "功夫 / 喜劇",
+    ),
+    "cal-movie-08": (
+        "GOLDEN_CAL_08",
+        "明快動作片",
+        "節奏明快並以動作場面推進",
+        "1988-01-01",
+        "測試導演",
+        "測試演員",
+        "動作",
+    ),
+    "cal-movie-09": (
+        "GOLDEN_CAL_09",
+        "兄弟情電影",
+        "兄弟情與義氣構成主要關係",
+        "1986-01-01",
+        "測試導演",
+        "測試演員",
+        "劇情",
+    ),
+    "cal-movie-10": (
+        "GOLDEN_CAL_10",
+        "犯罪角色電影",
+        "警察、臥底與黑幫是犯罪片常見角色",
+        "2002-01-01",
+        "測試導演",
+        "測試演員",
+        "犯罪",
+    ),
+    "cal-movie-11": (
+        "GOLDEN_CAL_11",
+        "女性導演電影",
+        "女性導演的作品提供不同視角",
+        "1990-01-01",
+        "許鞍華",
+        "測試演員",
+        "劇情",
+    ),
+    "cal-movie-12": (
+        "GOLDEN_CAL_12",
+        "殭屍電影",
+        "殭屍題材融合恐怖與喜劇元素",
+        "1985-01-01",
+        "測試導演",
+        "測試演員",
+        "恐怖 / 喜劇",
+    ),
+    "cal-movie-13": (
+        "GOLDEN_CAL_13",
+        "賭片",
+        "賭博與賭場競局是核心內容",
+        "1989-01-01",
+        "測試導演",
+        "測試演員",
+        "劇情",
+    ),
+    "cal-movie-14": (
+        "GOLDEN_CAL_14",
+        "經典武俠片",
+        "武俠世界以江湖與劍術展開",
+        "1967-01-01",
+        "測試導演",
+        "測試演員",
+        "武俠",
+    ),
+    "cal-movie-15": (
+        "GOLDEN_CAL_15",
+        "身份認同電影",
+        "身份認同與歸屬感推動人物選擇",
+        "1997-01-01",
+        "測試導演",
+        "測試演員",
+        "劇情",
+    ),
+    "hold-movie-01": (
+        "GOLDEN_HOLD_01",
+        "六七十年代武俠",
+        "武俠代表作品以江湖衝突見長",
+        "1969-01-01",
+        "測試導演",
+        "測試演員",
+        "武俠",
+    ),
+    "hold-movie-02": (
+        "GOLDEN_HOLD_02",
+        "經典愛情片",
+        "愛情與離合構成經典敘事",
+        "1996-01-01",
+        "測試導演",
+        "測試演員",
+        "愛情",
+    ),
+    "hold-movie-03": (
+        "GOLDEN_HOLD_03",
+        "女性主角劇情片",
+        "女性主角承擔劇情核心",
+        "1992-01-01",
+        "測試導演",
+        "張曼玉",
+        "劇情",
+    ),
+    "hold-movie-04": (
+        "GOLDEN_HOLD_04",
+        "香港恐怖片",
+        "恐怖類型包含鬼怪與靈異題材",
+        "1982-01-01",
+        "測試導演",
+        "測試演員",
+        "恐怖",
+    ),
+    "hold-movie-05": (
+        "GOLDEN_HOLD_05",
+        "家庭電影",
+        "家庭與親子主題適合全家觀看",
+        "2000-01-01",
+        "測試導演",
+        "測試演員",
+        "家庭",
+    ),
+}
+DEFAULT_SMOKE_BODY_LIMIT = 2 * 1024 * 1024
+POSTER_SMOKE_BODY_LIMIT = 16 * 1024 * 1024
+TAMPERED_SESSION_COOKIES = (
+    "rag_demo_session=opaque-session-token-tampered",
+    "rag_demo_session=tampered-opaque-session-token",
+    "rag_demo_session=xpaque-session-token",
+    "rag_demo_session=opaque-session-tokea",
+    "rag_demo_session=opaque-session-toke",
+)
+TAMPERED_PROTECTED_ENDPOINTS = (
+    ("GET", "/api/config"),
+    ("POST", "/api/chat"),
+    ("GET", "/api/posters/1978_ZQ_001"),
+)
 
 
 def _powershell() -> str:
@@ -809,26 +1028,108 @@ def _webp_bytes(color: tuple[int, int, int]) -> bytes:
     return stream.getvalue()
 
 
+def _session_cookie_jar(
+    *,
+    domain_specified: bool = False,
+    domain_initial_dot: bool = False,
+    secure: bool = True,
+    path: str = "/",
+) -> http.cookiejar.CookieJar:
+    jar = http.cookiejar.CookieJar()
+    jar.set_cookie(
+        http.cookiejar.Cookie(
+            version=0,
+            name="rag_demo_session",
+            value=_SmokeHandler.session_token,
+            port=None,
+            port_specified=False,
+            domain=".127.0.0.1" if domain_initial_dot else "127.0.0.1",
+            domain_specified=domain_specified,
+            domain_initial_dot=domain_initial_dot,
+            path=path,
+            path_specified=True,
+            secure=secure,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={},
+        )
+    )
+    return jar
+
+
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
     session_token = "opaque-session-token-never-print"
     unavailable_movie_id = "1970_MTXD_001"
     extra_recommendation: ClassVar[str | None] = None
+    person_credit_mismatch: ClassVar[bool] = False
+    person_followup_overlap: ClassVar[bool] = False
+    person_genre_mismatch: ClassVar[bool] = False
+    comedy_non_exact_genre: ClassVar[bool] = False
+    followup_non_exact_genre: ClassVar[bool] = False
+    person_non_exact_genre: ClassVar[bool] = False
+    metadata_answer_missing_year: ClassVar[bool] = False
+    metadata_answer_missing_director: ClassVar[bool] = False
+    metadata_wrong_release_date: ClassVar[bool] = False
+    metadata_wrong_director: ClassVar[bool] = False
+    drunken_topic_drift: ClassVar[bool] = False
+    aces_topic_drift: ClassVar[bool] = False
+    ood_evidence_leak: ClassVar[bool] = False
+    irrelevant_answer: ClassVar[bool] = False
+    wrong_citation: ClassVar[bool] = False
+    null_poster_serves: ClassVar[bool] = False
+    wrong_rights_status: ClassVar[bool] = False
+    config_extra_secret: ClassVar[bool] = False
+    accept_any_access_code: ClassVar[bool] = False
+    wrong_code_sets_session_cookie: ClassVar[bool] = False
+    accept_any_session_cookie: ClassVar[bool] = False
+    accept_tampered_config_cookie: ClassVar[bool] = False
+    accept_tampered_chat_cookie: ClassVar[bool] = False
+    accept_tampered_poster_cookie: ClassVar[bool] = False
+    accept_session_token_suffix: ClassVar[bool] = False
+    session_cookie_missing_attributes: ClassVar[bool] = False
+    session_cookie_domain_attribute: ClassVar[bool] = False
+    logout_cookie_missing_attributes: ClassVar[bool] = False
+    logout_cookie_domain_attribute: ClassVar[bool] = False
+    redirect_health: ClassVar[bool] = False
+    redirect_config: ClassVar[bool] = False
+    chat_requests: ClassVar[list[dict[str, Any]]] = []
     requested_posters: ClassVar[list[str]] = []
     poster_request_headers: ClassVar[list[tuple[str, str]]] = []
     poster_barrier: ClassVar[threading.Barrier | None] = None
     poster_active: ClassVar[int] = 0
     poster_max_active: ClassVar[int] = 0
+    poster_body_size: ClassVar[int | None] = None
     poster_lock: ClassVar[threading.Lock] = threading.Lock()
     posters: ClassVar[dict[str, bytes]] = {
         "1978_ZQ_001": _webp_bytes((255, 0, 0)),
         "1982_ZJPD_001": _webp_bytes((0, 0, 255)),
+        "CHOW_001": _webp_bytes((255, 128, 0)),
+        "CHOW_002": _webp_bytes((255, 192, 0)),
+        "CHOW_003": _webp_bytes((255, 255, 0)),
+        "CHOW_004": _webp_bytes((0, 255, 0)),
+        "CHOW_005": _webp_bytes((0, 255, 128)),
+        "CHOW_006": _webp_bytes((0, 255, 255)),
+        "CHOW_COMEDY_001": _webp_bytes((128, 0, 255)),
+        "CHOW_COMEDY_002": _webp_bytes((192, 0, 255)),
+        "CHOW_COMEDY_003": _webp_bytes((255, 0, 255)),
+        "GOLDEN_MOVIE_001": _webp_bytes((96, 96, 96)),
     }
 
     def log_message(self, format: str, *args: object) -> None:
         del format, args
 
     def do_GET(self) -> None:
+        if self.path in {"/oversized-success", "/oversized-error"}:
+            body = b"x" * (DEFAULT_SMOKE_BODY_LIMIT + 1)
+            self.send_response(413 if self.path == "/oversized-error" else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in {"/header-success", "/header-error"}:
             body = b"header-value-preservation"
             self.send_response(200 if self.path == "/header-success" else 418)
@@ -838,22 +1139,33 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/health":
+        if self.path == "/health" and self.redirect_health:
+            self.send_response(302)
+            self.send_header("Location", "/redirected-health")
+            self.end_headers()
+            return
+        if self.path in {"/health", "/redirected-health"}:
             self._json(200, {"status": "ok"})
             return
-        if self.path == "/api/config":
+        if self.path == "/api/config" and self.redirect_config:
+            self.send_response(302)
+            self.send_header("Location", "/redirected-config")
+            self.end_headers()
+            return
+        if self.path in {"/api/config", "/redirected-config"}:
             if not self._authenticated():
                 self._json(401, {"detail": "authentication required"})
                 return
-            self._json(
-                200,
-                {
+            config: dict[str, Any] = {
                     "access_mode": "restricted_demo",
                     "rag_release_id": "v1.2-demo",
                     "status": "active",
                     "embedding_model": "gemini-embedding-2",
                     "embedding_dimension": 768,
                     "generation_model": "gemini-3.5-flash-lite",
+                    "relevance_policy_sha256": (
+                        "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+                    ),
                     "poster_authority_sha256": (
                         "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
                     ),
@@ -872,8 +1184,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         "tier_b": 4295,
                         "pilot_movies": 24,
                     },
-                },
-            )
+                }
+            if self.config_extra_secret:
+                config["database_password"] = "fixture-secret-must-not-leak"
+            self._json(200, config)
             return
         if self.path.startswith("/api/posters/"):
             if not self._authenticated():
@@ -882,6 +1196,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             movie_id = self.path.rsplit("/", 1)[-1]
             self.requested_posters.append(movie_id)
             poster = self.posters.get(movie_id)
+            if poster is not None and self.poster_body_size is not None:
+                poster = b"x" * self.poster_body_size
+            if poster is None and self.null_poster_serves:
+                poster = self.posters["1978_ZQ_001"]
             if poster is None:
                 self._json(404, {"detail": "not found"})
                 return
@@ -905,7 +1223,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             self.send_header("content-type", "image/webp")
             self.send_header("Content-Length", str(len(poster)))
             self.send_header("cache-control", "private, no-store")
-            self.send_header("x-rag-rights-status", "unknown")
+            self.send_header(
+                "x-rag-rights-status",
+                "restricted" if self.wrong_rights_status else "unknown",
+            )
             self.end_headers()
             self.wfile.write(poster)
             return
@@ -915,13 +1236,37 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         payload = json.loads(body or b"{}")
         if self.path == "/api/session":
-            if payload.get("access_code") != self.access_code:
+            if (
+                not self.accept_any_access_code
+                and payload.get("access_code") != self.access_code
+            ):
+                if self.wrong_code_sets_session_cookie:
+                    self.send_response(401)
+                    self.send_header(
+                        "Set-Cookie",
+                        (
+                            f"rag_demo_session={self.session_token}; Max-Age=3600; "
+                            "Path=/; Secure; HttpOnly; SameSite=Strict"
+                        ),
+                    )
+                    self.send_header(
+                        "Set-Cookie", "benign_probe=present; Max-Age=60; Path=/; Secure"
+                    )
+                    self.end_headers()
+                    return
                 self._json(401, {"detail": "invalid demo code"})
                 return
             self.send_response(204)
+            attributes = (
+                "Path=/; HttpOnly"
+                if self.session_cookie_missing_attributes
+                else "Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Strict"
+            )
+            if self.session_cookie_domain_attribute:
+                attributes = f"{attributes}; Domain=127.0.0.1"
             self.send_header(
                 "Set-Cookie",
-                f"rag_demo_session={self.session_token}; Path=/; HttpOnly",
+                f"rag_demo_session={self.session_token}; {attributes}",
             )
             self.end_headers()
             return
@@ -930,6 +1275,30 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             question = str(payload.get("question", ""))
+            self.chat_requests.append(payload)
+            if question in GENERAL_RELEVANCE_OOD_QUESTIONS:
+                response: dict[str, Any] = {
+                    "answer_markdown": "我目前只能回答这个 Release 内的香港电影问题。",
+                    "citations": [],
+                    "movies": [],
+                }
+                if self.ood_evidence_leak:
+                    response["citations"] = [
+                        {
+                            "citation_id": "metadata:1978_ZQ_001",
+                            "movie_id": "1978_ZQ_001",
+                        }
+                    ]
+                    response["movies"] = [
+                        {"movie_id": "1978_ZQ_001", "poster_url": None}
+                    ]
+                self._json(200, response)
+                return
+            if question in GENERAL_RELEVANCE_MOVIE_QUESTIONS:
+                self._general_relevance_movie_response(
+                    GENERAL_RELEVANCE_MOVIE_CASE_BY_QUESTION[question]
+                )
+                return
             if "只推薦 S 級" in question:
                 movies = [
                     ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
@@ -940,13 +1309,40 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     movies.append(("S_EXTRA", "喜劇", "S", None))
                 self._recommendations(movies)
                 return
+            history = payload.get("history")
+            history_questions = [
+                str(exchange.get("question", ""))
+                for exchange in history
+                if isinstance(history, list) and isinstance(exchange, dict)
+            ] if isinstance(history, list) else []
+            if "再推薦" in question and any(
+                "周星馳" in item or "周星驰" in item for item in history_questions
+            ):
+                movies = [
+                    ("CHOW_004", "動作 / 喜劇", "A", "/api/posters/CHOW_004"),
+                    ("CHOW_005", "喜劇", "B", "/api/posters/CHOW_005"),
+                    ("CHOW_006", "喜劇 / 劇情", "S", "/api/posters/CHOW_006"),
+                ]
+                if self.person_followup_overlap:
+                    movies[0] = (
+                        "CHOW_001",
+                        "動作 / 喜劇",
+                        "A",
+                        "/api/posters/CHOW_001",
+                    )
+                self._recommendations(movies, cast="周星馳、吳孟達")
+                return
             if "再推薦" in question:
-                history = payload.get("history")
                 if not isinstance(history, list) or not history:
                     self._json(422, {"detail": "history required"})
                     return
                 movies = [
-                    ("FOLLOWUP_001", "喜劇", "A", None),
+                    (
+                        "FOLLOWUP_001",
+                        "非喜劇" if self.followup_non_exact_genre else "喜劇",
+                        "A",
+                        None,
+                    ),
                     ("FOLLOWUP_002", "動作 / 喜劇", "B", None),
                     ("FOLLOWUP_003", "喜劇", "S", None),
                 ]
@@ -957,10 +1353,70 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             if "推薦三部喜劇" in question:
                 self._recommendations(
                     [
-                        ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
+                        (
+                            "1978_ZQ_001",
+                            "非喜劇" if self.comedy_non_exact_genre else "喜劇 / 動作",
+                            "S",
+                            "/api/posters/1978_ZQ_001",
+                        ),
                         ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
                         ("2016_SFB_001", "喜劇", "B", None),
                     ]
+                )
+                return
+            if ("周星馳" in question or "周星驰" in question) and "喜劇" in question:
+                genre = (
+                    "非喜劇"
+                    if self.person_non_exact_genre
+                    else "動作"
+                    if self.person_genre_mismatch
+                    else "喜劇 / 動作"
+                )
+                self._recommendations(
+                    [
+                        (
+                            "CHOW_COMEDY_001",
+                            genre,
+                            "S",
+                            "/api/posters/CHOW_COMEDY_001",
+                        ),
+                        (
+                            "CHOW_COMEDY_002",
+                            "喜劇",
+                            "A",
+                            "/api/posters/CHOW_COMEDY_002",
+                        ),
+                        (
+                            "CHOW_COMEDY_003",
+                            "喜劇 / 劇情",
+                            "B",
+                            "/api/posters/CHOW_COMEDY_003",
+                        ),
+                    ],
+                    cast="周星馳、吳孟達",
+                )
+                return
+            if question in {"推荐周星驰的好电影", "推薦周星馳的好電影"}:
+                self._recommendations(
+                    [
+                        ("CHOW_001", "喜劇", "S", "/api/posters/CHOW_001"),
+                        ("CHOW_002", "動作", "A", "/api/posters/CHOW_002"),
+                        ("CHOW_003", "劇情", "B", "/api/posters/CHOW_003"),
+                        ("CHOW_004", "喜劇", "A", "/api/posters/CHOW_004"),
+                        ("CHOW_005", "動作", "B", "/api/posters/CHOW_005"),
+                    ],
+                    director="周星馳",
+                    cast="其他演員",
+                )
+                return
+            if "周星馳" in question or "周星驰" in question:
+                self._recommendations(
+                    [
+                        ("CHOW_001", "喜劇", "S", "/api/posters/CHOW_001"),
+                        ("CHOW_002", "動作", "A", "/api/posters/CHOW_002"),
+                        ("CHOW_003", "劇情", "B", "/api/posters/CHOW_003"),
+                    ],
+                    cast=("其他演員" if self.person_credit_mismatch else "周星馳、吳孟達"),
                 )
                 return
             if "最佳拍檔" in question:
@@ -968,39 +1424,85 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 movie_id = "1982_ZJPD_001"
                 page = 2
                 kind = "pdf_page"
+                source_filename = "S 級港⽚-最佳拍檔.pdf"
+                answer_text = (
+                    "受控答案"
+                    if self.aces_topic_drift
+                    else "《最佳拍檔》以都市動作與喜劇風格見長。"
+                )
             elif "美學" in question:
                 citation_id = "pdf:drunken-master-deep-analysis-v1:p1"
                 movie_id = "1978_ZQ_001"
                 page = 1
                 kind = "pdf_page"
+                source_filename = "S 級港⽚-醉拳.pdf"
+                answer_text = (
+                    "受控答案"
+                    if self.drunken_topic_drift
+                    else "《醉拳》的動作美學結合了喜劇節奏。"
+                )
             else:
                 citation_id = "metadata:1978_ZQ_001"
                 movie_id = "1978_ZQ_001"
                 page = None
                 kind = "movie_metadata"
+                source_filename = None
+                if self.metadata_answer_missing_year:
+                    answer_text = "《醉拳》的導演是袁和平。"
+                elif self.metadata_answer_missing_director:
+                    answer_text = "《醉拳》於 1978 年上映。"
+                else:
+                    answer_text = "《醉拳》於 1978 年上映，導演是袁和平。"
             if "滿天星斗" in question:
                 citation_id = "metadata:1970_MTXD_001"
                 movie_id = "1970_MTXD_001"
                 page = None
                 kind = "movie_metadata"
+                source_filename = None
+                answer_text = "《滿天星斗》的受控資料。"
+            movie_title = {
+                "1970_MTXD_001": "滿天星斗",
+                "1978_ZQ_001": "醉拳",
+                "1982_ZJPD_001": "最佳拍檔",
+            }[movie_id]
             self._json(
                 200,
                 {
-                    "answer_markdown": f"受控答案 [{citation_id}]",
+                    "answer_markdown": f"{answer_text} [{citation_id}]",
                     "citations": [
                         {
                             "citation_id": citation_id,
                             "movie_id": movie_id,
-                            "movie_title": "測試電影",
+                            "movie_title": movie_title,
                             "source_kind": kind,
                             "page_number": page,
-                            "source_filename": "analysis.pdf" if page else None,
+                            "source_filename": source_filename,
                             "excerpt": "受控摘錄",
                         }
                     ],
                     "movies": [
                         {
                             "movie_id": movie_id,
+                            "chinese_title": movie_title,
+                            "english_title": "Fixture",
+                            "release_date": (
+                                "2000-01-01"
+                                if self.metadata_wrong_release_date
+                                else "1978-10-05"
+                                if movie_id == "1978_ZQ_001"
+                                else "2000-01-01"
+                            ),
+                            "director": (
+                                "錯誤導演"
+                                if self.metadata_wrong_director
+                                else "袁和平"
+                                if movie_id == "1978_ZQ_001"
+                                else "測試導演"
+                            ),
+                            "cast": "測試演員",
+                            "genre": "喜劇 / 動作",
+                            "tier": "S",
+                            "pilot_movie": False,
                             "poster_url": (
                                 None
                                 if movie_id == self.unavailable_movie_id
@@ -1013,39 +1515,112 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             return
         self._json(404, {"detail": "not found"})
 
-    def _recommendations(
-        self, movies: list[tuple[str, str, str, str | None]]
-    ) -> None:
+    def _general_relevance_movie_response(self, case_id: str) -> None:
+        (
+            movie_id,
+            chinese_title,
+            answer_text,
+            release_date,
+            director,
+            cast,
+            genre,
+        ) = GENERAL_RELEVANCE_MOVIE_FIXTURES[case_id]
+        citation_id = f"metadata:{movie_id}"
         self._json(
             200,
             {
-                "answer_markdown": "受控推薦",
+                "answer_markdown": f"《{chinese_title}》：{answer_text}。[{citation_id}]",
+                "citations": [
+                    {
+                        "citation_id": citation_id,
+                        "movie_id": movie_id,
+                        "movie_title": chinese_title,
+                        "source_kind": "movie_metadata",
+                        "page_number": None,
+                        "source_filename": None,
+                        "excerpt": "個案專屬受控摘錄",
+                    }
+                ],
+                "movies": [
+                    {
+                        "movie_id": movie_id,
+                        "chinese_title": chinese_title,
+                        "english_title": "Case-specific fixture",
+                        "release_date": release_date,
+                        "director": director,
+                        "cast": cast,
+                        "genre": genre,
+                        "tier": "A",
+                        "pilot_movie": False,
+                        "poster_url": None,
+                    }
+                ],
+            },
+        )
+
+    def _recommendations(
+        self,
+        movies: list[tuple[str, str, str, str | None]],
+        *,
+        cast: str = "測試演員",
+        director: str = "測試導演",
+    ) -> None:
+        records = [
+            {
+                "movie_id": movie_id,
+                "chinese_title": f"測試電影 {movie_id}",
+                "genre": genre,
+                "tier": tier,
+                "poster_url": poster,
+            }
+            for movie_id, genre, tier, poster in movies
+        ]
+        answer_lines = [
+            (
+                "天氣很好。" if self.irrelevant_answer and index == 0 else
+                f"《{record['chinese_title']}》：符合受控推薦條件。"
+            )
+            + (
+                "[metadata:WRONG_MOVIE]"
+                if self.wrong_citation and index == 0
+                else f"[metadata:{record['movie_id']}]"
+            )
+            for index, record in enumerate(records)
+        ]
+        self._json(
+            200,
+            {
+                "answer_markdown": "\n".join(answer_lines),
                 "citations": [
                     {
                         "citation_id": f"metadata:{movie_id}",
                         "movie_id": movie_id,
-                        "movie_title": "測試電影",
+                        "movie_title": record["chinese_title"],
                         "source_kind": "movie_metadata",
                         "page_number": None,
                         "source_filename": None,
                         "excerpt": "受控摘錄",
                     }
-                    for movie_id, _genre, _tier, _poster in movies
+                    for record, (movie_id, _genre, _tier, _poster) in zip(
+                        records, movies, strict=True
+                    )
                 ],
                 "movies": [
                     {
                         "movie_id": movie_id,
-                        "chinese_title": "測試電影",
+                        "chinese_title": record["chinese_title"],
                         "english_title": "Fixture",
                         "release_date": "2000-01-01",
-                        "director": "測試導演",
-                        "cast": "測試演員",
+                        "director": director,
+                        "cast": cast,
                         "genre": genre,
                         "tier": tier,
                         "pilot_movie": False,
                         "poster_url": poster,
                     }
-                    for movie_id, genre, tier, poster in movies
+                    for record, (movie_id, genre, tier, poster) in zip(
+                        records, movies, strict=True
+                    )
                 ],
             },
         )
@@ -1053,16 +1628,57 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
             self.send_response(204)
-            self.send_header("Set-Cookie", "rag_demo_session=; Max-Age=0; Path=/; HttpOnly")
+            attributes = (
+                "Max-Age=0; Path=/; HttpOnly"
+                if self.logout_cookie_missing_attributes
+                else "Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
+            )
+            if self.logout_cookie_domain_attribute:
+                attributes = f"{attributes}; Domain=127.0.0.1"
+            self.send_header("Set-Cookie", f"rag_demo_session=; {attributes}")
             self.end_headers()
             return
         self._json(404, {"detail": "not found"})
 
     def _authenticated(self) -> bool:
-        return (
-            f"rag_demo_session={self.session_token}"
-            in self.headers.get("Cookie", "")
+        raw_cookie = self.headers.get("Cookie", "")
+        assignments = [
+            part.partition("=")
+            for part in raw_cookie.split(";")
+            if part.strip()
+        ]
+        session_assignments = [
+            value.strip()
+            for name, separator, value in assignments
+            if separator == "=" and name.strip() == "rag_demo_session"
+        ]
+        if len(session_assignments) != 1:
+            return False
+        parsed = SimpleCookie()
+        parsed.load(raw_cookie)
+        morsel = parsed.get("rag_demo_session")
+        session_value = morsel.value if morsel is not None else None
+        if self.accept_any_session_cookie:
+            return session_value is not None
+        if (
+            self.accept_session_token_suffix
+            and isinstance(session_value, str)
+            and session_value.startswith(f"{self.session_token}-")
+        ):
+            return True
+        accepts_tampered = (
+            self.path == "/api/config" and self.accept_tampered_config_cookie
+            or self.path == "/api/chat" and self.accept_tampered_chat_cookie
+            or self.path.startswith("/api/posters/")
+            and self.accept_tampered_poster_cookie
         )
+        if (
+            accepts_tampered
+            and session_value is not None
+            and session_value != self.session_token
+        ):
+            return True
+        return session_value == self.session_token
 
     def _json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -1080,6 +1696,7 @@ def _smoke_server(*, poster_barrier: threading.Barrier | None = None) -> Iterato
     _SmokeHandler.poster_barrier = poster_barrier
     _SmokeHandler.poster_active = 0
     _SmokeHandler.poster_max_active = 0
+    _SmokeHandler.chat_requests = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SmokeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1171,6 +1788,133 @@ def test_live_smoke_request_casefolds_success_and_error_headers_without_changing
     assert all(name == name.casefold() for name in result.headers)
 
 
+def test_live_smoke_success_response_reads_only_default_limit_plus_one() -> None:
+    module_spec = importlib.util.spec_from_file_location("bounded_success_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    read_sizes: list[int] = []
+
+    class Response:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {}
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return b"{}"
+
+    class Opener:
+        def open(self, _request: object, *, timeout: float) -> Response:
+            del timeout
+            return Response()
+
+    result = module._request(Opener(), "http://localhost", "GET", "/health", timeout=5)
+
+    assert result.status == 200
+    assert read_sizes == [DEFAULT_SMOKE_BODY_LIMIT + 1]
+
+
+def test_live_smoke_error_response_reads_only_default_limit_plus_one() -> None:
+    module_spec = importlib.util.spec_from_file_location("bounded_error_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    read_sizes: list[int] = []
+
+    class Body(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return super().read(size)
+
+    class Opener:
+        def open(self, request: object, *, timeout: float) -> None:
+            del timeout
+            raise urllib.error.HTTPError(
+                request.full_url,
+                413,
+                "payload too large",
+                {},
+                Body(b"{}"),
+            )
+
+    result = module._request(Opener(), "http://localhost", "GET", "/error", timeout=5)
+
+    assert result.status == 413
+    assert read_sizes == [DEFAULT_SMOKE_BODY_LIMIT + 1]
+
+
+@pytest.mark.parametrize("path", ["/oversized-success", "/oversized-error"])
+def test_live_smoke_rejects_oversized_success_and_error_bodies(path: str) -> None:
+    module_spec = importlib.util.spec_from_file_location("oversized_http_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    with (
+        _smoke_server() as base_url,
+        pytest.raises(module.SmokeFailure, match="response body exceeds limit"),
+    ):
+        module._request(
+            urllib.request.build_opener(),
+            base_url,
+            "GET",
+            path,
+            timeout=5,
+        )
+
+
+def test_live_smoke_poster_body_uses_larger_bounded_limit() -> None:
+    module_spec = importlib.util.spec_from_file_location("poster_limit_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    _SmokeHandler.poster_body_size = DEFAULT_SMOKE_BODY_LIMIT + 1
+    try:
+        with _smoke_server() as base_url:
+            results = module._parallel_mobile_poster_requests(
+                base_url,
+                ["/api/posters/1978_ZQ_001"],
+                5,
+                f"rag_demo_session={_SmokeHandler.session_token}",
+            )
+    finally:
+        _SmokeHandler.poster_body_size = None
+
+    assert len(results) == 1
+    assert len(results[0].body) == DEFAULT_SMOKE_BODY_LIMIT + 1
+
+
+def test_live_smoke_rejects_poster_body_over_poster_limit() -> None:
+    module_spec = importlib.util.spec_from_file_location("poster_oversized_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    _SmokeHandler.poster_body_size = POSTER_SMOKE_BODY_LIMIT + 1
+    try:
+        with (
+            _smoke_server() as base_url,
+            pytest.raises(module.SmokeFailure, match="response body exceeds limit"),
+        ):
+            module._parallel_mobile_poster_requests(
+                base_url,
+                ["/api/posters/1978_ZQ_001"],
+                5,
+                f"rag_demo_session={_SmokeHandler.session_token}",
+            )
+    finally:
+        _SmokeHandler.poster_body_size = None
+
+
 @pytest.mark.parametrize("configured", [None, "0" * 64])
 def test_live_smoke_requires_exact_poster_authority_digest(configured: str | None) -> None:
     """Breaks if live acceptance can approve an unreviewed poster-serving decision."""
@@ -1186,6 +1930,9 @@ def test_live_smoke_requires_exact_poster_authority_digest(configured: str | Non
         "embedding_model": "gemini-embedding-2",
         "embedding_dimension": 768,
         "generation_model": "gemini-3.5-flash-lite",
+        "relevance_policy_sha256": (
+            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+        ),
         "counts": {
             "movies": 4658,
             "media_assets": 4658,
@@ -1208,6 +1955,518 @@ def test_live_smoke_requires_exact_poster_authority_digest(configured: str | Non
 
     with pytest.raises(module.SmokeFailure, match="release contract"):
         module._assert_config(result)
+
+
+@pytest.mark.parametrize("configured", [None, "0" * 64])
+def test_live_smoke_requires_exact_relevance_policy_digest(
+    configured: str | None,
+) -> None:
+    """Breaks if live acceptance can approve a revision with another relevance policy."""
+    module_spec = importlib.util.spec_from_file_location("relevance_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload: dict[str, object] = {
+        "access_mode": "restricted_demo",
+        "rag_release_id": "v1.2-demo",
+        "status": "active",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "poster_authority_sha256": (
+            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+        ),
+        "counts": {
+            "movies": 4658,
+            "media_assets": 4658,
+            "metadata_passages": 4658,
+            "movie_documents": 2,
+            "pdf_passages": 6,
+            "embeddings": 4664,
+        },
+        "facets": {
+            "total": 4658,
+            "tier_s": 50,
+            "tier_a": 313,
+            "tier_b": 4295,
+            "pilot_movies": 24,
+        },
+    }
+    if configured is not None:
+        payload["relevance_policy_sha256"] = configured
+    result = module.HttpResult(200, {}, json.dumps(payload).encode("utf-8"))
+
+    with pytest.raises(module.SmokeFailure, match="release contract"):
+        module._assert_config(result)
+
+
+def test_live_smoke_loads_only_the_pinned_20_movie_and_20_ood_golden_cases(
+    tmp_path: Path,
+) -> None:
+    """Breaks if the live evaluator can run a changed file or a different case identity set."""
+    module_spec = importlib.util.spec_from_file_location("golden_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+
+    cases = module._load_general_relevance_golden()
+
+    assert tuple(case["case_id"] for case in cases if case["expected_domain"] == "movie") == (
+        "cal-movie-01",
+        "cal-movie-02",
+        "cal-movie-03",
+        "cal-movie-04",
+        "cal-movie-05",
+        "cal-movie-06",
+        "cal-movie-07",
+        "cal-movie-08",
+        "cal-movie-09",
+        "cal-movie-10",
+        "cal-movie-11",
+        "cal-movie-12",
+        "cal-movie-13",
+        "cal-movie-14",
+        "cal-movie-15",
+        "hold-movie-01",
+        "hold-movie-02",
+        "hold-movie-03",
+        "hold-movie-04",
+        "hold-movie-05",
+    )
+    assert tuple(case["case_id"] for case in cases if case["expected_domain"] == "ood") == (
+        "cal-ood-01",
+        "cal-ood-02",
+        "cal-ood-03",
+        "cal-ood-04",
+        "cal-ood-05",
+        "cal-ood-06",
+        "cal-ood-07",
+        "cal-ood-08",
+        "cal-ood-09",
+        "cal-ood-10",
+        "cal-ood-11",
+        "cal-ood-12",
+        "cal-ood-13",
+        "cal-ood-14",
+        "cal-ood-15",
+        "hold-ood-01",
+        "hold-ood-02",
+        "hold-ood-03",
+        "hold-ood-04",
+        "hold-ood-05",
+    )
+    tampered = tmp_path / "general_relevance_golden.jsonl"
+    tampered.write_bytes(GENERAL_RELEVANCE_GOLDEN.read_bytes() + b"\n")
+    with pytest.raises(module.SmokeFailure, match="golden artifact"):
+        module._load_general_relevance_golden(tampered)
+
+
+def test_live_smoke_wrong_code_probe_is_fixed_and_not_credential_derived() -> None:
+    """Breaks if a low-entropy access code becomes a log-visible verifier."""
+
+    module_spec = importlib.util.spec_from_file_location("wrong_code_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    first = "__invalid_rag_demo_access_code_probe_1__"
+    second = "__invalid_rag_demo_access_code_probe_2__"
+
+    assert module._deterministic_wrong_access_code("123456") == first
+    assert module._deterministic_wrong_access_code(first) == second
+    assert module._deterministic_wrong_access_code(second) == first
+
+
+def test_live_smoke_rejects_one_self_consistent_wrong_movie_for_all_movie_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if 20 live questions can all pass on one irrelevant grounded response."""
+    module_spec = importlib.util.spec_from_file_location("movie_oracle_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    wrong_answer = {
+        "answer_markdown": "《同一錯誤電影》：今天天氣很好。[metadata:WRONG_001]",
+        "citations": [
+            {
+                "citation_id": "metadata:WRONG_001",
+                "movie_id": "WRONG_001",
+                "movie_title": "同一錯誤電影",
+                "source_kind": "movie_metadata",
+                "page_number": None,
+                "source_filename": None,
+                "excerpt": "自洽但答非所問",
+            }
+        ],
+        "movies": [
+            {
+                "movie_id": "WRONG_001",
+                "chinese_title": "同一錯誤電影",
+                "release_date": "2000-01-01",
+                "director": "錯誤導演",
+                "cast": "錯誤演員",
+                "genre": "劇情",
+                "tier": "B",
+                "poster_url": None,
+            }
+        ],
+    }
+    monkeypatch.setattr(module, "_chat", lambda *_args, **_kwargs: wrong_answer)
+    monkeypatch.setattr(
+        module,
+        "_request",
+        lambda *_args, **_kwargs: module.HttpResult(
+            200,
+            {"content-type": "application/json"},
+            json.dumps(
+                {
+                    "answer_markdown": "我目前只能回答这个 Release 内的香港电影问题。",
+                    "citations": [],
+                    "movies": [],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+        ),
+    )
+
+    with pytest.raises(module.SmokeFailure, match="movie case contract"):
+        module._run_general_relevance_gate(
+            urllib.request.build_opener(),
+            "http://localhost",
+            5,
+            "rag_demo_session=fixture",
+        )
+
+
+@pytest.mark.parametrize("case_id", tuple(GENERAL_RELEVANCE_MOVIE_FIXTURES))
+def test_live_smoke_each_movie_case_rejects_wrong_topic_and_card_metadata(
+    case_id: str,
+) -> None:
+    """Breaks if any pinned case lacks both a topic and card-metadata oracle."""
+    module_spec = importlib.util.spec_from_file_location(f"{case_id}_oracle_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    (
+        movie_id,
+        chinese_title,
+        answer_text,
+        release_date,
+        director,
+        cast,
+        genre,
+    ) = GENERAL_RELEVANCE_MOVIE_FIXTURES[case_id]
+    valid_movie = {
+        "movie_id": movie_id,
+        "chinese_title": chinese_title,
+        "release_date": release_date,
+        "director": director,
+        "cast": cast,
+        "genre": genre,
+    }
+    valid_answer = {"answer_markdown": answer_text, "movies": [valid_movie]}
+
+    module._assert_general_relevance_movie_case(case_id, valid_answer)
+
+    with pytest.raises(module.SmokeFailure, match="movie case contract"):
+        module._assert_general_relevance_movie_case(
+            case_id,
+            {"answer_markdown": "今天天氣很好", "movies": [valid_movie]},
+        )
+
+    wrong_movie = {
+        **valid_movie,
+        "release_date": "1800-01-01",
+        "director": "錯誤導演",
+        "cast": "錯誤演員",
+        "genre": "科幻",
+    }
+    with pytest.raises(module.SmokeFailure, match="movie case contract"):
+        module._assert_general_relevance_movie_case(
+            case_id,
+            {"answer_markdown": answer_text, "movies": [wrong_movie]},
+        )
+
+
+@pytest.mark.parametrize("release_date", ["1975", "1976-02-29"])
+def test_live_smoke_accepts_real_year_only_or_calendar_release_dates(
+    release_date: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("valid_date_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._assert_general_relevance_movie_case(
+        "cal-movie-02",
+        {
+            "answer_markdown": "功夫與武打是常見元素",
+            "movies": [{"release_date": release_date, "genre": "功夫 / 動作"}],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "release_date",
+    ["1975-13-01", "1975-99-99", "1975-02-29", "1975-04-31"],
+)
+def test_live_smoke_rejects_impossible_calendar_release_dates(
+    release_date: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("invalid_date_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    with pytest.raises(module.SmokeFailure, match="movie case contract"):
+        module._assert_general_relevance_movie_case(
+            "cal-movie-02",
+            {
+                "answer_markdown": "功夫與武打是常見元素",
+                "movies": [{"release_date": release_date, "genre": "功夫 / 動作"}],
+            },
+        )
+
+
+def test_live_smoke_general_relevance_genre_requires_an_exact_split_token() -> None:
+    module_spec = importlib.util.spec_from_file_location("exact_genre_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    with pytest.raises(module.SmokeFailure, match="movie case contract"):
+        module._assert_general_relevance_movie_case(
+            "cal-movie-04",
+            {
+                "answer_markdown": "九十年代喜劇具有都市特色",
+                "movies": [{"release_date": "1994", "genre": "非喜劇"}],
+            },
+        )
+
+
+def _pdf_answer(
+    *,
+    citation_id: str,
+    movie_id: str,
+    movie_title: str,
+    page_number: int,
+    source_filename: str,
+) -> dict[str, object]:
+    return {
+        "answer_markdown": f"受控深度答案。[{citation_id}]",
+        "citations": [
+            {
+                "citation_id": citation_id,
+                "movie_id": movie_id,
+                "movie_title": movie_title,
+                "source_kind": "pdf_page",
+                "page_number": page_number,
+                "source_filename": source_filename,
+                "excerpt": "受控摘錄",
+            }
+        ],
+        "movies": [{"movie_id": movie_id, "chinese_title": movie_title}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("citation_id", "movie_id", "movie_title", "page_number", "source_filename"),
+    [
+        (
+            "pdf:drunken-master-deep-analysis-v1:p1",
+            "1978_ZQ_001",
+            "醉拳",
+            1,
+            "S 級港⽚-醉拳.pdf",
+        ),
+        (
+            "pdf:aces-go-places-deep-analysis-v1:p2",
+            "1982_ZJPD_001",
+            "最佳拍檔",
+            2,
+            "S 級港⽚-最佳拍檔.pdf",
+        ),
+    ],
+)
+def test_live_smoke_accepts_only_known_exact_pdf_bindings(
+    citation_id: str,
+    movie_id: str,
+    movie_title: str,
+    page_number: int,
+    source_filename: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("valid_pdf_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._assert_ordered_citation_card_equality(
+        _pdf_answer(
+            citation_id=citation_id,
+            movie_id=movie_id,
+            movie_title=movie_title,
+            page_number=page_number,
+            source_filename=source_filename,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("citation_id", "movie_id", "movie_title", "page_number", "source_filename"),
+    [
+        (
+            "pdf:drunken-master-deep-analysis-v1:p1evil",
+            "1978_ZQ_001",
+            "醉拳",
+            1,
+            "S 級港⽚-醉拳.pdf",
+        ),
+        (
+            "pdf:drunken-master-deep-analysis-v1:p2",
+            "1978_ZQ_001",
+            "醉拳",
+            1,
+            "S 級港⽚-醉拳.pdf",
+        ),
+        (
+            "pdf:drunken-master-deep-analysis-v1:p4",
+            "1978_ZQ_001",
+            "醉拳",
+            4,
+            "S 級港⽚-醉拳.pdf",
+        ),
+        (
+            "pdf:drunken-master-deep-analysis-v1:p1",
+            "1982_ZJPD_001",
+            "最佳拍檔",
+            1,
+            "S 級港⽚-醉拳.pdf",
+        ),
+        (
+            "pdf:drunken-master-deep-analysis-v1:p1",
+            "1978_ZQ_001",
+            "醉拳",
+            1,
+            "analysis.pdf",
+        ),
+        (
+            "pdf:unknown-deep-analysis-v1:p1",
+            "1978_ZQ_001",
+            "醉拳",
+            1,
+            "S 級港⽚-醉拳.pdf",
+        ),
+    ],
+)
+def test_live_smoke_rejects_pdf_binding_drift(
+    citation_id: str,
+    movie_id: str,
+    movie_title: str,
+    page_number: int,
+    source_filename: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("invalid_pdf_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    with pytest.raises(module.SmokeFailure, match="grounded answer contract"):
+        module._assert_ordered_citation_card_equality(
+            _pdf_answer(
+                citation_id=citation_id,
+                movie_id=movie_id,
+                movie_title=movie_title,
+                page_number=page_number,
+                source_filename=source_filename,
+            )
+        )
+
+
+def _metadata_answer(movie_id: str) -> dict[str, object]:
+    citation_id = f"metadata:{movie_id}"
+    return {
+        "answer_markdown": f"受控答案。[{citation_id}]",
+        "citations": [
+            {
+                "citation_id": citation_id,
+                "movie_id": movie_id,
+                "movie_title": "受控電影",
+                "source_kind": "movie_metadata",
+                "page_number": None,
+                "source_filename": None,
+                "excerpt": "受控摘錄",
+            }
+        ],
+        "movies": [{"movie_id": movie_id, "chinese_title": "受控電影"}],
+    }
+
+
+@pytest.mark.parametrize("movie_id", ["A", "A" + "_" * 127])
+def test_live_smoke_accepts_backend_authorized_movie_id_boundaries(
+    movie_id: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("valid_movie_id_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._assert_ordered_citation_card_equality(_metadata_answer(movie_id))
+
+
+@pytest.mark.parametrize(
+    "movie_id",
+    ["", "_A", "-A", "A/B", "A.B", "A%2FB", "A B", "A\nB", "電影A", "A" * 129],
+)
+def test_live_smoke_rejects_movie_ids_outside_backend_authority(
+    movie_id: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("invalid_movie_id_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    with pytest.raises(module.SmokeFailure, match="grounded answer contract"):
+        module._assert_ordered_citation_card_equality(_metadata_answer(movie_id))
+
+
+def test_live_smoke_recommendation_cards_reject_invalid_movie_ids() -> None:
+    module_spec = importlib.util.spec_from_file_location("card_movie_id_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    answer = _metadata_answer("../A")
+    movie = answer["movies"][0]
+    assert isinstance(movie, dict)
+    movie.update({"genre": "喜劇", "tier": "A", "poster_url": None})
+    with pytest.raises(module.SmokeFailure, match="recommendation movie card"):
+        module._movie_cards(answer)
+
+
+def test_live_smoke_validates_movie_id_before_building_poster_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("poster_movie_id_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    monkeypatch.setattr(
+        module,
+        "_parallel_mobile_poster_requests",
+        lambda *_args, **_kwargs: [module.HttpResult(404, {}, b"")],
+    )
+    with pytest.raises(module.SmokeFailure, match="returned movie card is invalid"):
+        module._assert_returned_posters(
+            "http://localhost",
+            {"movies": [{"movie_id": "../A", "poster_url": None}]},
+            5,
+            "rag_demo_session=fixture",
+        )
 
 
 def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_requests(
@@ -1324,14 +2583,30 @@ def test_live_smoke_requires_exact_ordered_citation_card_equality(
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
     payload = {
-        "answer_markdown": "受控推薦。",
+        "answer_markdown": "第二部。[metadata:B]\n第一部。[metadata:A]",
         "citations": [
-            {"citation_id": "metadata:B", "movie_id": "B"},
-            {"citation_id": "metadata:A", "movie_id": "A"},
+            {
+                "citation_id": "metadata:B",
+                "movie_id": "B",
+                "movie_title": "第二部",
+                "source_kind": "movie_metadata",
+                "page_number": None,
+                "source_filename": None,
+                "excerpt": "第二部摘錄",
+            },
+            {
+                "citation_id": "metadata:A",
+                "movie_id": "A",
+                "movie_title": "第一部",
+                "source_kind": "movie_metadata",
+                "page_number": None,
+                "source_filename": None,
+                "excerpt": "第一部摘錄",
+            },
         ],
         "movies": [
-            {"movie_id": "A", "poster_url": None},
-            {"movie_id": "B", "poster_url": None},
+            {"movie_id": "A", "chinese_title": "第一部", "poster_url": None},
+            {"movie_id": "B", "chinese_title": "第二部", "poster_url": None},
         ],
     }
     monkeypatch.setattr(
@@ -1358,25 +2633,67 @@ def test_live_smoke_allows_repeated_page_citations_for_one_ordered_movie(
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
     payload = {
-        "answer_markdown": "兩頁證據支持同一部電影。",
+        "answer_markdown": (
+            "兩頁證據支持同一部電影。"
+            "[pdf:drunken-master-deep-analysis-v1:p1]"
+            "[pdf:drunken-master-deep-analysis-v1:p2]"
+        ),
         "citations": [
-            {"citation_id": "pdf:A:p1", "movie_id": "A"},
-            {"citation_id": "pdf:A:p2", "movie_id": "A"},
+            {
+                "citation_id": "pdf:drunken-master-deep-analysis-v1:p1",
+                "movie_id": "1978_ZQ_001",
+                "movie_title": "醉拳",
+                "source_kind": "pdf_page",
+                "page_number": 1,
+                "source_filename": "S 級港⽚-醉拳.pdf",
+                "excerpt": "第一頁摘錄",
+            },
+            {
+                "citation_id": "pdf:drunken-master-deep-analysis-v1:p2",
+                "movie_id": "1978_ZQ_001",
+                "movie_title": "醉拳",
+                "source_kind": "pdf_page",
+                "page_number": 2,
+                "source_filename": "S 級港⽚-醉拳.pdf",
+                "excerpt": "第二頁摘錄",
+            },
         ],
-        "movies": [{"movie_id": "A", "poster_url": None}],
+        "movies": [
+            {
+                "movie_id": "1978_ZQ_001",
+                "chinese_title": "醉拳",
+                "poster_url": None,
+            }
+        ],
     }
-    monkeypatch.setattr(
-        module,
-        "_request",
-        lambda *_args, **_kwargs: module.HttpResult(
+
+    def request(
+        _opener: object,
+        _base_url: str,
+        _method: str,
+        path: str,
+        **_kwargs: object,
+    ) -> object:
+        if path == "/api/posters/1978_ZQ_001":
+            return module.HttpResult(404, {"content-type": "application/json"}, b"{}")
+        return module.HttpResult(
             200,
             {"content-type": "application/json"},
             json.dumps(payload).encode("utf-8"),
-        ),
+        )
+
+    monkeypatch.setattr(
+        module,
+        "_request",
+        request,
     )
 
     assert module._chat(
-        urllib.request.build_opener(), "http://localhost", "question", 5
+        urllib.request.build_opener(),
+        "http://localhost",
+        "question",
+        5,
+        session_cookie="rag_demo_session=fixture",
     ) == payload
 
 
@@ -1449,6 +2766,291 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
     assert "contract failed" in report["error"]
 
 
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("person_credit_mismatch", "person-qualified recommendation contract failed"),
+        ("person_followup_overlap", "person history follow-up contract failed"),
+        ("person_genre_mismatch", "person and genre recommendation contract failed"),
+        ("comedy_non_exact_genre", "comedy recommendation contract failed"),
+        ("followup_non_exact_genre", "history follow-up contract failed"),
+        ("person_non_exact_genre", "person and genre recommendation contract failed"),
+        ("metadata_answer_missing_year", "known metadata answer contract failed"),
+        ("metadata_answer_missing_director", "known metadata answer contract failed"),
+        ("metadata_wrong_release_date", "known metadata answer contract failed"),
+        ("metadata_wrong_director", "known metadata answer contract failed"),
+        ("drunken_topic_drift", "deep answer topic contract failed"),
+        ("aces_topic_drift", "deep answer topic contract failed"),
+        ("ood_evidence_leak", "general relevance OOD contract failed"),
+        ("irrelevant_answer", "structured recommendation answer contract failed"),
+        ("wrong_citation", "grounded answer contract failed"),
+        ("null_poster_serves", "null poster endpoint was not absent"),
+        ("wrong_rights_status", "returned poster proxy contract failed"),
+    ],
+)
+def test_live_smoke_fails_closed_on_person_or_ood_contract_drift(
+    scenario: str,
+    expected_error: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if the live gate observes but does not enforce the new retrieval boundaries."""
+    module_spec = importlib.util.spec_from_file_location(f"{scenario}_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    setattr(_SmokeHandler, scenario, True)
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            exit_code = module.main()
+    finally:
+        setattr(_SmokeHandler, scenario, False)
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert exit_code == 1
+    assert report["passed"] is False
+    assert report["error"] == expected_error
+    assert _SmokeHandler.access_code not in captured.out + captured.err
+    assert _SmokeHandler.session_token not in captured.out + captured.err
+
+
+def test_live_smoke_probes_every_tamper_shape_against_every_protected_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("tamper_matrix_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    calls: list[tuple[str, str, str]] = []
+
+    def request(
+        _opener: object,
+        _base_url: str,
+        method: str,
+        path: str,
+        **kwargs: object,
+    ) -> object:
+        headers = kwargs.get("headers")
+        assert isinstance(headers, dict)
+        cookie = headers.get("Cookie")
+        assert isinstance(cookie, str)
+        calls.append((method, path, cookie))
+        return module.HttpResult(401, {}, b"")
+
+    monkeypatch.setattr(module, "_request", request)
+    module._assert_tampered_session_rejected(
+        urllib.request.build_opener(),
+        "http://localhost",
+        "rag_demo_session=opaque-session-token",
+        5,
+    )
+
+    assert calls == [
+        (method, path, cookie)
+        for cookie in TAMPERED_SESSION_COOKIES
+        for method, path in TAMPERED_PROTECTED_ENDPOINTS
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target_method", "target_path", "target_cookie"),
+    [
+        (method, path, cookie)
+        for cookie in TAMPERED_SESSION_COOKIES
+        for method, path in TAMPERED_PROTECTED_ENDPOINTS
+    ],
+)
+def test_live_smoke_rejects_if_any_tamper_shape_is_accepted_by_any_endpoint(
+    target_method: str,
+    target_path: str,
+    target_cookie: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("tamper_target_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+
+    def request(
+        _opener: object,
+        _base_url: str,
+        method: str,
+        path: str,
+        **kwargs: object,
+    ) -> object:
+        headers = kwargs.get("headers")
+        assert isinstance(headers, dict)
+        status = (
+            200
+            if (
+                method == target_method
+                and path == target_path
+                and headers.get("Cookie") == target_cookie
+            )
+            else 401
+        )
+        return module.HttpResult(status, {}, b"")
+
+    monkeypatch.setattr(module, "_request", request)
+    with pytest.raises(module.SmokeFailure, match="tampered session cookie"):
+        module._assert_tampered_session_rejected(
+            urllib.request.build_opener(),
+            "http://localhost",
+            "rag_demo_session=opaque-session-token",
+            5,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cookie_kwargs", "case_id"),
+    [
+        ({"domain_specified": True}, "domain-specified"),
+        ({"domain_initial_dot": True}, "domain-initial-dot"),
+        ({"secure": False}, "not-secure"),
+        ({"path": "/api"}, "wrong-path"),
+    ],
+)
+def test_live_smoke_login_requires_host_only_secure_root_cookiejar_state(
+    cookie_kwargs: dict[str, object],
+    case_id: str,
+) -> None:
+    del case_id
+    module_spec = importlib.util.spec_from_file_location("cookiejar_state_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    raw_cookie = (
+        f"rag_demo_session={_SmokeHandler.session_token}; Max-Age=3600; "
+        "Path=/; Secure; HttpOnly; SameSite=Strict"
+    )
+    result = module.HttpResult(204, {"set-cookie": raw_cookie}, b"", (raw_cookie,))
+    with pytest.raises(module.SmokeFailure, match="cookie attributes"):
+        module._validated_session_cookie(
+            result,
+            _session_cookie_jar(**cookie_kwargs),
+            _SmokeHandler.access_code,
+        )
+
+
+def test_live_smoke_login_rejects_domain_attribute_even_with_host_only_cookiejar() -> None:
+    module_spec = importlib.util.spec_from_file_location("domain_header_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    raw_cookie = (
+        f"rag_demo_session={_SmokeHandler.session_token}; Max-Age=3600; "
+        "Domain=127.0.0.1; Path=/; Secure; HttpOnly; SameSite=Strict"
+    )
+    result = module.HttpResult(204, {"set-cookie": raw_cookie}, b"", (raw_cookie,))
+    with pytest.raises(module.SmokeFailure, match="cookie attributes"):
+        module._validated_session_cookie(
+            result,
+            _session_cookie_jar(),
+            _SmokeHandler.access_code,
+        )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("accept_any_access_code", "incorrect access code was accepted"),
+        ("wrong_code_sets_session_cookie", "incorrect access code was accepted"),
+        ("accept_any_session_cookie", "tampered session cookie was not rejected"),
+        ("accept_tampered_config_cookie", "tampered session cookie was not rejected"),
+        ("accept_tampered_chat_cookie", "tampered session cookie was not rejected"),
+        ("accept_tampered_poster_cookie", "tampered session cookie was not rejected"),
+        ("accept_session_token_suffix", "tampered session cookie was not rejected"),
+        ("session_cookie_missing_attributes", "demo session cookie attributes are invalid"),
+        ("session_cookie_domain_attribute", "demo session cookie attributes are invalid"),
+        ("logout_cookie_missing_attributes", "logout session cookie is invalid"),
+        ("logout_cookie_domain_attribute", "logout session cookie is invalid"),
+        ("redirect_health", "public health check failed"),
+        ("redirect_config", "authenticated config request failed"),
+    ],
+)
+def test_live_smoke_fails_closed_on_auth_or_redirect_drift(
+    scenario: str,
+    expected_error: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if a weak session boundary can hide behind otherwise valid responses."""
+    module_spec = importlib.util.spec_from_file_location(f"{scenario}_auth_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    setattr(_SmokeHandler, scenario, True)
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            exit_code = module.main()
+    finally:
+        setattr(_SmokeHandler, scenario, False)
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert exit_code == 1
+    assert report["passed"] is False
+    assert report["error"] == expected_error
+    assert _SmokeHandler.access_code not in captured.out + captured.err
+    assert _SmokeHandler.session_token not in captured.out + captured.err
+
+
+def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if an unexpected infrastructure field can pass or reach the report."""
+    module_spec = importlib.util.spec_from_file_location("extra_config_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    _SmokeHandler.config_extra_secret = True
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            exit_code = module.main()
+    finally:
+        _SmokeHandler.config_extra_secret = False
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert exit_code == 1
+    assert report["error"] == "deployed config does not match the release contract"
+    assert "fixture-secret-must-not-leak" not in captured.out + captured.err
+    assert "database_password" not in captured.out + captured.err
+
+
 def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1505,6 +3107,9 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "deep_aces_go_places": True,
         "deep_drunken_master": True,
         "followup_inherits_comedy_and_excludes_prior": True,
+        "general_relevance_movie_cases": 20,
+        "general_relevance_ood_cases": 20,
+        "incorrect_access_code_rejected": True,
         "login": True,
         "logout": True,
         "metadata_answer": True,
@@ -1512,14 +3117,32 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "known_unavailable_poster_card": True,
         "poster_aces_go_places": True,
         "poster_drunken_master": True,
+        "person_and_genre_exact_three": True,
+        "person_followup_excludes_prior": True,
+        "person_simplified_exact_three": True,
+        "person_simplified_default_five": True,
+        "person_traditional_exact_three": True,
+        "person_traditional_default_five": True,
         "returned_posters": True,
+        "out_of_domain_rejected": True,
         "post_logout_chat_rejected": True,
         "post_logout_config_rejected": True,
         "public_health": True,
         "s_tier_only_excludes_b_tier": True,
+        "tampered_session_cookie_rejected": True,
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,
     }
     assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 5
     assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 4
     assert _SmokeHandler.requested_posters.count(_SmokeHandler.unavailable_movie_id) == 1
+    questions = [str(request.get("question", "")) for request in _SmokeHandler.chat_requests]
+    assert "推荐3部周星驰主演的电影。" in questions
+    assert "推薦3部周星馳主演的電影。" in questions
+    assert "推荐周星驰的好电影" in questions
+    assert "推薦周星馳的好電影" in questions
+    assert "再推薦3部，不要重複。" in questions
+    assert "推薦3部周星馳主演的喜劇電影。" in questions
+    assert "最近哪隻股票值得買？" in questions
+    assert sum(question in GENERAL_RELEVANCE_MOVIE_QUESTIONS for question in questions) == 20
+    assert sum(question in GENERAL_RELEVANCE_OOD_QUESTIONS for question in questions) == 20
