@@ -210,7 +210,7 @@ function renderMovie(movie) {
     });
     card.append(image);
   } else {
-    card.append(posterState("本資料庫暫無海報", "暂无海报"));
+    card.append(posterState("暂无海报", "暂无海报"));
   }
   const details = document.createElement("div");
   const heading = document.createElement("h3");

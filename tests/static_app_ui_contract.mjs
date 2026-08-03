@@ -234,7 +234,7 @@ test("null poster reserves a placeholder without creating an image and new chat 
     app.context,
   );
   assert.equal(card.children[0].tagName, "div");
-  assert.equal(card.children[0].textContent, "本資料庫暫無海報");
+  assert.equal(card.children[0].textContent, "暂无海报");
 
   app.elements["#conversation"].replaceChildren(new FakeElement("article"));
   await app.elements["#new-chat-button"].dispatch("click");
