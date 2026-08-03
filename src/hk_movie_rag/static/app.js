@@ -6,6 +6,7 @@ const accessCode = document.querySelector("#access-code");
 const accessError = document.querySelector("#access-error");
 const chatPanel = document.querySelector("#chat-panel");
 const logoutButton = document.querySelector("#logout-button");
+const newChatButton = document.querySelector("#new-chat-button");
 const questionForm = document.querySelector("#question-form");
 const questionInput = document.querySelector("#question");
 const askButton = document.querySelector("#ask-button");
@@ -13,6 +14,7 @@ const chatStatus = document.querySelector("#chat-status");
 const chatError = document.querySelector("#chat-error");
 const conversation = document.querySelector("#conversation");
 const releaseSummary = document.querySelector("#release-summary");
+let successfulHistory = [];
 
 function showAuthenticated(authenticated) {
   accessPanel.hidden = authenticated;
@@ -63,6 +65,7 @@ accessForm.addEventListener("submit", async (event) => {
     });
     accessCode.value = "";
     await loadConfig();
+    resetConversation();
     showAuthenticated(true);
   } catch (error) {
     accessCode.value = "";
@@ -76,7 +79,7 @@ logoutButton.addEventListener("click", async () => {
   chatError.textContent = "";
   try {
     await requestJson("/api/session", { method: "DELETE" });
-    conversation.replaceChildren(paragraph("答案會在這裡顯示，並附上資料庫引用。", "empty-state"));
+    resetConversation();
     releaseSummary.textContent = "";
     showAuthenticated(false);
   } catch (error) {
@@ -84,6 +87,13 @@ logoutButton.addEventListener("click", async () => {
   } finally {
     logoutButton.disabled = false;
   }
+});
+
+newChatButton.addEventListener("click", () => {
+  chatError.textContent = "";
+  questionInput.value = "";
+  resetConversation();
+  questionInput.focus();
 });
 
 document.querySelectorAll("[data-question]").forEach((button) => {
@@ -106,12 +116,21 @@ questionForm.addEventListener("submit", async (event) => {
   try {
     const answer = await requestJson("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, history: successfulHistory }),
     });
-    renderAnswer(question, answer);
+    appendAnswer(question, answer);
+    successfulHistory = [
+      ...successfulHistory,
+      {
+        question,
+        answer: String(answer.answer_markdown || ""),
+        movie_ids: movieIds(answer.movies),
+      },
+    ].slice(-4);
     questionInput.value = "";
   } catch (error) {
     if (error.status === 401) {
+      resetConversation();
       showAuthenticated(false);
       accessError.textContent = "工作階段已結束，請重新登入。";
     } else if (error.status === 422) {
@@ -130,13 +149,20 @@ function setLoading(loading) {
   chatStatus.textContent = loading ? "正在檢索受控資料並驗證引用…" : "";
 }
 
-function renderAnswer(question, answer) {
-  const fragment = document.createDocumentFragment();
+function resetConversation() {
+  successfulHistory = [];
+  conversation.replaceChildren(paragraph("答案會在這裡顯示，並附上資料庫引用。", "empty-state"));
+}
+
+function appendAnswer(question, answer) {
+  if (successfulHistory.length === 0) conversation.replaceChildren();
+  const turn = document.createElement("section");
+  turn.className = "conversation-turn";
 
   const questionCard = document.createElement("section");
   questionCard.className = "question-card";
   questionCard.append(paragraph(question));
-  fragment.append(questionCard);
+  turn.append(questionCard);
 
   const answerCard = document.createElement("article");
   answerCard.className = "answer-card";
@@ -148,21 +174,21 @@ function renderAnswer(question, answer) {
     .map((line) => line.trim())
     .filter(Boolean)
     .forEach((line) => answerCard.append(paragraph(line)));
-  fragment.append(answerCard);
+  turn.append(answerCard);
 
   const movies = Array.isArray(answer.movies) ? answer.movies : [];
-  movies.forEach((movie) => fragment.append(renderMovie(movie)));
+  movies.forEach((movie) => turn.append(renderMovie(movie)));
 
   const citations = Array.isArray(answer.citations) ? answer.citations : [];
-  const citationSection = document.createElement("section");
+  const citationSection = document.createElement("details");
   citationSection.className = "citation-section";
-  const citationHeading = document.createElement("h3");
+  const citationHeading = document.createElement("summary");
   citationHeading.textContent = `引用（${citations.length}）`;
   citationSection.append(citationHeading);
   citations.forEach((citation) => citationSection.append(renderCitation(citation)));
-  fragment.append(citationSection);
+  turn.append(citationSection);
 
-  conversation.replaceChildren(fragment);
+  conversation.append(turn);
 }
 
 function renderMovie(movie) {
@@ -178,17 +204,23 @@ function renderMovie(movie) {
       const title = movie.chinese_title || movie.english_title || movie.movie_id;
       unavailable.className = "poster-unavailable";
       unavailable.setAttribute("role", "status");
-      unavailable.setAttribute("aria-label", `${title}海報暫不可用`);
-      unavailable.textContent = "海報暫不可用";
+      unavailable.setAttribute("aria-label", `${title}海报加载失败`);
+      unavailable.textContent = "海报加载失败";
       image.replaceWith(unavailable);
     });
     card.append(image);
+  } else {
+    card.append(posterState("本資料庫暫無海報", "暂无海报"));
   }
   const details = document.createElement("div");
   const heading = document.createElement("h3");
   heading.textContent = movie.chinese_title || movie.english_title || movie.movie_id;
   details.append(heading);
   if (movie.english_title) details.append(paragraph(movie.english_title, "english-title"));
+  const facets = document.createElement("p");
+  facets.className = "movie-facets";
+  facets.textContent = `${movie.tier || "?"} 級${movie.pilot_movie === true ? " · 試點片" : ""}`;
+  details.append(facets);
   const facts = [
     ["上映", movie.release_date],
     ["導演", movie.director],
@@ -208,6 +240,23 @@ function renderMovie(movie) {
   details.append(list);
   card.append(details);
   return card;
+}
+
+function posterState(text, label) {
+  const unavailable = document.createElement("div");
+  unavailable.className = "poster-unavailable";
+  unavailable.setAttribute("role", "status");
+  unavailable.setAttribute("aria-label", label);
+  unavailable.textContent = text;
+  return unavailable;
+}
+
+function movieIds(movies) {
+  if (!Array.isArray(movies)) return [];
+  return movies
+    .map((movie) => movie && movie.movie_id)
+    .filter((movieId) => typeof movieId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(movieId))
+    .slice(0, 8);
 }
 
 function renderCitation(citation) {

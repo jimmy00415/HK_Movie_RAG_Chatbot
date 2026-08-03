@@ -17,11 +17,12 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Resp
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.cloud import storage
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .demo_auth import SessionAuth
 from .rag_db import (
     DatabaseSettings,
+    FacetStats,
     RagRepository,
     ReleaseState,
     ReleaseStats,
@@ -35,6 +36,7 @@ from .rag_query import (
     QueryService,
     QueryValidationError,
 )
+from .retrieval import ConversationExchange
 from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
 
 _COOKIE_NAME = "rag_demo_session"
@@ -45,6 +47,7 @@ _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_HEADER_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
+_REQUIRED_FACET_COUNTS = FacetStats(4658, 50, 313, 4295, 24)
 
 
 class DemoConfigurationError(RuntimeError):
@@ -143,13 +146,17 @@ class PosterContent:
 
 
 class DemoQueryService(Protocol):
-    def answer(self, question: str) -> ChatAnswer: ...
+    def answer(
+        self, question: str, history: tuple[ConversationExchange, ...] = ()
+    ) -> ChatAnswer: ...
 
 
 class DemoRepository(Protocol):
     def release_state(self, release_id: str) -> ReleaseState: ...
 
     def release_stats(self, release_id: str) -> ReleaseStats: ...
+
+    def facet_stats(self, release_id: str) -> FacetStats: ...
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None: ...
 
@@ -258,10 +265,39 @@ class _SessionRequest(BaseModel):
     access_code: str = Field(min_length=1, max_length=4096)
 
 
+class _HistoryExchangeRequest(BaseModel):
+    """Strict, client-owned history item accepted only for the current request."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    question: str = Field(min_length=1, max_length=1000)
+    answer: str = Field(min_length=1, max_length=10000)
+    movie_ids: list[str] = Field(max_length=8)
+
+    @field_validator("question", "answer")
+    @classmethod
+    def text_must_have_non_whitespace_content(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("history text is empty")
+        return normalized
+
+    @field_validator("movie_ids")
+    @classmethod
+    def movie_ids_must_be_unique_bounded_identifiers(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value) or any(_MOVIE_ID.fullmatch(movie_id) is None for movie_id in value):
+            raise ValueError("history movie ids are invalid")
+        return value
+
+    def as_conversation_exchange(self) -> ConversationExchange:
+        return ConversationExchange(self.question, self.answer, tuple(self.movie_ids))
+
+
 class _ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     question: str = Field(min_length=1, max_length=1000)
+    history: list[_HistoryExchangeRequest] = Field(default_factory=list, max_length=4)
 
     @field_validator("question")
     @classmethod
@@ -270,6 +306,21 @@ class _ChatRequest(BaseModel):
         if not normalized:
             raise ValueError("question is empty")
         return normalized
+
+    @model_validator(mode="after")
+    def history_must_fit_total_character_budget(self) -> _ChatRequest:
+        characters = sum(
+            len(exchange.question)
+            + len(exchange.answer)
+            + sum(len(movie_id) for movie_id in exchange.movie_ids)
+            for exchange in self.history
+        )
+        if characters > 12_000:
+            raise ValueError("history exceeds character budget")
+        return self
+
+    def as_history(self) -> tuple[ConversationExchange, ...]:
+        return tuple(exchange.as_conversation_exchange() for exchange in self.history)
 
 
 def create_app(
@@ -386,6 +437,7 @@ def create_app(
         try:
             release = services.repository.release_state(services.settings.release_id)
             counts = services.repository.release_stats(services.settings.release_id)
+            facets = services.repository.facet_stats(services.settings.release_id)
             if (
                 release.status != "active"
                 or release.embedding_model != services.settings.embedding_model
@@ -400,6 +452,8 @@ def create_app(
                     counts.embeddings,
                 )
                 != _REQUIRED_DEMO_COUNTS
+                or not isinstance(facets, FacetStats)
+                or facets != _REQUIRED_FACET_COUNTS
             ):
                 raise DemoConfigurationError("active release contract is unavailable")
         except Exception as exc:
@@ -411,6 +465,13 @@ def create_app(
             "embedding_model": release.embedding_model,
             "embedding_dimension": release.embedding_dimension,
             "generation_model": services.settings.generation_model,
+            "facets": {
+                "total": facets.total,
+                "tier_s": facets.tier_s,
+                "tier_a": facets.tier_a,
+                "tier_b": facets.tier_b,
+                "pilot_movies": facets.pilots,
+            },
             "counts": {
                 "movies": counts.movies,
                 "media_assets": counts.assets,
@@ -427,7 +488,7 @@ def create_app(
         services: _DemoServices = session_dependency,
     ) -> dict[str, object]:
         try:
-            answer = services.query_service.answer(payload.question)
+            answer = services.query_service.answer(payload.question, payload.as_history())
         except QueryValidationError as exc:
             raise HTTPException(status_code=422, detail="invalid request") from exc
         except Exception as exc:
@@ -585,7 +646,11 @@ def _valid_movie_card(movie: object) -> bool:
         )
     ):
         return False
-    return movie.poster_url is None or movie.poster_url == f"/api/posters/{movie.movie_id}"
+    return (
+        movie.tier in {"S", "A", "B"}
+        and isinstance(movie.pilot_movie, bool)
+        and (movie.poster_url is None or movie.poster_url == f"/api/posters/{movie.movie_id}")
+    )
 
 
 def _approved_poster_identity(
@@ -685,8 +750,8 @@ _OFFLINE_POSTER = (
 
 
 class _OfflineQueryService:
-    def answer(self, question: str) -> ChatAnswer:
-        del question
+    def answer(self, question: str, history: tuple[ConversationExchange, ...] = ()) -> ChatAnswer:
+        del question, history
         return ChatAnswer(
             answer_markdown="《醉拳》的動作設計結合了喜劇節奏。[pdf:drunken:p2]",
             citations=(
@@ -709,6 +774,8 @@ class _OfflineQueryService:
                     director="袁和平",
                     cast="成龍、袁小田",
                     genre="動作、喜劇",
+                    tier="S",
+                    pilot_movie=True,
                     poster_url="/api/posters/1978_ZQ_001",
                 ),
             ),
@@ -723,6 +790,10 @@ class _OfflineRepository:
     def release_stats(self, release_id: str) -> ReleaseStats:
         del release_id
         return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
+
+    def facet_stats(self, release_id: str) -> FacetStats:
+        del release_id
+        return _REQUIRED_FACET_COUNTS
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
         del release_id

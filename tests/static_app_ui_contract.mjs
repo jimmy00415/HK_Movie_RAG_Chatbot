@@ -69,6 +69,7 @@ async function boot() {
     "#access-error",
     "#chat-panel",
     "#logout-button",
+    "#new-chat-button",
     "#question-form",
     "#question",
     "#ask-button",
@@ -153,6 +154,8 @@ test("poster load error replaces broken image with an accessible unavailable sta
       director: "袁和平",
       cast: "成龍",
       genre: "動作",
+      tier: "S",
+      pilot_movie: true,
       poster_url: "/api/posters/1978_ZQ_001"
     })`,
     app.context,
@@ -161,7 +164,81 @@ test("poster load error replaces broken image with an accessible unavailable sta
 
   await image.dispatch("error");
 
-  assert.equal(image.replacement.textContent, "海報暫不可用");
+  assert.equal(image.replacement.textContent, "海报加载失败");
   assert.equal(image.replacement.attributes.get("role"), "status");
-  assert.equal(image.replacement.attributes.get("aria-label"), "醉拳海報暫不可用");
+  assert.equal(image.replacement.attributes.get("aria-label"), "醉拳海报加载失败");
+});
+
+test("successful turns append bounded history while a failed turn preserves the transcript", async () => {
+  const app = await boot();
+  const requests = [];
+  let calls = 0;
+  app.respondWith(async (path, options) => {
+    assert.equal(path, "/api/chat");
+    requests.push(JSON.parse(options.body));
+    calls += 1;
+    if (calls === 3) return response(503);
+    return response(200, {
+      answer_markdown: `答案 ${calls}`,
+      citations: [],
+      movies: [{
+        movie_id: `movie_${calls}`,
+        chinese_title: `電影 ${calls}`,
+        english_title: "",
+        release_date: "2000",
+        director: "導演",
+        cast: "演員",
+        genre: "類型",
+        tier: "S",
+        pilot_movie: false,
+        poster_url: null,
+      }],
+    });
+  });
+
+  app.elements["#question"].value = "第一問";
+  await app.elements["#question-form"].dispatch("submit");
+  app.elements["#question"].value = "第二問";
+  await app.elements["#question-form"].dispatch("submit");
+  const successfulTurns = app.elements["#conversation"].children.slice();
+  app.elements["#question"].value = "失敗問題";
+  await app.elements["#question-form"].dispatch("submit");
+
+  assert.deepEqual(requests[0], { question: "第一問", history: [] });
+  assert.deepEqual(requests[1], {
+    question: "第二問",
+    history: [{ question: "第一問", answer: "答案 1", movie_ids: ["movie_1"] }],
+  });
+  assert.equal(successfulTurns.length, 2);
+  assert.equal(successfulTurns[0].children[1].className, "answer-card");
+  assert.equal(successfulTurns[0].children[2].className, "movie-card");
+  assert.equal(app.elements["#conversation"].children.length, 2);
+  assert.equal(app.elements["#chat-error"].textContent, "目前無法產生受引用支持的答案，請稍後再試。");
+});
+
+test("null poster reserves a placeholder without creating an image and new chat clears memory", async () => {
+  const app = await boot();
+  const card = vm.runInContext(
+    `renderMovie({
+      movie_id: "no_poster",
+      chinese_title: "無海報電影",
+      english_title: "",
+      release_date: "2000",
+      director: "導演",
+      cast: "演員",
+      genre: "類型",
+      tier: "A",
+      pilot_movie: false,
+      poster_url: null
+    })`,
+    app.context,
+  );
+  assert.equal(card.children[0].tagName, "div");
+  assert.equal(card.children[0].textContent, "本資料庫暫無海報");
+
+  app.elements["#conversation"].replaceChildren(new FakeElement("article"));
+  await app.elements["#new-chat-button"].dispatch("click");
+
+  assert.equal(app.elements["#conversation"].children.length, 1);
+  assert.equal(app.elements["#conversation"].children[0].textContent, "答案會在這裡顯示，並附上資料庫引用。");
 });

@@ -20,13 +20,20 @@ from hk_movie_rag.demo_api import (
     create_offline_app,
 )
 from hk_movie_rag.demo_auth import SessionAuth
-from hk_movie_rag.rag_db import ReleaseState, ReleaseStats
+from hk_movie_rag.rag_db import FacetStats, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
+from hk_movie_rag.retrieval import ConversationExchange
 
 _ACCESS_CODE = "correct-demo-code"
 _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 _ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
+
+
+@dataclass(frozen=True)
+class QueryCall:
+    question: str
+    history: tuple[ConversationExchange, ...]
 
 
 def _poster_asset(
@@ -63,11 +70,15 @@ class FakeQueryService:
 
     failure: Exception | None = None
     questions: list[str] = field(default_factory=list)
+    calls: list[QueryCall] = field(default_factory=list)
 
-    def answer(self, question: str) -> ChatAnswer:
+    def answer(
+        self, question: str, history: tuple[ConversationExchange, ...] = ()
+    ) -> ChatAnswer:
         if self.failure is not None:
             raise self.failure
         self.questions.append(question)
+        self.calls.append(QueryCall(question, history))
         return ChatAnswer(
             answer_markdown="《醉拳》的動作設計把喜劇節奏融入打鬥。[pdf:drunken:p2]",
             citations=(
@@ -90,6 +101,8 @@ class FakeQueryService:
                     director="袁和平",
                     cast="成龍、袁小田",
                     genre="動作、喜劇",
+                    tier="S",
+                    pilot_movie=True,
                     poster_url="/api/posters/1978_ZQ_001",
                 ),
             ),
@@ -107,6 +120,10 @@ class FakeRepository:
     def release_stats(self, release_id: str) -> ReleaseStats:
         assert release_id == "v1.2-demo"
         return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
+
+    def facet_stats(self, release_id: str) -> FacetStats:
+        assert release_id == "v1.2-demo"
+        return FacetStats(4658, 50, 313, 4295, 24)
 
     def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
         assert release_id == "v1.2-demo"
@@ -339,6 +356,13 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
         "embedding_model": "gemini-embedding-2",
         "embedding_dimension": 768,
         "generation_model": "gemini-3.5-flash-lite",
+        "facets": {
+            "total": 4658,
+            "tier_s": 50,
+            "tier_a": 313,
+            "tier_b": 4295,
+            "pilot_movies": 24,
+        },
         "counts": {
             "movies": 4658,
             "media_assets": 4658,
@@ -436,6 +460,92 @@ def test_authenticated_chat_returns_citations_and_same_origin_poster(
     assert payload["movies"][0]["poster_url"] == "/api/posters/1978_ZQ_001"
 
 
+def test_chat_passes_bounded_history_and_returns_facet_cards(
+    client: TestClient, login: Any, query_service: FakeQueryService
+) -> None:
+    """Breaks if the chat route drops typed history or hides governed card facets."""
+    login()
+
+    response = client.post(
+        "/api/chat",
+        json={
+            "question": "還有別的嗎？",
+            "history": [
+                {"question": "推薦喜劇", "answer": "三部。", "movie_ids": ["a", "b", "c"]}
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert query_service.calls == [
+        QueryCall("還有別的嗎？", (ConversationExchange("推薦喜劇", "三部。", ("a", "b", "c")),))
+    ]
+    assert response.json()["movies"][0]["tier"] == "S"
+    assert response.json()["movies"][0]["pilot_movie"] is True
+
+
+def test_chat_rejects_fifth_history_exchange(client: TestClient, login: Any) -> None:
+    """Breaks if the API silently truncates a client history beyond the four-turn contract."""
+    login()
+    exchanges = [
+        {"question": f"問題 {index}", "answer": "答案", "movie_ids": [f"movie_{index}"]}
+        for index in range(5)
+    ]
+
+    response = client.post("/api/chat", json={"question": "下一部", "history": exchanges})
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid request"}
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [{"question": "問題", "answer": "答案", "movie_ids": ["valid"], "extra": "nope"}],
+        [{"question": "問題", "answer": "答案"}],
+        [{"question": "問題", "answer": "答案", "movie_ids": [f"movie_{index}" for index in range(9)]}],
+        [{"question": "問題", "answer": "答" * 12_001, "movie_ids": []}],
+    ],
+)
+def test_chat_rejects_history_outside_the_strict_public_contract(
+    client: TestClient, login: Any, history: list[dict[str, object]]
+) -> None:
+    """Breaks if oversized or unrecognized anonymous history reaches the query service."""
+    login()
+
+    response = client.post("/api/chat", json={"question": "下一部", "history": history})
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "invalid request"}
+
+
+def test_config_refuses_incomplete_facet_health(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    repository: FakeRepository,
+    storage: FakePosterStorage,
+) -> None:
+    """Breaks if a release with a missing tier/pilot facet can be advertised as healthy."""
+
+    class IncompleteFacetRepository(FakeRepository):
+        def facet_stats(self, release_id: str) -> FacetStats:
+            del release_id
+            return FacetStats(4658, 50, 313, 4294, 24)
+
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=IncompleteFacetRepository(assets=repository.assets),
+        poster_storage=storage,
+    )
+    with TestClient(application, base_url="https://testserver") as test_client:
+        assert test_client.post("/api/session", json={"access_code": _ACCESS_CODE}).status_code == 204
+        response = test_client.get("/api/config")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "configuration temporarily unavailable"}
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -488,8 +598,10 @@ def test_chat_rejects_non_same_origin_movie_media_even_if_a_dependency_regresses
     """Breaks if an upstream regression can serialize a model-controlled external poster URL."""
 
     class UnsafeQueryService:
-        def answer(self, question: str) -> ChatAnswer:
-            del question
+        def answer(
+            self, question: str, history: tuple[ConversationExchange, ...] = ()
+        ) -> ChatAnswer:
+            del question, history
             return ChatAnswer(
                 answer_markdown="受控答案。[metadata:movie]",
                 citations=(
@@ -512,6 +624,8 @@ def test_chat_rejects_non_same_origin_movie_media_even_if_a_dependency_regresses
                         director="導演",
                         cast="演員",
                         genre="類型",
+                        tier="S",
+                        pilot_movie=False,
                         poster_url="https://untrusted.invalid/poster.jpg",
                     ),
                 ),
