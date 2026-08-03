@@ -67,6 +67,28 @@ class SmokeFailure(RuntimeError):
     """Raised when any live release contract is not proven."""
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Turn every redirect into an inspectable response without following it."""
+
+    def redirect_request(
+        self,
+        request: urllib.request.Request,
+        file_pointer: Any,
+        code: int,
+        message: str,
+        headers: Any,
+        new_url: str,
+    ) -> None:
+        del new_url
+        raise urllib.error.HTTPError(
+            request.full_url,
+            code,
+            message,
+            headers,
+            file_pointer,
+        )
+
+
 @dataclass(frozen=True)
 class HttpResult:
     status: int
@@ -491,8 +513,8 @@ def _parallel_mobile_poster_requests(
         raise SmokeFailure("demo session cookie is invalid")
 
     def fetch(path: str) -> HttpResult:
-        opener = urllib.request.build_opener()
-        return _request(
+        opener = urllib.request.build_opener(_RejectRedirects())
+        result = _request(
             opener,
             base_url,
             "GET",
@@ -500,6 +522,9 @@ def _parallel_mobile_poster_requests(
             headers={"Cookie": session_cookie, "User-Agent": _IPHONE_USER_AGENT},
             timeout=timeout,
         )
+        if 300 <= result.status < 400:
+            raise SmokeFailure("poster redirect is forbidden")
+        return result
 
     with ThreadPoolExecutor(max_workers=min(5, len(poster_paths))) as executor:
         return list(executor.map(fetch, poster_paths))

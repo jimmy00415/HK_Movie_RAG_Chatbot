@@ -271,11 +271,11 @@ def create_db_pool(settings: DatabaseSettings) -> ConnectionPool[Any]:
         )
         pool.open(wait=True, timeout=DB_POOL_STARTUP_TIMEOUT_SECONDS)
         return pool
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 - startup redaction boundary must close on any failure
         if pool is not None:
             with suppress(Exception):
                 pool.close()
-        raise RagDatabaseError("database pool startup failed") from exc
+        raise RagDatabaseError("database pool startup failed") from None
 
 
 @dataclass(frozen=True)

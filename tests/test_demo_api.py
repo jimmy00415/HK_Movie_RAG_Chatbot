@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import traceback
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -639,9 +640,12 @@ def test_runtime_service_construction_failure_closes_pool_and_redacts_error(
     with pytest.raises(RagDatabaseError, match="runtime service startup failed") as raised:
         demo_api._runtime_services(_runtime_environ())
 
+    formatted = "".join(traceback.format_exception(raised.value))
     assert pool.close_calls == 1
     assert "runtime-db-secret" not in str(raised.value)
     assert "postgresql" not in str(raised.value)
+    assert "runtime-db-secret" not in formatted
+    assert "postgresql" not in formatted
 
 
 def _assert_redacted_stage_log(

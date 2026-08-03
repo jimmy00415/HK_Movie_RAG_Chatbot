@@ -20,6 +20,17 @@ class FakeElement {
     this.attributes = new Map();
     this.dataset = {};
     this.replacement = null;
+    this._src = "";
+    this.srcAssignments = [];
+  }
+
+  get src() {
+    return this._src;
+  }
+
+  set src(value) {
+    this._src = value;
+    this.srcAssignments.push(value);
   }
 
   addEventListener(type, listener) {
@@ -179,6 +190,7 @@ test("poster load retries the exact governed path and can then succeed", async (
     app.context,
   );
   const image = card.children[0];
+  assert.deepEqual(image.srcAssignments, ["/api/posters/1978_ZQ_001"]);
 
   await image.dispatch("error");
   assert.equal(image.replacement, null);
@@ -186,6 +198,13 @@ test("poster load retries the exact governed path and can then succeed", async (
   app.runNextTimer();
 
   assert.equal(image.src, "/api/posters/1978_ZQ_001");
+  assert.deepEqual(image.srcAssignments, [
+    "/api/posters/1978_ZQ_001",
+    "/api/posters/1978_ZQ_001",
+  ]);
+  await image.dispatch("load");
+  await image.dispatch("error");
+  assert.equal(app.pendingTimers(), 0);
   assert.equal(image.replacement, null);
   assert.deepEqual(app.timerDelays, [200]);
 });
@@ -217,6 +236,11 @@ test("poster retry exhaustion stops after two retries with accessible final text
 
   assert.equal(app.pendingTimers(), 0);
   assert.deepEqual(app.timerDelays, [200, 500]);
+  assert.deepEqual(image.srcAssignments, [
+    "/api/posters/1978_ZQ_001",
+    "/api/posters/1978_ZQ_001",
+    "/api/posters/1978_ZQ_001",
+  ]);
   assert.equal(image.replacement.textContent, "海報暫時無法載入");
   assert.equal(image.replacement.attributes.get("role"), "status");
   assert.equal(image.replacement.attributes.get("aria-label"), "醉拳海報暫時無法載入");

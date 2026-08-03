@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1089,6 +1090,55 @@ def _smoke_server(*, poster_barrier: threading.Barrier | None = None) -> Iterato
         server.server_close()
 
 
+@contextmanager
+def _redirecting_poster_servers() -> Iterator[tuple[str, str, list[str]]]:
+    sink_cookies: list[str] = []
+    poster = _SmokeHandler.posters["1978_ZQ_001"]
+
+    class SinkHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            sink_cookies.append(self.headers.get("Cookie", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length", str(len(poster)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-RAG-Rights-Status", "unknown")
+            self.end_headers()
+            self.wfile.write(poster)
+
+    sink = ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+    sink_thread = threading.Thread(target=sink.serve_forever, daemon=True)
+    sink_thread.start()
+    sink_host, sink_port = sink.server_address
+    sink_url = f"http://{sink_host}:{sink_port}"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"{sink_url}/captured-poster")
+            self.end_headers()
+
+    origin = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    origin_thread = threading.Thread(target=origin.serve_forever, daemon=True)
+    origin_thread.start()
+    try:
+        origin_host, origin_port = origin.server_address
+        yield f"http://{origin_host}:{origin_port}", sink_url, sink_cookies
+    finally:
+        origin.shutdown()
+        origin_thread.join(timeout=5)
+        origin.server_close()
+        sink.shutdown()
+        sink_thread.join(timeout=5)
+        sink.server_close()
+
+
 @pytest.mark.parametrize(
     ("path", "expected_status"),
     [("/header-success", 200), ("/header-error", 418)],
@@ -1153,6 +1203,36 @@ def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_r
         "iPhone" in user_agent and "Mobile" in user_agent
         for _cookie, user_agent in _SmokeHandler.poster_request_headers
     )
+
+
+def test_live_smoke_refuses_cross_origin_poster_redirect_without_forwarding_cookie() -> None:
+    """Breaks if a poster redirect can carry the authenticated Cookie to another origin."""
+    module_spec = importlib.util.spec_from_file_location("redirect_safe_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    answer = {
+        "movies": [
+            {
+                "movie_id": "1978_ZQ_001",
+                "poster_url": "/api/posters/1978_ZQ_001",
+            }
+        ]
+    }
+    cookie_header = f"rag_demo_session={_SmokeHandler.session_token}"
+    failure: Exception | None = None
+
+    with _redirecting_poster_servers() as (origin_url, sink_url, sink_cookies):
+        assert urllib.parse.urlsplit(origin_url).netloc != urllib.parse.urlsplit(sink_url).netloc
+        try:
+            module._assert_returned_posters(origin_url, answer, 5, cookie_header)
+        except module.SmokeFailure as exc:
+            failure = exc
+
+    assert sink_cookies == []
+    assert failure is not None
+    assert "redirect" in str(failure)
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ import queue
 import re
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1001,8 +1002,11 @@ def test_create_db_pool_closes_and_redacts_a_failed_readiness_wait(
         ("open", True, rag_db.DB_POOL_STARTUP_TIMEOUT_SECONDS),
         ("close",),
     ]
+    formatted = "".join(traceback.format_exception(raised.value))
     assert "pool-secret" not in str(raised.value)
     assert "postgresql" not in str(raised.value)
+    assert "pool-secret" not in formatted
+    assert "postgresql" not in formatted
 
 
 def test_pooled_repository_checks_out_once_per_operation_without_connection_overlap() -> None:

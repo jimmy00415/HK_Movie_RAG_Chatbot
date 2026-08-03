@@ -590,10 +590,10 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
             poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
             closeable=pool,
         )
-    except Exception as exc:
+    except Exception:  # noqa: BLE001 - initialized pool must close on any constructor failure
         with suppress(Exception):
             pool.close()
-        raise RagDatabaseError("runtime service startup failed") from exc
+        raise RagDatabaseError("runtime service startup failed") from None
 
 
 def _new_poster_spool() -> IO[bytes]:

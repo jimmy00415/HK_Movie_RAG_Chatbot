@@ -204,14 +204,20 @@ function renderMovie(movie) {
     let retryCount = 0;
     let retryScheduled = false;
     let finalized = false;
+    let loaded = false;
+    image.addEventListener("load", () => {
+      loaded = true;
+      retryScheduled = false;
+    });
     image.addEventListener("error", () => {
-      if (finalized || retryScheduled) return;
+      if (loaded || finalized || retryScheduled) return;
       if (retryCount < POSTER_RETRY_DELAYS_MS.length) {
         const delay = POSTER_RETRY_DELAYS_MS[retryCount];
         retryCount += 1;
         retryScheduled = true;
         setTimeout(() => {
           retryScheduled = false;
+          if (loaded || finalized) return;
           image.src = posterPath;
         }, delay);
         return;
