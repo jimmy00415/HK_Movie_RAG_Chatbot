@@ -37,6 +37,10 @@ class IngestionRepository(Protocol):
         self, release_id: str, records: Iterable[Mapping[str, object]]
     ) -> None: ...
 
+    def reconcile_facets(
+        self, release_id: str, records: Iterable[Mapping[str, object]]
+    ) -> None: ...
+
     def start_ingestion_run(self, release_id: str, run_id: str) -> None: ...
 
     def pending_passages(self, release_id: str, limit: int = 100) -> list[dict[str, object]]: ...
@@ -157,10 +161,18 @@ def ingest_bundle(
     embedded = 0
     skipped = state.embeddings
     try:
+        if state.status == "loading":
+            repository.upsert_bundle_records(
+                release_id,
+                (record for record in bundle.iter_records() if record.get("record_kind") != "facet"),
+            )
+        repository.reconcile_facets(
+            release_id,
+            (record for record in bundle.iter_records() if record.get("record_kind") == "facet"),
+        )
         if state.status == "active":
             _assert_active_stats(bundle, repository.release_stats(release_id))
         elif state.status == "loading":
-            repository.upsert_bundle_records(release_id, bundle.iter_records())
             seen_pending: set[str] = set()
             while pending := repository.pending_passages(release_id, limit=100):
                 for passage in pending:

@@ -72,7 +72,9 @@ class FakeRepository:
     dimension: int = 768
     pending: list[dict[str, object]] = field(default_factory=list)
     upserted: bool = False
+    upserted_records: list[dict[str, object]] = field(default_factory=list)
     stored: list[str] = field(default_factory=list)
+    reconciled_facets: list[dict[str, object]] = field(default_factory=list)
     started_runs: list[str] = field(default_factory=list)
     finished_runs: list[dict[str, object]] = field(default_factory=list)
 
@@ -93,8 +95,18 @@ class FakeRepository:
         self, release_id: str, records: Iterator[dict[str, object]]
     ) -> None:
         assert release_id == "v1.2-demo"
-        list(records)
+        self.upserted_records = list(records)
         self.upserted = True
+
+    def reconcile_facets(
+        self, release_id: str, records: Iterator[dict[str, object]]
+    ) -> None:
+        assert release_id == "v1.2-demo"
+        self.reconciled_facets = list(records)
+        if self.status == "loading" and self.reconciled_facets and not any(
+            record.get("record_kind") == "movie" for record in self.upserted_records
+        ):
+            raise RagDatabaseError("facet movie foreign key is unavailable")
 
     def start_ingestion_run(self, release_id: str, run_id: str) -> None:
         assert release_id == "v1.2-demo"
@@ -300,6 +312,46 @@ def test_active_release_rerun_is_idempotent_and_does_not_upsert_or_embed() -> No
     assert repository.upserted is False
     assert embedding_client.document_calls == []
     assert repository.finished_runs[0]["status"] == "complete"
+
+
+def test_active_release_rerun_reconciles_facets_without_reembedding() -> None:
+    """Breaks if the facet migration leaves an already-active demo permanently incomplete."""
+    facets = tuple(
+        {
+            "record_kind": "facet",
+            "movie_id": f"movie-{index:04d}",
+            "tier": "B",
+            "content_sha256": f"{index + 1:064x}",
+        }
+        for index in range(4658)
+    )
+    repository = FakeRepository(existing_embeddings=EXPECTED_PASSAGES, status="active")
+
+    result = ingest_bundle(FakeBundle(records=facets), repository, FakeEmbeddingClient())
+
+    assert result.active is True
+    assert len(repository.reconciled_facets) == 4658
+    assert repository.upserted is False
+
+
+def test_loading_release_persists_movies_before_reconciling_facets() -> None:
+    """Breaks if a fresh release attempts the facet composite foreign key before its movies."""
+    records = (
+        {"record_kind": "movie", "movie_id": "movie-1"},
+        {
+            "record_kind": "facet",
+            "movie_id": "movie-1",
+            "tier": "B",
+            "content_sha256": "a" * 64,
+        },
+    )
+    repository = FakeRepository(existing_embeddings=EXPECTED_PASSAGES)
+
+    result = ingest_bundle(FakeBundle(records=records), repository, FakeEmbeddingClient())
+
+    assert result.active is True
+    assert repository.upserted_records == [{"record_kind": "movie", "movie_id": "movie-1"}]
+    assert repository.reconciled_facets == [records[1]]
 
 
 def test_permanent_error_keeps_release_loading_and_records_safe_error_summary() -> None:
@@ -560,6 +612,14 @@ def test_rag_db_stats_cli_emits_counts_without_secrets(
 def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    facet_body = {
+        "movie_id": "movie-1",
+        "tier": "B",
+        "tier_reason": "fixture tier",
+        "human_review": "fixture review",
+        "pilot_movie": False,
+        "pilot_evidence": None,
+    }
     records = [
         {"record_kind": "movie", "movie_id": "movie-1"},
         {
@@ -571,6 +631,13 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
             "quality_status": "missing",
             "content_sha256": "",
             "derived_object_uri": "",
+        },
+        {
+            "record_kind": "facet",
+            **facet_body,
+            "content_sha256": hashlib.sha256(
+                json.dumps(facet_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
         },
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-1"},
         {"record_kind": "document", "movie_id": "movie-1", "document_id": "doc-2"},
@@ -600,7 +667,7 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
         for record in records
     )
     manifest = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "rag_release_id": "vtest-demo",
         "parent_release_manifest_sha256": "a" * 64,
         "bundle": {
@@ -610,6 +677,11 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
         },
         "counts": {
             "movies": 1,
+            "facet_count": 1,
+            "tier_s_count": 0,
+            "tier_a_count": 0,
+            "tier_b_count": 1,
+            "pilot_count": 0,
             "poster_rows": 1,
             "primary_poster_rows": 1,
             "approved_poster_objects": 0,
@@ -618,6 +690,18 @@ def test_verified_gcs_source_downloads_only_manifest_declared_bundle(
             "metadata_passages": 1,
             "documents": 2,
             "pdf_passages": 2,
+        },
+        "facet_artifacts": {
+            "movie_tiers": {
+                "relative_path": "fixtures/movie_tiers.parquet",
+                "sha256": "d" * 64,
+                "row_count": 1,
+            },
+            "pilot_movies": {
+                "relative_path": "fixtures/pilot_movies.parquet",
+                "sha256": "e" * 64,
+                "row_count": 0,
+            },
         },
         "poster_derivation": {
             "derived_is_primary": True,

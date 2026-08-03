@@ -16,6 +16,8 @@ from typing import Any, Protocol
 import psycopg
 from pgvector import Vector
 
+from .retrieval import RecommendationPlan, RecommendationSearch
+
 _REQUIRED_COUNTS = (4658, 4658, 4658, 2, 6)
 _COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
 _REQUIRED_POSTER_SEMANTICS = (4658, 4545, 113)
@@ -27,6 +29,8 @@ _POSTER_SEMANTIC_LABELS = (
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
+_REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
+_FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
 
 
 class RagDatabaseError(RuntimeError):
@@ -152,6 +156,15 @@ class ReleaseState:
     embeddings: int
 
 
+@dataclass(frozen=True)
+class FacetStats:
+    total: int
+    tier_s: int
+    tier_a: int
+    tier_b: int
+    pilots: int
+
+
 class RagRepository:
     """Release-scoped SQL boundary; callers cannot read or write across releases."""
 
@@ -160,6 +173,11 @@ class RagRepository:
 
     def migrate(self) -> None:
         migration = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql")
+        with self._cursor() as cursor:
+            cursor.execute(migration.read_text(encoding="utf-8"))
+
+    def _migrate_facets(self) -> None:
+        migration = files("hk_movie_rag.migrations").joinpath("0002_movie_facets.sql")
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
@@ -189,16 +207,32 @@ class RagRepository:
                         WHERE database_trigger.tgname = 'media_assets_immutable'
                           AND NOT database_trigger.tgisinternal
                           AND trigger_function.proname = 'reject_media_asset_change'
-                    ) AS schema_ready
+                    ) AS schema_ready,
+                    to_regclass('public.movie_facets') IS NOT NULL AS facets_exists,
+                    to_regclass('public.movie_facets') IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM pg_trigger AS database_trigger
+                        JOIN pg_proc AS trigger_function
+                          ON trigger_function.oid = database_trigger.tgfoid
+                        WHERE database_trigger.tgname = 'movie_facets_immutable'
+                          AND NOT database_trigger.tgisinternal
+                          AND trigger_function.proname = 'reject_movie_facet_change'
+                    ) AS facets_ready
                 """
             )
             row = cursor.fetchone()
-        if row is None or len(row) != 2:
+        if row is None or len(row) != 4:
             raise RagDatabaseError("database schema status is unavailable")
         if not bool(row[0]):
             self.migrate()
+            self._migrate_facets()
         elif not bool(row[1]):
             raise RagDatabaseError("database schema contract is outdated")
+        elif not bool(row[2]):
+            self._migrate_facets()
+        elif not bool(row[3]):
+            raise RagDatabaseError("movie facet schema contract is outdated")
 
     def begin_release(self, bundle: RagReleaseBundle) -> str:
         if bundle.embedding_dimension != 768:
@@ -456,6 +490,192 @@ class RagRepository:
                 """,
                 (release_id,),
             )
+
+    def reconcile_facets(
+        self, release_id: str, records: Iterable[Mapping[str, object]]
+    ) -> None:
+        """Persist the complete immutable facet set once, then verify it on every resume."""
+        facets = self._facet_records(records)
+        self._assert_facet_counts(self._facet_stats_from_records(facets.values()))
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT release_id
+                FROM rag_releases
+                WHERE release_id = %s AND status IN ('loading', 'active')
+                FOR UPDATE
+                """,
+                (release_id,),
+            )
+            if cursor.fetchone() is None:
+                raise RagDatabaseError("release is not loading or active")
+            cursor.execute(
+                """
+                SELECT movie_id, content_sha256
+                FROM movie_facets
+                WHERE release_id = %s
+                FOR UPDATE
+                """,
+                (release_id,),
+            )
+            stored = {str(row[0]): str(row[1]) for row in cursor.fetchall()}
+            unexpected = sorted(set(stored) - set(facets))
+            if unexpected:
+                raise RagDatabaseError("facet coverage conflict")
+            for movie_id, content_sha256 in stored.items():
+                if facets[movie_id]["content_sha256"] != content_sha256:
+                    raise RagDatabaseError("facet content conflict")
+            for movie_id in sorted(set(facets) - set(stored)):
+                facet = facets[movie_id]
+                cursor.execute(
+                    """
+                    INSERT INTO movie_facets (
+                        release_id, movie_id, content_sha256, tier, tier_reason,
+                        human_review, pilot_movie, pilot_evidence
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    """,
+                    (
+                        release_id,
+                        movie_id,
+                        facet["content_sha256"],
+                        facet["tier"],
+                        facet["tier_reason"],
+                        facet["human_review"],
+                        facet["pilot_movie"],
+                        json.dumps(facet["pilot_evidence"], ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+
+    def facet_stats(self, release_id: str) -> FacetStats:
+        with self._cursor() as cursor:
+            return self._facet_stats(cursor, release_id)
+
+    def search_recommendations(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch:
+        if len(embedding) != 768:
+            raise RagDatabaseError("embedding must contain 768 values")
+        self._validate_recommendation_plan(plan)
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                WITH candidates AS (
+                    SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
+                           chunk.page_number, chunk.document_id, document.source_filename,
+                           movie.payload, facet.tier, facet.tier_reason, facet.human_review,
+                           facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
+                           EXISTS (
+                               SELECT 1 FROM media_assets AS asset
+                               WHERE asset.release_id = chunk.release_id
+                                 AND asset.movie_id = chunk.movie_id
+                                 AND asset.asset_type = 'poster' AND asset.is_primary
+                                 AND asset.derived_object_uri =
+                                     'assets/posters/derived/' || asset.movie_id || '.webp'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                                 AND asset.derived_byte_length > 0
+                                 AND asset.derived_mime_type = 'image/webp'
+                                 AND asset.payload ->> 'quality_status'
+                                     IN ('machine_passed', 'manual_approved')
+                           ) AS poster_available,
+                           chunk.embedding <=> %s::vector AS distance,
+                           release_date.release_year
+                    FROM document_chunks AS chunk
+                    JOIN rag_releases AS release
+                      ON release.release_id = chunk.release_id AND release.status = 'active'
+                    JOIN movies AS movie
+                      ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                    JOIN movie_facets AS facet
+                      ON facet.release_id = movie.release_id AND facet.movie_id = movie.movie_id
+                    LEFT JOIN movie_documents AS document
+                      ON document.release_id = chunk.release_id
+                     AND document.document_id = chunk.document_id
+                    CROSS JOIN LATERAL (
+                        SELECT CASE
+                            WHEN movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'
+                            THEN left(movie.payload ->> 'release_date', 4)::integer
+                        END AS release_year
+                    ) AS release_date
+                    WHERE chunk.release_id = %s AND chunk.passage_kind = 'metadata'
+                      AND chunk.embedding IS NOT NULL
+                      AND (%s::text IS NULL OR facet.tier = %s::text)
+                      AND (
+                          cardinality(%s::text[]) = 0 OR EXISTS (
+                              SELECT 1
+                              FROM unnest(%s::text[]) AS requested(genre)
+                              WHERE requested.genre = ANY(regexp_split_to_array(
+                                  COALESCE(movie.payload ->> 'genre', ''), '[、,/]'
+                              ))
+                          )
+                      )
+                      AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
+                      AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      AND NOT (chunk.movie_id = ANY(%s::text[]))
+                ), ranked AS (
+                    SELECT *, COUNT(*) OVER() AS total_matches
+                    FROM candidates
+                )
+                SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
+                       source_filename, payload, tier, tier_reason, human_review, pilot_movie,
+                       pilot_evidence, content_sha256, poster_available, distance, total_matches
+                FROM ranked
+                ORDER BY CASE tier WHEN 'S' THEN 0 WHEN 'A' THEN 1 ELSE 2 END,
+                         CASE WHEN pilot_movie THEN 0 ELSE 1 END,
+                         distance, release_year NULLS LAST, movie_id
+                LIMIT %s
+                """,
+                (
+                    self._vector(embedding),
+                    release_id,
+                    plan.tier,
+                    plan.tier,
+                    list(plan.genres),
+                    list(plan.genres),
+                    plan.year_from,
+                    plan.year_from,
+                    plan.year_to,
+                    plan.year_to,
+                    list(plan.excluded_movie_ids),
+                    plan.requested_count,
+                ),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return RecommendationSearch((), 0)
+        total_matches = self._recommendation_total(rows)
+        records: list[dict[str, object]] = []
+        for row in rows:
+            if len(row) != 17 or not isinstance(row[7], Mapping):
+                raise RagDatabaseError("recommendation search result is invalid")
+            movie = dict(row[7])
+            movie.update(
+                {
+                    "tier": row[8],
+                    "tier_reason": row[9],
+                    "human_review": row[10],
+                    "pilot_movie": row[11],
+                    "pilot_evidence": row[12],
+                    "facet_content_sha256": row[13],
+                }
+            )
+            records.append(
+                {
+                    "passage_id": row[0],
+                    "movie_id": row[1],
+                    "passage_kind": row[2],
+                    "body": row[3],
+                    "page_number": row[4],
+                    "document_id": row[5],
+                    "source_filename": row[6],
+                    "movie": movie,
+                    "poster_available": row[14],
+                    "distance": row[15],
+                }
+            )
+        return RecommendationSearch(tuple(records), total_matches)
 
     def search(
         self,
@@ -748,6 +968,115 @@ class RagRepository:
         ):
             if observed != expected:
                 raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
+
+    @staticmethod
+    def _facet_records(
+        records: Iterable[Mapping[str, object]],
+    ) -> dict[str, dict[str, object]]:
+        facets: dict[str, dict[str, object]] = {}
+        for record in records:
+            if record.get("record_kind") != "facet":
+                continue
+            movie_id = RagRepository._text(record, "movie_id")
+            if movie_id in facets:
+                raise RagDatabaseError("facet movie membership is not unique")
+            tier = RagRepository._text(record, "tier")
+            if tier not in {"S", "A", "B"}:
+                raise RagDatabaseError("facet tier is invalid")
+            pilot_movie = record.get("pilot_movie")
+            if not isinstance(pilot_movie, bool):
+                raise RagDatabaseError("facet pilot flag is invalid")
+            content_sha256 = RagRepository._text(record, "content_sha256")
+            if not _SHA256.fullmatch(content_sha256):
+                raise RagDatabaseError("facet content hash is invalid")
+            pilot_evidence = record.get("pilot_evidence")
+            if pilot_movie:
+                if not isinstance(pilot_evidence, Mapping):
+                    raise RagDatabaseError("facet pilot evidence is invalid")
+                normalized_pilot_evidence: dict[str, object] | None = dict(pilot_evidence)
+            else:
+                if pilot_evidence is not None:
+                    raise RagDatabaseError("facet has unexpected pilot evidence")
+                normalized_pilot_evidence = None
+            facets[movie_id] = {
+                "content_sha256": content_sha256,
+                "tier": tier,
+                "tier_reason": RagRepository._text(record, "tier_reason"),
+                "human_review": RagRepository._text(record, "human_review"),
+                "pilot_movie": pilot_movie,
+                "pilot_evidence": normalized_pilot_evidence,
+            }
+        if not facets:
+            raise RagDatabaseError("facet records are missing")
+        return facets
+
+    @staticmethod
+    def _facet_stats_from_records(records: Iterable[Mapping[str, object]]) -> FacetStats:
+        rows = list(records)
+        return FacetStats(
+            len(rows),
+            sum(row["tier"] == "S" for row in rows),
+            sum(row["tier"] == "A" for row in rows),
+            sum(row["tier"] == "B" for row in rows),
+            sum(row["pilot_movie"] is True for row in rows),
+        )
+
+    @staticmethod
+    def _assert_facet_counts(stats: FacetStats) -> None:
+        for label, expected, observed in zip(
+            _FACET_COUNT_LABELS, _REQUIRED_FACET_COUNTS, stats.__dict__.values(), strict=True
+        ):
+            if observed != expected:
+                raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
+
+    @staticmethod
+    def _facet_stats(cursor: Any, release_id: str) -> FacetStats:
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE tier = 'S') AS tier_s,
+                   COUNT(*) FILTER (WHERE tier = 'A') AS tier_a,
+                   COUNT(*) FILTER (WHERE tier = 'B') AS tier_b,
+                   COUNT(*) FILTER (WHERE pilot_movie) AS pilots
+            FROM movie_facets
+            WHERE release_id = %s
+            """,
+            (release_id,),
+        )
+        row = cursor.fetchone()
+        if row is None or len(row) != 5:
+            raise RagDatabaseError("facet statistics are unavailable")
+        return FacetStats(*(int(value) for value in row))
+
+    @staticmethod
+    def _validate_recommendation_plan(plan: RecommendationPlan) -> None:
+        if not isinstance(plan.requested_count, int) or isinstance(plan.requested_count, bool):
+            raise RagDatabaseError("recommendation count must be an integer")
+        if not 1 <= plan.requested_count <= 50:
+            raise RagDatabaseError("recommendation count must be between 1 and 50")
+        if plan.tier is not None and plan.tier not in {"S", "A", "B"}:
+            raise RagDatabaseError("recommendation tier is invalid")
+        if any(not isinstance(genre, str) or not genre for genre in plan.genres):
+            raise RagDatabaseError("recommendation genres are invalid")
+        if any(not isinstance(movie_id, str) or not movie_id for movie_id in plan.excluded_movie_ids):
+            raise RagDatabaseError("recommendation exclusions are invalid")
+        for year in (plan.year_from, plan.year_to):
+            if year is not None and (
+                not isinstance(year, int) or isinstance(year, bool) or not 1888 <= year <= 2100
+            ):
+                raise RagDatabaseError("recommendation year is invalid")
+        if plan.year_from is not None and plan.year_to is not None and plan.year_from > plan.year_to:
+            raise RagDatabaseError("recommendation year range is invalid")
+
+    @staticmethod
+    def _recommendation_total(rows: Sequence[Sequence[object]]) -> int:
+        totals = {row[16] for row in rows if len(row) == 17}
+        if len(totals) != 1:
+            raise RagDatabaseError("recommendation total match count is invalid")
+        total = next(iter(totals))
+        if not isinstance(total, int) or isinstance(total, bool) or total < len(rows):
+            raise RagDatabaseError("recommendation total match count is invalid")
+        return total
 
     @staticmethod
     def _lock_loading_release(cursor: Any, release_id: str) -> None:

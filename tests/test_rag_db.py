@@ -13,13 +13,46 @@ import pytest
 
 from hk_movie_rag.rag_db import (
     DatabaseSettings,
+    FacetStats,
     RagDatabaseError,
     RagRepository,
     connect_db,
 )
+from hk_movie_rag.retrieval import RecommendationPlan
 
 EXPECTED_RELEASE = "v1.2-demo"
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "migrations" / "0001_rag_demo.sql"
+FACET_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1] / "src" / "hk_movie_rag" / "migrations" / "0002_movie_facets.sql"
+)
+
+
+def _facet_records() -> tuple[dict[str, object], ...]:
+    records: list[dict[str, object]] = []
+    for index in range(4658):
+        tier = "S" if index < 50 else "A" if index < 363 else "B"
+        records.append(
+            {
+                "record_kind": "facet",
+                "movie_id": f"movie-{index:04d}",
+                "tier": tier,
+                "tier_reason": f"reason {index}",
+                "human_review": "reviewed",
+                "pilot_movie": index < 24,
+                "pilot_evidence": (
+                    {
+                        "handbook_genre": "喜劇",
+                        "evidence_note": "pilot evidence",
+                        "evidence_url": "https://example.test/evidence",
+                        "source_record_id": f"source-{index}",
+                    }
+                    if index < 24
+                    else None
+                ),
+                "content_sha256": f"{index + 1:064x}",
+            }
+        )
+    return tuple(records)
 
 
 @pytest.fixture
@@ -136,6 +169,89 @@ def test_packaged_migration_matches_the_repository_migration() -> None:
         encoding="utf-8"
     )
     assert packaged == MIGRATION_PATH.read_text(encoding="utf-8")
+
+
+def test_facet_migration_has_a_release_movie_key_and_immutable_content() -> None:
+    """Breaks if independently persisted facets can drift from a governed release movie."""
+    migration = FACET_MIGRATION_PATH.read_text(encoding="utf-8")
+
+    assert "CREATE TABLE movie_facets" in migration
+    assert "PRIMARY KEY (release_id, movie_id)" in migration
+    assert "FOREIGN KEY (release_id, movie_id) REFERENCES movies" in migration
+    assert "tier IN ('S', 'A', 'B')" in migration
+    assert "CREATE TRIGGER movie_facets_immutable" in migration
+
+
+def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a resumed active release can skip, duplicate, or mutate a facet."""
+    records = _facet_records()
+    connection.facet_rows = {record["movie_id"]: record["content_sha256"] for record in records}
+    connection.facet_stats_row = (4658, 50, 313, 4295, 24)
+
+    repository.reconcile_facets(EXPECTED_RELEASE, records)
+    repository.reconcile_facets(EXPECTED_RELEASE, records)
+
+    assert repository.facet_stats(EXPECTED_RELEASE) == FacetStats(4658, 50, 313, 4295, 24)
+    conflicting = list(records)
+    conflicting[0] = {**conflicting[0], "content_sha256": "f" * 64}
+    with pytest.raises(RagDatabaseError, match="facet content conflict"):
+        repository.reconcile_facets(EXPECTED_RELEASE, conflicting)
+
+
+def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if structured recommendations infer no matches from a short top-K result."""
+    connection.recommendation_rows = [
+        (
+            "metadata:1984_XJ_001",
+            "1984_XJ_001",
+            "metadata",
+            "movie_id: 1984_XJ_001\ngenre: 喜劇",
+            0,
+            None,
+            None,
+            {"movie_id": "1984_XJ_001", "genre": "喜劇", "release_date": "1984-01-01"},
+            "S",
+            "high cultural value",
+            "reviewed",
+            False,
+            None,
+            "a" * 64,
+            True,
+            0.12,
+            18,
+        )
+    ]
+    plan = RecommendationPlan(
+        3, ("喜劇",), "S", 1980, 1989, False, True, ("1982_ZJPD_001",), "喜劇 S級 1980年代"
+    )
+
+    result = repository.search_recommendations(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    assert result.total_matches == 18
+    assert result.records[0]["body"] == "movie_id: 1984_XJ_001\ngenre: 喜劇"
+    assert result.records[0]["movie"] == {
+        "movie_id": "1984_XJ_001",
+        "genre": "喜劇",
+        "release_date": "1984-01-01",
+        "tier": "S",
+        "tier_reason": "high cultural value",
+        "human_review": "reviewed",
+        "pilot_movie": False,
+        "pilot_evidence": None,
+        "facet_content_sha256": "a" * 64,
+    }
+    call = connection.calls[-1]
+    assert "movie_facets" in call.sql
+    assert "COUNT(*) OVER()" in call.sql
+    assert "chunk.passage_kind = 'metadata'" in call.sql
+    assert "CROSS JOIN LATERAL" in call.sql
+    assert "release_date.release_year" in call.sql
+    assert call.params[-1] == 3
+    assert call.params[-2] == ["1982_ZJPD_001"]
 
 
 def test_settings_use_cloud_run_socket_and_do_not_echo_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -734,6 +850,9 @@ class RecordingConnection:
     poster_semantic_counts: tuple[int, int] = (4545, 113)
     pending_rows: list[tuple[object, ...]] = field(default_factory=list)
     search_rows: list[tuple[object, ...]] = field(default_factory=list)
+    recommendation_rows: list[tuple[object, ...]] = field(default_factory=list)
+    facet_rows: dict[object, object] = field(default_factory=dict)
+    facet_stats_row: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
     poster_row: tuple[object, ...] | None = None
     rolled_back: bool = False
     fail_next_execute: bool = False
@@ -743,6 +862,8 @@ class RecordingConnection:
     release_embeddings: int = 0
     schema_ready: bool = True
     schema_exists: bool = True
+    facets_exists: bool = True
+    facets_ready: bool = True
     transactions: list[list[SqlCall]] = field(default_factory=list)
     _active_transaction: list[SqlCall] | None = None
 
@@ -786,7 +907,14 @@ class RecordingCursor:
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
-            return (self.connection.schema_exists, self.connection.schema_ready)
+            return (
+                self.connection.schema_exists,
+                self.connection.schema_ready,
+                self.connection.facets_exists,
+                self.connection.facets_ready,
+            )
+        if "FROM movie_facets" in self.sql and "COUNT(*) AS total" in self.sql:
+            return self.connection.facet_stats_row
         if "embedding_model" in self.sql and "COUNT(*)" in self.sql:
             return (
                 self.connection.release_status,
@@ -795,6 +923,12 @@ class RecordingCursor:
                 self.connection.release_embeddings,
             )
         if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
+            if "status IN ('loading', 'active')" in self.sql:
+                return (
+                    ("release",)
+                    if self.connection.release_status in {"loading", "active"}
+                    else None
+                )
             if "embedding_model = %s" in self.sql:
                 expected_model = self.params[1]
                 expected_dimension = self.params[2]
@@ -814,6 +948,10 @@ class RecordingCursor:
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "FROM movie_facets" in self.sql and "content_sha256" in self.sql:
+            return [(movie_id, content_sha256) for movie_id, content_sha256 in self.connection.facet_rows.items()]
+        if "FROM ranked" in self.sql:
+            return self.connection.recommendation_rows
         if "embedding IS NULL" in self.sql:
             return self.connection.pending_rows
         if "ORDER BY chunk.embedding" in self.sql:
