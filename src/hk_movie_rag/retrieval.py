@@ -726,6 +726,74 @@ _TITLE_RIGHT_CONTEXT_PREFIXES = (
     "vs",
 )
 _TRIMMED_TITLE_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
+_NONMOVIE_OBJECT_TERMS = (
+    "電子遊戲",
+    "电子游戏",
+    "電視劇",
+    "电视剧",
+    "小說",
+    "小说",
+    "小説",
+    "書籍",
+    "书籍",
+    "遊戲",
+    "游戏",
+    "劇集",
+    "剧集",
+    "書",
+    "书",
+    "video game",
+    "tv series",
+    "tv show",
+    "novel",
+    "series",
+    "book",
+    "game",
+)
+_NONMOVIE_SUFFIX_PADDING = " \t\r\n。！？!?，,、:：;；.()（）[]【】{}》」』"
+_NONMOVIE_CLASSIFIER_PREFIXES = (
+    "這本",
+    "这本",
+    "這部",
+    "这部",
+    "這款",
+    "这款",
+    "一本",
+    "一部",
+    "一款",
+    "another ",
+    "this ",
+    "that ",
+    "the ",
+    "an ",
+    "a ",
+)
+
+
+def has_explicit_nonmovie_object_term(question: str) -> bool:
+    """Return whether query text names a governed-outside non-movie object."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    normalized = normalize_title_text(normalize_query_text(question))
+    return any(
+        _contains_alias(normalized, term.casefold())
+        for term in _NONMOVIE_OBJECT_TERMS
+    )
+
+
+def explicit_movie_id_intent_position(question: str, movie_id: str) -> int:
+    """Resolve a bounded movie ID unless it owns a following non-movie object."""
+    normalized_question = normalize_title_text(normalize_query_text(question))
+    normalized_movie_id = normalize_title_text(movie_id.strip())
+    if not normalized_question or not normalized_movie_id:
+        return -1
+    pattern = re.compile(
+        rf"(?<![a-z0-9_]){re.escape(normalized_movie_id)}(?![a-z0-9_])"
+    )
+    for match in pattern.finditer(normalized_question):
+        if not _followed_by_nonmovie_object(normalized_question, match.end()):
+            return match.start()
+    return -1
 
 
 def explicit_title_intent_position(question: str, title: str) -> int:
@@ -742,12 +810,16 @@ def explicit_title_intent_position(question: str, title: str) -> int:
         return -1
     if normalized_question.strip(_TRIMMED_TITLE_PUNCTUATION) == normalized_title:
         return max(0, normalized_question.find(normalized_title))
-    delimited_positions = [
-        position
-        for left, right in TITLE_DELIMITERS
-        if (position := normalized_question.find(f"{left}{normalized_title}{right}"))
-        >= 0
-    ]
+    delimited_positions: list[int] = []
+    for left, right in TITLE_DELIMITERS:
+        delimited_title = f"{left}{normalized_title}{right}"
+        start = 0
+        while (position := normalized_question.find(delimited_title, start)) >= 0:
+            if not _followed_by_nonmovie_object(
+                normalized_question, position + len(delimited_title)
+            ):
+                delimited_positions.append(position)
+            start = position + 1
     if delimited_positions:
         return min(delimited_positions)
     if not _has_title_specific_context(normalized_question):
@@ -767,7 +839,11 @@ def explicit_title_intent_position(question: str, title: str) -> int:
             or not _is_title_continuation_character(suffix[0])
             or any(suffix.startswith(term) for term in _TITLE_RIGHT_CONTEXT_PREFIXES)
         )
-        if left_safe and right_safe:
+        if (
+            left_safe
+            and right_safe
+            and not _followed_by_nonmovie_object(normalized_question, end)
+        ):
             return position
         start = position + 1
     return -1
@@ -790,6 +866,32 @@ def _is_title_continuation_character(character: str) -> bool:
         "\u3400" <= character <= "\u9fff"
         or (character.isascii() and character.isalnum())
     )
+
+
+def _followed_by_nonmovie_object(text: str, end: int) -> bool:
+    suffix = text[end:].lstrip(_NONMOVIE_SUFFIX_PADDING)
+    if suffix.startswith("的"):
+        suffix = suffix[1:].lstrip(_NONMOVIE_SUFFIX_PADDING)
+    elif suffix.startswith("'s"):
+        suffix = suffix[2:].lstrip(_NONMOVIE_SUFFIX_PADDING)
+    for prefix in _NONMOVIE_CLASSIFIER_PREFIXES:
+        if suffix.startswith(prefix):
+            suffix = suffix[len(prefix) :].lstrip(_NONMOVIE_SUFFIX_PADDING)
+            break
+    for term in _NONMOVIE_OBJECT_TERMS:
+        normalized_term = term.casefold()
+        if not suffix.startswith(normalized_term):
+            continue
+        if normalized_term.isascii():
+            next_index = len(normalized_term)
+            if (
+                next_index < len(suffix)
+                and suffix[next_index].isascii()
+                and suffix[next_index].isalnum()
+            ):
+                continue
+        return True
+    return False
 
 
 def credit_query_alias(text: str) -> str:

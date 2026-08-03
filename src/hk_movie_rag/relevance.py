@@ -15,6 +15,7 @@ from typing import cast
 
 from .retrieval import (
     has_controlled_movie_list_intent,
+    has_explicit_nonmovie_object_term,
     has_explicit_recommendation_intent,
     normalize_query_text,
     unambiguous_movie_genres,
@@ -101,29 +102,6 @@ _CREDIT_OR_METADATA_TERMS = (
     "screenwriter",
     "release date",
     "runtime",
-)
-_EXPLICIT_NON_MOVIE_OBJECT_TERMS = (
-    "小說",
-    "小说",
-    "小説",
-    "書籍",
-    "书籍",
-    "這本書",
-    "这本书",
-    "遊戲",
-    "游戏",
-    "電子遊戲",
-    "电子游戏",
-    "電視劇",
-    "电视剧",
-    "劇集",
-    "剧集",
-    "novel",
-    "book",
-    "video game",
-    "game",
-    "tv show",
-    "tv series",
 )
 _UNAMBIGUOUS_OOD_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -237,10 +215,7 @@ def has_static_movie_domain_signal(question: str) -> bool:
     credit_or_metadata = has_movie_credit_or_metadata_signal(normalized)
     if has_strong_out_of_domain_signal(normalized):
         return False
-    explicit_non_movie_object = any(
-        _contains_term(normalized, term.casefold())
-        for term in _EXPLICIT_NON_MOVIE_OBJECT_TERMS
-    )
+    explicit_non_movie_object = has_explicit_nonmovie_object_term(normalized)
     if explicit_non_movie_object and not explicit_movie:
         return False
     return bool(

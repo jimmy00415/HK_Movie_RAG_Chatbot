@@ -25,6 +25,7 @@ from .retrieval import (
     ResolvedPerson,
     credit_equivalence_key,
     credit_query_alias,
+    explicit_movie_id_intent_position,
     explicit_title_intent_position,
     infer_person_role,
     normalize_query_text,
@@ -101,14 +102,6 @@ def _broad_title_candidate_lateral_sql() -> tuple[str, tuple[object, ...]]:
         """,
         normalized_title_params,
     )
-
-
-def _explicit_movie_id_position(question: str, movie_id: str) -> int:
-    match = re.search(
-        rf"(?i)(?<![a-z0-9_]){re.escape(movie_id)}(?![a-z0-9_])",
-        question,
-    )
-    return match.start() if match is not None else -1
 
 
 class RagDatabaseError(RuntimeError):
@@ -1274,7 +1267,7 @@ class RagRepository:
             positions = [
                 position
                 for position in (
-                    _explicit_movie_id_position(question, row[0]),
+                    explicit_movie_id_intent_position(question, row[0]),
                     explicit_title_intent_position(question, row[1]),
                     explicit_title_intent_position(question, row[2]),
                 )

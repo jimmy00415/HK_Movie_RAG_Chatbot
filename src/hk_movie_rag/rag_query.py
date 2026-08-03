@@ -30,9 +30,9 @@ from .retrieval import (
     _effective_recommendation_constraints,
     _merged_recommendation_constraints,
     _question_constraints,
+    explicit_movie_id_intent_position,
     explicit_title_intent_position,
     normalize_query_text,
-    normalize_title_text,
     plan_recommendation,
 )
 
@@ -1871,16 +1871,4 @@ def _exact_target_movie_ids(
 def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
     if is_title:
         return explicit_title_intent_position(question, term)
-    normalized_question = _normalized_domain_text(question)
-    normalized_term = _normalized_domain_text(term)
-    if not normalized_term:
-        return -1
-    match = re.search(
-        rf"(?<![a-z0-9_]){re.escape(normalized_term)}(?![a-z0-9_])",
-        normalized_question,
-    )
-    return match.start() if match is not None else -1
-
-
-def _normalized_domain_text(text: str) -> str:
-    return normalize_title_text(text)
+    return explicit_movie_id_intent_position(question, term)
