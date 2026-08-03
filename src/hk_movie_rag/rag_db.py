@@ -50,7 +50,7 @@ def _exact_position_lateral_sql(
     delimiter_match_sql = ",\n".join(
         """NULLIF(strpos(
                                 query_input.normalized_question,
-                                concat(%s, normalized_title.chinese_title, %s)
+                                concat(%s::text, normalized_title.chinese_title, %s::text)
                             ), 0)"""
         for _ in TITLE_DELIMITERS
     )

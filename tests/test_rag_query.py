@@ -2529,7 +2529,9 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "exact_position" in call.sql
     assert "payload ->> 'chinese_title'" in call.sql
     assert "char_length" in call.sql
-    assert call.sql.count("concat(%s, normalized_title.chinese_title, %s)") == 4
+    assert call.sql.count(
+        "concat(%s::text, normalized_title.chinese_title, %s::text)"
+    ) == 4
     assert "replace" in call.sql
     assert retrieval.TITLE_DELIMITERS == (
         ("《", "》"),
@@ -2569,6 +2571,35 @@ def test_repository_resolves_current_explicit_targets_before_history_fallback() 
     assert "movie.payload ->> 'english_title'" in call.sql
     assert "regexp_instr" in call.sql
     assert call.sql.count("%s") == len(call.params)
+
+
+def test_repository_exact_title_delimiters_are_text_typed_in_both_query_paths() -> None:
+    """PostgreSQL must infer types for shared exact-title delimiter parameters."""
+    connection = _SearchConnection()
+    repository = RagRepository(connection)
+
+    repository.search(
+        RELEASE_ID,
+        [0.1] * 768,
+        limit=8,
+        question="比較《醉拳》與其他電影",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+    )
+    repository.resolve_explicit_movie_ids(RELEASE_ID, "比較《醉拳》與其他電影")
+
+    typed_delimiter_pair = re.compile(
+        r"concat\(\s*%s\s*::\s*text\s*,\s*"
+        r"normalized_title\.chinese_title\s*,\s*%s\s*::\s*text\s*\)"
+    )
+    search_call = next(call for call in connection.calls if "query_embedding" in call.sql)
+    explicit_target_call = next(
+        call for call in connection.calls if "AS explicit_position" in call.sql
+    )
+    for call in (search_call, explicit_target_call):
+        assert len(typed_delimiter_pair.findall(call.sql)) == len(
+            retrieval.TITLE_DELIMITERS
+        )
 
 
 def test_repository_question_search_filters_fresh_records_to_exact_target_ids() -> None:
