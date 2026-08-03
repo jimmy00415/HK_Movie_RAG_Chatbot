@@ -51,6 +51,73 @@ def _evidence() -> tuple[EvidencePassage, ...]:
     )
 
 
+def _fallback_evidence() -> tuple[EvidencePassage, ...]:
+    return (
+        EvidencePassage(
+            passage_id="metadata:first",
+            movie_id="first_movie",
+            source_kind="movie_metadata",
+            body="不可用誘餌：口碑極佳、主題深刻、節奏明快、適合全家。",
+            page_number=None,
+            source_filename=None,
+            movie={
+                "movie_id": "first_movie",
+                "chinese_title": "第一部",
+                "english_title": "First Film",
+                "release_date": "1988-01-02",
+                "director": "甲導演",
+                "cast": "甲演員、乙演員",
+                "genre": "犯罪 / 動作",
+                "tier": "S",
+                "pilot_movie": True,
+                "rating": "口碑極佳",
+                "plot": "主題深刻而且節奏明快",
+            },
+            poster_available=False,
+        ),
+        EvidencePassage(
+            passage_id="metadata:second",
+            movie_id="second_movie",
+            source_kind="movie_metadata",
+            body="不可用誘餌：觀眾一致推薦。",
+            page_number=None,
+            source_filename=None,
+            movie={
+                "movie_id": "second_movie",
+                "chinese_title": "第二部",
+                "english_title": "Second Film",
+                "release_date": "1992-03-04",
+                "director": "乙導演",
+                "cast": "丙演員",
+                "genre": "喜劇",
+                "tier": "A",
+                "pilot_movie": False,
+                "rating": "五星",
+            },
+            poster_available=False,
+        ),
+    )
+
+
+def _deep_evidence() -> tuple[EvidencePassage, ...]:
+    return (
+        EvidencePassage(
+            passage_id="pdf:first:p1",
+            movie_id="first_movie",
+            source_kind="pdf_page",
+            body="第一部的視覺美學深度證據。",
+            page_number=1,
+            source_filename="first-deep.pdf",
+            movie={
+                "movie_id": "first_movie",
+                "chinese_title": "第一部",
+                "english_title": "First Film",
+            },
+            poster_available=False,
+        ),
+    )
+
+
 class _Models:
     def __init__(self, payload: dict[str, object]) -> None:
         self.payload = payload
@@ -59,6 +126,21 @@ class _Models:
     def generate_content(self, **kwargs: object) -> object:
         self.calls.append(kwargs)
         return SimpleNamespace(parsed=self.payload, text=None)
+
+
+class _SequenceModels:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict[str, object]] = []
+
+    def generate_content(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        if not self.outcomes:
+            raise AssertionError("unexpected extra outer generation attempt")
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return SimpleNamespace(parsed=outcome, text=None)
 
 
 def _capture_client(
@@ -73,6 +155,28 @@ def _capture_client(
 
     monkeypatch.setattr("hk_movie_rag.vertex_clients.genai.Client", fake_client)
     return VertexGenerationClient("motionexpaiweb", "global"), models, observed
+
+
+def _capture_sequence_client(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object]
+) -> tuple[VertexGenerationClient, _SequenceModels]:
+    models = _SequenceModels(outcomes)
+
+    def fake_client(**kwargs: object) -> object:
+        return SimpleNamespace(models=models)
+
+    monkeypatch.setattr("hk_movie_rag.vertex_clients.genai.Client", fake_client)
+    return VertexGenerationClient("motionexpaiweb", "global"), models
+
+
+def _expected_metadata_fallback() -> GeneratedAnswer:
+    return GeneratedAnswer(
+        "《第一部》：上映日期：1988-01-02；導演：甲導演；演員：甲演員、乙演員；"
+        "類型：犯罪 / 動作；資料分級：S 級；pilot：是。[metadata:first]\n"
+        "《第二部》：上映日期：1992-03-04；導演：乙導演；演員：丙演員；"
+        "類型：喜劇；資料分級：A 級；pilot：否。[metadata:second]",
+        ("metadata:first", "metadata:second"),
+    )
 
 
 def test_recommendation_generation_uses_position_bound_items_and_server_owned_lines(
@@ -111,6 +215,134 @@ def test_recommendation_generation_uses_position_bound_items_and_server_owned_li
         item["properties"]["citation_id"]["enum"]
         for item in schema["properties"]["items"]["prefixItems"]
     ] == [["metadata:first"], ["metadata:second"]]
+
+
+def test_recommendation_provider_failure_uses_only_supplied_metadata_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, models = _capture_sequence_client(
+        monkeypatch, [RuntimeError("provider detail must not escape")]
+    )
+
+    result = client.generate_grounded(
+        "推薦兩部電影",
+        _fallback_evidence(),
+        mode="recommendation",
+        conversation_context=(),
+        required_citation_ids=("metadata:first", "metadata:second"),
+    )
+
+    assert result == _expected_metadata_fallback()
+    assert len(models.calls) == 1
+    assert not any(
+        forbidden in result.answer_markdown
+        for forbidden in ("口碑", "主題", "節奏", "適合", "五星", "觀眾")
+    )
+
+
+def test_invalid_recommendation_output_retries_once_then_uses_bound_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    swapped = {
+        "items": [
+            {"citation_id": "metadata:second", "reason": "錯配第一項"},
+            {"citation_id": "metadata:first", "reason": "錯配第二項"},
+        ]
+    }
+    client, models = _capture_sequence_client(monkeypatch, [swapped, swapped])
+
+    result = client.generate_grounded(
+        "推薦兩部電影",
+        _fallback_evidence(),
+        mode="recommendation",
+        conversation_context=(),
+        required_citation_ids=("metadata:first", "metadata:second"),
+    )
+
+    assert result == _expected_metadata_fallback()
+    assert len(models.calls) == 2
+    first_line, second_line = result.answer_markdown.splitlines()
+    assert first_line.startswith("《第一部》：上映日期：1988-01-02")
+    assert first_line.endswith("[metadata:first]")
+    assert second_line.startswith("《第二部》：上映日期：1992-03-04")
+    assert second_line.endswith("[metadata:second]")
+
+
+def test_invalid_recommendation_output_gets_one_bounded_retry_before_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invalid = {"items": [{"citation_id": "metadata:first", "reason": "少一項"}]}
+    valid = {
+        "items": [
+            {"citation_id": "metadata:first", "reason": "第二次輸出有效甲"},
+            {"citation_id": "metadata:second", "reason": "第二次輸出有效乙"},
+        ]
+    }
+    client, models = _capture_sequence_client(monkeypatch, [invalid, valid])
+
+    result = client.generate_grounded(
+        "推薦兩部電影",
+        _fallback_evidence(),
+        mode="recommendation",
+        conversation_context=(),
+        required_citation_ids=("metadata:first", "metadata:second"),
+    )
+
+    assert result == GeneratedAnswer(
+        "《第一部》：第二次輸出有效甲。[metadata:first]\n"
+        "《第二部》：第二次輸出有效乙。[metadata:second]",
+        ("metadata:first", "metadata:second"),
+    )
+    assert len(models.calls) == 2
+
+
+@pytest.mark.parametrize("mode", ["general", "deep_recommendation"])
+@pytest.mark.parametrize("failure_kind", ["provider", "invalid"])
+def test_general_and_deep_generation_fail_closed_without_metadata_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    failure_kind: str,
+) -> None:
+    if failure_kind == "provider":
+        outcome: object = RuntimeError("provider detail must not escape")
+    elif mode == "general":
+        outcome = {"unexpected": "payload"}
+    else:
+        outcome = {"items": []}
+    client, models = _capture_sequence_client(monkeypatch, [outcome])
+    passages = _fallback_evidence()[:1] if mode == "general" else _deep_evidence()
+    question = "香港電影資料" if mode == "general" else "分析第一部的視覺美學"
+    required_ids = () if mode == "general" else ("pdf:first:p1",)
+
+    with pytest.raises(VertexGenerationError):
+        client.generate_grounded(
+            question,
+            passages,
+            mode=mode,
+            conversation_context=(),
+            required_citation_ids=required_ids,
+        )
+
+    assert len(models.calls) == 1
+
+
+def test_recommendation_rejects_non_metadata_evidence_before_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, models = _capture_sequence_client(
+        monkeypatch, [RuntimeError("must not be called")]
+    )
+
+    with pytest.raises(VertexGenerationError, match="recommendation"):
+        client.generate_grounded(
+            "推薦一部電影",
+            _deep_evidence(),
+            mode="recommendation",
+            conversation_context=(),
+            required_citation_ids=("pdf:first:p1",),
+        )
+
+    assert models.calls == []
 
 
 @pytest.mark.parametrize(

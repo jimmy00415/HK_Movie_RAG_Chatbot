@@ -28,6 +28,8 @@ _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _GENERATION_TRANSIENT_STATUS_CODES = [408, 429, 500, 502, 503, 504]
 _MAX_ATTEMPTS = 5
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
+_MAX_RECOMMENDATION_OUTPUT_ATTEMPTS = 2
+_MAX_FALLBACK_METADATA_CHARACTERS = 120
 _SDK_RETRY_LOGGER = logging.getLogger("google_genai._api_client")
 _SDK_RETRY_LOGGER.setLevel(logging.WARNING)
 
@@ -240,6 +242,8 @@ class VertexGenerationClient:
             or (mode == "general" and required_citation_ids)
         ):
             raise VertexGenerationError("required citation IDs are invalid")
+        if mode == "recommendation":
+            _validate_metadata_recommendation_evidence(passages)
         contents = json.dumps(
             {
                 "answer_mode": mode,
@@ -274,39 +278,49 @@ class VertexGenerationClient:
             if is_recommendation
             else _GENERAL_GROUNDING_SYSTEM_PROMPT
         )
-        try:
-            response = self._client.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    response_mime_type="application/json",
-                    response_json_schema=response_schema,
-                    max_output_tokens=1024,
-                ),
+        fallback_enabled = mode == "recommendation"
+        output_attempts = _MAX_RECOMMENDATION_OUTPUT_ATTEMPTS if fallback_enabled else 1
+        for output_attempt in range(output_attempts):
+            retry_instruction = (
+                "\n上一次輸出未通過伺服器驗證；這是最後一次，必須完全符合 schema 與次序。"
+                if output_attempt
+                else ""
             )
-        except Exception:  # noqa: BLE001 - SDK/provider failures cross a redacted boundary
-            raise VertexGenerationError("grounded generation request failed") from None
-        payload = _generation_payload(response)
-        if is_recommendation:
-            return _validated_recommendation_payload(
-                payload,
-                passages,
-                required_citation_ids,
-            )
-        if set(payload) != {"answer_markdown", "citation_ids"}:
-            raise VertexGenerationError("generation response has unexpected JSON keys")
-        answer = payload.get("answer_markdown")
-        citation_ids = payload.get("citation_ids")
-        if not isinstance(answer, str) or not answer.strip():
-            raise VertexGenerationError("generation response has invalid answer_markdown")
-        if not isinstance(citation_ids, list) or not all(
-            isinstance(citation_id, str) and citation_id for citation_id in citation_ids
-        ):
-            raise VertexGenerationError("generation response has invalid citation_ids")
-        from .rag_query import GeneratedAnswer
-
-        return GeneratedAnswer(answer_markdown=answer, citation_ids=tuple(citation_ids))
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt + retry_instruction,
+                        response_mime_type="application/json",
+                        response_json_schema=response_schema,
+                        max_output_tokens=1024,
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - provider failures cross a redacted boundary
+                if fallback_enabled:
+                    return _metadata_recommendation_fallback(
+                        passages, required_citation_ids
+                    )
+                raise VertexGenerationError("grounded generation request failed") from None
+            try:
+                payload = _generation_payload(response)
+                if is_recommendation:
+                    return _validated_recommendation_payload(
+                        payload,
+                        passages,
+                        required_citation_ids,
+                    )
+                return _validated_general_payload(payload)
+            except VertexGenerationError:
+                if not fallback_enabled:
+                    raise
+                if output_attempt + 1 < output_attempts:
+                    continue
+                return _metadata_recommendation_fallback(
+                    passages, required_citation_ids
+                )
+        raise VertexGenerationError("grounded generation request failed")  # pragma: no cover
 
 
 def _recommendation_response_schema(
@@ -365,17 +379,7 @@ def _validated_recommendation_payload(
     passage_by_id = {passage.passage_id: passage for passage in passages}
     if len(passage_by_id) != len(passages):
         raise VertexGenerationError("recommendation evidence identity is invalid")
-    forbidden_identities = tuple(
-        identity
-        for passage in passages
-        for identity in (
-            passage.passage_id,
-            passage.movie_id,
-            _passage_movie_text(passage, "chinese_title"),
-            _passage_movie_text(passage, "english_title"),
-        )
-        if identity
-    )
+    forbidden_identities = _recommendation_identities(passages)
     lines: list[str] = []
     for raw_item, expected_citation_id in zip(
         raw_items, required_citation_ids, strict=True
@@ -417,6 +421,135 @@ def _validated_recommendation_payload(
     return GeneratedAnswer(
         answer_markdown="\n".join(lines),
         citation_ids=required_citation_ids,
+    )
+
+
+def _validated_general_payload(payload: Mapping[str, object]) -> GeneratedAnswer:
+    if set(payload) != {"answer_markdown", "citation_ids"}:
+        raise VertexGenerationError("generation response has unexpected JSON keys")
+    answer = payload.get("answer_markdown")
+    citation_ids = payload.get("citation_ids")
+    if not isinstance(answer, str) or not answer.strip():
+        raise VertexGenerationError("generation response has invalid answer_markdown")
+    if not isinstance(citation_ids, list) or not all(
+        isinstance(citation_id, str) and citation_id for citation_id in citation_ids
+    ):
+        raise VertexGenerationError("generation response has invalid citation_ids")
+    from .rag_query import GeneratedAnswer
+
+    return GeneratedAnswer(answer_markdown=answer, citation_ids=tuple(citation_ids))
+
+
+def _validate_metadata_recommendation_evidence(
+    passages: Sequence[EvidencePassage],
+) -> None:
+    movie_ids: set[str] = set()
+    for passage in passages:
+        if (
+            passage.source_kind != "movie_metadata"
+            or not passage.movie_id
+            or passage.movie.get("movie_id") != passage.movie_id
+            or passage.movie_id in movie_ids
+        ):
+            raise VertexGenerationError("recommendation evidence contract is invalid")
+        movie_ids.add(passage.movie_id)
+        _recommendation_title(passage)
+
+
+def _metadata_recommendation_fallback(
+    passages: Sequence[EvidencePassage],
+    required_citation_ids: tuple[str, ...],
+) -> GeneratedAnswer:
+    _validate_metadata_recommendation_evidence(passages)
+    passage_by_id = {passage.passage_id: passage for passage in passages}
+    if (
+        len(passage_by_id) != len(passages)
+        or tuple(passage_by_id) != required_citation_ids
+    ):
+        raise VertexGenerationError("recommendation fallback identity is invalid")
+    forbidden_identities = _recommendation_identities(passages)
+    lines: list[str] = []
+    for citation_id in required_citation_ids:
+        passage = passage_by_id.get(citation_id)
+        if passage is None:  # pragma: no cover - exact tuple equality proves membership
+            raise VertexGenerationError("recommendation fallback identity is invalid")
+        title = _recommendation_title(passage)
+        reason = _metadata_recommendation_reason(passage, forbidden_identities)
+        lines.append(f"《{title}》：{reason}。[{citation_id}]")
+    from .rag_query import GeneratedAnswer
+
+    return GeneratedAnswer(
+        answer_markdown="\n".join(lines),
+        citation_ids=required_citation_ids,
+    )
+
+
+def _metadata_recommendation_reason(
+    passage: EvidencePassage,
+    forbidden_identities: Sequence[str],
+) -> str:
+    facts: list[str] = []
+    release_date = _passage_movie_text(passage, "release_date").strip()
+    if re.fullmatch(r"(?:18|19|20)\d{2}(?:-\d{2}-\d{2})?", release_date):
+        facts.append(f"上映日期：{release_date}")
+    for key, label in (
+        ("director", "導演"),
+        ("cast", "演員"),
+        ("genre", "類型"),
+    ):
+        value = _safe_fallback_metadata_text(
+            _passage_movie_text(passage, key), forbidden_identities
+        )
+        if value is not None:
+            facts.append(f"{label}：{value}")
+    tier = passage.movie.get("tier")
+    if tier in {"S", "A", "B"}:
+        facts.append(f"資料分級：{tier} 級")
+    pilot_movie = passage.movie.get("pilot_movie")
+    if isinstance(pilot_movie, bool):
+        facts.append(f"pilot：{'是' if pilot_movie else '否'}")
+
+    selected: list[str] = []
+    for fact in facts:
+        candidate = "；".join((*selected, fact))
+        if len(candidate) <= _MAX_RECOMMENDATION_REASON_CHARACTERS:
+            selected.append(fact)
+    if not selected:
+        raise VertexGenerationError("recommendation fallback metadata is insufficient")
+    return "；".join(selected)
+
+
+def _safe_fallback_metadata_text(
+    value: str,
+    forbidden_identities: Sequence[str],
+) -> str | None:
+    normalized = value.strip()
+    if (
+        not normalized
+        or len(normalized) > _MAX_FALLBACK_METADATA_CHARACTERS
+        or any(character.isspace() and character != " " for character in normalized)
+        or any(character in normalized for character in "[]《》")
+        or has_forbidden_identity_controls(normalized)
+        or _contains_uri_or_path(normalized)
+        or contains_adversarial_identity(normalized, forbidden_identities)
+    ):
+        return None
+    return normalized
+
+
+def _recommendation_identities(
+    passages: Sequence[EvidencePassage],
+) -> tuple[str, ...]:
+    return tuple(
+        identity
+        for passage in passages
+        for identity in (
+            passage.passage_id,
+            passage.movie_id,
+            _passage_movie_text(passage, "chinese_title"),
+            _passage_movie_text(passage, "english_title"),
+        )
+        if identity
     )
 
 
