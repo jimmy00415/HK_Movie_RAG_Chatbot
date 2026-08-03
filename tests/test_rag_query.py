@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +20,7 @@ from hk_movie_rag.rag_query import (
     GroundingError,
     QueryService,
     QueryValidationError,
+    _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
 )
@@ -2422,11 +2423,284 @@ def test_comedy_recommendation_selects_requested_count_and_requires_all_citation
     ]
     assert "不能提供沒有深度文檔" not in result.answer_markdown
     assert repository.recommendation_calls[0].genres == ("喜劇",)
+    assert repository.recommendation_calls[0].scope_label == "metadata"
     assert generator.calls[0][2:] == (
         "recommendation",
         (),
         ("metadata:comedy-s", "metadata:comedy-a", "metadata:comedy-b"),
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "question",
+        "chinese_title",
+        "director",
+        "cast",
+        "genre",
+        "expected_reason",
+    ),
+    [
+        (
+            "推薦1部關於兄弟情的香港電影",
+            "兄弟新篇",
+            "測試導演",
+            "測試演員",
+            "劇情 / 動作",
+            "只因片名命中受控關鍵詞而入選；這不證明其劇情或主題包含相關元素。",
+        ),
+        (
+            "推薦1部女性導演的香港電影",
+            "城市故事",
+            "許鞍華",
+            "測試演員",
+            "劇情",
+            "導演欄位命中 Release 受控女性導演名單；這只基於欄位中的精確姓名匹配。",
+        ),
+        (
+            "想找一部由女演員擔綱主角的劇情片。",
+            "歲月故事",
+            "測試導演",
+            "張曼玉、測試演員",
+            "劇情",
+            (
+                "演員欄位命中 Release 受控女性演員名單；"
+                "這只證明卡司欄位的精確姓名匹配，不代表她擔任主角。"
+            ),
+        ),
+        (
+            "推薦1部適合全家觀看的港片",
+            "歡樂一家",
+            "測試導演",
+            "測試演員",
+            "家庭 / 喜劇",
+            (
+                "Release 類型欄位含「家庭」；"
+                "這不是年齡分級，也不證明適合所有兒童。"
+            ),
+        ),
+    ],
+    ids=[
+        "title-keyword-proxy",
+        "controlled-female-directors",
+        "controlled-female-actors",
+        "family-genre-proxy",
+    ],
+)
+def test_scoped_recommendations_use_server_evidence_without_vertex(
+    question: str,
+    chinese_title: str,
+    director: str,
+    cast: str,
+    genre: str,
+    expected_reason: str,
+) -> None:
+    passage = _passage(
+        "metadata:scoped",
+        "scoped",
+        chinese_title=chinese_title,
+        english_title="Scoped Film",
+        director=director,
+        cast=cast,
+        genre=genre,
+    )
+    passage["body"] = "不可用自由文本：口碑極佳、主題深刻、節奏明快、適合兒童。"
+    service, repository, _, generator = _service([passage], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == (
+        f"《{chinese_title}》：{expected_reason}[metadata:scoped]"
+    )
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:scoped"
+    ]
+    assert [movie.movie_id for movie in result.movies] == ["scoped"]
+    assert generator.calls == []
+    assert repository.calls == []
+    assert repository.recommendation_calls[0].scope_label != "metadata"
+    assert "口碑極佳" not in result.answer_markdown
+    assert "節奏明快" not in result.answer_markdown
+
+
+@pytest.mark.parametrize(
+    ("question", "chinese_title", "director", "cast", "genre"),
+    [
+        (
+            "推薦1部關於兄弟情的香港電影",
+            "無關片名",
+            "測試導演",
+            "測試演員",
+            "劇情",
+        ),
+        (
+            "推薦1部女性導演的香港電影",
+            "城市故事",
+            "不在名單的導演",
+            "測試演員",
+            "劇情",
+        ),
+        (
+            "想找一部由女演員擔綱主角的劇情片。",
+            "歲月故事",
+            "測試導演",
+            "不在名單的演員",
+            "劇情",
+        ),
+        (
+            "推薦1部適合全家觀看的港片",
+            "歡樂一家",
+            "測試導演",
+            "測試演員",
+            "喜劇",
+        ),
+    ],
+    ids=[
+        "title-term-mismatch",
+        "director-group-mismatch",
+        "actor-group-mismatch",
+        "family-genre-mismatch",
+    ],
+)
+def test_scoped_recommendations_fail_closed_on_mismatched_evidence(
+    question: str,
+    chinese_title: str,
+    director: str,
+    cast: str,
+    genre: str,
+) -> None:
+    passage = _passage(
+        "metadata:mismatch",
+        "mismatch",
+        chinese_title=chinese_title,
+        english_title="Mismatch Film",
+        director=director,
+        cast=cast,
+        genre=genre,
+    )
+    service, _, _, generator = _service([passage], "must not be used", ())
+
+    with pytest.raises(GroundingError, match="scoped recommendation"):
+        service.answer(question)
+
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize("mutation", ["unknown-scope", "unknown-term", "unknown-group"])
+def test_deterministic_scoped_answer_rejects_unknown_plan_authority(
+    mutation: str,
+) -> None:
+    passage = _evidence_from_record(
+        _passage(
+            "metadata:authority",
+            "authority",
+            chinese_title="兄弟篇",
+            english_title="Brothers",
+            genre="劇情",
+        )
+    )
+    plan = RecommendationPlan(
+        requested_count=1,
+        genres=("劇情",),
+        tier=None,
+        year_from=None,
+        year_to=None,
+        diversify_decades=False,
+        continuation=False,
+        excluded_movie_ids=(),
+        context_text="受控測試",
+        title_terms_any=("兄弟",),
+        scope_label="title_keyword_proxy",
+    )
+    if mutation == "unknown-scope":
+        plan = replace(plan, scope_label="unknown")  # type: ignore[arg-type]
+    elif mutation == "unknown-term":
+        plan = replace(plan, title_terms_any=("未受控詞",))
+    else:
+        plan = replace(
+            plan,
+            title_terms_any=(),
+            credit_group_id="missing_group",
+            credit_role="director",
+            credit_exact_names=("測試導演",),
+            scope_label="controlled_credit_group",
+        )
+
+    with pytest.raises(GroundingError, match="scoped recommendation"):
+        _deterministic_scoped_recommendation(
+            plan,
+            (passage,),
+            ("metadata:authority",),
+        )
+
+
+def test_metadata_scope_cannot_hide_scoped_plan_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    malformed_plan = RecommendationPlan(
+        requested_count=1,
+        genres=("劇情",),
+        tier=None,
+        year_from=None,
+        year_to=None,
+        diversify_decades=False,
+        continuation=False,
+        excluded_movie_ids=(),
+        context_text="推薦一部電影",
+        genres_any=("劇情", "動作", "犯罪"),
+        title_terms_any=("兄弟", "手足"),
+        scope_label="metadata",
+    )
+    monkeypatch.setattr(
+        "hk_movie_rag.rag_query.plan_recommendation",
+        lambda question, history: malformed_plan,
+    )
+    passage = _passage(
+        "metadata:hidden-scope",
+        "hidden-scope",
+        chinese_title="兄弟篇",
+        english_title="Brothers",
+        genre="劇情",
+    )
+    service, _, _, generator = _service(
+        [passage],
+        "《兄弟篇》：模型理由。[metadata:hidden-scope]",
+        ("metadata:hidden-scope",),
+    )
+
+    with pytest.raises(GroundingError, match="recommendation scope"):
+        service.answer("推薦一部電影")
+
+    assert generator.calls == []
+
+
+def test_scoped_recommendation_continuation_preserves_scope_without_vertex() -> None:
+    passage = _passage(
+        "metadata:new-zombie",
+        "new-zombie",
+        chinese_title="殭屍新篇",
+        english_title="New Zombie",
+        genre="恐怖 / 喜劇",
+    )
+    passage["body"] = "不可用自由文本：這是一部節奏明快的佳作。"
+    service, repository, _, generator = _service([passage], "must not be used", ())
+    history = (
+        ConversationExchange(
+            "推薦1部香港殭屍電影",
+            "上一輪回答。",
+            ("old-zombie",),
+        ),
+    )
+
+    result = service.answer("還有別的嗎？", history)
+
+    assert "只因片名命中受控關鍵詞" in result.answer_markdown
+    assert "不證明其劇情或主題" in result.answer_markdown
+    assert generator.calls == []
+    plan = repository.recommendation_calls[0]
+    assert plan.scope_label == "title_keyword_proxy"
+    assert plan.title_terms_any == ("殭屍", "僵屍")
+    assert plan.excluded_movie_ids == ("old-zombie",)
 
 
 def test_representative_1980s_police_crime_query_uses_structured_metadata() -> None:

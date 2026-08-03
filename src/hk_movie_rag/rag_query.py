@@ -31,6 +31,8 @@ from .retrieval import (
     _effective_recommendation_constraints,
     _merged_recommendation_constraints,
     _question_constraints,
+    controlled_credit_group,
+    controlled_title_policy,
     explicit_movie_id_intent_position,
     explicit_title_intent_position,
     has_explicit_nonmovie_object_term,
@@ -807,13 +809,21 @@ class QueryService:
             required_citation_ids = tuple(
                 passage.passage_id for passage in evidence
             )
-            generated = self.generator.generate_grounded(
-                normalized,
-                evidence,
-                mode="recommendation",
-                conversation_context=conversation_context,
-                required_citation_ids=required_citation_ids,
-            )
+            if recommendation_plan.scope_label == "metadata":
+                _validate_metadata_recommendation_scope(recommendation_plan)
+                generated = self.generator.generate_grounded(
+                    normalized,
+                    evidence,
+                    mode="recommendation",
+                    conversation_context=conversation_context,
+                    required_citation_ids=required_citation_ids,
+                )
+            else:
+                generated = _deterministic_scoped_recommendation(
+                    recommendation_plan,
+                    evidence,
+                    required_citation_ids,
+                )
             answer_markdown, citation_ids = _validated_generated_answer(
                 generated,
                 evidence,
@@ -1180,6 +1190,167 @@ def _selected_recommendation_evidence(
         if len(selected) == plan.requested_count:
             break
     return tuple(selected)
+
+
+def _deterministic_scoped_recommendation(
+    plan: RecommendationPlan,
+    evidence: Sequence[EvidencePassage],
+    required_citation_ids: tuple[str, ...],
+) -> GeneratedAnswer:
+    """Build bounded proxy disclosures from structured movie fields, never passage body."""
+    _validate_scoped_plan_authority(plan)
+    passage_ids = tuple(passage.passage_id for passage in evidence)
+    movie_ids = tuple(passage.movie_id for passage in evidence)
+    if (
+        not evidence
+        or len(evidence) != plan.requested_count
+        or not isinstance(required_citation_ids, tuple)
+        or required_citation_ids != passage_ids
+        or len(set(passage_ids)) != len(passage_ids)
+        or len(set(movie_ids)) != len(movie_ids)
+    ):
+        raise GroundingError("scoped recommendation identity is invalid")
+
+    lines: list[str] = []
+    for passage, citation_id in zip(evidence, required_citation_ids, strict=True):
+        if (
+            passage.source_kind != "movie_metadata"
+            or _movie_text(passage.movie, "movie_id") != passage.movie_id
+            or passage.movie_id in plan.excluded_movie_ids
+            or not _scoped_evidence_matches_common_constraints(passage.movie, plan)
+        ):
+            raise GroundingError("scoped recommendation evidence is invalid")
+        title = _recommendation_evidence_title(passage)
+        reason = _scoped_recommendation_reason(plan, passage.movie)
+        lines.append(f"《{title}》：{reason}[{citation_id}]")
+    return GeneratedAnswer(
+        answer_markdown="\n".join(lines),
+        citation_ids=required_citation_ids,
+    )
+
+
+def _validate_scoped_plan_authority(plan: RecommendationPlan) -> None:
+    if not isinstance(plan, RecommendationPlan):
+        raise GroundingError("scoped recommendation plan is invalid")
+    if plan.scope_label == "title_keyword_proxy":
+        title_policy = controlled_title_policy(plan.title_terms_any)
+        if (
+            title_policy is None
+            or plan.genres_all != title_policy[0]
+            or plan.genres_any != title_policy[1]
+            or plan.credit_group_id is not None
+            or plan.credit_role is not None
+            or plan.credit_exact_names
+        ):
+            raise GroundingError("scoped recommendation title authority is invalid")
+        return
+    if plan.scope_label == "controlled_credit_group":
+        authority = (
+            controlled_credit_group(plan.credit_group_id)
+            if isinstance(plan.credit_group_id, str)
+            else None
+        )
+        if (
+            authority is None
+            or plan.title_terms_any
+            or plan.credit_role != authority[0]
+            or plan.credit_exact_names != authority[1]
+            or plan.credit_group_id
+            not in {"female_directors_v1", "female_actors_v1"}
+        ):
+            raise GroundingError("scoped recommendation credit authority is invalid")
+        return
+    if plan.scope_label == "family_genre_proxy":
+        if (
+            plan.genres_all != ("家庭",)
+            or plan.genres_any
+            or plan.title_terms_any
+            or plan.credit_group_id is not None
+            or plan.credit_role is not None
+            or plan.credit_exact_names
+        ):
+            raise GroundingError("scoped recommendation family authority is invalid")
+        return
+    raise GroundingError("scoped recommendation scope is invalid")
+
+
+def _validate_metadata_recommendation_scope(plan: RecommendationPlan) -> None:
+    if (
+        plan.scope_label != "metadata"
+        or plan.title_terms_any
+        or plan.credit_group_id is not None
+        or plan.credit_role is not None
+        or plan.credit_exact_names
+    ):
+        raise GroundingError("recommendation scope is invalid")
+
+
+def _scoped_evidence_matches_common_constraints(
+    movie: Mapping[str, object], plan: RecommendationPlan
+) -> bool:
+    genre_tokens = _metadata_tokens(_movie_text(movie, "genre"))
+    if not set(plan.genres_all).issubset(genre_tokens):
+        return False
+    if plan.genres_any and not set(plan.genres_any).intersection(genre_tokens):
+        return False
+    if plan.tier is not None and _movie_text(movie, "tier") != plan.tier:
+        return False
+    if not _matches_person_constraint(movie, plan):
+        return False
+    if plan.year_from is None and plan.year_to is None:
+        return True
+    release_date = _movie_text(movie, "release_date")
+    if re.fullmatch(r"\d{4}(?:-\d{2}-\d{2})?", release_date) is None:
+        return False
+    release_year = int(release_date[:4])
+    return not (
+        plan.year_from is not None
+        and release_year < plan.year_from
+        or plan.year_to is not None
+        and release_year > plan.year_to
+    )
+
+
+def _scoped_recommendation_reason(
+    plan: RecommendationPlan, movie: Mapping[str, object]
+) -> str:
+    if plan.scope_label == "title_keyword_proxy":
+        title = _movie_text(movie, "chinese_title")
+        if not title or not any(term in title for term in plan.title_terms_any):
+            raise GroundingError("scoped recommendation title evidence is invalid")
+        return "只因片名命中受控關鍵詞而入選；這不證明其劇情或主題包含相關元素。"
+
+    if plan.scope_label == "controlled_credit_group":
+        field = "director" if plan.credit_role == "director" else "cast"
+        if not set(plan.credit_exact_names).intersection(
+            _metadata_tokens(_movie_text(movie, field))
+        ):
+            raise GroundingError("scoped recommendation credit evidence is invalid")
+        if plan.credit_group_id == "female_directors_v1":
+            return (
+                "導演欄位命中 Release 受控女性導演名單；"
+                "這只基於欄位中的精確姓名匹配。"
+            )
+        if plan.credit_group_id == "female_actors_v1":
+            return (
+                "演員欄位命中 Release 受控女性演員名單；"
+                "這只證明卡司欄位的精確姓名匹配，不代表她擔任主角。"
+            )
+        raise GroundingError("scoped recommendation credit group is invalid")
+
+    if plan.scope_label == "family_genre_proxy":
+        if "家庭" not in _metadata_tokens(_movie_text(movie, "genre")):
+            raise GroundingError("scoped recommendation family evidence is invalid")
+        return "Release 類型欄位含「家庭」；這不是年齡分級，也不證明適合所有兒童。"
+    raise GroundingError("scoped recommendation scope is invalid")
+
+
+def _metadata_tokens(value: str) -> set[str]:
+    return {
+        token.strip()
+        for token in re.split(r"[、,，/;；]", value)
+        if token.strip()
+    }
 
 
 def _deep_recommendation_plan(
