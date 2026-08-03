@@ -94,6 +94,7 @@ class FakeRepository:
     embedding_dimension: int = 768
     calls: list[dict[str, object]] = field(default_factory=list)
     recommendation_calls: list[RecommendationPlan] = field(default_factory=list)
+    recommendation_total_matches: int | None = None
     state_calls: list[str] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
@@ -134,7 +135,12 @@ class FakeRepository:
         plan: RecommendationPlan,
     ) -> RecommendationSearch:
         self.recommendation_calls.append(plan)
-        return RecommendationSearch(tuple(self.passages), len(self.passages))
+        total_matches = (
+            len(self.passages)
+            if self.recommendation_total_matches is None
+            else self.recommendation_total_matches
+        )
+        return RecommendationSearch(tuple(self.passages), total_matches)
 
 
 @dataclass
@@ -901,6 +907,70 @@ def test_new_recommendation_does_not_inherit_unstated_old_filters() -> None:
     assert plan.excluded_movie_ids == ()
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "喜劇電影有哪些常見主題？",
+        "列出動作電影的視覺美學風格",
+        "犯罪片有哪些典型敘事手法？",
+    ],
+)
+def test_genre_qualified_deep_analysis_stays_on_generic_fail_closed_path(
+    question: str,
+) -> None:
+    """Breaks if list words route unsupported thematic claims as recommendations."""
+    assert retrieval.plan_recommendation(question, ()) is None
+    passage = _passage(
+        "metadata:genre-result",
+        "genre-result",
+        chinese_title="類型片",
+        english_title="Genre Film",
+        genre="喜劇",
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        "目前只有結構化電影資料，不能提供沒有深度文檔支持的分析。"
+        "[metadata:genre-result]",
+        ("metadata:genre-result",),
+    )
+
+    result = service.answer(question)
+
+    assert "不能提供沒有深度文檔支持的分析" in result.answer_markdown
+    assert len(repository.calls) == 1
+    assert repository.recommendation_calls == []
+    assert generator.calls[0][2] == "general"
+
+
+def test_explicit_recommendation_can_contain_aesthetic_wording_without_deep_routing() -> None:
+    plan = retrieval.plan_recommendation("推薦3部視覺風格鮮明的喜劇電影", ())
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+
+
+def test_continuation_chain_reconstructs_filters_and_accumulates_exclusions() -> None:
+    """Breaks if the newest continuation erases constraints from the original request."""
+    history = (
+        ConversationExchange(
+            "推薦3部1980年代S級喜劇", "第一輪。", ("a", "b", "c")
+        ),
+        ConversationExchange(
+            "還有別的喜劇嗎？", "第二輪。", ("d", "e", "f")
+        ),
+    )
+
+    plan = retrieval.plan_recommendation("再來", history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("a", "b", "c", "d", "e", "f")
+
+
 def test_title_s_storm_is_not_misread_as_an_s_tier_recommendation() -> None:
     """Breaks if any title beginning with S is interpreted as the literal S tier."""
     assert retrieval.plan_recommendation("S风暴是什么电影？", ()) is None
@@ -1108,10 +1178,32 @@ def test_zero_recommendation_matches_does_not_fall_back_to_vector_search() -> No
 
     assert "沒有符合目前條件的結果" in result.answer_markdown
     assert "喜劇" in result.answer_markdown
+    assert "0 個符合結果" in result.answer_markdown
+    assert "0 部可用候選" in result.answer_markdown
+    assert "3 部" in result.answer_markdown
     assert result.citations == ()
     assert result.movies == ()
     assert len(repository.recommendation_calls) == 1
     assert repository.calls == []
+    assert generator.calls == []
+
+
+def test_partial_recommendation_matches_return_counts_without_generation_or_cards() -> None:
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage("metadata:second", "second", chinese_title="第二部", english_title="Second"),
+    ]
+    service, repository, _, generator = _service(passages, "must not be used", ())
+    repository.recommendation_total_matches = 5
+
+    result = service.answer("推薦3部喜劇電影")
+
+    assert "5 個符合結果" in result.answer_markdown
+    assert "2 部可用候選" in result.answer_markdown
+    assert "3 部" in result.answer_markdown
+    assert "喜劇" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
     assert generator.calls == []
 
 
@@ -1161,7 +1253,10 @@ def test_generic_movie_word_never_exact_matches_one_character_title() -> None:
     )
 
     assert _exact_target_movie_ids("請列出三部喜劇電影", evidence) == ()
-    assert _exact_target_movie_ids("《影》的導演是誰？", evidence) == ("ying",)
+    for left, right in (("《", "》"), ("「", "」"), ("『", "』"), ("【", "】")):
+        assert _exact_target_movie_ids(f"{left}影{right}的導演是誰？", evidence) == (
+            "ying",
+        )
     assert _exact_target_movie_ids("影", evidence) == ("ying",)
 
 
@@ -1365,9 +1460,21 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "exact_position" in call.sql
     assert "payload ->> 'chinese_title'" in call.sql
     assert "char_length" in call.sql
-    assert "concat('《'" in call.sql
+    assert call.sql.count("concat(%s, normalized_title.chinese_title, %s)") == 4
     assert "replace" in call.sql
-    assert "'风', '風'" in call.sql
+    assert retrieval.TITLE_DELIMITERS == (
+        ("《", "》"),
+        ("「", "」"),
+        ("『", "』"),
+        ("【", "】"),
+    )
+    for replacement in retrieval.TITLE_NORMALIZATION_REPLACEMENTS:
+        assert replacement[0] in call.params
+        assert replacement[1] in call.params
+    for delimiters in retrieval.TITLE_DELIMITERS:
+        assert delimiters[0] in call.params
+        assert delimiters[1] in call.params
+    assert call.sql.count("%s") == len(call.params)
     assert "quality_status" in call.sql
     assert "asset.is_primary" in call.sql
     assert "asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql

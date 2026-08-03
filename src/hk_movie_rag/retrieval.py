@@ -77,6 +77,30 @@ _CONTINUATION_WORDS = (
     "another",
     "different ones",
 )
+_DEEP_ANALYSIS_WORDS = (
+    "主題",
+    "主题",
+    "敘事",
+    "叙事",
+    "美學",
+    "美学",
+    "視覺",
+    "视觉",
+    "風格",
+    "风格",
+    "攝影",
+    "摄影",
+    "色彩",
+    "燈光",
+    "灯光",
+    "角色塑造",
+    "象徵",
+    "象征",
+    "寓意",
+    "表達",
+    "表达",
+    "手法",
+)
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
 )
@@ -111,6 +135,42 @@ _CHINESE_NUMBERS = {
     "九": 9,
     "十": 10,
 }
+TITLE_NORMALIZATION_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("风", "風"),
+    ("级", "級"),
+    ("还", "還"),
+    ("别", "別"),
+    ("荐", "薦"),
+    ("后", "後"),
+    ("剧", "劇"),
+    ("动", "動"),
+    ("爱", "愛"),
+    ("惊", "驚"),
+    ("悬", "懸"),
+    ("险", "險"),
+    ("战", "戰"),
+    ("纪", "紀"),
+    ("录", "錄"),
+    ("传", "傳"),
+    ("侠", "俠"),
+    ("装", "裝"),
+    ("画", "畫"),
+    ("无", "無"),
+    ("间", "間"),
+    ("导", "導"),
+    ("视", "視"),
+    ("觉", "覺"),
+    ("叙", "敘"),
+    ("学", "學"),
+    ("题", "題"),
+)
+TITLE_DELIMITERS: tuple[tuple[str, str], ...] = (
+    ("《", "》"),
+    ("「", "」"),
+    ("『", "』"),
+    ("【", "】"),
+)
+_TITLE_TRANSLATION_TABLE = str.maketrans(dict(TITLE_NORMALIZATION_REPLACEMENTS))
 
 
 @dataclass(frozen=True)
@@ -150,6 +210,8 @@ class _QuestionConstraints:
     diversify_decades: bool
     continuation: bool
     recommendation_intent: bool
+    explicit_recommendation: bool
+    deep_analysis_intent: bool
 
 
 def plan_recommendation(
@@ -161,8 +223,10 @@ def plan_recommendation(
         return None
     bounded_history = tuple(history)[-4:]
     current = _question_constraints(normalized)
+    if current.deep_analysis_intent and not current.explicit_recommendation:
+        return None
     previous = (
-        _newest_recommendation_constraints(bounded_history)
+        _effective_recommendation_constraints(bounded_history)
         if current.continuation
         else None
     )
@@ -171,23 +235,8 @@ def plan_recommendation(
     ):
         return None
 
-    requested_count = (
-        current.requested_count
-        if current.requested_count is not None
-        else previous.requested_count
-        if previous is not None and previous.requested_count is not None
-        else _DEFAULT_RECOMMENDATION_COUNT
-    )
-    genres = current.genres or (previous.genres if previous is not None else ())
-    tier = current.tier if current.tier is not None else previous.tier if previous else None
-    if current.has_year_constraint:
-        year_from, year_to = current.year_from, current.year_to
-    elif previous is not None:
-        year_from, year_to = previous.year_from, previous.year_to
-    else:
-        year_from, year_to = None, None
-    diversify_decades = current.diversify_decades or bool(
-        previous and previous.diversify_decades
+    effective = _merged_recommendation_constraints(
+        current, previous if current.continuation else None
     )
     continuation = current.continuation
     excluded_movie_ids: tuple[str, ...] = ()
@@ -203,26 +252,68 @@ def plan_recommendation(
         [*(exchange.question.strip() for exchange in bounded_history), normalized]
     )
     return RecommendationPlan(
-        requested_count=max(1, min(_MAX_RECOMMENDATION_COUNT, requested_count)),
-        genres=genres,
-        tier=tier,
-        year_from=year_from,
-        year_to=year_to,
-        diversify_decades=diversify_decades,
+        requested_count=effective.requested_count or _DEFAULT_RECOMMENDATION_COUNT,
+        genres=effective.genres,
+        tier=effective.tier,
+        year_from=effective.year_from,
+        year_to=effective.year_to,
+        diversify_decades=effective.diversify_decades,
         continuation=continuation,
         excluded_movie_ids=excluded_movie_ids,
         context_text=context_text,
     )
 
 
-def _newest_recommendation_constraints(
+def _effective_recommendation_constraints(
     history: Sequence[ConversationExchange],
 ) -> _QuestionConstraints | None:
-    for exchange in reversed(history):
+    effective: _QuestionConstraints | None = None
+    for exchange in history:
         constraints = _question_constraints(exchange.question)
-        if constraints.recommendation_intent:
-            return constraints
-    return None
+        if constraints.deep_analysis_intent and not constraints.explicit_recommendation:
+            continue
+        if not constraints.recommendation_intent:
+            continue
+        effective = _merged_recommendation_constraints(
+            constraints, effective if constraints.continuation else None
+        )
+    return effective
+
+
+def _merged_recommendation_constraints(
+    current: _QuestionConstraints, previous: _QuestionConstraints | None
+) -> _QuestionConstraints:
+    requested_count = (
+        current.requested_count
+        if current.requested_count is not None
+        else previous.requested_count
+        if previous is not None and previous.requested_count is not None
+        else _DEFAULT_RECOMMENDATION_COUNT
+    )
+    requested_count = max(1, min(_MAX_RECOMMENDATION_COUNT, requested_count))
+    genres = current.genres or (previous.genres if previous is not None else ())
+    tier = current.tier if current.tier is not None else previous.tier if previous else None
+    if current.has_year_constraint:
+        year_from, year_to = current.year_from, current.year_to
+    elif previous is not None:
+        year_from, year_to = previous.year_from, previous.year_to
+    else:
+        year_from, year_to = None, None
+    return _QuestionConstraints(
+        requested_count=requested_count,
+        genres=genres,
+        tier=tier,
+        year_from=year_from,
+        year_to=year_to,
+        has_year_constraint=current.has_year_constraint
+        or bool(previous and previous.has_year_constraint),
+        diversify_decades=current.diversify_decades
+        or bool(previous and previous.diversify_decades),
+        continuation=current.continuation,
+        recommendation_intent=True,
+        explicit_recommendation=current.explicit_recommendation,
+        deep_analysis_intent=current.deep_analysis_intent,
+    )
 
 
 def _question_constraints(question: str) -> _QuestionConstraints:
@@ -246,11 +337,14 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     has_list_word = any(word in folded for word in _LIST_WORDS)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
     has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
+    deep_analysis_intent = any(word in folded for word in _DEEP_ANALYSIS_WORDS)
     recommendation_intent = (
         has_recommendation_word
         or (has_list_word and (has_movie_word or has_filter))
         or (continuation and (has_movie_word or has_filter))
     )
+    if deep_analysis_intent and not has_recommendation_word:
+        recommendation_intent = False
     return _QuestionConstraints(
         requested_count=requested_count,
         genres=genres,
@@ -261,6 +355,8 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         diversify_decades=diversify_decades,
         continuation=continuation,
         recommendation_intent=recommendation_intent,
+        explicit_recommendation=has_recommendation_word,
+        deep_analysis_intent=deep_analysis_intent,
     )
 
 
@@ -298,3 +394,20 @@ def _year_constraints(question: str) -> tuple[int | None, int | None, bool]:
         year = int(match.group("year"))
         return year, year, True
     return None, None, False
+
+
+def normalize_title_text(text: str) -> str:
+    """Normalize only the conservative title characters shared with SQL ranking."""
+    return text.casefold().translate(_TITLE_TRANSLATION_TABLE)
+
+
+def sql_title_normalization(
+    sql_expression: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Build a parameterized SQL expression equivalent to :func:`normalize_title_text`."""
+    normalized = f"lower({sql_expression})"
+    parameters: list[str] = []
+    for simplified, traditional in TITLE_NORMALIZATION_REPLACEMENTS:
+        normalized = f"replace({normalized}, %s, %s)"
+        parameters.extend((simplified, traditional))
+    return normalized, tuple(parameters)

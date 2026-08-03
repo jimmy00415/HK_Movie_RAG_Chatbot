@@ -9,9 +9,11 @@ from typing import Literal, Protocol
 from urllib.parse import quote
 
 from .retrieval import (
+    TITLE_DELIMITERS,
     ConversationExchange,
     RecommendationPlan,
     RecommendationSearch,
+    normalize_title_text,
     plan_recommendation,
 )
 
@@ -228,35 +230,6 @@ _PATH_REFERENCE = re.compile(
     r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+"
 )
 _HTML_LINK = re.compile(r"(?is)<\s*a\b[^>]*>|\b(?:href|src)\s*=")
-_SIMPLIFIED_TO_TRADITIONAL = str.maketrans(
-    {
-        "风": "風",
-        "级": "級",
-        "还": "還",
-        "别": "別",
-        "荐": "薦",
-        "后": "後",
-        "剧": "劇",
-        "动": "動",
-        "爱": "愛",
-        "惊": "驚",
-        "悬": "懸",
-        "险": "險",
-        "战": "戰",
-        "纪": "紀",
-        "录": "錄",
-        "传": "傳",
-        "侠": "俠",
-        "装": "裝",
-        "画": "畫",
-        "无": "無",
-        "间": "間",
-        "导": "導",
-        "演": "演",
-    }
-)
-
-
 class QueryValidationError(ValueError):
     """Raised when a user question is outside the bounded demo contract."""
 
@@ -432,9 +405,13 @@ class QueryService:
             evidence = _selected_recommendation_evidence(
                 recommendation_search, recommendation_plan
             )
-            if not evidence:
+            if len(evidence) < recommendation_plan.requested_count:
                 return ChatAnswer(
-                    answer_markdown=_no_recommendation_matches(recommendation_plan),
+                    answer_markdown=_insufficient_recommendation_matches(
+                        recommendation_plan,
+                        total_matches=recommendation_search.total_matches,
+                        available_count=len(evidence),
+                    ),
                     citations=(),
                     movies=(),
                 )
@@ -636,7 +613,9 @@ def _movie_decade(movie: Mapping[str, object]) -> int | None:
     return int(release_date[:4]) // 10 * 10
 
 
-def _no_recommendation_matches(plan: RecommendationPlan) -> str:
+def _insufficient_recommendation_matches(
+    plan: RecommendationPlan, *, total_matches: int, available_count: int
+) -> str:
     constraints: list[str] = []
     constraints.extend(plan.genres)
     if plan.tier is not None:
@@ -648,7 +627,16 @@ def _no_recommendation_matches(plan: RecommendationPlan) -> str:
     elif plan.year_to is not None:
         constraints.append(f"{plan.year_to}年以前")
     detail = "、".join(constraints) or "目前條件"
-    return f"沒有符合目前條件的結果（{detail}）。可嘗試放寬其中一項條件。"
+    prefix = (
+        "沒有符合目前條件的結果"
+        if total_matches == 0
+        else "符合目前條件的結果不足"
+    )
+    return (
+        f"{prefix}：目前條件共有 {total_matches} 個符合結果，本次有 "
+        f"{available_count} 部可用候選，少於要求的 {plan.requested_count} 部"
+        f"（{detail}）。可嘗試放寬其中一項條件。"
+    )
 
 
 def _evidence_order(
@@ -1049,7 +1037,7 @@ def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
             return 0
         positions = [
             position
-            for left, right in (("《", "》"), ("「", "」"), ("『", "』"), ("【", "】"))
+            for left, right in TITLE_DELIMITERS
             if (
                 position := normalized_question.find(
                     f"{left}{normalized_term}{right}"
@@ -1062,7 +1050,7 @@ def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
 
 
 def _normalized_domain_text(text: str) -> str:
-    return text.casefold().translate(_SIMPLIFIED_TO_TRADITIONAL)
+    return normalize_title_text(text)
 
 
 def _is_cjk(text: str) -> bool:

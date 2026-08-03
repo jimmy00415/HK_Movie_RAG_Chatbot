@@ -16,7 +16,12 @@ from typing import Any, Protocol
 import psycopg
 from pgvector import Vector
 
-from .retrieval import RecommendationPlan, RecommendationSearch
+from .retrieval import (
+    TITLE_DELIMITERS,
+    RecommendationPlan,
+    RecommendationSearch,
+    sql_title_normalization,
+)
 
 _REQUIRED_COUNTS = (4658, 4658, 4658, 2, 6)
 _COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
@@ -822,12 +827,29 @@ class RagRepository:
             )
             if cursor.fetchone() is None:
                 raise RagDatabaseError("active release query embedding contract changed")
+            normalized_question_sql, normalized_question_params = (
+                sql_title_normalization("%s::text")
+            )
+            normalized_title_sql, normalized_title_params = sql_title_normalization(
+                "COALESCE(movie.payload ->> 'chinese_title', '')"
+            )
+            delimiter_match_sql = ",\n".join(
+                """NULLIF(strpos(
+                                            query_input.normalized_question,
+                                            concat(%s, normalized_title.chinese_title, %s)
+                                        ), 0)"""
+                for _ in TITLE_DELIMITERS
+            )
+            delimiter_params = tuple(
+                delimiter
+                for pair in TITLE_DELIMITERS
+                for delimiter in pair
+            )
             cursor.execute(
-                """
+                f"""
                 WITH query_input AS (
                     SELECT %s::text AS question,
-                           replace(replace(lower(%s::text), '风', '風'), '级', '級')
-                               AS normalized_question,
+                           {normalized_question_sql} AS normalized_question,
                            %s::vector AS query_embedding
                 ), scored AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
@@ -847,7 +869,7 @@ class RagRepository:
                                  AND asset.is_primary
                                  AND asset.derived_object_uri =
                                      'assets/posters/derived/' || asset.movie_id || '.webp'
-                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{{64}}$'
                                  AND asset.derived_byte_length > 0
                                  AND asset.derived_mime_type = 'image/webp'
                                  AND asset.payload ->> 'quality_status'
@@ -868,10 +890,7 @@ class RagRepository:
                      AND document.document_id = chunk.document_id
                     CROSS JOIN query_input
                     CROSS JOIN LATERAL (
-                        SELECT replace(replace(
-                            lower(COALESCE(movie.payload ->> 'chinese_title', '')),
-                            '风', '風'
-                        ), '级', '級') AS chinese_title
+                        SELECT {normalized_title_sql} AS chinese_title
                     ) AS normalized_title
                     CROSS JOIN LATERAL (
                         SELECT MIN(term.position) AS exact_position
@@ -887,18 +906,7 @@ class RagRepository:
                                             query_input.normalized_question,
                                             E' \t\r\n。！？!?，,'
                                         ) = normalized_title.chinese_title THEN 1 END,
-                                        NULLIF(strpos(
-                                            query_input.normalized_question,
-                                            concat('《', normalized_title.chinese_title, '》')
-                                        ), 0),
-                                        NULLIF(strpos(
-                                            query_input.normalized_question,
-                                            concat('「', normalized_title.chinese_title, '」')
-                                        ), 0),
-                                        NULLIF(strpos(
-                                            query_input.normalized_question,
-                                            concat('【', normalized_title.chinese_title, '】')
-                                        ), 0)
+                                        {delimiter_match_sql}
                                     )
                                     ELSE NULLIF(strpos(
                                         query_input.normalized_question,
@@ -929,9 +937,12 @@ class RagRepository:
                 (
                     question,
                     question,
+                    *normalized_question_params,
                     self._vector(embedding),
                     embedding_model,
                     embedding_dimension,
+                    *normalized_title_params,
+                    *delimiter_params,
                     release_id,
                     limit,
                 ),
