@@ -27,14 +27,27 @@ def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable
     config_path = Path(__file__).resolve().parents[2] / "config" / "rag_demo.yaml"
     parent_manifest = source_root / "data" / "release" / "v1.2" / "release_manifest.json"
     parent_posters = source_root / "data" / "release" / "v1.2" / "poster_manifest.parquet"
-    before = (_sha256(parent_manifest), _sha256(parent_posters))
-    assert before == (_PARENT_MANIFEST_SHA256, _PARENT_POSTERS_SHA256)
+    parent_tiers = source_root / "data" / "release" / "v1.2" / "movie_tiers.parquet"
+    parent_pilots = source_root / "data" / "release" / "v1.2" / "pilot_movies.parquet"
+    before = (
+        _sha256(parent_manifest),
+        _sha256(parent_posters),
+        _sha256(parent_tiers),
+        _sha256(parent_pilots),
+    )
+    assert before == (
+        _PARENT_MANIFEST_SHA256,
+        _PARENT_POSTERS_SHA256,
+        "d9bb0ddd8ab7269bb9b3948be7e34f4a032dc2fe7d59a134df02b5b2ff3c4256",
+        "ad2e8cf500a70f2f2d8e063aacb6ea26643d75268046de8ce2076e54fdd07565",
+    )
 
     first = build_rag_bundle(source_root, config_path, tmp_path / "one")
     second = build_rag_bundle(source_root, config_path, tmp_path / "two")
     verified = verify_rag_bundle(first.manifest_path)
     records = list(verified.iter_records())
     posters = [record for record in records if record.get("record_kind") == "poster"]
+    facets = [record for record in records if record.get("record_kind") == "facet"]
     quality = Counter(str(record.get("quality_status")) for record in posters)
     approved = [
         record
@@ -46,11 +59,24 @@ def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
     assert verified.movie_count == 4658
+    assert first.facet_count == 4658
+    assert (first.tier_s_count, first.tier_a_count, first.tier_b_count) == (50, 313, 4295)
+    assert first.pilot_count == 24
+    assert verified.facet_count == 4658
+    assert (verified.tier_s_count, verified.tier_a_count, verified.tier_b_count) == (50, 313, 4295)
+    assert verified.pilot_count == 24
     assert verified.poster_row_count == 4658
     assert verified.primary_poster_row_count == 4658
     assert verified.approved_poster_object_count == 4545
     assert verified.unavailable_poster_row_count == 113
     assert len(posters) == 4658
+    assert len(facets) == 4658
+    assert {record["movie_id"] for record in facets} == {
+        record["movie_id"] for record in records if record.get("record_kind") == "movie"
+    }
+    assert all(record["tier"] in {"S", "A", "B"} for record in facets)
+    assert all(isinstance(record["pilot_movie"], bool) for record in facets)
+    assert all(_valid_facet_content_hash(record) for record in facets)
     assert all(record.get("is_primary") is True for record in posters)
     assert all(record.get("source_is_primary") is False for record in posters)
     assert all(
@@ -102,7 +128,12 @@ def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable
         "596ddd1d82855e6b7f3ca4c5e3c58af3655cb78d263cb21679464730dbba5b2b"
     )
     assert by_id["1982_ZJPD_001"]["derived_byte_length"] == 41166
-    assert (_sha256(parent_manifest), _sha256(parent_posters)) == before
+    assert (
+        _sha256(parent_manifest),
+        _sha256(parent_posters),
+        _sha256(parent_tiers),
+        _sha256(parent_pilots),
+    ) == before
 
     forged_records = [
         json.loads(line)
@@ -140,6 +171,15 @@ def _canonical_json(value: dict[str, object]) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
     )
+
+
+def _valid_facet_content_hash(record: dict[str, object]) -> bool:
+    body = {
+        key: value
+        for key, value in record.items()
+        if key not in {"record_kind", "content_sha256"}
+    }
+    return record["content_sha256"] == hashlib.sha256(_canonical_json(body)).hexdigest()
 
 
 def _derived_inventory_sha256(records: list[dict[str, object]]) -> str:

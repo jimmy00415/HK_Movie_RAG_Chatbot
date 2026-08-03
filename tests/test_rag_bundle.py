@@ -80,8 +80,40 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
     _write_csv(release / "movies.csv", movies)
     pq.write_table(pa.Table.from_pylist(movies), release / "movies.parquet")
     pq.write_table(pa.Table.from_pylist([]), release / "enrichment_provenance.parquet")
-    pq.write_table(pa.Table.from_pylist([]), release / "movie_tiers.parquet")
-    pq.write_table(pa.Table.from_pylist([]), release / "pilot_movies.parquet")
+    tiers = [
+        {
+            "movie_id": "1978_ZQ_001",
+            "tier": "S",
+            "tier_reason": "fixture S-tier evidence",
+            "human_review": "required",
+            "pilot_movie": False,
+        },
+        {
+            "movie_id": "1982_ZJPD_001",
+            "tier": "A",
+            "tier_reason": "fixture A-tier evidence",
+            "human_review": "not_required",
+            "pilot_movie": True,
+        },
+        {
+            "movie_id": "1983_TS_001",
+            "tier": "B",
+            "tier_reason": "fixture B-tier evidence",
+            "human_review": "not_required",
+            "pilot_movie": False,
+        },
+    ]
+    pilots = [
+        {
+            "movie_id": "1982_ZJPD_001",
+            "handbook_genre": "喜劇",
+            "evidence_note": "fixture pilot evidence",
+            "evidence_url": "https://example.test/pilot/1982_ZJPD_001",
+            "source_record_id": "fixture-pilot-1",
+        }
+    ]
+    pq.write_table(pa.Table.from_pylist(tiers), release / "movie_tiers.parquet")
+    pq.write_table(pa.Table.from_pylist(pilots), release / "pilot_movies.parquet")
     derived_dir = root / "assets" / "posters" / "derived"
     derived_dir.mkdir(parents=True)
     approved_ids = {"1978_ZQ_001", "1982_ZJPD_001"}
@@ -129,7 +161,7 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
     config.write_text(
         yaml.safe_dump(
             {
-                "schema_version": "1.0",
+                "schema_version": "1.1",
                 "rag_release_id": "vtest-demo",
                 "parent_release_manifest_path": "data/release/vtest/release_manifest.json",
                 "parent_release_manifest_sha256": _sha256(manifest_path),
@@ -140,6 +172,11 @@ def rag_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RagSource:
                 "expected_derived_inventory_sha256": _fixture_inventory_sha256(
                     root, approved_ids
                 ),
+                "expected_facet_count": 3,
+                "expected_tier_s_count": 1,
+                "expected_tier_a_count": 1,
+                "expected_tier_b_count": 1,
+                "expected_pilot_count": 1,
                 "embedding_model": "gemini-embedding-2",
                 "embedding_dimension": 768,
                 "generation_model": "gemini-3.5-flash-lite",
@@ -168,6 +205,65 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     assert first.pdf_passage_count == 2
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
+
+
+def test_bundle_includes_one_authoritative_facet_per_movie(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if declared tier/pilot evidence is omitted or projected to the wrong movie."""
+    result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+    facets = [
+        record
+        for record in verify_rag_bundle(result.manifest_path).iter_records()
+        if record["record_kind"] == "facet"
+    ]
+
+    assert result.facet_count == 3
+    assert (result.tier_s_count, result.tier_a_count, result.tier_b_count) == (1, 1, 1)
+    assert result.pilot_count == 1
+    assert [record["movie_id"] for record in facets] == [
+        "1978_ZQ_001",
+        "1982_ZJPD_001",
+        "1983_TS_001",
+    ]
+    assert facets[1]["tier"] == "A"
+    assert facets[1]["pilot_movie"] is True
+    assert facets[1]["pilot_evidence"] == {
+        "evidence_note": "fixture pilot evidence",
+        "evidence_url": "https://example.test/pilot/1982_ZJPD_001",
+        "handbook_genre": "喜劇",
+        "source_record_id": "fixture-pilot-1",
+    }
+    facet_body = {
+        key: value
+        for key, value in facets[1].items()
+        if key not in {"record_kind", "content_sha256"}
+    }
+    assert facets[1]["content_sha256"] == hashlib.sha256(
+        json.dumps(
+            facet_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def test_bundle_rejects_tier_or_pilot_membership_drift(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if either authoritative child stops covering the exact movie population."""
+    _rewrite_tier_fixture_without_last_movie(rag_source)
+
+    with pytest.raises(RagBundleError, match="facet movie membership"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_bundle_rejects_pilot_agreement_drift(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if the tier boolean and pilot child artifact disagree about pilot membership."""
+    _rewrite_tier_fixture_with_unflagged_pilot(rag_source)
+
+    with pytest.raises(RagBundleError, match="facet pilot membership"):
+        build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
 
 
 def test_bundle_derives_one_primary_rag_poster_per_movie_and_preserves_source_state(
@@ -434,6 +530,47 @@ def _write_one_page_pdf(path: Path, text: str) -> None:
     page[NameObject("/Contents")] = writer._add_object(contents)
     with path.open("wb") as stream:
         writer.write(stream)
+
+
+def _rewrite_tier_fixture_without_last_movie(source: RagSource) -> None:
+    path = source.root / "data/release/vtest/movie_tiers.parquet"
+    table = pq.read_table(path)
+    pq.write_table(pa.Table.from_pylist(table.to_pylist()[:-1], schema=table.schema), path)
+    _rebind_parent_release_artifact(source, path.name)
+
+
+def _rewrite_tier_fixture_with_unflagged_pilot(source: RagSource) -> None:
+    path = source.root / "data/release/vtest/movie_tiers.parquet"
+    table = pq.read_table(path)
+    rows = table.to_pylist()
+    for row in rows:
+        if row["movie_id"] == "1982_ZJPD_001":
+            row["pilot_movie"] = False
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+    _rebind_parent_release_artifact(source, path.name)
+
+
+def _rebind_parent_release_artifact(source: RagSource, filename: str) -> None:
+    manifest_path = source.root / "data/release/vtest/release_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    artifact = next(
+        item
+        for item in manifest["artifacts"]
+        if Path(str(item["relative_path"])).name == filename
+    )
+    artifact_path = source.root / str(artifact["relative_path"])
+    artifact["row_count"] = pq.read_metadata(artifact_path).num_rows
+    artifact["size_bytes"] = artifact_path.stat().st_size
+    artifact["sha256"] = _sha256(artifact_path)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    config = yaml.safe_load(source.config.read_text(encoding="utf-8"))
+    config["parent_release_manifest_sha256"] = _sha256(manifest_path)
+    source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
 
 
 def _sha256(path: Path) -> str:

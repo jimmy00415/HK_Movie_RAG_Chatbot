@@ -125,10 +125,15 @@ def main() -> None:
                 {
                     "bundle_sha256": rag_build_result.bundle_sha256,
                     "document_count": rag_build_result.document_count,
+                    "facet_count": rag_build_result.facet_count,
                     "manifest": str(rag_build_result.manifest_path),
                     "movie_count": rag_build_result.movie_count,
+                    "pilot_count": rag_build_result.pilot_count,
                     "pdf_passage_count": rag_build_result.pdf_passage_count,
                     "poster_row_count": rag_build_result.poster_row_count,
+                    "tier_a_count": rag_build_result.tier_a_count,
+                    "tier_b_count": rag_build_result.tier_b_count,
+                    "tier_s_count": rag_build_result.tier_s_count,
                     "primary_poster_row_count": rag_build_result.primary_poster_row_count,
                     "approved_poster_object_count": (
                         rag_build_result.approved_poster_object_count
@@ -157,9 +162,14 @@ def main() -> None:
                     "document_count": rag_verify_result.document_count,
                     "embedding_dimension": rag_verify_result.embedding_dimension,
                     "embedding_model": rag_verify_result.embedding_model,
+                    "facet_count": rag_verify_result.facet_count,
                     "movie_count": rag_verify_result.movie_count,
+                    "pilot_count": rag_verify_result.pilot_count,
                     "pdf_passage_count": rag_verify_result.pdf_passage_count,
                     "poster_row_count": rag_verify_result.poster_row_count,
+                    "tier_a_count": rag_verify_result.tier_a_count,
+                    "tier_b_count": rag_verify_result.tier_b_count,
+                    "tier_s_count": rag_verify_result.tier_s_count,
                     "primary_poster_row_count": rag_verify_result.primary_poster_row_count,
                     "approved_poster_object_count": (
                         rag_verify_result.approved_poster_object_count

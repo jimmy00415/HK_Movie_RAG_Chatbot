@@ -33,8 +33,9 @@ _MOVIE_FIELDS = (
     "production_company",
     "data_source",
 )
-_KIND_ORDER = {"movie": 0, "poster": 1, "document": 2, "passage": 3}
+_KIND_ORDER = {"movie": 0, "poster": 1, "facet": 2, "document": 3, "passage": 4}
 _RAG_PRIMARY_POLICY = "one_state_row_per_movie"
+_TIERS = frozenset({"S", "A", "B"})
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _DERIVED_MIME_TYPE = "image/webp"
@@ -52,6 +53,7 @@ _V12_DERIVED_INVENTORY_SHA256 = (
     "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
 )
 _V12_POSTER_SEMANTICS = (4658, 4545, 113)
+_V12_FACET_SEMANTICS = (4658, 50, 313, 4295, 24)
 _POSTER_DERIVATION_POLICY = {
     "derived_is_primary": True,
     "mode": _RAG_PRIMARY_POLICY,
@@ -71,6 +73,11 @@ class RagBundleResult:
     manifest_path: Path
     bundle_path: Path
     movie_count: int
+    facet_count: int
+    tier_s_count: int
+    tier_a_count: int
+    tier_b_count: int
+    pilot_count: int
     poster_row_count: int
     primary_poster_row_count: int
     approved_poster_object_count: int
@@ -90,6 +97,11 @@ class VerifiedRagBundle:
     bundle_path: Path
     rag_release_id: str
     movie_count: int
+    facet_count: int
+    tier_s_count: int
+    tier_a_count: int
+    tier_b_count: int
+    pilot_count: int
     poster_row_count: int
     primary_poster_row_count: int
     approved_poster_object_count: int
@@ -145,10 +157,16 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     release_dir = manifest_path.parent
     movies = _read_movies(root, release_dir, parent)
     posters = _read_posters(root, release_dir, parent)
+    facets = _read_facets(root, release_dir, parent, movies)
     expected_movies = _required_int(config, "expected_movies")
     expected_posters = _required_int(config, "expected_poster_rows")
     expected_approved = _required_int(config, "expected_approved_poster_objects")
     expected_unavailable = _required_int(config, "expected_unavailable_poster_rows")
+    expected_facet_count = _required_int(config, "expected_facet_count")
+    expected_tier_s_count = _required_int(config, "expected_tier_s_count")
+    expected_tier_a_count = _required_int(config, "expected_tier_a_count")
+    expected_tier_b_count = _required_int(config, "expected_tier_b_count")
+    expected_pilot_count = _required_int(config, "expected_pilot_count")
     if len(movies) != expected_movies:
         raise RagBundleError(f"movie count mismatch: expected {expected_movies}, got {len(movies)}")
     if len(posters) != expected_posters:
@@ -160,8 +178,9 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     if expected_approved + expected_unavailable != expected_posters:
         raise RagBundleError("configured poster semantic counts do not match poster rows")
     documents = _declared_documents(root, config, movies)
-    records = _records(root, movies, posters, documents)
+    records = _records(root, movies, posters, facets, documents)
     _require_poster_derivation(records)
+    _require_facet_derivation(records)
     output_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = output_dir / "rag_bundle.jsonl"
     bundle_bytes = b"".join(_canonical_json(record) + b"\n" for record in records)
@@ -172,6 +191,21 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         or counts["unavailable_poster_rows"] != expected_unavailable
     ):
         raise RagBundleError("poster semantic counts do not match configuration")
+    if (
+        counts["facet_count"],
+        counts["tier_s_count"],
+        counts["tier_a_count"],
+        counts["tier_b_count"],
+        counts["pilot_count"],
+    ) != (
+        expected_facet_count,
+        expected_tier_s_count,
+        expected_tier_a_count,
+        expected_tier_b_count,
+        expected_pilot_count,
+    ):
+        raise RagBundleError("facet semantic counts do not match configuration")
+    _require_v12_facet_semantics(_required_text(config, "rag_release_id"), counts)
     derived_inventory_sha256 = _derived_inventory_sha256(records)
     if derived_inventory_sha256 != expected_derived_inventory_sha256:
         raise RagBundleError("derived poster inventory does not match configuration")
@@ -209,6 +243,11 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         manifest_path=result_path,
         bundle_path=bundle_path,
         movie_count=counts["movies"],
+        facet_count=counts["facet_count"],
+        tier_s_count=counts["tier_s_count"],
+        tier_a_count=counts["tier_a_count"],
+        tier_b_count=counts["tier_b_count"],
+        pilot_count=counts["pilot_count"],
         poster_row_count=counts["poster_rows"],
         primary_poster_row_count=counts["primary_poster_rows"],
         approved_poster_object_count=counts["approved_poster_objects"],
@@ -239,6 +278,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     records = list(_iter_records(bundle_path))
     _require_order(records)
     _require_poster_derivation(records)
+    _require_facet_derivation(records)
     observed = _record_counts(records)
     counts = _mapping(manifest, "counts")
     if observed != {key: _required_int(counts, key) for key in observed}:
@@ -266,12 +306,18 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     ) != _V12_POSTER_SEMANTICS:
         raise RagBundleError("v1.2 poster semantics mismatch")
     _require_v12_inventory(rag_release_id, derived_inventory_sha256)
+    _require_v12_facet_semantics(rag_release_id, observed)
     models = _mapping(manifest, "models")
     return VerifiedRagBundle(
         manifest_path=manifest_path,
         bundle_path=bundle_path,
         rag_release_id=rag_release_id,
         movie_count=observed["movies"],
+        facet_count=observed["facet_count"],
+        tier_s_count=observed["tier_s_count"],
+        tier_a_count=observed["tier_a_count"],
+        tier_b_count=observed["tier_b_count"],
+        pilot_count=observed["pilot_count"],
         poster_row_count=observed["poster_rows"],
         primary_poster_row_count=observed["primary_poster_rows"],
         approved_poster_object_count=observed["approved_poster_objects"],
@@ -312,6 +358,58 @@ def _read_posters(
     if len(posters) != len(rows) or any(not movie_id for movie_id in posters):
         raise RagBundleError("poster artifact has invalid movie IDs")
     return dict(sorted(posters.items()))
+
+
+def _read_facets(
+    root: Path,
+    release_dir: Path,
+    parent: Mapping[str, object],
+    movies: Mapping[str, object],
+) -> dict[str, dict[str, object]]:
+    tier_rows = pq.read_table(
+        _declared_path(root, release_dir, parent, "movie_tiers.parquet")
+    ).to_pylist()
+    pilot_rows = pq.read_table(
+        _declared_path(root, release_dir, parent, "pilot_movies.parquet")
+    ).to_pylist()
+    tiers: dict[str, dict[str, object]] = {}
+    for row in tier_rows:
+        movie_id = _required_text(row, "movie_id")
+        if movie_id in tiers:
+            raise RagBundleError("facet movie membership is not unique")
+        tier = _required_text(row, "tier")
+        if tier not in _TIERS:
+            raise RagBundleError("facet tier vocabulary is invalid")
+        pilot_movie = row.get("pilot_movie")
+        if not isinstance(pilot_movie, bool):
+            raise RagBundleError("facet pilot flag must be boolean")
+        tiers[movie_id] = {
+            "movie_id": movie_id,
+            "tier": tier,
+            "tier_reason": _required_text(row, "tier_reason"),
+            "human_review": _required_text(row, "human_review"),
+            "pilot_movie": pilot_movie,
+        }
+    pilots: dict[str, dict[str, str]] = {}
+    for row in pilot_rows:
+        movie_id = _required_text(row, "movie_id")
+        if movie_id in pilots:
+            raise RagBundleError("facet pilot membership is not unique")
+        pilots[movie_id] = {
+            key: _required_text(row, key)
+            for key in ("handbook_genre", "evidence_note", "evidence_url", "source_record_id")
+        }
+    if set(tiers) != set(movies) or not tiers:
+        raise RagBundleError("facet movie membership does not match movies")
+    pilot_ids = set(pilots)
+    if not pilot_ids.issubset(movies) or pilot_ids != {
+        movie_id for movie_id, row in tiers.items() if row["pilot_movie"] is True
+    }:
+        raise RagBundleError("facet pilot membership does not match tier flags")
+    return {
+        movie_id: {**row, "pilot_evidence": pilots.get(movie_id)}
+        for movie_id, row in sorted(tiers.items())
+    }
 
 
 def _declared_documents(
@@ -356,6 +454,7 @@ def _records(
     root: Path,
     movies: Mapping[str, Mapping[str, str]],
     posters: Mapping[str, Mapping[str, object]],
+    facets: Mapping[str, Mapping[str, object]],
     documents: Sequence[_Document],
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
@@ -376,6 +475,14 @@ def _records(
         }
         poster_record.update(_derived_poster_identity(root, movie_id, source_poster))
         records.append(poster_record)
+        facet_body = dict(facets[movie_id])
+        records.append(
+            {
+                "record_kind": "facet",
+                **facet_body,
+                "content_sha256": hashlib.sha256(_canonical_json(facet_body)).hexdigest(),
+            }
+        )
         body = "\n".join(f"{field}: {movie[field]}" for field in _MOVIE_FIELDS)
         records.append(
             {
@@ -423,6 +530,23 @@ def _record_key(record: Mapping[str, object]) -> tuple[object, ...]:
 def _record_counts(records: Sequence[Mapping[str, object]]) -> dict[str, int]:
     return {
         "movies": sum(record["record_kind"] == "movie" for record in records),
+        "facet_count": sum(record["record_kind"] == "facet" for record in records),
+        "tier_s_count": sum(
+            record["record_kind"] == "facet" and record.get("tier") == "S"
+            for record in records
+        ),
+        "tier_a_count": sum(
+            record["record_kind"] == "facet" and record.get("tier") == "A"
+            for record in records
+        ),
+        "tier_b_count": sum(
+            record["record_kind"] == "facet" and record.get("tier") == "B"
+            for record in records
+        ),
+        "pilot_count": sum(
+            record["record_kind"] == "facet" and record.get("pilot_movie") is True
+            for record in records
+        ),
         "poster_rows": sum(record["record_kind"] == "poster" for record in records),
         "primary_poster_rows": sum(
             record["record_kind"] == "poster" and record.get("is_primary") is True
@@ -481,6 +605,45 @@ def _require_poster_derivation(records: Sequence[Mapping[str, object]]) -> None:
                 raise RagBundleError("bundle unavailable poster has derived identity")
         else:
             raise RagBundleError("bundle poster quality state is invalid")
+
+
+def _require_facet_derivation(records: Sequence[Mapping[str, object]]) -> None:
+    movie_ids = {
+        record.get("movie_id") for record in records if record.get("record_kind") == "movie"
+    }
+    facets = [record for record in records if record.get("record_kind") == "facet"]
+    facet_ids = [record.get("movie_id") for record in facets]
+    if not facets or set(facet_ids) != movie_ids or len(facet_ids) != len(set(facet_ids)):
+        raise RagBundleError("bundle facet movie membership is invalid")
+    for record in facets:
+        if (
+            not isinstance(record.get("movie_id"), str)
+            or record.get("tier") not in _TIERS
+            or not isinstance(record.get("tier_reason"), str)
+            or not record["tier_reason"]
+            or not isinstance(record.get("human_review"), str)
+            or not record["human_review"]
+            or not isinstance(record.get("pilot_movie"), bool)
+        ):
+            raise RagBundleError("bundle facet evidence is invalid")
+        pilot_evidence = record.get("pilot_evidence")
+        if record["pilot_movie"]:
+            if not isinstance(pilot_evidence, dict) or set(pilot_evidence) != {
+                "handbook_genre",
+                "evidence_note",
+                "evidence_url",
+                "source_record_id",
+            } or any(not isinstance(value, str) or not value for value in pilot_evidence.values()):
+                raise RagBundleError("bundle facet pilot evidence is invalid")
+        elif pilot_evidence is not None:
+            raise RagBundleError("bundle facet has unexpected pilot evidence")
+        body = {
+            key: value
+            for key, value in record.items()
+            if key not in {"record_kind", "content_sha256"}
+        }
+        if record.get("content_sha256") != hashlib.sha256(_canonical_json(body)).hexdigest():
+            raise RagBundleError("bundle facet content hash is invalid")
 
 
 def _derived_poster_identity(
@@ -583,6 +746,22 @@ def _require_v12_inventory(rag_release_id: str, derived_inventory_sha256: str) -
         and derived_inventory_sha256 != _V12_DERIVED_INVENTORY_SHA256
     ):
         raise RagBundleError("v1.2 derived poster inventory mismatch")
+
+
+def _require_v12_facet_semantics(
+    rag_release_id: str, counts: Mapping[str, int]
+) -> None:
+    if rag_release_id == _V12_RAG_RELEASE_ID and tuple(
+        counts[key]
+        for key in (
+            "facet_count",
+            "tier_s_count",
+            "tier_a_count",
+            "tier_b_count",
+            "pilot_count",
+        )
+    ) != _V12_FACET_SEMANTICS:
+        raise RagBundleError("v1.2 facet semantics mismatch")
 
 
 def _is_positive_integer(value: object) -> bool:
