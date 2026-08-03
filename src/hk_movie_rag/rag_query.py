@@ -23,6 +23,7 @@ from .relevance import (
 from .retrieval import (
     TITLE_DELIMITERS,
     ConversationExchange,
+    ExplicitMovieResolution,
     PersonRole,
     RecommendationPlan,
     RecommendationSearch,
@@ -486,6 +487,10 @@ class QueryRepository(Protocol):
         self, release_id: str, question: str
     ) -> tuple[str, ...]: ...
 
+    def resolve_explicit_movie_context(
+        self, release_id: str, question: str
+    ) -> ExplicitMovieResolution: ...
+
     def resolve_recommendation_person(
         self, release_id: str, question: str
     ) -> ResolvedPerson | None: ...
@@ -632,10 +637,13 @@ class QueryService:
         normalized = _validated_question(question)
         bounded_history = _validated_history(history)
         conversation_context = tuple(exchange.question for exchange in bounded_history)
-        target_movie_ids = self.repository.resolve_explicit_movie_ids(
+        explicit_resolution = self.repository.resolve_explicit_movie_context(
             self.release_id, normalized
         )
-        if not target_movie_ids and has_explicit_nonmovie_object_term(normalized):
+        target_movie_ids = explicit_resolution.movie_ids
+        if not target_movie_ids and has_explicit_nonmovie_object_term(
+            explicit_resolution.residual_question
+        ):
             return ChatAnswer(
                 answer_markdown=_DOMAIN_REJECTION,
                 citations=(),
@@ -691,7 +699,11 @@ class QueryService:
             if deep_recommendation_plan is not None
             else recommendation_plan
         )
-        strong_ood = has_strong_out_of_domain_signal(normalized)
+        strong_ood = has_strong_out_of_domain_signal(
+            explicit_resolution.residual_question
+            if explicit_resolution.movie_ids
+            else normalized
+        )
         successful_continuation = bool(
             active_recommendation_plan is not None
             and active_recommendation_plan.continuation

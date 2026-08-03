@@ -19,6 +19,7 @@ from pgvector import Vector
 from psycopg_pool import ConnectionPool
 
 from .retrieval import (
+    ExplicitMovieResolution,
     PersonRole,
     RecommendationPlan,
     RecommendationSearch,
@@ -27,7 +28,7 @@ from .retrieval import (
     credit_query_alias,
     infer_person_role,
     normalize_query_text,
-    resolve_explicit_movie_identities,
+    resolve_explicit_movie_identity_context,
     sql_title_normalization,
 )
 
@@ -1203,10 +1204,10 @@ class RagRepository:
             rows = cursor.fetchall()
         return self._recommendation_search(rows, expected_passage_kind="metadata")
 
-    def resolve_explicit_movie_ids(
+    def resolve_explicit_movie_context(
         self, release_id: str, question: str
-    ) -> tuple[str, ...]:
-        """Resolve current-turn exact movie IDs before a pronoun binds to history."""
+    ) -> ExplicitMovieResolution:
+        """Resolve current IDs and residual text before history can bind."""
         if not isinstance(question, str) or not question.strip():
             raise RagDatabaseError("explicit target question must be non-empty")
         normalized_question_sql, normalized_question_params = sql_title_normalization(
@@ -1264,9 +1265,15 @@ class RagRepository:
             ):
                 raise RagDatabaseError("explicit target result is invalid")
             candidates.append((row[0], row[1], row[2]))
-        return resolve_explicit_movie_identities(
+        return resolve_explicit_movie_identity_context(
             question, candidates, max_results=_MAX_TARGET_MOVIE_IDS
         )
+
+    def resolve_explicit_movie_ids(
+        self, release_id: str, question: str
+    ) -> tuple[str, ...]:
+        """Resolve current-turn exact movie IDs before a pronoun binds to history."""
+        return self.resolve_explicit_movie_context(release_id, question).movie_ids
 
     def search(
         self,

@@ -23,6 +23,7 @@ from hk_movie_rag.rag_query import (
     _evidence_from_record,
     _exact_target_movie_ids,
 )
+from hk_movie_rag.relevance import has_strong_out_of_domain_signal
 from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
 from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
@@ -125,9 +126,22 @@ class FakeRepository:
     def resolve_explicit_movie_ids(
         self, release_id: str, question: str
     ) -> tuple[str, ...]:
+        return self.resolve_explicit_movie_context(release_id, question).movie_ids
+
+    def resolve_explicit_movie_context(
+        self, release_id: str, question: str
+    ) -> retrieval.ExplicitMovieResolution:
         self.explicit_target_calls.append((release_id, question))
         evidence = tuple(_evidence_from_record(passage) for passage in self.passages)
-        return _exact_target_movie_ids(question, evidence)
+        candidates = tuple(
+            (
+                passage.movie_id,
+                str(passage.movie.get("chinese_title", "")),
+                str(passage.movie.get("english_title", "")),
+            )
+            for passage in evidence
+        )
+        return retrieval.resolve_explicit_movie_identity_context(question, candidates)
 
     def resolve_recommendation_person(
         self, release_id: str, question: str
@@ -1400,6 +1414,135 @@ def test_recommendation_object_words_inside_full_release_titles_are_masked(
     assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
     assert repository.calls[0]["target_movie_ids"] == (movie_id,)
     assert result.movies[0].movie_id == movie_id
+
+
+@pytest.mark.parametrize(
+    ("question", "movie_id", "chinese_title", "english_title"),
+    [
+        (
+            "The cannonball run",
+            "1981_PDFC_001",
+            "炮彈飛車",
+            "The cannonball run",
+        ),
+        (
+            "What about The cannonball run?",
+            "1981_PDFC_001",
+            "炮彈飛車",
+            "The cannonball run",
+        ),
+        (
+            "recommend The cannonball run",
+            "1981_PDFC_001",
+            "炮彈飛車",
+            "The cannonball run",
+        ),
+        (
+            "How is the weather to-day?",
+            "1974_HNSBB_001",
+            "何日卿再來",
+            "How is the weather to-day?",
+        ),
+        ("Hello", "2017_HYBB_001", "藍天白雲", "Hello"),
+    ],
+)
+def test_strong_ood_words_inside_exact_release_title_use_identity_residual(
+    question: str,
+    movie_id: str,
+    chinese_title: str,
+    english_title: str,
+) -> None:
+    assert has_strong_out_of_domain_signal(question) is True
+    passage = _passage(
+        f"metadata:{movie_id}",
+        movie_id,
+        chinese_title=chinese_title,
+        english_title=english_title,
+    )
+    citation_id = f"metadata:{movie_id}"
+    service, repository, embedder, _ = _service(
+        [passage], f"受控回答。[{citation_id}]", (citation_id,)
+    )
+
+    result = service.answer(question)
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls[0]["target_movie_ids"] == (movie_id,)
+    assert result.movies[0].movie_id == movie_id
+    assert len(embedder.calls) == 1
+
+
+def test_long_release_title_span_suppresses_competing_short_title_movie() -> None:
+    passages = [
+        _passage(
+            "metadata:1994_AQSXW_001",
+            "1994_AQSXW_001",
+            chinese_title="愛情食譜",
+            english_title="Love recipe",
+        ),
+        _passage(
+            "metadata:1997_CJWDZNZ_001",
+            "1997_CJWDZNZ_001",
+            chinese_title="初戀無限Touch",
+            english_title="Love",
+        ),
+    ]
+    evidence = tuple(_evidence_from_record(passage) for passage in passages)
+
+    assert _exact_target_movie_ids("recommend Love recipe", evidence) == (
+        "1994_AQSXW_001",
+    )
+    service, repository, _, _ = _service(passages, "must not be used", ())
+
+    result = service.answer("recommend Love recipe")
+
+    assert repository.calls[0]["target_movie_ids"] == ("1994_AQSXW_001",)
+    assert [movie.movie_id for movie in result.movies] == ["1994_AQSXW_001"]
+
+
+def test_nonoverlapping_short_and_long_titles_remain_a_real_comparison() -> None:
+    evidence = (
+        _evidence_from_record(
+            _passage(
+                "metadata:1997_CJWDZNZ_001",
+                "1997_CJWDZNZ_001",
+                chinese_title="初戀無限Touch",
+                english_title="Love",
+            )
+        ),
+        _evidence_from_record(
+            _passage(
+                "metadata:1994_AQSXW_001",
+                "1994_AQSXW_001",
+                chinese_title="愛情食譜",
+                english_title="Love recipe",
+            )
+        ),
+    )
+
+    assert _exact_target_movie_ids("compare Love and Love recipe", evidence) == (
+        "1997_CJWDZNZ_001",
+        "1994_AQSXW_001",
+    )
+
+
+def test_strong_ood_text_outside_exact_title_remains_rejected() -> None:
+    passage = _passage(
+        "metadata:1980_YX_001",
+        "1980_YX_001",
+        chinese_title="英雄",
+        english_title="Hero",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer("《英雄》今天天氣怎麼樣？")
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize(

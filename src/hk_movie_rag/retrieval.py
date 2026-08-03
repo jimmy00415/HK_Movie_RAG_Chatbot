@@ -289,6 +289,14 @@ class ResolvedPerson:
 
 
 @dataclass(frozen=True)
+class ExplicitMovieResolution:
+    """Release-scoped movie identities plus the unowned normalized query text."""
+
+    movie_ids: tuple[str, ...]
+    residual_question: str
+
+
+@dataclass(frozen=True)
 class RecommendationPlan:
     requested_count: int
     genres: tuple[str, ...]
@@ -647,6 +655,9 @@ _TITLE_CONTEXT_TERMS = (
     "ending",
     "about this movie",
     "what about this movie",
+    "what about",
+    "tell me about",
+    "compare",
     "directed",
     "stars",
     "stars in",
@@ -804,6 +815,18 @@ def resolve_explicit_movie_identities(
     *,
     max_results: int = 8,
 ) -> tuple[str, ...]:
+    """Return IDs from :func:`resolve_explicit_movie_identity_context`."""
+    return resolve_explicit_movie_identity_context(
+        question, candidates, max_results=max_results
+    ).movie_ids
+
+
+def resolve_explicit_movie_identity_context(
+    question: str,
+    candidates: Sequence[tuple[str, str, str]],
+    *,
+    max_results: int = 8,
+) -> ExplicitMovieResolution:
     """Resolve all explicit movie identities, then inspect only query residual.
 
     Every accepted title and movie-ID span is masked before non-movie object
@@ -817,10 +840,9 @@ def resolve_explicit_movie_identities(
         or isinstance(max_results, bool)
         or max_results < 1
     ):
-        return ()
+        return ExplicitMovieResolution((), question if isinstance(question, str) else "")
     normalized_question = normalize_title_text(normalize_query_text(question))
-    matches: list[tuple[int, int, str]] = []
-    identity_spans: list[tuple[int, int]] = []
+    candidate_matches: list[tuple[str, str, str, list[tuple[int, int]]]] = []
     for movie_id, chinese_title, english_title in candidates:
         if not all(
             isinstance(value, str)
@@ -838,24 +860,49 @@ def resolve_explicit_movie_identities(
                 )
         if not spans:
             continue
-        identity_spans.extend(spans)
+        candidate_matches.append(
+            (movie_id, chinese_title, english_title, sorted(set(spans)))
+        )
+    all_spans = [
+        span
+        for _, _, _, spans in candidate_matches
+        for span in spans
+    ]
+    matches: list[tuple[int, int, str]] = []
+    identity_spans: list[tuple[int, int]] = []
+    for movie_id, chinese_title, english_title, spans in candidate_matches:
+        dominant_spans = [
+            (start, end)
+            for start, end in spans
+            if not any(
+                other_start <= start
+                and end <= other_end
+                and other_end - other_start > end - start
+                for other_start, other_end in all_spans
+            )
+        ]
+        if not dominant_spans:
+            continue
+        identity_spans.extend(dominant_spans)
         matches.append(
             (
-                min(start for start, _ in spans),
+                min(start for start, _ in dominant_spans),
                 -max(len(chinese_title), len(english_title)),
                 movie_id,
             )
         )
     if not matches:
-        return ()
+        return ExplicitMovieResolution((), normalized_question)
     residual = list(normalized_question)
     for start, end in identity_spans:
         residual[start:end] = " " * (end - start)
-    if _has_normalized_nonmovie_object_term("".join(residual)):
-        return ()
-    return tuple(
+    residual_question = "".join(residual)
+    if _has_normalized_nonmovie_object_term(residual_question):
+        return ExplicitMovieResolution((), residual_question)
+    movie_ids = tuple(
         dict.fromkeys(movie_id for _, _, movie_id in sorted(matches))
     )[:max_results]
+    return ExplicitMovieResolution(movie_ids, residual_question)
 
 
 def _bounded_movie_id_spans(
@@ -873,7 +920,9 @@ def _explicit_title_spans(
     normalized_question: str, normalized_title: str
 ) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    if normalized_question.strip(_TRIMMED_TITLE_PUNCTUATION) == normalized_title:
+    if normalized_question.strip(
+        _TRIMMED_TITLE_PUNCTUATION
+    ) == normalized_title.strip(_TRIMMED_TITLE_PUNCTUATION):
         position = normalized_question.find(normalized_title)
         if position >= 0:
             spans.append((position, position + len(normalized_title)))
