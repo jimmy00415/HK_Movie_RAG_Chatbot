@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hk_movie_rag import retrieval
 from hk_movie_rag.rag_db import RagDatabaseError, RagRepository, ReleaseState
 from hk_movie_rag.rag_query import (
     EvidencePassage,
@@ -16,7 +18,9 @@ from hk_movie_rag.rag_query import (
     GroundingError,
     QueryService,
     QueryValidationError,
+    _exact_target_movie_ids,
 )
+from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
 from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
 RELEASE_ID = "v1.2-demo"
@@ -33,6 +37,11 @@ def _passage(
     source_filename: str | None = None,
     poster_available: bool = False,
     distance: float = 0.2,
+    release_date: str = "1978-10-05",
+    genre: str = "動作",
+    tier: str = "B",
+    tier_reason: str = "fixture tier",
+    pilot_movie: bool = False,
 ) -> dict[str, object]:
     body = f"{chinese_title} 的受控證據：{passage_id}"
     if passage_kind == "metadata":
@@ -41,12 +50,12 @@ def _passage(
                 f"movie_id: {movie_id}",
                 f"chinese_title: {chinese_title}",
                 f"english_title: {english_title}",
-                "release_date: 1978-10-05",
+                f"release_date: {release_date}",
                 "production_region: Hong Kong",
                 "director: 測試導演",
                 "screenwriter: 測試編劇",
                 "cast: 測試演員",
-                "genre: 動作",
+                f"genre: {genre}",
                 "runtime_minutes: 100",
                 "production_company: 測試公司",
                 "data_source: fixture",
@@ -64,10 +73,13 @@ def _passage(
             "movie_id": movie_id,
             "chinese_title": chinese_title,
             "english_title": english_title,
-            "release_date": "1978-10-05",
+            "release_date": release_date,
             "director": "測試導演",
             "cast": "測試演員",
-            "genre": "動作",
+            "genre": genre,
+            "tier": tier,
+            "tier_reason": tier_reason,
+            "pilot_movie": pilot_movie,
         },
         "poster_available": poster_available,
         "distance": distance,
@@ -81,6 +93,7 @@ class FakeRepository:
     embedding_model: str = "gemini-embedding-2"
     embedding_dimension: int = 768
     calls: list[dict[str, object]] = field(default_factory=list)
+    recommendation_calls: list[RecommendationPlan] = field(default_factory=list)
     state_calls: list[str] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
@@ -114,6 +127,15 @@ class FakeRepository:
         )
         return self.passages
 
+    def search_recommendations(
+        self,
+        release_id: str,
+        embedding: list[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch:
+        self.recommendation_calls.append(plan)
+        return RecommendationSearch(tuple(self.passages), len(self.passages))
+
 
 @dataclass
 class FakeEmbeddingClient:
@@ -129,12 +151,28 @@ class FakeEmbeddingClient:
 @dataclass
 class FakeGenerationClient:
     answer: GeneratedAnswer
-    calls: list[tuple[str, tuple[EvidencePassage, ...]]] = field(default_factory=list)
+    calls: list[
+        tuple[
+            str,
+            tuple[EvidencePassage, ...],
+            str,
+            tuple[str, ...],
+            tuple[str, ...],
+        ]
+    ] = field(default_factory=list)
 
     def generate_grounded(
-        self, question: str, passages: tuple[EvidencePassage, ...]
+        self,
+        question: str,
+        passages: tuple[EvidencePassage, ...],
+        *,
+        mode: str,
+        conversation_context: tuple[str, ...],
+        required_citation_ids: tuple[str, ...],
     ) -> GeneratedAnswer:
-        self.calls.append((question, passages))
+        self.calls.append(
+            (question, passages, mode, conversation_context, required_citation_ids)
+        )
         return self.answer
 
 
@@ -297,7 +335,7 @@ def test_retrieval_deduplicates_passages_and_never_supplies_more_than_eight() ->
         ("metadata:movie-0",),
     )
 
-    service.answer("列出相關電影")
+    service.answer("請解釋這批資料彼此的關係")
 
     evidence = generator.calls[0][1]
     assert len(evidence) == 8
@@ -799,6 +837,334 @@ def test_no_retrieved_evidence_returns_deterministic_insufficient_answer() -> No
     assert generator.calls == []
 
 
+def test_planner_normalizes_genre_tier_decade_and_clamps_requested_count() -> None:
+    """Breaks if simplified recommendation constraints are sent to semantic search only."""
+    plan = retrieval.plan_recommendation("请推荐99部1980年代S级喜剧电影", ())
+
+    assert plan == RecommendationPlan(
+        requested_count=8,
+        genres=("喜劇",),
+        tier="S",
+        year_from=1980,
+        year_to=1989,
+        diversify_decades=False,
+        continuation=False,
+        excluded_movie_ids=(),
+        context_text="请推荐99部1980年代S级喜剧电影",
+    )
+    english_decade = retrieval.plan_recommendation(
+        "recommend comedy movies from the 1980s", ()
+    )
+    assert english_decade is not None
+    assert (english_decade.year_from, english_decade.year_to) == (1980, 1989)
+    assert english_decade.genres == ("喜劇",)
+
+
+def test_follow_up_year_override_inherits_genre_count_and_excludes_prior_movies() -> None:
+    """Breaks if a continuation loses filters or intersects an explicit override with old years."""
+    history = (
+        ConversationExchange(
+            "推薦3部1980年代香港喜劇",
+            "上一輪回答不可以成為證據。",
+            ("old-one", "old-two", "old-three"),
+        ),
+    )
+
+    plan = retrieval.plan_recommendation("换成2010年以后", history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert (plan.year_from, plan.year_to) == (2010, None)
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("old-one", "old-two", "old-three")
+    assert "上一輪回答" not in plan.context_text
+
+
+def test_new_recommendation_does_not_inherit_unstated_old_filters() -> None:
+    """Breaks if inheritance leaks beyond continuation or replacement turns."""
+    history = (
+        ConversationExchange(
+            "推薦3部1980年代S級喜劇",
+            "上一輪。",
+            ("old-one", "old-two", "old-three"),
+        ),
+    )
+
+    plan = retrieval.plan_recommendation("推薦2部動作片", history)
+
+    assert plan is not None
+    assert plan.requested_count == 2
+    assert plan.genres == ("動作",)
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.excluded_movie_ids == ()
+
+
+def test_title_s_storm_is_not_misread_as_an_s_tier_recommendation() -> None:
+    """Breaks if any title beginning with S is interpreted as the literal S tier."""
+    assert retrieval.plan_recommendation("S风暴是什么电影？", ()) is None
+    evidence = (
+        EvidencePassage(
+            passage_id="metadata:s-storm",
+            movie_id="2016_SFB_001",
+            source_kind="movie_metadata",
+            body="movie_id: 2016_SFB_001\nchinese_title: S風暴",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "2016_SFB_001", "chinese_title": "S風暴"},
+            poster_available=False,
+        ),
+    )
+    assert _exact_target_movie_ids("S风暴是什么电影？", evidence) == (
+        "2016_SFB_001",
+    )
+
+
+def test_comedy_recommendation_selects_requested_count_and_requires_all_citations() -> None:
+    passages = [
+        _passage(
+            "metadata:comedy-s",
+            "comedy-s",
+            chinese_title="喜劇甲",
+            english_title="Comedy S",
+            genre="喜劇",
+            tier="S",
+            tier_reason="最高資料庫層級",
+            pilot_movie=True,
+        ),
+        _passage(
+            "metadata:comedy-a",
+            "comedy-a",
+            chinese_title="喜劇乙",
+            english_title="Comedy A",
+            genre="喜劇",
+            tier="A",
+        ),
+        _passage(
+            "metadata:comedy-b",
+            "comedy-b",
+            chinese_title="喜劇丙",
+            english_title="Comedy B",
+            genre="喜劇",
+            tier="B",
+        ),
+        _passage(
+            "metadata:comedy-extra",
+            "comedy-extra",
+            chinese_title="喜劇丁",
+            english_title="Comedy Extra",
+            genre="喜劇",
+            tier="B",
+        ),
+    ]
+    service, repository, _, generator = _service(
+        passages,
+        (
+            "《喜劇甲》屬喜劇及 S 級。[metadata:comedy-s]\n"
+            "《喜劇乙》屬喜劇及 A 級。[metadata:comedy-a]\n"
+            "《喜劇丙》屬喜劇及 B 級。[metadata:comedy-b]"
+        ),
+        ("metadata:comedy-s", "metadata:comedy-a", "metadata:comedy-b"),
+    )
+
+    result = service.answer("有沒有好的喜劇推薦？請推薦3部")
+
+    assert [movie.movie_id for movie in result.movies] == [
+        "comedy-s",
+        "comedy-a",
+        "comedy-b",
+    ]
+    assert [(movie.tier, movie.pilot_movie) for movie in result.movies] == [
+        ("S", True),
+        ("A", False),
+        ("B", False),
+    ]
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:comedy-s",
+        "metadata:comedy-a",
+        "metadata:comedy-b",
+    ]
+    assert "不能提供沒有深度文檔" not in result.answer_markdown
+    assert repository.recommendation_calls[0].genres == ("喜劇",)
+    assert generator.calls[0][2:] == (
+        "recommendation",
+        (),
+        ("metadata:comedy-s", "metadata:comedy-a", "metadata:comedy-b"),
+    )
+
+
+def test_s_tier_follow_up_keeps_tier_and_excludes_prior_ids() -> None:
+    passage = _passage(
+        "metadata:s-two",
+        "s-two",
+        chinese_title="第二部S級片",
+        english_title="Second S Film",
+        tier="S",
+    )
+    service, repository, embedder, generator = _service(
+        [passage],
+        "另一部是《第二部S級片》。[metadata:s-two]",
+        ("metadata:s-two",),
+    )
+    history = (ConversationExchange("推薦一部S級電影", "上一輪。", ("s-one",)),)
+
+    service.answer("還有別的嗎？", history)
+
+    plan = repository.recommendation_calls[0]
+    assert plan.tier == "S"
+    assert plan.excluded_movie_ids == ("s-one",)
+    assert embedder.calls == [
+        "task: search result | query: 推薦一部S級電影\n還有別的嗎？"
+    ]
+    assert generator.calls[0][3] == ("推薦一部S級電影",)
+
+
+def test_conversation_history_is_validated_and_only_latest_four_questions_are_context() -> None:
+    passage = _passage(
+        "metadata:ia",
+        "ia",
+        chinese_title="無間道",
+        english_title="Infernal Affairs",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "導演有記錄。[metadata:ia]", ("metadata:ia",)
+    )
+    history = tuple(
+        ConversationExchange(f"問題{index}", f"秘密答案{index}", ())
+        for index in range(5)
+    )
+
+    service.answer("無間道的導演是誰？", history)
+
+    assert "問題0" not in embedder.calls[0]
+    assert "秘密答案" not in embedder.calls[0]
+    assert generator.calls[0][3] == ("問題1", "問題2", "問題3", "問題4")
+    assert repository.recommendation_calls == []
+
+    with pytest.raises(QueryValidationError, match="history"):
+        service.answer("問題", (object(),))  # type: ignore[arg-type]
+    with pytest.raises(QueryValidationError, match="history"):
+        service.answer(
+            "問題", (ConversationExchange("問" * 12001, "答", ()),)
+        )
+
+
+def test_different_decades_selects_ranked_candidates_from_distinct_decades_first() -> None:
+    passages = [
+        _passage(
+            "metadata:1981-first",
+            "1981-first",
+            chinese_title="八十年代甲",
+            english_title="Eighties One",
+            release_date="1981-01-01",
+        ),
+        _passage(
+            "metadata:1985-second",
+            "1985-second",
+            chinese_title="八十年代乙",
+            english_title="Eighties Two",
+            release_date="1985-01-01",
+        ),
+        _passage(
+            "metadata:1992-third",
+            "1992-third",
+            chinese_title="九十年代甲",
+            english_title="Nineties One",
+            release_date="1992-01-01",
+        ),
+        _passage(
+            "metadata:2001-fourth",
+            "2001-fourth",
+            chinese_title="千禧年代甲",
+            english_title="Two Thousands One",
+            release_date="2001-01-01",
+        ),
+    ]
+    service, repository, _, _ = _service(
+        passages,
+        (
+            "首選。[metadata:1981-first]\n"
+            "跨年代次選。[metadata:1992-third]\n"
+            "跨年代三選。[metadata:2001-fourth]"
+        ),
+        ("metadata:1981-first", "metadata:1992-third", "metadata:2001-fourth"),
+    )
+
+    result = service.answer("推薦3部不同年代的電影")
+
+    assert [movie.movie_id for movie in result.movies] == [
+        "1981-first",
+        "1992-third",
+        "2001-fourth",
+    ]
+    assert repository.recommendation_calls[0].requested_count == 8
+
+
+def test_zero_recommendation_matches_does_not_fall_back_to_vector_search() -> None:
+    service, repository, _, generator = _service([], "must not be used", ())
+
+    result = service.answer("推薦3部1980年代喜劇")
+
+    assert "沒有符合目前條件的結果" in result.answer_markdown
+    assert "喜劇" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert len(repository.recommendation_calls) == 1
+    assert repository.calls == []
+    assert generator.calls == []
+
+
+def test_recommendation_rejects_missing_required_candidate_citation() -> None:
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage("metadata:second", "second", chinese_title="第二部", english_title="Second"),
+    ]
+    service, *_ = _service(
+        passages,
+        "模型只引用第一部。[metadata:first]",
+        ("metadata:first",),
+    )
+
+    with pytest.raises(GroundingError, match="required recommendation citations"):
+        service.answer("推薦2部電影")
+
+
+def test_recommendation_requires_one_ordered_citation_line_per_candidate() -> None:
+    """Breaks if one model sentence can collapse the server-selected recommendation set."""
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage("metadata:second", "second", chinese_title="第二部", english_title="Second"),
+    ]
+    service, *_ = _service(
+        passages,
+        "模型把兩部合成一句。[metadata:first][metadata:second]",
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError, match="one cited line per candidate"):
+        service.answer("推薦2部電影")
+
+
+def test_generic_movie_word_never_exact_matches_one_character_title() -> None:
+    evidence = (
+        EvidencePassage(
+            passage_id="metadata:ying",
+            movie_id="ying",
+            source_kind="movie_metadata",
+            body="movie_id: ying\nchinese_title: 影",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "ying", "chinese_title": "影"},
+            poster_available=False,
+        ),
+    )
+
+    assert _exact_target_movie_ids("請列出三部喜劇電影", evidence) == ()
+    assert _exact_target_movie_ids("《影》的導演是誰？", evidence) == ("ying",)
+    assert _exact_target_movie_ids("影", evidence) == ("ying",)
+
+
 class _GenerationModels:
     def __init__(self, response: object | None = None) -> None:
         self.calls: list[dict[str, object]] = []
@@ -846,7 +1212,13 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     )
     evidence = _vertex_evidence()
 
-    result = client.generate_grounded("電影是甚麼？", evidence)
+    result = client.generate_grounded(
+        "電影是甚麼？",
+        evidence,
+        mode="recommendation",
+        conversation_context=("先推薦香港喜劇",),
+        required_citation_ids=("metadata:movie",),
+    )
 
     assert result == GeneratedAnswer("有證據。[metadata:movie]", ("metadata:movie",))
     assert observed_client["vertexai"] is True
@@ -865,7 +1237,12 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     assert "目前只有結構化電影資料" in config.system_instruction
     assert "獨立方括號" in config.system_instruction
     assert "[id1][id2]" in config.system_instruction
-    assert "metadata:movie" in str(call["contents"])
+    assert "conversation_context_not_evidence" in config.system_instruction
+    payload = json.loads(str(call["contents"]))
+    assert payload["answer_mode"] == "recommendation"
+    assert payload["conversation_context_not_evidence"] == ["先推薦香港喜劇"]
+    assert payload["required_citation_ids"] == ["metadata:movie"]
+    assert payload["supplied_evidence"][0]["movie"]["movie_id"] == "movie"
 
 
 @pytest.mark.parametrize(
@@ -895,7 +1272,13 @@ def test_vertex_generation_rejects_malformed_json_and_extra_keys(
     )
 
     with pytest.raises(VertexGenerationError, match="generation response"):
-        client.generate_grounded("問題", _vertex_evidence())
+        client.generate_grounded(
+            "問題",
+            _vertex_evidence(),
+            mode="general",
+            conversation_context=(),
+            required_citation_ids=(),
+        )
 
 
 @dataclass(frozen=True)
@@ -938,7 +1321,14 @@ class _SearchCursor:
                 1,
                 "drunken-doc",
                 "drunken.pdf",
-                {"movie_id": "1978_ZQ_001", "chinese_title": "醉拳"},
+                {
+                    "movie_id": "1978_ZQ_001",
+                    "chinese_title": "醉拳",
+                    "tier": "S",
+                    "tier_reason": "fixture tier",
+                    "pilot_movie": False,
+                    "pilot_evidence": None,
+                },
                 True,
                 0.25,
             )
@@ -962,6 +1352,10 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert result[0]["movie"] == {
         "movie_id": "1978_ZQ_001",
         "chinese_title": "醉拳",
+        "tier": "S",
+        "tier_reason": "fixture tier",
+        "pilot_movie": False,
+        "pilot_evidence": None,
     }
     assert result[0]["poster_available"] is True
     contract_call = connection.calls[0]
@@ -970,6 +1364,10 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     call = connection.calls[1]
     assert "exact_position" in call.sql
     assert "payload ->> 'chinese_title'" in call.sql
+    assert "char_length" in call.sql
+    assert "concat('《'" in call.sql
+    assert "replace" in call.sql
+    assert "'风', '風'" in call.sql
     assert "quality_status" in call.sql
     assert "asset.is_primary" in call.sql
     assert "asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql

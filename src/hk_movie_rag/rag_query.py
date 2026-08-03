@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 from urllib.parse import quote
 
+from .retrieval import (
+    ConversationExchange,
+    RecommendationPlan,
+    RecommendationSearch,
+    plan_recommendation,
+)
+
 _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
+_MAX_HISTORY_CHARACTERS = 12_000
 # This is a positive whitelist, not an attempt to enumerate every possible analytical wording.
 # An exactly named movie without PDF evidence may ask only for these canonical metadata fields.
 _METADATA_INTENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -220,6 +228,33 @@ _PATH_REFERENCE = re.compile(
     r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+"
 )
 _HTML_LINK = re.compile(r"(?is)<\s*a\b[^>]*>|\b(?:href|src)\s*=")
+_SIMPLIFIED_TO_TRADITIONAL = str.maketrans(
+    {
+        "风": "風",
+        "级": "級",
+        "还": "還",
+        "别": "別",
+        "荐": "薦",
+        "后": "後",
+        "剧": "劇",
+        "动": "動",
+        "爱": "愛",
+        "惊": "驚",
+        "悬": "懸",
+        "险": "險",
+        "战": "戰",
+        "纪": "紀",
+        "录": "錄",
+        "传": "傳",
+        "侠": "俠",
+        "装": "裝",
+        "画": "畫",
+        "无": "無",
+        "间": "間",
+        "导": "導",
+        "演": "演",
+    }
+)
 
 
 class QueryValidationError(ValueError):
@@ -276,6 +311,8 @@ class MovieCard:
     director: str
     cast: str
     genre: str
+    tier: str
+    pilot_movie: bool
     poster_url: str | None
 
 
@@ -304,6 +341,13 @@ class QueryRepository(Protocol):
         embedding_dimension: int | None = None,
     ) -> list[dict[str, object]]: ...
 
+    def search_recommendations(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch: ...
+
 
 class QueryReleaseState(Protocol):
     """Minimum active-release contract needed before query embedding."""
@@ -326,7 +370,13 @@ class GenerationClient(Protocol):
     """Grounded generation boundary implemented by the Vertex adapter."""
 
     def generate_grounded(
-        self, question: str, passages: tuple[EvidencePassage, ...]
+        self,
+        question: str,
+        passages: tuple[EvidencePassage, ...],
+        *,
+        mode: Literal["general", "recommendation"],
+        conversation_context: tuple[str, ...],
+        required_citation_ids: tuple[str, ...],
     ) -> GeneratedAnswer: ...
 
 
@@ -347,9 +397,14 @@ class QueryService:
         self.embedding_client = embedding_client
         self.generator = generator
 
-    def answer(self, question: str) -> ChatAnswer:
+    def answer(
+        self, question: str, history: Sequence[ConversationExchange] = ()
+    ) -> ChatAnswer:
         """Retrieve at most eight unique passages and return a cited answer."""
         normalized = _validated_question(question)
+        bounded_history = _validated_history(history)
+        conversation_context = tuple(exchange.question for exchange in bounded_history)
+        recommendation_plan = plan_recommendation(normalized, bounded_history)
         embedding_model, embedding_dimension = _validated_query_contract(
             self.embedding_client
         )
@@ -360,8 +415,51 @@ class QueryService:
             or release_state.embedding_dimension != embedding_dimension
         ):
             raise GroundingError("active release does not match query embedding contract")
-        query_text = f"task: search result | query: {normalized}"
+        context_text = (
+            recommendation_plan.context_text
+            if recommendation_plan is not None
+            else "\n".join((*conversation_context, normalized))
+        )
+        query_text = f"task: search result | query: {context_text}"
         query_embedding = self.embedding_client.embed_query(query_text)
+        if recommendation_plan is not None:
+            search_plan = recommendation_plan
+            if recommendation_plan.diversify_decades:
+                search_plan = replace(recommendation_plan, requested_count=_MAX_PASSAGES)
+            recommendation_search = self.repository.search_recommendations(
+                self.release_id, query_embedding, search_plan
+            )
+            evidence = _selected_recommendation_evidence(
+                recommendation_search, recommendation_plan
+            )
+            if not evidence:
+                return ChatAnswer(
+                    answer_markdown=_no_recommendation_matches(recommendation_plan),
+                    citations=(),
+                    movies=(),
+                )
+            required_citation_ids = tuple(
+                passage.passage_id for passage in evidence
+            )
+            generated = self.generator.generate_grounded(
+                normalized,
+                evidence,
+                mode="recommendation",
+                conversation_context=conversation_context,
+                required_citation_ids=required_citation_ids,
+            )
+            answer_markdown, citation_ids = _validated_generated_answer(
+                generated,
+                evidence,
+                required_citation_ids=required_citation_ids,
+            )
+            citations = _build_citations(citation_ids, evidence)
+            return ChatAnswer(
+                answer_markdown=answer_markdown,
+                citations=citations,
+                movies=_build_movie_cards(citations, evidence),
+            )
+
         records = self.repository.search(
             self.release_id,
             query_embedding,
@@ -392,7 +490,13 @@ class QueryService:
                 movies=_build_movie_cards(citations, blocked_evidence),
             )
 
-        generated = self.generator.generate_grounded(normalized, evidence)
+        generated = self.generator.generate_grounded(
+            normalized,
+            evidence,
+            mode="general",
+            conversation_context=conversation_context,
+            required_citation_ids=(),
+        )
         answer_markdown, citation_ids = _validated_generated_answer(generated, evidence)
         citations = _build_citations(citation_ids, evidence)
         return ChatAnswer(
@@ -411,6 +515,38 @@ def _validated_question(question: str) -> str:
     if len(normalized) > _MAX_QUESTION_CHARACTERS:
         raise QueryValidationError("question must contain at most 1000 characters")
     return normalized
+
+
+def _validated_history(
+    history: Sequence[ConversationExchange],
+) -> tuple[ConversationExchange, ...]:
+    if isinstance(history, (str, bytes)) or not isinstance(history, Sequence):
+        raise QueryValidationError("history must be a sequence of conversation exchanges")
+    exchanges = tuple(history)
+    if any(not isinstance(exchange, ConversationExchange) for exchange in exchanges):
+        raise QueryValidationError("history contains an invalid conversation exchange")
+    bounded = exchanges[-4:]
+    total_characters = 0
+    for exchange in bounded:
+        if (
+            not isinstance(exchange.question, str)
+            or not exchange.question.strip()
+            or not isinstance(exchange.answer, str)
+            or not exchange.answer.strip()
+            or not isinstance(exchange.movie_ids, tuple)
+            or len(exchange.movie_ids) > _MAX_PASSAGES
+            or any(
+                not isinstance(movie_id, str) or not movie_id.strip()
+                for movie_id in exchange.movie_ids
+            )
+            or len(set(exchange.movie_ids)) != len(exchange.movie_ids)
+        ):
+            raise QueryValidationError("history contains an invalid conversation exchange")
+        total_characters += len(exchange.question) + len(exchange.answer)
+        total_characters += sum(len(movie_id) for movie_id in exchange.movie_ids)
+    if total_characters > _MAX_HISTORY_CHARACTERS:
+        raise QueryValidationError("history exceeds the 12000 character limit")
+    return bounded
 
 
 def _validated_query_contract(client: QueryEmbeddingClient) -> tuple[str, int]:
@@ -445,19 +581,89 @@ def _ordered_unique_evidence(
     return tuple(unique)
 
 
+def _selected_recommendation_evidence(
+    search: RecommendationSearch, plan: RecommendationPlan
+) -> tuple[EvidencePassage, ...]:
+    if (
+        not isinstance(search, RecommendationSearch)
+        or not isinstance(search.total_matches, int)
+        or isinstance(search.total_matches, bool)
+        or search.total_matches < len(search.records)
+    ):
+        raise GroundingError("recommendation search response is invalid")
+    candidates: list[EvidencePassage] = []
+    seen_passages: set[str] = set()
+    seen_movies: set[str] = set()
+    for record in search.records:
+        passage = _evidence_from_record(record)
+        if passage.source_kind != "movie_metadata":
+            raise GroundingError("recommendation evidence must be movie metadata")
+        if passage.passage_id in seen_passages or passage.movie_id in seen_movies:
+            continue
+        seen_passages.add(passage.passage_id)
+        seen_movies.add(passage.movie_id)
+        candidates.append(passage)
+        if len(candidates) == _MAX_PASSAGES:
+            break
+    if not plan.diversify_decades:
+        return tuple(candidates[: plan.requested_count])
+
+    selected: list[EvidencePassage] = []
+    selected_ids: set[str] = set()
+    decades: set[int] = set()
+    for passage in candidates:
+        decade = _movie_decade(passage.movie)
+        if decade is None or decade in decades:
+            continue
+        decades.add(decade)
+        selected.append(passage)
+        selected_ids.add(passage.passage_id)
+        if len(selected) == plan.requested_count:
+            return tuple(selected)
+    for passage in candidates:
+        if passage.passage_id in selected_ids:
+            continue
+        selected.append(passage)
+        if len(selected) == plan.requested_count:
+            break
+    return tuple(selected)
+
+
+def _movie_decade(movie: Mapping[str, object]) -> int | None:
+    release_date = _movie_text(movie, "release_date")
+    if not re.fullmatch(r"\d{4}(?:-\d{2}-\d{2})?", release_date):
+        return None
+    return int(release_date[:4]) // 10 * 10
+
+
+def _no_recommendation_matches(plan: RecommendationPlan) -> str:
+    constraints: list[str] = []
+    constraints.extend(plan.genres)
+    if plan.tier is not None:
+        constraints.append(f"{plan.tier}級")
+    if plan.year_from is not None and plan.year_to is not None:
+        constraints.append(f"{plan.year_from}–{plan.year_to}年")
+    elif plan.year_from is not None:
+        constraints.append(f"{plan.year_from}年以後")
+    elif plan.year_to is not None:
+        constraints.append(f"{plan.year_to}年以前")
+    detail = "、".join(constraints) or "目前條件"
+    return f"沒有符合目前條件的結果（{detail}）。可嘗試放寬其中一項條件。"
+
+
 def _evidence_order(
     question: str, passage: EvidencePassage, original_index: int
 ) -> tuple[int, int, int]:
-    folded_question = question.casefold()
     terms = (
-        passage.movie_id,
-        _movie_text(passage.movie, "chinese_title"),
-        _movie_text(passage.movie, "english_title"),
+        (passage.movie_id, False),
+        (_movie_text(passage.movie, "chinese_title"), True),
+        (_movie_text(passage.movie, "english_title"), True),
     )
     positions = [
         position
-        for term in terms
-        if term.strip() and (position := folded_question.find(term.casefold())) >= 0
+        for term, is_title in terms
+        if term.strip()
+        and (position := _exact_term_position(question, term, is_title=is_title)) >= 0
     ]
     if positions:
         return (0, min(positions), original_index)
@@ -509,7 +715,10 @@ def _evidence_from_record(record: Mapping[str, object]) -> EvidencePassage:
 
 
 def _validated_generated_answer(
-    generated: GeneratedAnswer, evidence: Sequence[EvidencePassage]
+    generated: GeneratedAnswer,
+    evidence: Sequence[EvidencePassage],
+    *,
+    required_citation_ids: tuple[str, ...] = (),
 ) -> tuple[str, tuple[str, ...]]:
     if not isinstance(generated, GeneratedAnswer):
         raise GroundingError("generation response is invalid")
@@ -530,6 +739,8 @@ def _validated_generated_answer(
         raise GroundingError("unknown citation ID")
     if not citation_ids:
         raise GroundingError("uncited generated claim")
+    if required_citation_ids and citation_ids != required_citation_ids:
+        raise GroundingError("required recommendation citations are missing or out of order")
 
     markers = {f"[{citation_id}]" for citation_id in citation_ids}
     without_declared_citations = answer_markdown
@@ -546,6 +757,19 @@ def _validated_generated_answer(
         raise GroundingError("unknown citation ID")
     if set(inline_ids) != set(citation_ids):
         raise GroundingError("inline citations do not exactly match declared citation IDs")
+    if required_citation_ids:
+        recommendation_lines = [
+            line for line in answer_markdown.splitlines() if line.strip()
+        ]
+        if len(recommendation_lines) != len(required_citation_ids) or any(
+            _BRACKETED_TOKEN.findall(line) != [required_citation_id]
+            for line, required_citation_id in zip(
+                recommendation_lines, required_citation_ids, strict=True
+            )
+        ):
+            raise GroundingError(
+                "recommendation answer must contain one cited line per candidate"
+            )
     without_citations = answer_markdown
     for citation_id in set(inline_ids):
         without_citations = without_citations.replace(f"[{citation_id}]", "")
@@ -610,6 +834,10 @@ def _build_movie_cards(
             raise GroundingError("citation movie record is unavailable")
         movie = movie_passages[0].movie
         poster_available = any(passage.poster_available for passage in movie_passages)
+        tier = _movie_text(movie, "tier")
+        pilot_movie = movie.get("pilot_movie")
+        if tier not in {"S", "A", "B"} or not isinstance(pilot_movie, bool):
+            raise GroundingError("movie facet record is invalid")
         cards.append(
             MovieCard(
                 movie_id=movie_id,
@@ -619,6 +847,8 @@ def _build_movie_cards(
                 director=_movie_text(movie, "director"),
                 cast=_movie_text(movie, "cast"),
                 genre=_movie_text(movie, "genre"),
+                tier=tier,
+                pilot_movie=pilot_movie,
                 poster_url=(
                     f"/api/posters/{quote(movie_id, safe='')}" if poster_available else None
                 ),
@@ -792,18 +1022,48 @@ def _present_metadata_fields(body: str) -> frozenset[str]:
 def _exact_target_movie_ids(
     question: str, evidence: Sequence[EvidencePassage]
 ) -> tuple[str, ...]:
-    folded_question = question.casefold()
     targets: dict[str, int] = {}
     for passage in evidence:
         positions = [
             position
-            for term in (
-                passage.movie_id,
-                _movie_text(passage.movie, "chinese_title"),
-                _movie_text(passage.movie, "english_title"),
+            for term, is_title in (
+                (passage.movie_id, False),
+                (_movie_text(passage.movie, "chinese_title"), True),
+                (_movie_text(passage.movie, "english_title"), True),
             )
-            if term.strip() and (position := folded_question.find(term.casefold())) >= 0
+            if term.strip()
+            and (position := _exact_term_position(question, term, is_title=is_title)) >= 0
         ]
         if positions:
             targets[passage.movie_id] = min(targets.get(passage.movie_id, len(question)), *positions)
     return tuple(movie_id for movie_id, _ in sorted(targets.items(), key=lambda item: item[1]))
+
+
+def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
+    normalized_question = _normalized_domain_text(question)
+    normalized_term = _normalized_domain_text(term)
+    if not normalized_term:
+        return -1
+    if is_title and len(normalized_term) == 1 and _is_cjk(normalized_term):
+        if normalized_question.strip(" \t\r\n。！？!?，,") == normalized_term:
+            return 0
+        positions = [
+            position
+            for left, right in (("《", "》"), ("「", "」"), ("『", "』"), ("【", "】"))
+            if (
+                position := normalized_question.find(
+                    f"{left}{normalized_term}{right}"
+                )
+            )
+            >= 0
+        ]
+        return min(positions) if positions else -1
+    return normalized_question.find(normalized_term)
+
+
+def _normalized_domain_text(text: str) -> str:
+    return text.casefold().translate(_SIMPLIFIED_TO_TRADITIONAL)
+
+
+def _is_cjk(text: str) -> bool:
+    return all("\u3400" <= character <= "\u9fff" for character in text)

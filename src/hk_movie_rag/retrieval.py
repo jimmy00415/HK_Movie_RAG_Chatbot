@@ -2,7 +2,115 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+_DEFAULT_RECOMMENDATION_COUNT = 5
+_MAX_RECOMMENDATION_COUNT = 8
+_GENRE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("喜劇", ("喜劇", "喜剧", "comedy", "comedies")),
+    ("劇情", ("劇情", "剧情", "drama")),
+    ("動作", ("動作", "动作", "action")),
+    ("愛情", ("愛情", "爱情", "romance", "romantic")),
+    ("犯罪", ("犯罪", "crime")),
+    ("驚悚", ("驚悚", "惊悚", "thriller")),
+    ("恐怖", ("恐怖", "horror")),
+    ("懸疑", ("懸疑", "悬疑", "mystery")),
+    ("科幻", ("科幻", "science fiction", "sci-fi", "scifi")),
+    ("奇幻", ("奇幻", "fantasy")),
+    ("冒險", ("冒險", "冒险", "adventure")),
+    ("家庭", ("家庭", "family")),
+    ("動畫", ("動畫", "动画", "animation", "animated")),
+    ("音樂", ("音樂", "音乐", "music")),
+    ("歌舞", ("歌舞", "musical")),
+    ("戰爭", ("戰爭", "战争", "war")),
+    ("歷史", ("歷史", "历史", "history", "historical")),
+    ("傳記", ("傳記", "传记", "biography", "biographical")),
+    ("武俠", ("武俠", "武侠", "wuxia")),
+    ("古裝", ("古裝", "古装", "costume")),
+    ("運動", ("運動", "运动", "sport", "sports")),
+    ("紀錄片", ("紀錄片", "纪录片", "documentary")),
+    ("短片", ("短片", "short film")),
+)
+_RECOMMENDATION_WORDS = (
+    "推薦",
+    "推荐",
+    "推介",
+    "建議",
+    "建议",
+    "挑選",
+    "挑选",
+    "選擇",
+    "选择",
+    "recommend",
+    "suggest",
+)
+_LIST_WORDS = (
+    "列出",
+    "列舉",
+    "列举",
+    "名單",
+    "名单",
+    "有哪些",
+    "有沒有",
+    "有没有",
+    "which movies",
+    "list",
+)
+_MOVIE_WORDS = ("電影", "电影", "影片", "港片", "movie", "movies", "film", "films")
+_CONTINUATION_WORDS = (
+    "還有",
+    "还有",
+    "再來",
+    "再来",
+    "再推薦",
+    "再推荐",
+    "別的",
+    "别的",
+    "其他",
+    "換成",
+    "换成",
+    "換一",
+    "换一",
+    "more",
+    "another",
+    "different ones",
+)
+_COUNT_PATTERN = re.compile(
+    r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
+)
+_TIER_PATTERN = re.compile(
+    r"(?i)(?<![a-z0-9])(?P<tier>[sab])\s*(?:級|级|[- ]?tier)(?![a-z])"
+)
+_AFTER_YEAR_PATTERNS = (
+    re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年?\s*(?:以後|以后|之後|之后|起)"),
+    re.compile(r"(?i)(?:after|since)\s*(?P<year>(?:18|19|20)\d{2})"),
+    re.compile(r"(?i)(?P<year>(?:18|19|20)\d{2})\s*(?:and|or)\s*later"),
+)
+_BEFORE_YEAR_PATTERNS = (
+    re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年?\s*(?:以前|之前|或以前)"),
+    re.compile(r"(?i)before\s*(?P<year>(?:18|19|20)\d{2})"),
+)
+_DECADE_PATTERNS = (
+    re.compile(r"(?P<decade>(?:18|19|20)\d0)\s*年?代"),
+    re.compile(r"(?i)(?P<decade>(?:18|19|20)\d0)s"),
+)
+_EXACT_YEAR_PATTERN = re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年")
+_CHINESE_NUMBERS = {
+    "一": 1,
+    "二": 2,
+    "兩": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
 
 
 @dataclass(frozen=True)
@@ -29,3 +137,164 @@ class RecommendationPlan:
 class RecommendationSearch:
     records: tuple[dict[str, object], ...]
     total_matches: int
+
+
+@dataclass(frozen=True)
+class _QuestionConstraints:
+    requested_count: int | None
+    genres: tuple[str, ...]
+    tier: str | None
+    year_from: int | None
+    year_to: int | None
+    has_year_constraint: bool
+    diversify_decades: bool
+    continuation: bool
+    recommendation_intent: bool
+
+
+def plan_recommendation(
+    question: str, history: Sequence[ConversationExchange]
+) -> RecommendationPlan | None:
+    """Create one deterministic structured-retrieval plan, or keep generic retrieval."""
+    normalized = question.strip()
+    if not normalized:
+        return None
+    bounded_history = tuple(history)[-4:]
+    current = _question_constraints(normalized)
+    previous = (
+        _newest_recommendation_constraints(bounded_history)
+        if current.continuation
+        else None
+    )
+    if not current.recommendation_intent and not (
+        current.continuation and previous is not None
+    ):
+        return None
+
+    requested_count = (
+        current.requested_count
+        if current.requested_count is not None
+        else previous.requested_count
+        if previous is not None and previous.requested_count is not None
+        else _DEFAULT_RECOMMENDATION_COUNT
+    )
+    genres = current.genres or (previous.genres if previous is not None else ())
+    tier = current.tier if current.tier is not None else previous.tier if previous else None
+    if current.has_year_constraint:
+        year_from, year_to = current.year_from, current.year_to
+    elif previous is not None:
+        year_from, year_to = previous.year_from, previous.year_to
+    else:
+        year_from, year_to = None, None
+    diversify_decades = current.diversify_decades or bool(
+        previous and previous.diversify_decades
+    )
+    continuation = current.continuation
+    excluded_movie_ids: tuple[str, ...] = ()
+    if continuation:
+        excluded_movie_ids = tuple(
+            dict.fromkeys(
+                movie_id
+                for exchange in bounded_history
+                for movie_id in exchange.movie_ids
+            )
+        )
+    context_text = "\n".join(
+        [*(exchange.question.strip() for exchange in bounded_history), normalized]
+    )
+    return RecommendationPlan(
+        requested_count=max(1, min(_MAX_RECOMMENDATION_COUNT, requested_count)),
+        genres=genres,
+        tier=tier,
+        year_from=year_from,
+        year_to=year_to,
+        diversify_decades=diversify_decades,
+        continuation=continuation,
+        excluded_movie_ids=excluded_movie_ids,
+        context_text=context_text,
+    )
+
+
+def _newest_recommendation_constraints(
+    history: Sequence[ConversationExchange],
+) -> _QuestionConstraints | None:
+    for exchange in reversed(history):
+        constraints = _question_constraints(exchange.question)
+        if constraints.recommendation_intent:
+            return constraints
+    return None
+
+
+def _question_constraints(question: str) -> _QuestionConstraints:
+    folded = question.casefold()
+    count_match = _COUNT_PATTERN.search(question)
+    requested_count = _count_value(count_match.group("count")) if count_match else None
+    genres = tuple(
+        canonical
+        for canonical, aliases in _GENRE_ALIASES
+        if any(_contains_alias(folded, alias.casefold()) for alias in aliases)
+    )
+    tier_match = _TIER_PATTERN.search(question)
+    tier = tier_match.group("tier").upper() if tier_match else None
+    year_from, year_to, has_year_constraint = _year_constraints(question)
+    diversify_decades = any(
+        phrase in folded
+        for phrase in ("不同年代", "跨年代", "different decades", "across decades")
+    )
+    continuation = any(word in folded for word in _CONTINUATION_WORDS)
+    has_recommendation_word = any(word in folded for word in _RECOMMENDATION_WORDS)
+    has_list_word = any(word in folded for word in _LIST_WORDS)
+    has_movie_word = any(word in folded for word in _MOVIE_WORDS)
+    has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
+    recommendation_intent = (
+        has_recommendation_word
+        or (has_list_word and (has_movie_word or has_filter))
+        or (continuation and (has_movie_word or has_filter))
+    )
+    return _QuestionConstraints(
+        requested_count=requested_count,
+        genres=genres,
+        tier=tier,
+        year_from=year_from,
+        year_to=year_to,
+        has_year_constraint=has_year_constraint,
+        diversify_decades=diversify_decades,
+        continuation=continuation,
+        recommendation_intent=recommendation_intent,
+    )
+
+
+def _contains_alias(text: str, alias: str) -> bool:
+    if alias.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", text) is not None
+    return alias in text
+
+
+def _count_value(raw: str) -> int:
+    if raw.isascii() and raw.isdigit():
+        return int(raw)
+    if raw in _CHINESE_NUMBERS:
+        return _CHINESE_NUMBERS[raw]
+    if raw.startswith("十"):
+        return 10 + _CHINESE_NUMBERS.get(raw[1:], 0)
+    if "十" in raw:
+        tens, ones = raw.split("十", 1)
+        return _CHINESE_NUMBERS.get(tens, 1) * 10 + _CHINESE_NUMBERS.get(ones, 0)
+    return _DEFAULT_RECOMMENDATION_COUNT
+
+
+def _year_constraints(question: str) -> tuple[int | None, int | None, bool]:
+    for pattern in _AFTER_YEAR_PATTERNS:
+        if match := pattern.search(question):
+            return int(match.group("year")), None, True
+    for pattern in _BEFORE_YEAR_PATTERNS:
+        if match := pattern.search(question):
+            return None, int(match.group("year")), True
+    for pattern in _DECADE_PATTERNS:
+        if match := pattern.search(question):
+            decade = int(match.group("decade"))
+            return decade, decade + 9, True
+    if match := _EXACT_YEAR_PATTERN.search(question):
+        year = int(match.group("year"))
+        return year, year, True
+    return None, None, False

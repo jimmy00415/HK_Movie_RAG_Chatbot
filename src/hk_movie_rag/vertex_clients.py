@@ -110,12 +110,17 @@ class VertexEmbeddingClient:
 _GENERATION_MODEL = "gemini-3.5-flash-lite"
 _GROUNDING_SYSTEM_PROMPT = """你是香港電影資料庫的受控回答器。
 只可使用使用者訊息內 supplied_evidence 的內容，不可使用模型記憶、常識或外部資料。
+conversation_context_not_evidence 只協助理解當前問題，絕對不是事實證據。
 每個事實性輸出行都必須包含至少一個完全相同的 [citation_id]；不可創造引用 ID。
 同一行需要多個引用時，每個 citation_id 必須使用獨立方括號，例如 [id1][id2]。
 只輸出簡潔的繁體中文段落，不要輸出標題、Markdown 連結、URL 或未引用的補充。
 若問題要求美學、敘事、主題或其他深度分析，而證據只有 movie_metadata，必須回答
 「目前只有結構化電影資料，不能提供沒有深度文檔支持的分析。」並引用該 metadata。
 若證據不足，必須明確說明證據不足，且不得猜測。
+當 answer_mode 是 recommendation，每個 required_citation_id 都必須按原順序恰好使用一次：
+每部電影一行，只可依據該片的 metadata、tier、pilot_movie、年份、導演、演員及類型給出
+簡潔推薦理由。推薦模式不可套用「不能提供沒有深度文檔支持的分析」的拒絕句，也不可
+臆測評分、口碑、主題、美學、敘事或觀眾共識。
 輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"""
 _GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -159,14 +164,43 @@ class VertexGenerationClient:
         )
 
     def generate_grounded(
-        self, question: str, passages: Sequence[EvidencePassage]
+        self,
+        question: str,
+        passages: Sequence[EvidencePassage],
+        *,
+        mode: str,
+        conversation_context: tuple[str, ...],
+        required_citation_ids: tuple[str, ...],
     ) -> GeneratedAnswer:
         """Generate strict JSON from only the supplied repository evidence."""
         if not question.strip() or not passages:
             raise VertexGenerationError("grounded generation requires a question and evidence")
+        if mode not in {"general", "recommendation"}:
+            raise VertexGenerationError("grounded generation mode is invalid")
+        if (
+            not isinstance(conversation_context, tuple)
+            or len(conversation_context) > 4
+            or any(
+                not isinstance(item, str) or not item.strip()
+                for item in conversation_context
+            )
+        ):
+            raise VertexGenerationError("grounded conversation context is invalid")
+        passage_ids = tuple(passage.passage_id for passage in passages)
+        if (
+            not isinstance(required_citation_ids, tuple)
+            or len(set(required_citation_ids)) != len(required_citation_ids)
+            or any(citation_id not in passage_ids for citation_id in required_citation_ids)
+            or (mode == "recommendation" and required_citation_ids != passage_ids)
+            or (mode == "general" and required_citation_ids)
+        ):
+            raise VertexGenerationError("required citation IDs are invalid")
         contents = json.dumps(
             {
+                "answer_mode": mode,
+                "conversation_context_not_evidence": list(conversation_context),
                 "question": question,
+                "required_citation_ids": list(required_citation_ids),
                 "supplied_evidence": [
                     {
                         "citation_id": passage.passage_id,
@@ -175,6 +209,7 @@ class VertexGenerationClient:
                         "page_number": passage.page_number,
                         "source_filename": passage.source_filename,
                         "body": passage.body,
+                        "movie": dict(passage.movie),
                     }
                     for passage in passages
                 ],

@@ -825,11 +825,19 @@ class RagRepository:
             cursor.execute(
                 """
                 WITH query_input AS (
-                    SELECT %s::text AS question, %s::vector AS query_embedding
+                    SELECT %s::text AS question,
+                           replace(replace(lower(%s::text), '风', '風'), '级', '級')
+                               AS normalized_question,
+                           %s::vector AS query_embedding
                 ), scored AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
                            chunk.page_number, chunk.document_id, document.source_filename,
-                           movie.payload,
+                           movie.payload || jsonb_build_object(
+                               'tier', facet.tier,
+                               'tier_reason', facet.tier_reason,
+                               'pilot_movie', facet.pilot_movie,
+                               'pilot_evidence', facet.pilot_evidence
+                           ) AS payload,
                            EXISTS (
                                SELECT 1
                                FROM media_assets AS asset
@@ -853,10 +861,18 @@ class RagRepository:
                      AND release.embedding_model = %s AND release.embedding_dimension = %s
                     JOIN movies AS movie
                       ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                    JOIN movie_facets AS facet
+                      ON facet.release_id = movie.release_id AND facet.movie_id = movie.movie_id
                     LEFT JOIN movie_documents AS document
                       ON document.release_id = chunk.release_id
                      AND document.document_id = chunk.document_id
                     CROSS JOIN query_input
+                    CROSS JOIN LATERAL (
+                        SELECT replace(replace(
+                            lower(COALESCE(movie.payload ->> 'chinese_title', '')),
+                            '风', '風'
+                        ), '级', '級') AS chinese_title
+                    ) AS normalized_title
                     CROSS JOIN LATERAL (
                         SELECT MIN(term.position) AS exact_position
                         FROM (VALUES
@@ -864,8 +880,31 @@ class RagRepository:
                                            lower(movie.movie_id)), 0)),
                             (CASE
                                 WHEN COALESCE(movie.payload ->> 'chinese_title', '') <> ''
-                                THEN NULLIF(strpos(lower(query_input.question),
-                                                   lower(movie.payload ->> 'chinese_title')), 0)
+                                THEN CASE
+                                    WHEN char_length(normalized_title.chinese_title) = 1
+                                    THEN COALESCE(
+                                        CASE WHEN btrim(
+                                            query_input.normalized_question,
+                                            E' \t\r\n。！？!?，,'
+                                        ) = normalized_title.chinese_title THEN 1 END,
+                                        NULLIF(strpos(
+                                            query_input.normalized_question,
+                                            concat('《', normalized_title.chinese_title, '》')
+                                        ), 0),
+                                        NULLIF(strpos(
+                                            query_input.normalized_question,
+                                            concat('「', normalized_title.chinese_title, '」')
+                                        ), 0),
+                                        NULLIF(strpos(
+                                            query_input.normalized_question,
+                                            concat('【', normalized_title.chinese_title, '】')
+                                        ), 0)
+                                    )
+                                    ELSE NULLIF(strpos(
+                                        query_input.normalized_question,
+                                        normalized_title.chinese_title
+                                    ), 0)
+                                END
                              END),
                             (CASE
                                 WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
@@ -888,6 +927,7 @@ class RagRepository:
                 LIMIT %s
                 """,
                 (
+                    question,
                     question,
                     self._vector(embedding),
                     embedding_model,
