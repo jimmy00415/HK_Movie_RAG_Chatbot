@@ -1329,6 +1329,7 @@ function Assert-CandidateRevision {
         RAG_RELEASE_BUCKET = $bucket
         RAG_RELEVANCE_POLICY_SHA256 = '5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2'
         RAG_POSTER_AUTHORITY_SHA256 = 'ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4'
+        RAG_IMAGE_DIGEST = $imageDigest
         DB_NAME = $database
         DB_USER = $databaseUser
         INSTANCE_CONNECTION_NAME = $InstanceConnection
@@ -1591,7 +1592,9 @@ function Assert-ExactPosterAllowlist {
                 $record.derived_object_uri -ne $expectedKey -or
                 $record.derived_mime_type -ne 'image/webp' -or
                 -not ($record.derived_content_sha256 -match '^[0-9a-f]{64}$') -or
-                [int64]$record.derived_byte_length -lt 1
+                $record.derived_byte_length -isnot [long] -or
+                [int64]$record.derived_byte_length -lt 1 -or
+                [int64]$record.derived_byte_length -gt 16777216
             ) {
                 throw 'approved poster identity is outside the canonical allowlist'
             }
@@ -1619,6 +1622,8 @@ function Assert-ExactPosterAllowlist {
         }
         $record = $approved[$file.BaseName]
         if (
+            $file.Length -lt 1 -or
+            $file.Length -gt 16777216 -or
             [int64]$record.derived_byte_length -ne $file.Length -or
             (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne
                 $record.derived_content_sha256
@@ -1882,6 +1887,7 @@ $serviceEnvironment = @(
     "RAG_RELEASE_BUCKET=$bucket",
     'RAG_RELEVANCE_POLICY_SHA256=5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2',
     'RAG_POSTER_AUTHORITY_SHA256=ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4',
+    "RAG_IMAGE_DIGEST=$imageDigest",
     "DB_NAME=$database",
     "DB_USER=$databaseUser",
     "INSTANCE_CONNECTION_NAME=$instanceConnection"

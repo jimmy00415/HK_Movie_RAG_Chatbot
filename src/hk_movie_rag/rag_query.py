@@ -22,6 +22,7 @@ from .relevance import (
 )
 from .retrieval import (
     TITLE_DELIMITERS,
+    BoundedAnalysisPlan,
     ConversationExchange,
     ExplicitMovieResolution,
     PersonRole,
@@ -36,7 +37,9 @@ from .retrieval import (
     explicit_movie_id_intent_position,
     explicit_title_intent_position,
     has_explicit_nonmovie_object_term,
+    has_unsupported_broad_analysis_intent,
     normalize_query_text,
+    plan_bounded_analysis,
     plan_recommendation,
     resolve_explicit_movie_identities,
 )
@@ -45,6 +48,11 @@ _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
 _MAX_HISTORY_CHARACTERS = 12_000
 _DOMAIN_REJECTION = "我目前只能回答这个 Release 内的香港电影问题。"
+_UNSUPPORTED_BROAD_ANALYSIS = (
+    "這個問題需要結構化欄位以外的分析證據；目前 Release "
+    "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
+    "導演、演員等已治理欄位。"
+)
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
 _CHINESE_ORDINAL_PATTERN = re.compile(
     r"第(?P<ordinal>[一二三四五六七八1-8])\s*(?:部|套|齣|出|個|个)"
@@ -666,14 +674,21 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        bounded_analysis_plan = (
+            None if target_movie_ids else plan_bounded_analysis(normalized)
+        )
         deep_recommendation_plan = (
             None
-            if target_movie_ids
+            if target_movie_ids or bounded_analysis_plan is not None
             else _deep_recommendation_plan(normalized, bounded_history)
         )
         recommendation_plan = (
             None
-            if target_movie_ids or deep_recommendation_plan is not None
+            if (
+                target_movie_ids
+                or bounded_analysis_plan is not None
+                or deep_recommendation_plan is not None
+            )
             else plan_recommendation(normalized, bounded_history)
         )
         active_recommendation_plan = (
@@ -733,6 +748,15 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        if (
+            not target_movie_ids
+            and has_unsupported_broad_analysis_intent(normalized)
+        ):
+            return ChatAnswer(
+                answer_markdown=_UNSUPPORTED_BROAD_ANALYSIS,
+                citations=(),
+                movies=(),
+            )
         embedding_model, embedding_dimension = _validated_query_contract(
             self.embedding_client
         )
@@ -748,7 +772,9 @@ class QueryService:
         ):
             raise GroundingError("active release does not match query embedding contract")
         context_text = (
-            deep_recommendation_plan.context_text
+            normalized
+            if bounded_analysis_plan is not None
+            else deep_recommendation_plan.context_text
             if deep_recommendation_plan is not None
             else recommendation_plan.context_text
             if recommendation_plan is not None
@@ -843,6 +869,11 @@ class QueryService:
                 movies=self._authoritative_movie_cards(citations, evidence),
             )
 
+        retrieval_target_movie_ids = (
+            bounded_analysis_plan.movie_ids
+            if bounded_analysis_plan is not None
+            else target_movie_ids
+        )
         records = self.repository.search(
             self.release_id,
             query_embedding,
@@ -850,17 +881,40 @@ class QueryService:
             question=normalized,
             embedding_model=embedding_model,
             embedding_dimension=embedding_dimension,
-            target_movie_ids=target_movie_ids,
+            target_movie_ids=retrieval_target_movie_ids,
         )
         evidence = _ordered_unique_evidence(
             normalized,
             records,
             distance_cutoff=(
                 None
-                if target_movie_ids
+                if retrieval_target_movie_ids
                 else self.relevance_policy.distance_cutoff
             ),
         )
+        if bounded_analysis_plan is not None:
+            bounded_evidence = _selected_bounded_analysis_evidence(
+                evidence, bounded_analysis_plan
+            )
+            if not bounded_evidence:
+                return ChatAnswer(
+                    answer_markdown=_UNSUPPORTED_BROAD_ANALYSIS,
+                    citations=(),
+                    movies=(),
+                )
+            citation_ids = tuple(
+                passage.passage_id for passage in bounded_evidence
+            )
+            citations = _build_citations(citation_ids, bounded_evidence)
+            return ChatAnswer(
+                answer_markdown=_bounded_analysis_markdown(
+                    bounded_analysis_plan, bounded_evidence
+                ),
+                citations=citations,
+                movies=self._authoritative_movie_cards(
+                    citations, bounded_evidence
+                ),
+            )
         if target_movie_ids and any(
             passage.movie_id not in target_movie_ids for passage in evidence
         ):
@@ -1187,6 +1241,49 @@ def _ordered_unique_evidence(
     return tuple(unique)
 
 
+def _selected_bounded_analysis_evidence(
+    evidence: Sequence[EvidencePassage], plan: BoundedAnalysisPlan
+) -> tuple[EvidencePassage, ...]:
+    if (
+        not plan.movie_ids
+        or len(plan.movie_ids) != len(plan.passage_ids)
+        or len(set(plan.movie_ids)) != len(plan.movie_ids)
+        or len(set(plan.passage_ids)) != len(plan.passage_ids)
+    ):
+        raise GroundingError("bounded analysis plan is invalid")
+    if any(passage.movie_id not in plan.movie_ids for passage in evidence):
+        raise GroundingError("bounded analysis search returned an unrelated movie")
+    by_passage_id = {passage.passage_id: passage for passage in evidence}
+    selected: list[EvidencePassage] = []
+    for movie_id, passage_id in zip(plan.movie_ids, plan.passage_ids, strict=True):
+        passage = by_passage_id.get(passage_id)
+        if passage is None:
+            return ()
+        if passage.movie_id != movie_id or passage.source_kind != "pdf_page":
+            raise GroundingError("bounded analysis evidence authority is invalid")
+        selected.append(passage)
+    return tuple(selected)
+
+
+def _bounded_analysis_markdown(
+    plan: BoundedAnalysisPlan, evidence: Sequence[EvidencePassage]
+) -> str:
+    if len(evidence) != len(plan.passage_ids) or not plan.scope_note.strip():
+        raise GroundingError("bounded analysis evidence is incomplete")
+    lines = [plan.scope_note]
+    for passage, passage_id in zip(evidence, plan.passage_ids, strict=True):
+        title = _recommendation_evidence_title(passage)
+        excerpt = _excerpt(passage.body)
+        if (
+            not excerpt
+            or _BRACKETED_TOKEN.search(excerpt) is not None
+            or _contains_uri_or_path(excerpt)
+        ):
+            raise GroundingError("bounded analysis excerpt is invalid")
+        lines.append(f"- 《{title}》：{excerpt} [{passage_id}]")
+    return "\n".join(lines)
+
+
 def _selected_recommendation_evidence(
     search: RecommendationSearch, plan: RecommendationPlan
 ) -> tuple[EvidencePassage, ...]:
@@ -1353,10 +1450,11 @@ def _recommendation_evidence_matches_plan(
     genre_tokens = {
         token.casefold() for token in _metadata_tokens(_movie_text(movie, "genre"))
     }
+    explicit_genres = {genre.strip().casefold() for genre in plan.genres}
     genres_all = {genre.strip().casefold() for genre in plan.genres_all}
     genres_any = {genre.strip().casefold() for genre in plan.genres_any}
-    if not genres_all and not genres_any:
-        genres_any = {genre.strip().casefold() for genre in plan.genres}
+    if explicit_genres and not explicit_genres.intersection(genre_tokens):
+        return False
     if not genres_all.issubset(genre_tokens):
         return False
     if genres_any and not genres_any.intersection(genre_tokens):
@@ -1365,15 +1463,8 @@ def _recommendation_evidence_matches_plan(
         return False
     if not _matches_person_constraint(movie, plan):
         return False
-    if plan.title_terms_any:
-        title_text = "\n".join(
-            (
-                _movie_text(movie, "chinese_title"),
-                _movie_text(movie, "english_title"),
-            )
-        ).casefold()
-        if not any(term.strip().casefold() in title_text for term in plan.title_terms_any):
-            return False
+    if plan.title_terms_any and not _matches_title_terms(movie, plan.title_terms_any):
+        return False
     if plan.credit_group_id is not None:
         authority = controlled_credit_group(plan.credit_group_id)
         if authority != (plan.credit_role, plan.credit_exact_names):
@@ -1386,7 +1477,7 @@ def _recommendation_evidence_matches_plan(
     if plan.year_from is None and plan.year_to is None:
         return True
     release_date = _movie_text(movie, "release_date")
-    if re.fullmatch(r"\d{4}(?:-\d{2}-\d{2})?", release_date) is None:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", release_date) is None:
         return False
     release_year = int(release_date[:4])
     return not (
@@ -1401,8 +1492,7 @@ def _scoped_recommendation_reason(
     plan: RecommendationPlan, movie: Mapping[str, object]
 ) -> str:
     if plan.scope_label == "title_keyword_proxy":
-        title = _movie_text(movie, "chinese_title")
-        if not title or not any(term in title for term in plan.title_terms_any):
+        if not _matches_title_terms(movie, plan.title_terms_any):
             raise GroundingError("scoped recommendation title evidence is invalid")
         return "只因片名命中受控關鍵詞而入選；這不證明其劇情或主題包含相關元素。"
 
@@ -1429,6 +1519,20 @@ def _scoped_recommendation_reason(
             raise GroundingError("scoped recommendation family evidence is invalid")
         return "Release 類型欄位含「家庭」；這不是年齡分級，也不證明適合所有兒童。"
     raise GroundingError("scoped recommendation scope is invalid")
+
+
+def _matches_title_terms(
+    movie: Mapping[str, object], title_terms: Sequence[str]
+) -> bool:
+    title_text = "\n".join(
+        (
+            _movie_text(movie, "chinese_title"),
+            _movie_text(movie, "english_title"),
+        )
+    ).casefold()
+    return bool(title_text.strip()) and any(
+        term.strip().casefold() in title_text for term in title_terms
+    )
 
 
 def _metadata_tokens(value: str) -> set[str]:

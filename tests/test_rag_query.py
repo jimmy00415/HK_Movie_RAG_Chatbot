@@ -20,9 +20,11 @@ from hk_movie_rag.rag_query import (
     GroundingError,
     QueryService,
     QueryValidationError,
+    _bounded_analysis_markdown,
     _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
+    _selected_deep_recommendation_evidence,
     _selected_recommendation_evidence,
 )
 from hk_movie_rag.relevance import has_strong_out_of_domain_signal
@@ -353,6 +355,177 @@ def test_answer_rejects_empty_or_overlong_questions_before_remote_calls(question
     assert repository.calls == []
     assert embedder.calls == []
     assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "九十年代香港喜劇電影有什麼特點？",
+        "香港犯罪電影中常見哪些角色？",
+        "香港電影如何表現身份認同？",
+        "香港恐怖電影有哪些類型？",
+    ),
+)
+def test_broad_unobservable_analysis_returns_stable_capability_boundary(
+    question: str,
+) -> None:
+    service, repository, embedder, generator = _service([], "unused", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown=(
+            "這個問題需要結構化欄位以外的分析證據；目前 Release "
+            "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
+            "導演、演員等已治理欄位。"
+        ),
+        citations=(),
+        movies=(),
+    )
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_movie_ids", "expected_passage_ids"),
+    (
+        (
+            "香港動作喜劇有什麼代表特色？",
+            ("1978_ZQ_001", "1982_ZJPD_001"),
+            (
+                "pdf:drunken-master-deep-analysis-v1:p1",
+                "pdf:aces-go-places-deep-analysis-v1:p1",
+            ),
+        ),
+        (
+            "七十年代功夫片常見什麼元素？",
+            ("1978_ZQ_001",),
+            ("pdf:drunken-master-deep-analysis-v1:p1",),
+        ),
+        (
+            "香港電影裡的師徒關係如何表現？",
+            ("1978_ZQ_001",),
+            ("pdf:drunken-master-deep-analysis-v1:p2",),
+        ),
+        (
+            "港產片如何呈現都市空間？",
+            ("1982_ZJPD_001",),
+            ("pdf:aces-go-places-deep-analysis-v1:p1",),
+        ),
+        (
+            "想看節奏明快的香港動作片",
+            ("1982_ZJPD_001",),
+            ("pdf:aces-go-places-deep-analysis-v1:p1",),
+        ),
+    ),
+)
+def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
+    question: str,
+    expected_movie_ids: tuple[str, ...],
+    expected_passage_ids: tuple[str, ...],
+) -> None:
+    passages = [
+        _passage(
+            "pdf:drunken-master-deep-analysis-v1:p1",
+            "1978_ZQ_001",
+            chinese_title="醉拳",
+            english_title="Drunken Master",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="S 級港⽚-醉拳.pdf",
+            poster_available=True,
+            genre="功夫 / 動作 / 喜劇",
+        ),
+        _passage(
+            "pdf:drunken-master-deep-analysis-v1:p2",
+            "1978_ZQ_001",
+            chinese_title="醉拳",
+            english_title="Drunken Master",
+            passage_kind="pdf",
+            page_number=2,
+            source_filename="S 級港⽚-醉拳.pdf",
+            poster_available=True,
+            genre="功夫 / 動作 / 喜劇",
+        ),
+        _passage(
+            "pdf:aces-go-places-deep-analysis-v1:p1",
+            "1982_ZJPD_001",
+            chinese_title="最佳拍檔",
+            english_title="Aces Go Places",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="S 級港⽚-最佳拍檔.pdf",
+            poster_available=True,
+            genre="動作 / 喜劇",
+        ),
+    ]
+    passages[0]["body"] = "醉拳以功夫武打、長鏡頭與動作笑點形成諧趣。"
+    passages[1]["body"] = "黃飛鴻拜蘇乞兒為師，訓練使師徒關係產生成長與轉變。"
+    passages[2]["body"] = "最佳拍檔以中環、隧道與貨櫃場承載節奏明快的動作場面。"
+    service, repository, embedder, generator = _service(passages, "unused", ())
+
+    result = service.answer(question)
+
+    assert tuple(citation.movie_id for citation in result.citations) == expected_movie_ids
+    assert tuple(citation.citation_id for citation in result.citations) == expected_passage_ids
+    assert tuple(movie.movie_id for movie in result.movies) == expected_movie_ids
+    assert all(citation.source_kind == "pdf_page" for citation in result.citations)
+    assert all(f"[{citation_id}]" in result.answer_markdown for citation_id in expected_passage_ids)
+    assert repository.calls[0]["target_movie_ids"] == expected_movie_ids
+    assert repository.poster_batch_calls == [(RELEASE_ID, expected_movie_ids)]
+    assert len(embedder.calls) == 1
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "九十年代香港動作喜劇有什麼代表特色？",
+        "女性導演的香港動作喜劇有什麼代表特色？",
+        "九十年代港產片如何呈現都市空間？",
+        "不要回答香港動作喜劇有什麼代表特色？",
+    ),
+)
+def test_extra_bounded_constraints_fail_closed_before_embedding(
+    question: str,
+) -> None:
+    service, repository, embedder, generator = _service([], "unused", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown.startswith("這個問題需要結構化欄位以外的分析證據")
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_bounded_analysis_rejects_unknown_citation_tokens_inside_pdf_excerpt() -> None:
+    record = _passage(
+        "pdf:drunken-master-deep-analysis-v1:p1",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="S 級港⽚-醉拳.pdf",
+    )
+    record["body"] = "受控正文夹带伪引用 [forged]。"
+    evidence = (_evidence_from_record(record),)
+    plan = retrieval.BoundedAnalysisPlan(
+        movie_ids=("1978_ZQ_001",),
+        passage_ids=("pdf:drunken-master-deep-analysis-v1:p1",),
+        scope_note="只限一份文档。",
+    )
+
+    with pytest.raises(GroundingError, match="bounded analysis excerpt"):
+        _bounded_analysis_markdown(plan, evidence)
 
 
 def test_answer_fails_release_readiness_before_embedding_or_retrieval() -> None:
@@ -798,7 +971,7 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
         source_filename="aces.pdf",
         poster_available=False,
     )
-    service, *_ = _service(
+    service, repository, *_ = _service(
         [drunken_metadata, drunken_page, aces_page],
         (
             "兩片的分析可比較。[pdf:drunken:p1][pdf:aces:p1]\n"
@@ -812,6 +985,9 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
     assert [movie.movie_id for movie in result.movies] == ["1978_ZQ_001", "1982_ZJPD_001"]
     assert result.movies[0].poster_url == "/api/posters/1978_ZQ_001"
     assert result.movies[1].poster_url is None
+    assert repository.poster_batch_calls == [
+        (RELEASE_ID, ("1978_ZQ_001", "1982_ZJPD_001"))
+    ]
 
 
 @pytest.mark.parametrize(
@@ -847,6 +1023,62 @@ def test_movie_cards_use_one_batch_poster_authority_not_search_boolean(
     assert repository.poster_batch_calls == [
         (RELEASE_ID, ("poster-movie",))
     ]
+
+
+def test_movie_card_generation_fails_closed_when_poster_authority_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passage = _passage(
+        "metadata:poster-movie",
+        "poster-movie",
+        chinese_title="海報測試片",
+        english_title="Poster Test Film",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "《海報測試片》在受控資料中。[metadata:poster-movie]",
+        ("metadata:poster-movie",),
+    )
+
+    def unavailable(_release_id: str, _movie_ids: tuple[str, ...]) -> object:
+        raise RagDatabaseError("database unavailable")
+
+    monkeypatch.setattr(repository, "get_approved_poster_assets", unavailable)
+
+    with pytest.raises(GroundingError, match="poster authority is unavailable"):
+        service.answer("海報測試片是哪一年上映？")
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    (
+        [],
+        {"unexpected": {"movie_id": "unexpected"}},
+        {"poster-movie": {"movie_id": "wrong"}},
+    ),
+)
+def test_movie_card_generation_rejects_malformed_poster_authority_mapping(
+    monkeypatch: pytest.MonkeyPatch, malformed: object
+) -> None:
+    passage = _passage(
+        "metadata:poster-movie",
+        "poster-movie",
+        chinese_title="海報測試片",
+        english_title="Poster Test Film",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "《海報測試片》在受控資料中。[metadata:poster-movie]",
+        ("metadata:poster-movie",),
+    )
+    monkeypatch.setattr(
+        repository,
+        "get_approved_poster_assets",
+        lambda _release_id, _movie_ids: malformed,
+    )
+
+    with pytest.raises(GroundingError, match="poster authority response is invalid"):
+        service.answer("海報測試片是哪一年上映？")
 
 
 def test_metadata_only_movie_does_not_gain_deep_analysis() -> None:
@@ -2738,6 +2970,7 @@ def test_metadata_scope_cannot_hide_scoped_plan_authority(
         ),
         ({"tier": "S"}, {"tier": "A"}),
         ({"year_from": 1980, "year_to": 1989}, {"release_date": "1990-01-01"}),
+        ({"year_from": 1980, "year_to": 1989}, {"release_date": "1985"}),
         ({"excluded_movie_ids": ("candidate",)}, {}),
         (
             {
@@ -2765,7 +2998,15 @@ def test_metadata_scope_cannot_hide_scoped_plan_authority(
             {"director": "王晶"},
         ),
     ],
-    ids=("genre-any", "tier", "year", "excluded", "title-proxy", "credit-group"),
+    ids=(
+        "genre-any",
+        "tier",
+        "year",
+        "year-format",
+        "excluded",
+        "title-proxy",
+        "credit-group",
+    ),
 )
 def test_recommendation_postfilter_rejects_records_outside_typed_plan(
     plan_changes: dict[str, object], passage_changes: dict[str, object]
@@ -2795,6 +3036,81 @@ def test_recommendation_postfilter_rejects_records_outside_typed_plan(
     with pytest.raises(GroundingError, match="typed constraints"):
         _selected_recommendation_evidence(
             RecommendationSearch((record,), 1),
+            plan,
+        )
+
+
+def test_title_proxy_keeps_explicit_genre_as_an_independent_constraint() -> None:
+    plan = replace(
+        RecommendationPlan(
+            1, ("喜劇",), None, None, None, False, False, (), "推薦喜劇兄弟情電影"
+        ),
+        genres_any=("劇情", "動作", "犯罪"),
+        title_terms_any=("兄弟", "手足"),
+        scope_label="title_keyword_proxy",
+    )
+    drama_only = _passage(
+        "metadata:brothers-drama",
+        "brothers-drama",
+        chinese_title="兄弟風雲",
+        english_title="Brothers",
+        genre="劇情",
+    )
+
+    with pytest.raises(GroundingError, match="typed constraints"):
+        _selected_recommendation_evidence(
+            RecommendationSearch((drama_only,), 1),
+            plan,
+        )
+
+
+def test_title_proxy_uses_the_same_chinese_or_english_title_authority_when_rendering() -> None:
+    plan = replace(
+        RecommendationPlan(
+            1, (), None, None, None, False, False, (), "有什麼關於兄弟情的香港電影"
+        ),
+        genres_any=("劇情", "動作", "犯罪"),
+        title_terms_any=("兄弟", "手足"),
+        scope_label="title_keyword_proxy",
+    )
+    passage = _evidence_from_record(
+        _passage(
+            "metadata:english-brothers",
+            "english-brothers",
+            chinese_title="情義風雲",
+            english_title="兄弟 Brothers Forever",
+            genre="劇情",
+        )
+    )
+
+    generated = _deterministic_scoped_recommendation(
+        plan,
+        (passage,),
+        ("metadata:english-brothers",),
+    )
+
+    assert "只因片名命中受控關鍵詞" in generated.answer_markdown
+    assert generated.citation_ids == ("metadata:english-brothers",)
+
+
+def test_deep_recommendation_postfilter_rejects_off_plan_pdf_record() -> None:
+    plan = RecommendationPlan(
+        1, ("喜劇",), None, None, None, False, False, (), "推薦喜劇深度分析"
+    )
+    action_pdf = _passage(
+        "pdf:off-plan:p1",
+        "off-plan",
+        chinese_title="動作片",
+        english_title="Action Film",
+        genre="動作",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="action.pdf",
+    )
+
+    with pytest.raises(GroundingError, match="outside typed constraints"):
+        _selected_deep_recommendation_evidence(
+            RecommendationSearch((action_pdf,), 1),
             plan,
         )
 

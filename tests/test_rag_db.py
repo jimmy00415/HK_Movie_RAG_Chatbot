@@ -33,6 +33,13 @@ MIGRATION_PATH = Path(__file__).resolve().parents[1] / "migrations" / "0001_rag_
 FACET_MIGRATION_PATH = (
     Path(__file__).resolve().parents[1] / "src" / "hk_movie_rag" / "migrations" / "0002_movie_facets.sql"
 )
+POSTER_CEILING_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "hk_movie_rag"
+    / "migrations"
+    / "0003_poster_byte_ceiling.sql"
+)
 
 
 def _facet_records() -> tuple[dict[str, object], ...]:
@@ -128,6 +135,7 @@ def test_migration_enforces_release_bound_content_and_one_primary_poster(
     assert "derived_mime_type" in migration
     assert "derived_mime_type = 'image/webp'" in migration
     assert "derived_byte_length IS NOT NULL" in migration
+    assert "derived_byte_length <= 16777216" in migration
     assert "derived_content_sha256 = ''" in migration
     assert "derived_byte_length IS NULL" in migration
     poster_contract = next(
@@ -194,6 +202,18 @@ def test_facet_migration_has_a_release_movie_key_and_immutable_content() -> None
     assert "tier IN ('S', 'A', 'B')" in migration
     assert "CREATE TRIGGER movie_facets_immutable" in migration
     assert "BEFORE UPDATE OR DELETE ON movie_facets" in migration
+
+
+def test_forward_migration_enforces_the_shared_poster_byte_ceiling() -> None:
+    """Breaks if an existing Cloud SQL schema can retain the old positive-only check."""
+    migration = POSTER_CEILING_MIGRATION_PATH.read_text(encoding="utf-8")
+    packaged = files("hk_movie_rag.migrations").joinpath(
+        "0003_poster_byte_ceiling.sql"
+    ).read_text(encoding="utf-8")
+
+    assert migration == packaged
+    assert "media_assets_poster_byte_ceiling" in migration
+    assert "derived_byte_length <= 16777216" in migration
 
 
 def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
@@ -532,6 +552,7 @@ def test_recommendation_sql_preserves_regex_quantifiers_inside_f_string(
     call = connection.calls[-1]
     assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
     assert "derived_content_sha256 ~ '^[0-9a-f]64$'" not in call.sql
+    assert "asset.derived_byte_length <= 16777216" in call.sql
     assert "movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'" in call.sql
     assert "movie.payload ->> 'release_date' ~ '^\\d4-\\d2-\\d2$'" not in call.sql
 
@@ -584,6 +605,14 @@ def test_typed_genre_and_title_proxy_sql_uses_parameterized_all_any_and_strpos(
     assert title_call.params.count(["劇情", "動作", "犯罪"]) == 2
     assert title_call.params.count(["兄弟", "手足"]) == 2
     assert raw_title_question not in title_call.params
+
+    mixed_plan = replace(title_plan, genres=("喜劇",))
+    search(EXPECTED_RELEASE, [0.1] * 768, mixed_plan)
+
+    mixed_call = connection.calls[-1]
+    assert mixed_call.params.count(["喜劇"]) == 2
+    assert mixed_call.params.count(["劇情", "動作", "犯罪"]) == 2
+    assert mixed_call.params.count(["兄弟", "手足"]) == 2
 
 
 @pytest.mark.parametrize(
@@ -818,7 +847,8 @@ def test_deep_recommendation_sql_filters_pdf_before_limit_and_preserves_plan(
     assert "release_date.release_year <= %s::integer" in call.sql
     assert call.params[2:4] == ("S", "S")
     assert call.params[4:6] == (["喜劇"], ["喜劇"])
-    assert call.params[6:10] == (1980, 1980, 1989, 1989)
+    assert call.params[6:8] == ([], [])
+    assert call.params[8:12] == (1980, 1980, 1989, 1989)
     assert call.params[-2] == ["1978_ZQ_001"]
     assert call.params[-1] == 8
 
@@ -887,6 +917,26 @@ def test_ensure_schema_upgrades_a_pre_0002_database_without_missing_regclass_cas
     assert len([call for call in connection.calls if "to_regclass" in call.sql]) == 2
     assert any("CREATE TABLE movie_facets" in call.sql for call in connection.calls)
     assert all("'public.movie_facets'::regclass" not in call.sql for call in connection.calls)
+
+
+def test_ensure_schema_applies_missing_poster_ceiling_forward_migration(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if an already-provisioned database never receives the serving ceiling."""
+    connection.poster_ceiling_ready = False
+
+    repository.ensure_schema()
+
+    assert connection.poster_ceiling_ready is True
+    assert any(
+        "media_assets_poster_byte_ceiling" in call.sql for call in connection.calls
+    )
+    connection.calls.clear()
+
+    repository.ensure_schema()
+
+    assert len(connection.calls) == 1
+    assert "to_regclass" in connection.calls[0].sql
 
 
 def test_active_bundle_comparison_rejects_one_changed_non_facet_record(
@@ -1374,6 +1424,7 @@ def test_upsert_accepts_missing_poster_without_original_or_derived_identity(
     [
         ("derived_content_sha256", None),
         ("derived_byte_length", 0),
+        ("derived_byte_length", 16 * 1024 * 1024 + 1),
         ("derived_mime_type", "image/jpeg"),
         ("derived_object_uri", "assets/posters/derived/other.webp"),
     ],
@@ -1608,6 +1659,7 @@ def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transacti
     assert "readiness_movies" in statements[1].sql
     assert "readiness_facets" in statements[1].sql
     assert "readiness_primary_posters" in statements[1].sql
+    assert "derived_byte_length <= 16777216" in statements[1].sql
     assert "payload ->> 'rights_status' = 'unknown'" in statements[1].sql
 
 
@@ -1661,6 +1713,7 @@ def test_activate_release_uses_one_release_lock_transaction_for_counts_and_trans
     statements = repository.connection.transactions[0]
     assert any("FROM rag_releases" in call.sql and "FOR UPDATE" in call.sql for call in statements)
     assert any("approved_poster_objects" in call.sql for call in statements)
+    assert any("derived_byte_length <= 16777216" in call.sql for call in statements)
     assert any("UPDATE rag_releases" in call.sql for call in statements)
 
 
@@ -1953,6 +2006,7 @@ def test_approved_poster_batch_is_ordered_bounded_and_endpoint_shared(
     assert "JOIN rag_releases" in call.sql
     assert "release.status = 'active'" in call.sql
     assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
+    assert "asset.derived_byte_length <= 16777216" in call.sql
     assert "payload ->> 'rights_status' = 'unknown'" in call.sql
 
     connection.poster_rows = [first]
@@ -2033,6 +2087,7 @@ class RecordingConnection:
     schema_exists: bool = True
     facets_exists: bool = True
     facets_ready: bool = True
+    poster_ceiling_ready: bool = True
     reject_missing_facet_regclass_cast: bool = False
     active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
     transactions: list[list[SqlCall]] = field(default_factory=list)
@@ -2087,6 +2142,8 @@ class RecordingCursor:
         if "CREATE TABLE document_chunks" in sql:
             self.connection.schema_exists = True
             self.connection.schema_ready = True
+        if "ADD CONSTRAINT media_assets_poster_byte_ceiling" in sql:
+            self.connection.poster_ceiling_ready = True
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
@@ -2095,6 +2152,7 @@ class RecordingCursor:
                 self.connection.schema_ready,
                 self.connection.facets_exists,
                 self.connection.facets_ready,
+                self.connection.poster_ceiling_ready,
             )
         if "readiness_movies" in self.sql:
             return (

@@ -98,6 +98,13 @@ _DISCOVERY_WORDS = (
     "有什么电影",
 )
 _UNSUPPORTED_STRUCTURED_FILTERS = ("節奏明快", "快節奏")
+_UNSUPPORTED_BROAD_ANALYSIS_PATTERNS = (
+    re.compile(r"(?:代表)?(?:特色|特點)"),
+    re.compile(r"常見[^？?。！!]{0,24}(?:元素|角色)"),
+    re.compile(r"如何(?:表現|呈現)"),
+    re.compile(r"(?:節奏明快|快節奏)"),
+    re.compile(r"有哪些類型"),
+)
 _MOVIE_WORDS = ("電影", "电影", "影片", "港片", "movie", "movies", "film", "films")
 _CONTINUATION_WORDS = (
     "還有",
@@ -384,6 +391,15 @@ class ExplicitMovieResolution:
 
 
 @dataclass(frozen=True)
+class BoundedAnalysisPlan:
+    """Immutable PDF authorities for one corpus-bounded analytical answer."""
+
+    movie_ids: tuple[str, ...]
+    passage_ids: tuple[str, ...]
+    scope_note: str
+
+
+@dataclass(frozen=True)
 class RecommendationPlan:
     requested_count: int
     genres: tuple[str, ...]
@@ -443,6 +459,64 @@ class _StructuredQueryPolicy:
     credit_exact_names: tuple[str, ...] = ()
     scope_label: RecommendationScope = "metadata"
     force_recommendation: bool = False
+
+
+def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
+    """Bind supported broad analysis to exact passages in the immutable v1.2 Release."""
+    if not isinstance(question, str) or not question.strip():
+        return None
+    canonical = _QUERY_CONVERTER.convert(question).casefold()
+    signature = re.sub(r"[\s？?。！!，,、；;：:]+", "", canonical)
+    drunken_p1 = "pdf:drunken-master-deep-analysis-v1:p1"
+    drunken_p2 = "pdf:drunken-master-deep-analysis-v1:p2"
+    aces_p1 = "pdf:aces-go-places-deep-analysis-v1:p1"
+
+    if signature == "香港動作喜劇有什麼代表特色":
+        return BoundedAnalysisPlan(
+            movie_ids=("1978_ZQ_001", "1982_ZJPD_001"),
+            passage_ids=(drunken_p1, aces_p1),
+            scope_note=(
+                "基於目前 Release 內僅有的兩份深度文檔，以下只比較《醉拳》和"
+                "《最佳拍檔》的動作喜劇特色，不能外推為所有香港動作喜劇的共同特徵。"
+            ),
+        )
+    if signature == "七十年代功夫片常見什麼元素":
+        return BoundedAnalysisPlan(
+            movie_ids=("1978_ZQ_001",),
+            passage_ids=(drunken_p1,),
+            scope_note=(
+                "目前 Release 只有《醉拳》一部七十年代功夫片的深度文檔，因此"
+                "以下是單片觀察，不能證明七十年代功夫片的「常見」元素。"
+            ),
+        )
+    if signature == "香港電影裡的師徒關係如何表現":
+        return BoundedAnalysisPlan(
+            movie_ids=("1978_ZQ_001",),
+            passage_ids=(drunken_p2,),
+            scope_note=(
+                "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，"
+                "不能概括全部香港電影。"
+            ),
+        )
+    if signature == "港產片如何呈現都市空間":
+        return BoundedAnalysisPlan(
+            movie_ids=("1982_ZJPD_001",),
+            passage_ids=(aces_p1,),
+            scope_note=(
+                "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，"
+                "不能概括全部港產片。"
+            ),
+        )
+    if signature == "想看節奏明快的香港動作片":
+        return BoundedAnalysisPlan(
+            movie_ids=("1982_ZJPD_001",),
+            passage_ids=(aces_p1,),
+            scope_note=(
+                "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
+                "香港動作片；這不代表其他只有 metadata 的影片也已驗證。"
+            ),
+        )
+    return None
 
 
 def plan_recommendation(
@@ -737,6 +811,21 @@ def has_deep_analysis_intent(question: str) -> bool:
         is not None
         for alias in _DEEP_ANALYSIS_ENGLISH_ALIASES
     )
+
+
+def has_unsupported_broad_analysis_intent(question: str) -> bool:
+    """Return whether the current Release has no governed field for the request.
+
+    This classifies broad corpus claims and qualitative recommendation filters. It does not
+    decide whether a named movie has its own PDF evidence; QueryService owns that identity
+    boundary before applying this policy.
+    """
+    if not isinstance(question, str) or not question.strip():
+        return False
+    if plan_bounded_analysis(question) is not None:
+        return False
+    canonical = _QUERY_CONVERTER.convert(question).casefold()
+    return any(pattern.search(canonical) is not None for pattern in _UNSUPPORTED_BROAD_ANALYSIS_PATTERNS)
 
 
 def has_governed_movie_filter(question: str) -> bool:

@@ -26,6 +26,7 @@ from .poster_authority import (
     PosterAuthorityError,
     load_poster_serving_authority,
 )
+from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -48,7 +49,6 @@ from .retrieval import ConversationExchange
 from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
 
 _COOKIE_NAME = "rag_demo_session"
-_MAX_POSTER_BYTES = 16 * 1024 * 1024
 _POSTER_CHUNK_BYTES = 64 * 1024
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -89,6 +89,8 @@ class DemoSettings:
     poster_bucket: str
     relevance_policy_sha256: str
     poster_authority_sha256: str
+    serving_revision: str
+    image_digest: str
     access_key: str = field(repr=False)
     session_ttl_seconds: int = 3600
 
@@ -102,6 +104,8 @@ class DemoSettings:
             "RAG_RELEASE_BUCKET": self.poster_bucket,
             "RAG_RELEVANCE_POLICY_SHA256": self.relevance_policy_sha256,
             "RAG_POSTER_AUTHORITY_SHA256": self.poster_authority_sha256,
+            "K_REVISION": self.serving_revision,
+            "RAG_IMAGE_DIGEST": self.image_digest,
             "RAG_DEMO_ACCESS_KEY": self.access_key,
         }
         missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
@@ -113,6 +117,15 @@ class DemoSettings:
             raise DemoConfigurationError("embedding dimension must be 768")
         if self.generation_model != "gemini-3.5-flash-lite":
             raise DemoConfigurationError("generation model is not approved for this demo")
+        if (
+            re.fullmatch(
+                r"[a-z][a-z0-9-]{0,52}-[0-9]{5}-[a-z0-9]{3}",
+                self.serving_revision,
+            )
+            is None
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", self.image_digest) is None
+        ):
+            raise DemoConfigurationError("serving identity is invalid")
         if self.relevance_policy_sha256 != GENERAL_RELEVANCE_POLICY_SHA256:
             raise DemoConfigurationError("relevance policy digest is invalid")
         try:
@@ -151,6 +164,8 @@ class DemoSettings:
             "RAG_RELEASE_BUCKET",
             "RAG_RELEVANCE_POLICY_SHA256",
             "RAG_POSTER_AUTHORITY_SHA256",
+            "K_REVISION",
+            "RAG_IMAGE_DIGEST",
             "RAG_DEMO_ACCESS_KEY",
         )
         missing = [name for name in required if not values.get(name)]
@@ -159,6 +174,8 @@ class DemoSettings:
                 raise DemoConfigurationError("relevance policy digest is invalid")
             if "RAG_POSTER_AUTHORITY_SHA256" in missing:
                 raise DemoConfigurationError("poster authority digest is invalid")
+            if "K_REVISION" in missing or "RAG_IMAGE_DIGEST" in missing:
+                raise DemoConfigurationError("serving identity is invalid")
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         try:
             dimension = int(values["RAG_EMBEDDING_DIMENSION"])
@@ -175,6 +192,8 @@ class DemoSettings:
             poster_bucket=values["RAG_RELEASE_BUCKET"],
             relevance_policy_sha256=values["RAG_RELEVANCE_POLICY_SHA256"],
             poster_authority_sha256=values["RAG_POSTER_AUTHORITY_SHA256"],
+            serving_revision=values["K_REVISION"],
+            image_digest=values["RAG_IMAGE_DIGEST"],
             access_key=values["RAG_DEMO_ACCESS_KEY"],
             session_ttl_seconds=ttl,
         )
@@ -521,6 +540,8 @@ def create_app(
             "generation_model": services.settings.generation_model,
             "relevance_policy_sha256": services.settings.relevance_policy_sha256,
             "poster_authority_sha256": services.settings.poster_authority_sha256,
+            "serving_revision": services.settings.serving_revision,
+            "image_digest": services.settings.image_digest,
             "facets": {
                 "total": facets.total,
                 "tier_s": facets.tier_s,
@@ -931,6 +952,8 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             poster_bucket="offline-private-bucket",
             relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
             poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
+            serving_revision="offline-local-00001-dev",
+            image_digest=f"sha256:{hashlib.sha256(b'offline-image').hexdigest()}",
             access_key=access_key,
         ),
         query_service=_OfflineQueryService(),

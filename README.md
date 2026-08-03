@@ -185,12 +185,17 @@ if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
 }
 uv run python scripts/gcp/live-smoke.py `
   --base-url 'https://SERVICE-URL.run.app' `
+  --expected-revision 'hk-movie-rag-demo-00000-xxx' `
+  --expected-image-digest 'sha256:DEPLOYMENT-RESULT-DIGEST' `
   --access-code-env RAG_DEMO_ACCESS_KEY `
   --output 'artifacts/rag-demo/live-smoke.json'
 Remove-Item Env:RAG_DEMO_ACCESS_KEY
 ```
 
-The smoke reports redacted JSON and retains public-health, authentication, active counts/models,
+Take both expected identity values from the same redacted deployment-result JSON. The smoke checks
+the protected config before and after the query suite, so a stable URL serving another revision or
+image fails acceptance. The smoke reports redacted JSON and retains public-health, authentication,
+active counts/models,
 metadata, both page-cited PDFs, known poster bytes, logout, and post-logout rejection checks. It
 also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
 prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null

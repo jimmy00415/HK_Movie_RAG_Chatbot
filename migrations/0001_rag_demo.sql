@@ -67,6 +67,7 @@ CREATE TABLE media_assets (
             AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
             AND derived_byte_length IS NOT NULL
             AND derived_byte_length > 0
+            AND derived_byte_length <= 16777216
             AND derived_mime_type = 'image/webp'
         )
         OR (

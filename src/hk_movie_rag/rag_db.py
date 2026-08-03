@@ -18,6 +18,7 @@ import psycopg
 from pgvector import Vector
 from psycopg_pool import ConnectionPool
 
+from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
 from .retrieval import (
     ExplicitMovieResolution,
     PersonRole,
@@ -137,11 +138,12 @@ _APPROVED_POSTER_ASSET_PREDICATE = """
                                      'assets/posters/derived/' || asset.movie_id || '.webp'
                                  AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
                                  AND asset.derived_byte_length > 0
+                                 AND asset.derived_byte_length <= __MAX_POSTER_BYTES__
                                  AND asset.derived_mime_type = 'image/webp'
                                  AND asset.payload ->> 'quality_status'
                                      IN ('machine_passed', 'manual_approved')
                                  AND asset.payload ->> 'rights_status' = 'unknown'
-"""
+""".replace("__MAX_POSTER_BYTES__", str(_MAX_POSTER_BYTES))
 _POSTER_AVAILABLE_PREDICATE = f"""
                            EXISTS (
                                SELECT 1 FROM media_assets AS asset
@@ -372,7 +374,14 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
-    def _schema_status(self) -> tuple[bool, bool, bool, bool]:
+    def _migrate_poster_ceiling(self) -> None:
+        migration = files("hk_movie_rag.migrations").joinpath(
+            "0003_poster_byte_ceiling.sql"
+        )
+        with self._cursor() as cursor:
+            cursor.execute(migration.read_text(encoding="utf-8"))
+
+    def _schema_status(self) -> tuple[bool, bool, bool, bool, bool]:
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -446,35 +455,66 @@ class RagRepository:
                           AND (database_trigger.tgtype & 16) = 16
                           AND database_trigger.tgenabled = 'O'
                           AND trigger_function.proname = 'reject_movie_facet_change'
-                    ) AS facets_ready
+                    ) AS facets_ready,
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_constraint AS poster_constraint
+                        WHERE poster_constraint.conrelid =
+                              to_regclass('public.media_assets')
+                          AND poster_constraint.conname =
+                              'media_assets_poster_byte_ceiling'
+                          AND poster_constraint.contype = 'c'
+                          AND poster_constraint.convalidated
+                          AND pg_get_constraintdef(poster_constraint.oid) LIKE
+                              '%derived_byte_length <= 16777216%'
+                    ) AS poster_ceiling_ready
                 """
             )
             row = cursor.fetchone()
-        if row is None or len(row) != 4:
+        if row is None or len(row) != 5:
             raise RagDatabaseError("database schema status is unavailable")
-        return bool(row[0]), bool(row[1]), bool(row[2]), bool(row[3])
+        return bool(row[0]), bool(row[1]), bool(row[2]), bool(row[3]), bool(row[4])
 
     def ensure_schema(self) -> None:
-        """Apply a fresh schema once and fail closed on an obsolete partial contract."""
-        schema_exists, schema_ready, facets_exist, facets_ready = self._schema_status()
+        """Apply forward migrations and fail closed on an obsolete partial contract."""
+        (
+            schema_exists,
+            schema_ready,
+            facets_exist,
+            facets_ready,
+            poster_ceiling_ready,
+        ) = self._schema_status()
         migrated = False
         if not schema_exists:
             self.migrate()
             self._migrate_facets()
+            self._migrate_poster_ceiling()
             migrated = True
-        elif not schema_ready:
-            raise RagDatabaseError("database schema contract is outdated")
-        elif not facets_exist:
-            self._migrate_facets()
-            migrated = True
-        elif not facets_ready:
-            raise RagDatabaseError("movie facet schema contract is outdated")
+        else:
+            if not schema_ready:
+                raise RagDatabaseError("database schema contract is outdated")
+            if not facets_exist:
+                self._migrate_facets()
+                migrated = True
+            elif not facets_ready:
+                raise RagDatabaseError("movie facet schema contract is outdated")
+            if not poster_ceiling_ready:
+                self._migrate_poster_ceiling()
+                migrated = True
         if migrated:
-            schema_exists, schema_ready, facets_exist, facets_ready = self._schema_status()
+            (
+                schema_exists,
+                schema_ready,
+                facets_exist,
+                facets_ready,
+                poster_ceiling_ready,
+            ) = self._schema_status()
             if not schema_exists or not schema_ready:
                 raise RagDatabaseError("database schema contract is outdated")
             if not facets_exist or not facets_ready:
                 raise RagDatabaseError("movie facet schema contract is outdated")
+            if not poster_ceiling_ready:
+                raise RagDatabaseError("poster byte ceiling schema contract is outdated")
 
     def begin_release(self, bundle: RagReleaseBundle) -> str:
         if bundle.embedding_dimension != 768:
@@ -1086,7 +1126,7 @@ class RagRepository:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
-        genres_all, genres_any = self._plan_genres(plan)
+        explicit_genres, genres_all, genres_any = self._plan_genres(plan)
         title_terms_any = list(self._normalized_values(plan.title_terms_any))
         credit_exact_names, credit_role = self._plan_credit_constraint(plan)
         candidate_limit = 8 if plan.diversify_decades else plan.requested_count
@@ -1118,95 +1158,6 @@ class RagRepository:
                       AND chunk.embedding IS NOT NULL
                       AND (%s::text IS NULL OR facet.tier = %s::text)
                       {_GENRE_ANY_PREDICATE}
-                      AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
-                      AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
-                      {_GENRE_ALL_PREDICATE}
-                      {_TITLE_TERMS_ANY_PREDICATE}
-                      {_CREDIT_TOKEN_PREDICATE}
-                      AND NOT (chunk.movie_id = ANY(%s::text[]))
-                ), deduplicated AS (
-                    SELECT *, ROW_NUMBER() OVER (
-                        PARTITION BY movie_id ORDER BY distance, passage_id
-                    ) AS movie_position
-                    FROM candidates
-                ), ranked AS (
-                    SELECT *, COUNT(*) OVER() AS total_matches
-                    FROM deduplicated
-                    WHERE movie_position = 1
-                )
-                SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
-                       source_filename, payload, tier, tier_reason, human_review, pilot_movie,
-                       pilot_evidence, content_sha256, poster_available, distance, total_matches
-                FROM ranked
-                ORDER BY CASE tier WHEN 'S' THEN 0 WHEN 'A' THEN 1 ELSE 2 END,
-                         CASE WHEN pilot_movie THEN 0 ELSE 1 END,
-                         distance, release_year NULLS LAST, movie_id
-                LIMIT %s
-                """,
-                (
-                    self._vector(embedding),
-                    release_id,
-                    plan.tier,
-                    plan.tier,
-                    list(genres_any),
-                    list(genres_any),
-                    plan.year_from,
-                    plan.year_from,
-                    plan.year_to,
-                    plan.year_to,
-                    list(genres_all),
-                    list(genres_all),
-                    title_terms_any,
-                    title_terms_any,
-                    list(credit_exact_names),
-                    list(credit_exact_names),
-                    credit_role,
-                    credit_role,
-                    list(plan.excluded_movie_ids),
-                    candidate_limit,
-                ),
-            )
-            rows = cursor.fetchall()
-        return self._recommendation_search(rows, expected_passage_kind="pdf")
-
-    def search_recommendations(
-        self,
-        release_id: str,
-        embedding: Sequence[float],
-        plan: RecommendationPlan,
-    ) -> RecommendationSearch:
-        if len(embedding) != 768:
-            raise RagDatabaseError("embedding must contain 768 values")
-        self._validate_recommendation_plan(plan)
-        genres_all, genres_any = self._plan_genres(plan)
-        title_terms_any = list(self._normalized_values(plan.title_terms_any))
-        credit_exact_names, credit_role = self._plan_credit_constraint(plan)
-        with self._cursor() as cursor:
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
-            cursor.execute(
-                f"""
-                WITH candidates AS (
-                    SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
-                           chunk.page_number, chunk.document_id, document.source_filename,
-                           movie.payload, facet.tier, facet.tier_reason, facet.human_review,
-                           facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
-                           {_POSTER_AVAILABLE_PREDICATE} AS poster_available,
-                           chunk.embedding <=> %s::vector AS distance,
-                           release_date.release_year
-                    FROM document_chunks AS chunk
-                    JOIN rag_releases AS release
-                      ON release.release_id = chunk.release_id AND release.status = 'active'
-                    JOIN movies AS movie
-                      ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
-                    JOIN movie_facets AS facet
-                      ON facet.release_id = movie.release_id AND facet.movie_id = movie.movie_id
-                    LEFT JOIN movie_documents AS document
-                      ON document.release_id = chunk.release_id
-                     AND document.document_id = chunk.document_id
-                    {_RELEASE_YEAR_LATERAL_SQL}
-                    WHERE chunk.release_id = %s AND chunk.passage_kind = 'metadata'
-                      AND chunk.embedding IS NOT NULL
-                      AND (%s::text IS NULL OR facet.tier = %s::text)
                       {_GENRE_ANY_PREDICATE}
                       AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
                       AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
@@ -1238,6 +1189,101 @@ class RagRepository:
                     release_id,
                     plan.tier,
                     plan.tier,
+                    list(explicit_genres),
+                    list(explicit_genres),
+                    list(genres_any),
+                    list(genres_any),
+                    plan.year_from,
+                    plan.year_from,
+                    plan.year_to,
+                    plan.year_to,
+                    list(genres_all),
+                    list(genres_all),
+                    title_terms_any,
+                    title_terms_any,
+                    list(credit_exact_names),
+                    list(credit_exact_names),
+                    credit_role,
+                    credit_role,
+                    list(plan.excluded_movie_ids),
+                    candidate_limit,
+                ),
+            )
+            rows = cursor.fetchall()
+        return self._recommendation_search(rows, expected_passage_kind="pdf")
+
+    def search_recommendations(
+        self,
+        release_id: str,
+        embedding: Sequence[float],
+        plan: RecommendationPlan,
+    ) -> RecommendationSearch:
+        if len(embedding) != 768:
+            raise RagDatabaseError("embedding must contain 768 values")
+        self._validate_recommendation_plan(plan)
+        explicit_genres, genres_all, genres_any = self._plan_genres(plan)
+        title_terms_any = list(self._normalized_values(plan.title_terms_any))
+        credit_exact_names, credit_role = self._plan_credit_constraint(plan)
+        with self._cursor() as cursor:
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            cursor.execute(
+                f"""
+                WITH candidates AS (
+                    SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
+                           chunk.page_number, chunk.document_id, document.source_filename,
+                           movie.payload, facet.tier, facet.tier_reason, facet.human_review,
+                           facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
+                           {_POSTER_AVAILABLE_PREDICATE} AS poster_available,
+                           chunk.embedding <=> %s::vector AS distance,
+                           release_date.release_year
+                    FROM document_chunks AS chunk
+                    JOIN rag_releases AS release
+                      ON release.release_id = chunk.release_id AND release.status = 'active'
+                    JOIN movies AS movie
+                      ON movie.release_id = chunk.release_id AND movie.movie_id = chunk.movie_id
+                    JOIN movie_facets AS facet
+                      ON facet.release_id = movie.release_id AND facet.movie_id = movie.movie_id
+                    LEFT JOIN movie_documents AS document
+                      ON document.release_id = chunk.release_id
+                     AND document.document_id = chunk.document_id
+                    {_RELEASE_YEAR_LATERAL_SQL}
+                    WHERE chunk.release_id = %s AND chunk.passage_kind = 'metadata'
+                      AND chunk.embedding IS NOT NULL
+                      AND (%s::text IS NULL OR facet.tier = %s::text)
+                      {_GENRE_ANY_PREDICATE}
+                      {_GENRE_ANY_PREDICATE}
+                      AND (%s::integer IS NULL OR release_date.release_year >= %s::integer)
+                      AND (%s::integer IS NULL OR release_date.release_year <= %s::integer)
+                      {_GENRE_ALL_PREDICATE}
+                      {_TITLE_TERMS_ANY_PREDICATE}
+                      {_CREDIT_TOKEN_PREDICATE}
+                      AND NOT (chunk.movie_id = ANY(%s::text[]))
+                ), deduplicated AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY movie_id ORDER BY distance, passage_id
+                    ) AS movie_position
+                    FROM candidates
+                ), ranked AS (
+                    SELECT *, COUNT(*) OVER() AS total_matches
+                    FROM deduplicated
+                    WHERE movie_position = 1
+                )
+                SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
+                       source_filename, payload, tier, tier_reason, human_review, pilot_movie,
+                       pilot_evidence, content_sha256, poster_available, distance, total_matches
+                FROM ranked
+                ORDER BY CASE tier WHEN 'S' THEN 0 WHEN 'A' THEN 1 ELSE 2 END,
+                         CASE WHEN pilot_movie THEN 0 ELSE 1 END,
+                         distance, release_year NULLS LAST, movie_id
+                LIMIT %s
+                """,
+                (
+                    self._vector(embedding),
+                    release_id,
+                    plan.tier,
+                    plan.tier,
+                    list(explicit_genres),
+                    list(explicit_genres),
                     list(genres_any),
                     list(genres_any),
                     plan.year_from,
@@ -1641,6 +1687,7 @@ class RagRepository:
                           'assets/posters/derived/' || movie_id || '.webp'
                       AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
                       AND derived_byte_length > 0
+                      AND derived_byte_length <= __MAX_POSTER_BYTES__
                       AND derived_mime_type = 'image/webp'
                 ) AS approved_poster_objects,
                 COUNT(*) FILTER (
@@ -1657,7 +1704,7 @@ class RagRepository:
                 ) AS unavailable_poster_rows
             FROM media_assets
             WHERE release_id = %s
-            """,
+            """.replace("__MAX_POSTER_BYTES__", str(_MAX_POSTER_BYTES)),
             (release_id,),
         )
         row = cursor.fetchone()
@@ -1711,6 +1758,7 @@ class RagRepository:
                    AND derived_object_uri = 'assets/posters/derived/' || movie_id || '.webp'
                    AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
                    AND derived_byte_length > 0
+                   AND derived_byte_length <= __MAX_POSTER_BYTES__
                    AND derived_mime_type = 'image/webp') AS readiness_approved_posters,
                 (SELECT COUNT(*) FROM media_assets
                  WHERE release_id = target.release_id
@@ -1725,7 +1773,7 @@ class RagRepository:
                    AND derived_byte_length IS NULL
                    AND derived_mime_type = '') AS readiness_unavailable_posters
             FROM (VALUES (%s::text)) AS target(release_id)
-            """,
+            """.replace("__MAX_POSTER_BYTES__", str(_MAX_POSTER_BYTES)),
             (release_id,),
         )
         row = cursor.fetchone()
@@ -2053,12 +2101,11 @@ class RagRepository:
     @classmethod
     def _plan_genres(
         cls, plan: RecommendationPlan
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        explicit_genres = cls._normalized_values(plan.genres)
         genres_all = cls._normalized_values(plan.genres_all)
         genres_any = cls._normalized_values(plan.genres_any)
-        if not genres_all and not genres_any:
-            genres_any = cls._normalized_values(plan.genres)
-        return genres_all, genres_any
+        return explicit_genres, genres_all, genres_any
 
     @staticmethod
     def _normalized_values(values: Sequence[str]) -> tuple[str, ...]:
@@ -2342,6 +2389,7 @@ class RagRepository:
                 or not isinstance(derived_byte_length, int)
                 or isinstance(derived_byte_length, bool)
                 or derived_byte_length < 1
+                or derived_byte_length > _MAX_POSTER_BYTES
                 or derived_mime_type != "image/webp"
             ):
                 raise RagDatabaseError("bundle poster derivative identity is invalid")

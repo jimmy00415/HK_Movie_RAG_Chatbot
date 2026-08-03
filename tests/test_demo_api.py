@@ -197,6 +197,8 @@ def settings() -> DemoSettings:
         poster_bucket="private-demo-bucket",
         relevance_policy_sha256=policy_sha256,
         poster_authority_sha256=_POSTER_AUTHORITY_SHA256,
+        serving_revision="hk-movie-rag-demo-00010-abc",
+        image_digest=f"sha256:{'1' * 64}",
         access_key=_ACCESS_CODE,
         session_ttl_seconds=3600,
     )
@@ -394,6 +396,8 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
         "generation_model": "gemini-3.5-flash-lite",
         "relevance_policy_sha256": load_general_relevance_policy().artifact_sha256,
         "poster_authority_sha256": _POSTER_AUTHORITY_SHA256,
+        "serving_revision": "hk-movie-rag-demo-00010-abc",
+        "image_digest": f"sha256:{'1' * 64}",
         "facets": {
             "total": 4658,
             "tier_s": 50,
@@ -623,6 +627,8 @@ def _runtime_environ() -> dict[str, str]:
         "RAG_RELEASE_BUCKET": "private-demo-bucket",
         "RAG_RELEVANCE_POLICY_SHA256": load_general_relevance_policy().artifact_sha256,
         "RAG_POSTER_AUTHORITY_SHA256": _POSTER_AUTHORITY_SHA256,
+        "K_REVISION": "hk-movie-rag-demo-00010-abc",
+        "RAG_IMAGE_DIGEST": f"sha256:{'1' * 64}",
         "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
         "DB_NAME": "rag",
         "DB_USER": "rag_user",
@@ -658,6 +664,30 @@ def test_demo_settings_require_exact_lowercase_poster_authority_digest(
         environ["RAG_POSTER_AUTHORITY_SHA256"] = configured
 
     with pytest.raises(DemoConfigurationError, match="poster authority"):
+        DemoSettings.from_env(environ)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "configured"),
+    (
+        ("K_REVISION", None),
+        ("K_REVISION", "latest"),
+        ("RAG_IMAGE_DIGEST", None),
+        ("RAG_IMAGE_DIGEST", "sha256:short"),
+        ("RAG_IMAGE_DIGEST", f"sha256:{'A' * 64}"),
+    ),
+)
+def test_demo_settings_require_exact_serving_identity(
+    field_name: str, configured: str | None
+) -> None:
+    """Breaks if a revision can conceal which image actually served a smoke request."""
+    environ = _runtime_environ()
+    if configured is None:
+        environ.pop(field_name)
+    else:
+        environ[field_name] = configured
+
+    with pytest.raises(DemoConfigurationError, match="serving identity"):
         DemoSettings.from_env(environ)
 
 

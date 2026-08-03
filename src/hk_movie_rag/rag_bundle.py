@@ -17,6 +17,7 @@ from jsonschema import Draft202012Validator
 
 from .hashing import sha256_file
 from .pdf_extract import PdfExtractError, PdfPage, extract_pdf_pages
+from .poster_policy import MAX_POSTER_BYTES
 from .release_manifest import ManifestError, verify_release_manifest
 
 _MOVIE_FIELDS = (
@@ -620,7 +621,9 @@ def _require_poster_derivation(records: Sequence[Mapping[str, object]]) -> None:
                 != f"assets/posters/derived/{movie_id}.webp"
                 or not _valid_sha256(record.get("content_sha256"))
                 or not _valid_sha256(record.get("derived_content_sha256"))
-                or not _is_positive_integer(record.get("derived_byte_length"))
+                or not _is_valid_poster_byte_length(
+                    record.get("derived_byte_length")
+                )
                 or record.get("derived_mime_type") != _DERIVED_MIME_TYPE
             ):
                 raise RagBundleError("bundle approved poster derived identity is invalid")
@@ -730,6 +733,12 @@ def _derived_poster_identity(
         or not resolved.is_file()
     ):
         raise RagBundleError("approved derived poster is outside its canonical directory")
+    try:
+        file_size = resolved.stat().st_size
+    except OSError as exc:
+        raise RagBundleError("approved derived poster is unreadable") from exc
+    if not _is_valid_poster_byte_length(file_size):
+        raise RagBundleError("approved derived poster byte length is invalid")
     digest = hashlib.sha256()
     size = 0
     try:
@@ -740,6 +749,10 @@ def _derived_poster_identity(
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
                 size += len(block)
+                if size > MAX_POSTER_BYTES:
+                    raise RagBundleError(
+                        "approved derived poster byte length is invalid"
+                    )
     except OSError as exc:
         raise RagBundleError("approved derived poster is unreadable") from exc
     if (
@@ -816,12 +829,16 @@ def _require_v12_facet_semantics(
         raise RagBundleError("v1.2 facet semantics mismatch")
 
 
-def _is_positive_integer(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+def _is_valid_poster_byte_length(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_POSTER_BYTES
+    )
 
 
 def _positive_integer(value: object) -> int:
-    if not _is_positive_integer(value):
+    if not _is_valid_poster_byte_length(value):
         raise RagBundleError("bundle derived poster byte length is invalid")
     assert isinstance(value, int)
     return value

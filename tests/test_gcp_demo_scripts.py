@@ -55,6 +55,28 @@ GENERAL_RELEVANCE_MOVIE_CASE_BY_QUESTION = {
     for row in GENERAL_RELEVANCE_ROWS
     if row["expected_domain"] == "movie"
 }
+GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENT_CASE_IDS = frozenset(
+    {
+        "cal-movie-04",
+        "cal-movie-10",
+        "cal-movie-15",
+        "hold-movie-04",
+    }
+)
+GENERAL_RELEVANCE_BOUNDED_PDF_CASE_IDS = frozenset(
+    {
+        "cal-movie-01",
+        "cal-movie-02",
+        "cal-movie-05",
+        "cal-movie-06",
+        "cal-movie-08",
+    }
+)
+GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENCY = (
+    "這個問題需要結構化欄位以外的分析證據；目前 Release "
+    "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
+    "導演、演員等已治理欄位。"
+)
 GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "cal-movie-01": (
         "GOLDEN_CAL_01",
@@ -131,7 +153,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "cal-movie-09": (
         "GOLDEN_CAL_09",
         "兄弟情電影",
-        "兄弟情與義氣構成主要關係",
+        "只因片名命中兄弟關鍵詞而入選；這不證明其劇情或主題包含相關元素",
         "1986-01-01",
         "測試導演",
         "測試演員",
@@ -149,7 +171,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "cal-movie-11": (
         "GOLDEN_CAL_11",
         "女性導演電影",
-        "女性導演的作品提供不同視角",
+        "女性導演欄位命中 Release 受控名單；這只基於精確姓名匹配",
         "1990-01-01",
         "許鞍華",
         "測試演員",
@@ -158,7 +180,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "cal-movie-12": (
         "GOLDEN_CAL_12",
         "殭屍電影",
-        "殭屍題材融合恐怖與喜劇元素",
+        "只因片名命中殭屍關鍵詞而入選；這不證明其劇情或主題包含相關元素",
         "1985-01-01",
         "測試導演",
         "測試演員",
@@ -167,7 +189,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "cal-movie-13": (
         "GOLDEN_CAL_13",
         "賭片",
-        "賭博與賭場競局是核心內容",
+        "只因片名命中賭字關鍵詞而入選；這不證明其劇情或主題包含相關元素",
         "1989-01-01",
         "測試導演",
         "測試演員",
@@ -212,7 +234,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "hold-movie-03": (
         "GOLDEN_HOLD_03",
         "女性主角劇情片",
-        "女性主角承擔劇情核心",
+        "演員卡司欄位精確命中受控名單；這不代表她擔任主角",
         "1992-01-01",
         "測試導演",
         "張曼玉",
@@ -230,7 +252,7 @@ GENERAL_RELEVANCE_MOVIE_FIXTURES = {
     "hold-movie-05": (
         "GOLDEN_HOLD_05",
         "家庭電影",
-        "家庭與親子主題適合全家觀看",
+        "Release 類型欄位含家庭；這不是年齡分級，也不證明適合所有兒童",
         "2000-01-01",
         "測試導演",
         "測試演員",
@@ -1001,6 +1023,17 @@ def test_powershell_scripts_parse_without_execution() -> None:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_deploy_preflight_rejects_posters_above_the_serving_ceiling() -> None:
+    """Breaks if deployment mutates cloud state before detecting an oversized poster."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    allowlist = source.split("function Assert-ExactPosterAllowlist", 1)[1].split(
+        "function ", 1
+    )[0]
+
+    assert "[int64]$record.derived_byte_length -gt 16777216" in allowlist
+    assert "$file.Length -gt 16777216" in allowlist
+
+
 def test_container_context_excludes_data_pdfs_and_credentials() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
@@ -1062,6 +1095,8 @@ def _session_cookie_jar(
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
     session_token = "opaque-session-token-never-print"
+    serving_revision = "hk-movie-rag-demo-00010-abc"
+    image_digest = f"sha256:{'1' * 64}"
     unavailable_movie_id = "1970_MTXD_001"
     extra_recommendation: ClassVar[str | None] = None
     person_credit_mismatch: ClassVar[bool] = False
@@ -1169,6 +1204,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     "poster_authority_sha256": (
                         "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
                     ),
+                    "serving_revision": self.serving_revision,
+                    "image_digest": self.image_digest,
                     "counts": {
                         "movies": 4658,
                         "media_assets": 4658,
@@ -1516,6 +1553,25 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         self._json(404, {"detail": "not found"})
 
     def _general_relevance_movie_response(self, case_id: str) -> None:
+        if case_id in GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENT_CASE_IDS:
+            self._json(
+                200,
+                {
+                    "answer_markdown": GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENCY,
+                    "citations": [],
+                    "movies": [],
+                },
+            )
+            return
+        if case_id in {
+            "cal-movie-01",
+            "cal-movie-02",
+            "cal-movie-05",
+            "cal-movie-06",
+            "cal-movie-08",
+        }:
+            self._bounded_pdf_movie_response(case_id)
+            return
         (
             movie_id,
             chinese_title,
@@ -1555,6 +1611,112 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         "poster_url": None,
                     }
                 ],
+            },
+        )
+
+    def _bounded_pdf_movie_response(self, case_id: str) -> None:
+        scope_notes = {
+            "cal-movie-01": (
+                "基於目前 Release 內僅有的兩份深度文檔，以下只比較《醉拳》和"
+                "《最佳拍檔》的動作喜劇特色，不能外推為所有香港動作喜劇的共同特徵。"
+            ),
+            "cal-movie-02": (
+                "目前 Release 只有《醉拳》一部七十年代功夫片的深度文檔，因此"
+                "以下是單片觀察，不能證明七十年代功夫片的「常見」元素。"
+            ),
+            "cal-movie-05": (
+                "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，"
+                "不能概括全部香港電影。"
+            ),
+            "cal-movie-06": (
+                "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，"
+                "不能概括全部港產片。"
+            ),
+            "cal-movie-08": (
+                "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
+                "香港動作片；這不代表其他只有 metadata 的影片也已驗證。"
+            ),
+        }
+        passage_ids = {
+            "cal-movie-01": (
+                "pdf:drunken-master-deep-analysis-v1:p1",
+                "pdf:aces-go-places-deep-analysis-v1:p1",
+            ),
+            "cal-movie-02": ("pdf:drunken-master-deep-analysis-v1:p1",),
+            "cal-movie-05": ("pdf:drunken-master-deep-analysis-v1:p2",),
+            "cal-movie-06": ("pdf:aces-go-places-deep-analysis-v1:p1",),
+            "cal-movie-08": ("pdf:aces-go-places-deep-analysis-v1:p1",),
+        }[case_id]
+        passage_data = {
+            "pdf:drunken-master-deep-analysis-v1:p1": (
+                "1978_ZQ_001",
+                "醉拳",
+                1,
+                "S 級港⽚-醉拳.pdf",
+                "功夫武打以長鏡頭、道具和動作笑點形成諧趣。",
+            ),
+            "pdf:drunken-master-deep-analysis-v1:p2": (
+                "1978_ZQ_001",
+                "醉拳",
+                2,
+                "S 級港⽚-醉拳.pdf",
+                "黃飛鴻拜蘇乞兒為師，訓練推動師徒關係的成長與轉變。",
+            ),
+            "pdf:aces-go-places-deep-analysis-v1:p1": (
+                "1982_ZJPD_001",
+                "最佳拍檔",
+                1,
+                "S 級港⽚-最佳拍檔.pdf",
+                "中環、海底隧道與貨櫃場承載飛車爆破，剪輯節奏明快。",
+            ),
+        }
+        citations = []
+        movies = []
+        answer_lines = [scope_notes[case_id]]
+        for passage_id in passage_ids:
+            movie_id, title, page, source_filename, excerpt = passage_data[passage_id]
+            citations.append(
+                {
+                    "citation_id": passage_id,
+                    "movie_id": movie_id,
+                    "movie_title": title,
+                    "source_kind": "pdf_page",
+                    "page_number": page,
+                    "source_filename": source_filename,
+                    "excerpt": excerpt,
+                }
+            )
+            movies.append(
+                {
+                    "movie_id": movie_id,
+                    "chinese_title": title,
+                    "english_title": (
+                        "Drunken Master"
+                        if movie_id == "1978_ZQ_001"
+                        else "Aces Go Places"
+                    ),
+                    "release_date": (
+                        "1978-10-05" if movie_id == "1978_ZQ_001" else "1982-01-16"
+                    ),
+                    "director": "袁和平" if movie_id == "1978_ZQ_001" else "曾志偉",
+                    "cast": "成龍、袁小田" if movie_id == "1978_ZQ_001" else "許冠傑、麥嘉",
+                    "genre": (
+                        "功夫 / 動作 / 喜劇"
+                        if movie_id == "1978_ZQ_001"
+                        else "動作 / 喜劇"
+                    ),
+                    "tier": "S",
+                    "pilot_movie": True,
+                    "poster_url": f"/api/posters/{movie_id}",
+                }
+            )
+            answer_lines.append(f"- 《{title}》：{excerpt} [{passage_id}]")
+        self._json(
+            200,
+            {
+                "answer_markdown": "\n".join(answer_lines),
+                "citations": citations,
+                "movies": movies,
             },
         )
 
@@ -1954,7 +2116,11 @@ def test_live_smoke_requires_exact_poster_authority_digest(configured: str | Non
     result = module.HttpResult(200, {}, json.dumps(payload).encode("utf-8"))
 
     with pytest.raises(module.SmokeFailure, match="release contract"):
-        module._assert_config(result)
+        module._assert_config(
+            result,
+            expected_revision=_SmokeHandler.serving_revision,
+            expected_image_digest=_SmokeHandler.image_digest,
+        )
 
 
 @pytest.mark.parametrize("configured", [None, "0" * 64])
@@ -1998,7 +2164,68 @@ def test_live_smoke_requires_exact_relevance_policy_digest(
     result = module.HttpResult(200, {}, json.dumps(payload).encode("utf-8"))
 
     with pytest.raises(module.SmokeFailure, match="release contract"):
-        module._assert_config(result)
+        module._assert_config(
+            result,
+            expected_revision=_SmokeHandler.serving_revision,
+            expected_image_digest=_SmokeHandler.image_digest,
+        )
+
+
+@pytest.mark.parametrize(
+    ("expected_revision", "expected_image_digest"),
+    (
+        ("hk-movie-rag-demo-00009-old", _SmokeHandler.image_digest),
+        (_SmokeHandler.serving_revision, f"sha256:{'2' * 64}"),
+    ),
+)
+def test_live_smoke_rejects_a_stale_revision_or_image_identity(
+    expected_revision: str, expected_image_digest: str
+) -> None:
+    """Breaks if a stable service URL can accidentally validate an older deployment."""
+    module_spec = importlib.util.spec_from_file_location("identity_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload = {
+        "access_mode": "restricted_demo",
+        "rag_release_id": "v1.2-demo",
+        "status": "active",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "relevance_policy_sha256": (
+            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+        ),
+        "poster_authority_sha256": (
+            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+        ),
+        "serving_revision": _SmokeHandler.serving_revision,
+        "image_digest": _SmokeHandler.image_digest,
+        "counts": {
+            "movies": 4658,
+            "media_assets": 4658,
+            "metadata_passages": 4658,
+            "movie_documents": 2,
+            "pdf_passages": 6,
+            "embeddings": 4664,
+        },
+        "facets": {
+            "total": 4658,
+            "tier_s": 50,
+            "tier_a": 313,
+            "tier_b": 4295,
+            "pilot_movies": 24,
+        },
+    }
+    result = module.HttpResult(200, {}, json.dumps(payload).encode("utf-8"))
+
+    with pytest.raises(module.SmokeFailure, match="release contract"):
+        module._assert_config(
+            result,
+            expected_revision=expected_revision,
+            expected_image_digest=expected_image_digest,
+        )
 
 
 def test_live_smoke_loads_only_the_pinned_20_movie_and_20_ood_golden_cases(
@@ -2057,10 +2284,50 @@ def test_live_smoke_loads_only_the_pinned_20_movie_and_20_ood_golden_cases(
         "hold-ood-04",
         "hold-ood-05",
     )
+    assert frozenset(module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS) == (
+        GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENT_CASE_IDS
+    )
+    assert frozenset(module._BOUNDED_PDF_MOVIE_CASE_IDS) == (
+        GENERAL_RELEVANCE_BOUNDED_PDF_CASE_IDS
+    )
+    assert tuple(module._MOVIE_CASE_OUTCOMES.values()).count("structured") == 11
+    assert tuple(module._MOVIE_CASE_OUTCOMES.values()).count("bounded_pdf") == 5
+    assert (
+        tuple(module._MOVIE_CASE_OUTCOMES.values()).count("controlled_insufficient")
+        == 4
+    )
+    assert set(module._MOVIE_CASE_CONTRACTS).isdisjoint(
+        module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS
+    )
+    assert set(module._MOVIE_CASE_CONTRACTS) | set(
+        module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS
+    ) == {
+        case["case_id"] for case in cases if case["expected_domain"] == "movie"
+    }
     tampered = tmp_path / "general_relevance_golden.jsonl"
     tampered.write_bytes(GENERAL_RELEVANCE_GOLDEN.read_bytes() + b"\n")
     with pytest.raises(module.SmokeFailure, match="golden artifact"):
         module._load_general_relevance_golden(tampered)
+
+
+def test_live_smoke_bounded_pdf_outcomes_require_exact_pdf_authority() -> None:
+    """Breaks if a bounded case can silently lose its exact movie/passage contract."""
+    module_spec = importlib.util.spec_from_file_location("bounded_contract_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    original = module._MOVIE_CASE_CONTRACTS["cal-movie-01"]
+    module._MOVIE_CASE_CONTRACTS["cal-movie-01"] = module._MovieCaseContract(
+        answer_term_groups=original.answer_term_groups,
+        expected_movie_ids=original.expected_movie_ids,
+        expected_passage_ids=(),
+        expected_source_kind=None,
+        expected_movie_count=original.expected_movie_count,
+    )
+
+    with pytest.raises(module.SmokeFailure, match="golden artifact"):
+        module._load_general_relevance_golden()
 
 
 def test_live_smoke_wrong_code_probe_is_fixed_and_not_credential_derived() -> None:
@@ -2141,7 +2408,18 @@ def test_live_smoke_rejects_one_self_consistent_wrong_movie_for_all_movie_cases(
         )
 
 
-@pytest.mark.parametrize("case_id", tuple(GENERAL_RELEVANCE_MOVIE_FIXTURES))
+@pytest.mark.parametrize(
+    "case_id",
+    tuple(
+        case_id
+        for case_id in GENERAL_RELEVANCE_MOVIE_FIXTURES
+        if case_id
+        not in (
+            GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENT_CASE_IDS
+            | GENERAL_RELEVANCE_BOUNDED_PDF_CASE_IDS
+        )
+    ),
+)
 def test_live_smoke_each_movie_case_rejects_wrong_topic_and_card_metadata(
     case_id: str,
 ) -> None:
@@ -2180,6 +2458,8 @@ def test_live_smoke_each_movie_case_rejects_wrong_topic_and_card_metadata(
 
     wrong_movie = {
         **valid_movie,
+        "chinese_title": "無關片名",
+        "english_title": "Unrelated title",
         "release_date": "1800-01-01",
         "director": "錯誤導演",
         "cast": "錯誤演員",
@@ -2192,7 +2472,7 @@ def test_live_smoke_each_movie_case_rejects_wrong_topic_and_card_metadata(
         )
 
 
-@pytest.mark.parametrize("release_date", ["1975", "1976-02-29"])
+@pytest.mark.parametrize("release_date", ["1985", "1988-02-29"])
 def test_live_smoke_accepts_real_year_only_or_calendar_release_dates(
     release_date: str,
 ) -> None:
@@ -2202,17 +2482,17 @@ def test_live_smoke_accepts_real_year_only_or_calendar_release_dates(
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
     module._assert_general_relevance_movie_case(
-        "cal-movie-02",
+        "cal-movie-03",
         {
-            "answer_markdown": "功夫與武打是常見元素",
-            "movies": [{"release_date": release_date, "genre": "功夫 / 動作"}],
+            "answer_markdown": "八十年代犯罪警匪代表",
+            "movies": [{"release_date": release_date, "genre": "犯罪 / 動作"}],
         },
     )
 
 
 @pytest.mark.parametrize(
     "release_date",
-    ["1975-13-01", "1975-99-99", "1975-02-29", "1975-04-31"],
+    ["1985-13-01", "1985-99-99", "1985-02-29", "1985-04-31"],
 )
 def test_live_smoke_rejects_impossible_calendar_release_dates(
     release_date: str,
@@ -2224,10 +2504,10 @@ def test_live_smoke_rejects_impossible_calendar_release_dates(
     module_spec.loader.exec_module(module)
     with pytest.raises(module.SmokeFailure, match="movie case contract"):
         module._assert_general_relevance_movie_case(
-            "cal-movie-02",
+            "cal-movie-03",
             {
-                "answer_markdown": "功夫與武打是常見元素",
-                "movies": [{"release_date": release_date, "genre": "功夫 / 動作"}],
+                "answer_markdown": "八十年代犯罪警匪代表",
+                "movies": [{"release_date": release_date, "genre": "犯罪 / 動作"}],
             },
         )
 
@@ -2240,10 +2520,10 @@ def test_live_smoke_general_relevance_genre_requires_an_exact_split_token() -> N
     module_spec.loader.exec_module(module)
     with pytest.raises(module.SmokeFailure, match="movie case contract"):
         module._assert_general_relevance_movie_case(
-            "cal-movie-04",
+            "cal-movie-07",
             {
-                "answer_markdown": "九十年代喜劇具有都市特色",
-                "movies": [{"release_date": "1994", "genre": "非喜劇"}],
+                "answer_markdown": "武打功夫與喜劇",
+                "movies": [{"release_date": "1994", "genre": "非喜劇 / 動作"}],
             },
         )
 
@@ -2754,7 +3034,15 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
             monkeypatch.setattr(
                 sys,
                 "argv",
-                [str(SMOKE), "--base-url", base_url],
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                ],
             )
             exit_code = module.main()
     finally:
@@ -2813,7 +3101,19 @@ def test_live_smoke_fails_closed_on_person_or_ood_contract_drift(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
-            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                ],
+            )
             exit_code = module.main()
     finally:
         setattr(_SmokeHandler, scenario, False)
@@ -3010,7 +3310,19 @@ def test_live_smoke_fails_closed_on_auth_or_redirect_drift(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
-            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                ],
+            )
             exit_code = module.main()
     finally:
         setattr(_SmokeHandler, scenario, False)
@@ -3038,7 +3350,19 @@ def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
-            monkeypatch.setattr(sys, "argv", [str(SMOKE), "--base-url", base_url])
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                ],
+            )
             exit_code = module.main()
     finally:
         _SmokeHandler.config_extra_secret = False
@@ -3080,6 +3404,10 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
                 str(SMOKE),
                 "--base-url",
                 base_url,
+                "--expected-revision",
+                _SmokeHandler.serving_revision,
+                "--expected-image-digest",
+                _SmokeHandler.image_digest,
                 "--access-code-env",
                 "RAG_DEMO_ACCESS_KEY",
                 "--output",
@@ -3133,8 +3461,8 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,
     }
-    assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 5
-    assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 4
+    assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 8
+    assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 7
     assert _SmokeHandler.requested_posters.count(_SmokeHandler.unavailable_movie_id) == 1
     questions = [str(request.get("question", "")) for request in _SmokeHandler.chat_requests]
     assert "推荐3部周星驰主演的电影。" in questions

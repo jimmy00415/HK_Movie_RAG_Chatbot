@@ -16,6 +16,8 @@ from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from hk_movie_rag import rag_bundle
+from hk_movie_rag.poster_policy import MAX_POSTER_BYTES
 from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
 
 
@@ -365,6 +367,45 @@ def test_bundle_rejects_missing_approved_derivative(
 
     with pytest.raises(RagBundleError, match="approved derived poster is missing"):
         build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
+
+
+def test_bundle_poster_authority_rejects_declared_size_above_serving_ceiling() -> None:
+    record: dict[str, object] = {
+        "record_kind": "poster",
+        "movie_id": "1978_ZQ_001",
+        "is_primary": True,
+        "source_is_primary": False,
+        "rag_primary_policy": "one_state_row_per_movie",
+        "quality_status": "machine_passed",
+        "content_sha256": "a" * 64,
+        "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
+        "derived_content_sha256": "b" * 64,
+        "derived_byte_length": MAX_POSTER_BYTES + 1,
+        "derived_mime_type": "image/webp",
+    }
+
+    with pytest.raises(RagBundleError, match="derived identity"):
+        rag_bundle._require_poster_derivation((record,))
+
+
+def test_bundle_builder_rejects_oversized_poster_before_unbounded_hashing(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "source"
+    derived = root / "assets/posters/derived/1978_ZQ_001.webp"
+    derived.parent.mkdir(parents=True)
+    size = MAX_POSTER_BYTES + 1
+    with derived.open("wb") as stream:
+        stream.write(b"RIFF" + (size - 8).to_bytes(4, "little") + b"WEBP")
+        stream.truncate(size)
+    poster = {
+        "quality_status": "machine_passed",
+        "derived_object_uri": "assets/posters/derived/1978_ZQ_001.webp",
+        "content_sha256": "a" * 64,
+    }
+
+    with pytest.raises(RagBundleError, match="byte length"):
+        rag_bundle._derived_poster_identity(root, "1978_ZQ_001", poster)
 
 
 def test_verifier_rejects_self_consistent_false_source_primary_provenance(

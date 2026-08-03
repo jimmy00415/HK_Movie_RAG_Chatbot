@@ -1069,6 +1069,7 @@ elif key[:3] == ("run", "revisions", "describe"):
         "RAG_RELEASE_BUCKET": bucket,
         "RAG_RELEVANCE_POLICY_SHA256": relevance_digest,
         "RAG_POSTER_AUTHORITY_SHA256": authority_digest,
+        "RAG_IMAGE_DIGEST": immutable_image.split("@", 1)[1],
         "DB_NAME": "hk_movie_rag",
         "DB_USER": "hk_rag_app",
         "INSTANCE_CONNECTION_NAME": instance_connection,
@@ -1093,6 +1094,8 @@ elif key[:3] == ("run", "revisions", "describe"):
         revision_annotations["run.googleapis.com/cloudsql-instances"] = cloudsql
     elif scenario == "revision-env-mismatch":
         plain_env["RAG_RELEVANCE_POLICY_SHA256"] = "0" * 64
+    elif scenario == "revision-image-digest-env-mismatch":
+        plain_env["RAG_IMAGE_DIGEST"] = "sha256:" + "b" * 64
     elif scenario == "revision-secret-mismatch":
         secret_env["DB_PASSWORD"]["key"] = "latest"
     elif scenario == "revision-concurrency-mismatch":
@@ -1749,6 +1752,7 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "RAG_POSTER_AUTHORITY_SHA256="
         "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
     ) in service_env.split(",")
+    assert ("RAG_IMAGE_DIGEST=sha256:" + "a" * 64) in service_env.split(",")
 
 
 @pytest.mark.parametrize(
@@ -1856,6 +1860,7 @@ def test_deploy_rejects_malformed_prior_traffic_before_every_mutation(
         "revision-service-account-mismatch",
         "revision-cloudsql-mismatch",
         "revision-env-mismatch",
+        "revision-image-digest-env-mismatch",
         "revision-secret-mismatch",
         "revision-concurrency-mismatch",
         "revision-timeout-mismatch",
@@ -2207,6 +2212,9 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2,"
             "RAG_POSTER_AUTHORITY_SHA256="
             "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4,"
+            "RAG_IMAGE_DIGEST=sha256:"
+            + "a" * 64
+            + ","
             "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
             f"INSTANCE_CONNECTION_NAME={connection}"
         ),

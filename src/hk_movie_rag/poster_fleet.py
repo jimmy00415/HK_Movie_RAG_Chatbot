@@ -12,6 +12,8 @@ from typing import IO, Protocol
 
 from google.cloud import storage as google_storage
 
+from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
+
 _APPROVED_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -20,7 +22,6 @@ _EXPECTED_PRIMARY = 4_658
 _EXPECTED_APPROVED = 4_545
 _EXPECTED_UNAVAILABLE = 113
 _MAX_WORKERS = 16
-_MAX_POSTER_BYTES = 16 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 POSTER_FLEET_RELEASE_ID = "v1.2-demo"
 

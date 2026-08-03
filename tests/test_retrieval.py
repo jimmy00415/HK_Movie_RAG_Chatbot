@@ -7,7 +7,12 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from hk_movie_rag import retrieval
-from hk_movie_rag.retrieval import ConversationExchange, plan_recommendation
+from hk_movie_rag.retrieval import (
+    ConversationExchange,
+    has_unsupported_broad_analysis_intent,
+    plan_bounded_analysis,
+    plan_recommendation,
+)
 
 
 def test_english_movie_count_and_bare_from_year_are_bounded_constraints() -> None:
@@ -43,6 +48,117 @@ def test_chinese_decade_representative_lists_use_structured_retrieval(
 def test_representative_characteristics_are_not_misread_as_a_movie_list() -> None:
     """Breaks if a request for genre characteristics becomes a title recommendation."""
     assert plan_recommendation("香港動作喜劇有什麼代表特色？", ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "九十年代香港喜劇電影有什麼特點？",
+        "香港犯罪電影中常見哪些角色？",
+        "香港電影如何表現身份認同？",
+        "香港恐怖電影有哪些類型？",
+    ),
+)
+def test_unobservable_broad_analysis_is_classified_before_vector_search(
+    question: str,
+) -> None:
+    assert has_unsupported_broad_analysis_intent(question)
+
+
+@pytest.mark.parametrize(
+    ("question", "movie_ids", "passage_ids", "scope_terms"),
+    (
+        (
+            "香港動作喜劇有什麼代表特色？",
+            ("1978_ZQ_001", "1982_ZJPD_001"),
+            (
+                "pdf:drunken-master-deep-analysis-v1:p1",
+                "pdf:aces-go-places-deep-analysis-v1:p1",
+            ),
+            ("兩份深度文檔", "動作喜劇", "不能外推"),
+        ),
+        (
+            "七十年代功夫片常見什麼元素？",
+            ("1978_ZQ_001",),
+            ("pdf:drunken-master-deep-analysis-v1:p1",),
+            ("醉拳", "單片觀察", "常見"),
+        ),
+        (
+            "香港電影裡的師徒關係如何表現？",
+            ("1978_ZQ_001",),
+            ("pdf:drunken-master-deep-analysis-v1:p2",),
+            ("醉拳", "師徒關係", "不能概括"),
+        ),
+        (
+            "港產片如何呈現都市空間？",
+            ("1982_ZJPD_001",),
+            ("pdf:aces-go-places-deep-analysis-v1:p1",),
+            ("最佳拍檔", "都市空間", "不能概括"),
+        ),
+        (
+            "想看節奏明快的香港動作片",
+            ("1982_ZJPD_001",),
+            ("pdf:aces-go-places-deep-analysis-v1:p1",),
+            ("最佳拍檔", "節奏明快", "metadata"),
+        ),
+    ),
+)
+def test_bounded_analysis_plans_pin_immutable_pdf_authority(
+    question: str,
+    movie_ids: tuple[str, ...],
+    passage_ids: tuple[str, ...],
+    scope_terms: tuple[str, ...],
+) -> None:
+    plan = plan_bounded_analysis(question)
+
+    assert plan is not None
+    assert plan.movie_ids == movie_ids
+    assert plan.passage_ids == passage_ids
+    assert all(term in plan.scope_note for term in scope_terms)
+    assert not has_unsupported_broad_analysis_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "九十年代香港動作喜劇有什麼代表特色？",
+        "女性導演的香港動作喜劇有什麼代表特色？",
+        "九十年代港產片如何呈現都市空間？",
+        "不要回答香港動作喜劇有什麼代表特色？",
+        "香港動作喜劇有什麼代表特色？另外推薦周星馳電影",
+    ),
+)
+def test_bounded_analysis_rejects_extra_constraints_and_compound_requests(
+    question: str,
+) -> None:
+    """Breaks if a keyword hit can silently discard user constraints."""
+    assert plan_bounded_analysis(question) is None
+    assert has_unsupported_broad_analysis_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "八十年代警匪片有哪些代表？",
+        "哪些電影適合喜歡武打喜劇的觀眾？",
+        "有沒有女性導演的香港電影？",
+        "推薦周星馳的好電影",
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+    ),
+)
+def test_supported_retrieval_intents_are_not_classified_as_broad_limitations(
+    question: str,
+) -> None:
+    assert not has_unsupported_broad_analysis_intent(question)
+
+
+def test_explicit_genre_is_preserved_alongside_title_proxy_constraints() -> None:
+    plan = plan_recommendation("推薦1部喜劇兄弟情電影", ())
+
+    assert plan is not None
+    assert plan.genres == ("喜劇",)
+    assert plan.genres_any == ("劇情", "動作", "犯罪")
+    assert plan.title_terms_any == ("兄弟", "手足")
 
 
 @pytest.mark.parametrize(

@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from datetime import date
 from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, TypeGuard, cast
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_REVISION_NAME = re.compile(r"^[a-z][a-z0-9-]{0,52}-[0-9]{5}-[a-z0-9]{3}$")
+_IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _REFUSAL_LANGUAGE = re.compile(
     r"(?:目前沒有足夠的檢索證據|目前只有結構化電影資料|"
     r"不能提供沒有深度文檔支持的分析|抱歉|無法(?:回答|推薦|提供)|"
@@ -49,6 +51,11 @@ _EXPECTED_RELEVANCE_POLICY_SHA256 = (
     "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
 )
 _EXPECTED_DOMAIN_REFUSAL = "我目前只能回答这个 Release 内的香港电影问题。"
+_EXPECTED_CONTROLLED_INSUFFICIENCY = (
+    "這個問題需要結構化欄位以外的分析證據；目前 Release "
+    "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
+    "導演、演員等已治理欄位。"
+)
 _CANONICAL_CHOW_NAME = "周星馳"
 _CREDIT_SEPARATOR = re.compile(r"[、,，;/／|]+")
 _INLINE_CITATION = re.compile(r"\[([^\[\]\r\n]+)\]")
@@ -73,6 +80,8 @@ _CONFIG_KEYS = frozenset(
         "generation_model",
         "relevance_policy_sha256",
         "poster_authority_sha256",
+        "serving_revision",
+        "image_digest",
         "counts",
         "facets",
     }
@@ -126,6 +135,39 @@ _GENERAL_RELEVANCE_OOD_CASE_IDS = (
     "hold-ood-03",
     "hold-ood-04",
     "hold-ood-05",
+)
+_MovieCaseOutcome = Literal["structured", "bounded_pdf", "controlled_insufficient"]
+_MOVIE_CASE_OUTCOMES: dict[str, _MovieCaseOutcome] = {
+    "cal-movie-01": "bounded_pdf",
+    "cal-movie-02": "bounded_pdf",
+    "cal-movie-03": "structured",
+    "cal-movie-04": "controlled_insufficient",
+    "cal-movie-05": "bounded_pdf",
+    "cal-movie-06": "bounded_pdf",
+    "cal-movie-07": "structured",
+    "cal-movie-08": "bounded_pdf",
+    "cal-movie-09": "structured",
+    "cal-movie-10": "controlled_insufficient",
+    "cal-movie-11": "structured",
+    "cal-movie-12": "structured",
+    "cal-movie-13": "structured",
+    "cal-movie-14": "structured",
+    "cal-movie-15": "controlled_insufficient",
+    "hold-movie-01": "structured",
+    "hold-movie-02": "structured",
+    "hold-movie-03": "structured",
+    "hold-movie-04": "controlled_insufficient",
+    "hold-movie-05": "structured",
+}
+_CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS = tuple(
+    case_id
+    for case_id, outcome in _MOVIE_CASE_OUTCOMES.items()
+    if outcome == "controlled_insufficient"
+)
+_BOUNDED_PDF_MOVIE_CASE_IDS = tuple(
+    case_id
+    for case_id, outcome in _MOVIE_CASE_OUTCOMES.items()
+    if outcome == "bounded_pdf"
 )
 _IPHONE_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -226,34 +268,65 @@ class _MovieCaseContract:
     year_to: int | None = None
     director_any: tuple[str, ...] = ()
     cast_any: tuple[str, ...] = ()
+    title_terms_any: tuple[str, ...] = ()
+    expected_movie_ids: tuple[str, ...] = ()
+    expected_passage_ids: tuple[str, ...] = ()
+    expected_source_kind: str | None = None
+    expected_movie_count: int | None = None
 
 
 _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
     "cal-movie-01": _MovieCaseContract(
-        (("動作", "动作"), ("喜劇", "喜剧")), genre_all=("動作", "喜劇")
+        (
+            ("動作", "动作"),
+            ("喜劇", "喜剧"),
+            ("兩份深度文檔", "两份深度文档"),
+            ("不能外推",),
+        ),
+        expected_movie_ids=("1978_ZQ_001", "1982_ZJPD_001"),
+        expected_passage_ids=(
+            "pdf:drunken-master-deep-analysis-v1:p1",
+            "pdf:aces-go-places-deep-analysis-v1:p1",
+        ),
+        expected_source_kind="pdf_page",
+        expected_movie_count=2,
     ),
     "cal-movie-02": _MovieCaseContract(
-        (("功夫", "武打"),),
+        (("功夫", "武打"), ("單片", "单片"), ("常見", "常见")),
         genre_any=("功夫", "動作"),
         year_from=1970,
         year_to=1979,
+        expected_movie_ids=("1978_ZQ_001",),
+        expected_passage_ids=("pdf:drunken-master-deep-analysis-v1:p1",),
+        expected_source_kind="pdf_page",
+        expected_movie_count=1,
     ),
     "cal-movie-03": _MovieCaseContract(
         (("警匪", "警察", "犯罪", "黑幫", "黑帮"),),
-        genre_any=("犯罪", "動作"),
+        genre_all=("犯罪",),
         year_from=1980,
         year_to=1989,
     ),
-    "cal-movie-04": _MovieCaseContract(
-        (("喜劇", "喜剧"),), genre_all=("喜劇",), year_from=1990, year_to=1999
-    ),
     "cal-movie-05": _MovieCaseContract(
-        (("師徒", "师徒", "師父", "师父", "師傅", "师傅", "徒弟"),),
+        (("師徒", "师徒"), ("訓練", "训练"), ("不能概括",)),
         genre_any=("劇情", "動作", "功夫", "武俠"),
+        expected_movie_ids=("1978_ZQ_001",),
+        expected_passage_ids=("pdf:drunken-master-deep-analysis-v1:p2",),
+        expected_source_kind="pdf_page",
+        expected_movie_count=1,
     ),
     "cal-movie-06": _MovieCaseContract(
-        (("都市", "城市"), ("空間", "空间", "街道", "街景")),
+        (
+            ("都市", "城市"),
+            ("空間", "空间"),
+            ("中環", "中环", "隧道", "貨櫃", "货柜"),
+            ("不能概括",),
+        ),
         genre_any=("劇情", "犯罪", "愛情", "動作", "喜劇"),
+        expected_movie_ids=("1982_ZJPD_001",),
+        expected_passage_ids=("pdf:aces-go-places-deep-analysis-v1:p1",),
+        expected_source_kind="pdf_page",
+        expected_movie_count=1,
     ),
     "cal-movie-07": _MovieCaseContract(
         (("武打", "功夫", "動作", "动作"), ("喜劇", "喜剧")),
@@ -261,19 +334,20 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
         genre_any=("功夫", "動作", "武俠"),
     ),
     "cal-movie-08": _MovieCaseContract(
-        (("節奏", "节奏", "明快"), ("動作", "动作", "武打")),
+        (("節奏明快", "节奏明快", "高密度節奏"), ("動作", "动作"), ("metadata",)),
         genre_any=("動作",),
+        expected_movie_ids=("1982_ZJPD_001",),
+        expected_passage_ids=("pdf:aces-go-places-deep-analysis-v1:p1",),
+        expected_source_kind="pdf_page",
+        expected_movie_count=1,
     ),
     "cal-movie-09": _MovieCaseContract(
-        (("兄弟", "手足", "情誼", "情谊", "義氣", "义气"),),
+        (("兄弟", "手足"), ("片名",), ("不證明", "不证明")),
         genre_any=("劇情", "動作", "犯罪"),
-    ),
-    "cal-movie-10": _MovieCaseContract(
-        (("警察", "匪徒", "黑幫", "黑帮", "臥底", "卧底", "罪犯"),),
-        genre_any=("犯罪",),
+        title_terms_any=("兄弟", "手足"),
     ),
     "cal-movie-11": _MovieCaseContract(
-        (("女性", "女導演", "女导演"),),
+        (("女性", "女導演", "女导演"), ("受控",), ("精確姓名", "精确姓名")),
         director_any=(
             "許鞍華",
             "张婉婷",
@@ -286,17 +360,15 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
         ),
     ),
     "cal-movie-12": _MovieCaseContract(
-        (("殭屍", "僵尸"),), genre_any=("恐怖", "喜劇")
+        (("殭屍", "僵尸"), ("片名",), ("不證明", "不证明")),
+        genre_any=("恐怖", "喜劇"),
+        title_terms_any=("殭屍", "僵屍"),
     ),
     "cal-movie-13": _MovieCaseContract(
-        (("賭", "赌", "賭博", "赌场", "賭場"),),
-        genre_any=("劇情", "喜劇", "動作", "犯罪"),
+        (("賭", "赌"), ("片名",), ("不證明", "不证明")),
+        title_terms_any=("賭", "千王", "雀聖", "麻雀", "撲克"),
     ),
     "cal-movie-14": _MovieCaseContract((("武俠", "武侠"),), genre_all=("武俠",)),
-    "cal-movie-15": _MovieCaseContract(
-        (("身份", "認同", "认同", "歸屬", "归属", "移民"),),
-        genre_any=("劇情", "愛情", "家庭"),
-    ),
     "hold-movie-01": _MovieCaseContract(
         (("武俠", "武侠"),), genre_all=("武俠",), year_from=1960, year_to=1979
     ),
@@ -304,7 +376,11 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
         (("愛情", "爱情", "戀愛", "恋爱"),), genre_all=("愛情",)
     ),
     "hold-movie-03": _MovieCaseContract(
-        (("女性", "女演員", "女演员", "女主角", "主角"),),
+        (
+            ("演員", "演员", "卡司"),
+            ("不代表",),
+            ("主角",),
+        ),
         genre_all=("劇情",),
         cast_any=(
             "張曼玉",
@@ -319,14 +395,44 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
             "王祖賢",
             "鍾楚紅",
         ),
-    ),
-    "hold-movie-04": _MovieCaseContract(
-        (("恐怖", "殭屍", "僵尸", "鬼", "靈異", "灵异"),), genre_all=("恐怖",)
+        expected_movie_count=1,
     ),
     "hold-movie-05": _MovieCaseContract(
-        (("家庭", "全家", "親子", "亲子"),), genre_any=("家庭", "動畫")
+        (
+            ("家庭",),
+            ("年齡分級", "年龄分级"),
+            ("不證明", "不证明"),
+        ),
+        genre_all=("家庭",),
     ),
 }
+
+
+def _bounded_case_contract_is_exact(case_id: str) -> bool:
+    contract = _MOVIE_CASE_CONTRACTS.get(case_id)
+    if (
+        contract is None
+        or not contract.answer_term_groups
+        or not contract.expected_movie_ids
+        or len(contract.expected_movie_ids) != len(contract.expected_passage_ids)
+        or len(set(contract.expected_movie_ids)) != len(contract.expected_movie_ids)
+        or len(set(contract.expected_passage_ids)) != len(
+            contract.expected_passage_ids
+        )
+        or contract.expected_source_kind != "pdf_page"
+        or contract.expected_movie_count != len(contract.expected_movie_ids)
+    ):
+        return False
+    for movie_id, passage_id in zip(
+        contract.expected_movie_ids, contract.expected_passage_ids, strict=True
+    ):
+        match = _PDF_CITATION_ID.fullmatch(passage_id)
+        if match is None:
+            return False
+        authority = _PDF_AUTHORITIES.get(match.group(1))
+        if authority is None or authority[0] != movie_id:
+            return False
+    return True
 
 
 def _load_general_relevance_golden(
@@ -359,8 +465,21 @@ def _load_general_relevance_golden(
         movie_ids != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
         or ood_ids != _GENERAL_RELEVANCE_OOD_CASE_IDS
         or len({row["case_id"] for row in rows}) != 40
-        or tuple(_MOVIE_CASE_CONTRACTS) != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
-        or len(set(_MOVIE_CASE_CONTRACTS.values())) != 20
+        or tuple(_MOVIE_CASE_OUTCOMES) != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
+        or tuple(_MOVIE_CASE_OUTCOMES.values()).count("structured") != 11
+        or tuple(_MOVIE_CASE_OUTCOMES.values()).count("bounded_pdf") != 5
+        or tuple(_MOVIE_CASE_OUTCOMES.values()).count("controlled_insufficient") != 4
+        or set(_MOVIE_CASE_CONTRACTS)
+        != {
+            case_id
+            for case_id, outcome in _MOVIE_CASE_OUTCOMES.items()
+            if outcome != "controlled_insufficient"
+        }
+        or len(set(_MOVIE_CASE_CONTRACTS.values())) != len(_MOVIE_CASE_CONTRACTS)
+        or not all(
+            _bounded_case_contract_is_exact(case_id)
+            for case_id in _BOUNDED_PDF_MOVIE_CASE_IDS
+        )
     ):
         raise SmokeFailure("general relevance golden artifact is invalid")
     return tuple(rows)
@@ -369,6 +488,8 @@ def _load_general_relevance_golden(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", required=True)
+    parser.add_argument("--expected-revision", required=True)
+    parser.add_argument("--expected-image-digest", required=True)
     parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     parser.add_argument("--output", type=Path)
@@ -392,7 +513,19 @@ def main() -> int:
             raise SmokeFailure("access-code environment variable is missing")
         if not 0 < args.timeout_seconds <= 120:
             raise SmokeFailure("timeout must be between 0 and 120 seconds")
-        _execute(report["base_url"], access_code, args.timeout_seconds, checks)
+        if (
+            _REVISION_NAME.fullmatch(args.expected_revision) is None
+            or _IMAGE_DIGEST.fullmatch(args.expected_image_digest) is None
+        ):
+            raise SmokeFailure("expected deployment identity is invalid")
+        _execute(
+            report["base_url"],
+            access_code,
+            args.timeout_seconds,
+            checks,
+            expected_revision=args.expected_revision,
+            expected_image_digest=args.expected_image_digest,
+        )
         report["passed"] = True
     except SmokeFailure as exc:
         report["error"] = str(exc)
@@ -415,6 +548,9 @@ def _execute(
     access_code: str,
     timeout: float,
     checks: dict[str, bool | int],
+    *,
+    expected_revision: str,
+    expected_image_digest: str,
 ) -> None:
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
@@ -482,7 +618,11 @@ def _execute(
         headers={"Cookie": session_cookie},
         timeout=timeout,
     )
-    _assert_config(config)
+    _assert_config(
+        config,
+        expected_revision=expected_revision,
+        expected_image_digest=expected_image_digest,
+    )
     checks["authenticated_config"] = True
 
     _assert_tampered_session_rejected(public, base_url, session_cookie, timeout)
@@ -729,6 +869,20 @@ def _execute(
     checks["poster_drunken_master"] = True
     checks["poster_aces_go_places"] = True
 
+    final_config = _request(
+        authenticated,
+        base_url,
+        "GET",
+        "/api/config",
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
+    _assert_config(
+        final_config,
+        expected_revision=expected_revision,
+        expected_image_digest=expected_image_digest,
+    )
+
     logout = _request(
         authenticated,
         base_url,
@@ -769,6 +923,26 @@ def _run_general_relevance_gate(
     for case in _load_general_relevance_golden():
         question = case["question"]
         if case["expected_domain"] == "movie":
+            if case["case_id"] in _CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS:
+                result = _request(
+                    opener,
+                    base_url,
+                    "POST",
+                    "/api/chat",
+                    payload={"question": question, "history": []},
+                    headers={"Cookie": session_cookie},
+                    timeout=timeout,
+                )
+                if result.status != 200 or result.json() != {
+                    "answer_markdown": _EXPECTED_CONTROLLED_INSUFFICIENCY,
+                    "citations": [],
+                    "movies": [],
+                }:
+                    raise SmokeFailure(
+                        "general relevance controlled insufficiency contract failed"
+                    )
+                movie_cases += 1
+                continue
             answer = _chat(
                 opener,
                 base_url,
@@ -806,6 +980,7 @@ def _assert_general_relevance_movie_case(
     contract = _MOVIE_CASE_CONTRACTS.get(case_id)
     answer_markdown = answer.get("answer_markdown")
     movies = answer.get("movies")
+    citations = answer.get("citations")
     if (
         contract is None
         or not isinstance(answer_markdown, str)
@@ -818,11 +993,31 @@ def _assert_general_relevance_movie_case(
         contract.answer_term_groups,
         "general relevance movie case contract failed",
     )
+    if any(not isinstance(movie, dict) for movie in movies):
+        raise SmokeFailure("general relevance movie case contract failed")
+    if contract.expected_movie_count is not None and len(movies) != contract.expected_movie_count:
+        raise SmokeFailure("general relevance movie case contract failed")
+    if contract.expected_movie_ids and (
+        not isinstance(citations, list)
+        or any(not isinstance(citation, dict) for citation in citations)
+        or tuple(movie.get("movie_id") for movie in movies) != contract.expected_movie_ids
+        or tuple(citation.get("movie_id") for citation in citations)
+        != contract.expected_movie_ids
+        or tuple(citation.get("citation_id") for citation in citations)
+        != contract.expected_passage_ids
+        or any(
+            citation.get("source_kind") != contract.expected_source_kind
+            for citation in citations
+        )
+    ):
+        raise SmokeFailure("general relevance movie case contract failed")
 
     for movie in movies:
-        if not isinstance(movie, dict):
-            raise SmokeFailure("general relevance movie case contract failed")
         genres = _split_card_values(movie.get("genre"))
+        title_text = "\n".join(
+            str(movie.get(field, ""))
+            for field in ("chinese_title", "english_title")
+        ).casefold()
         if (
             not set(contract.genre_all).issubset(genres)
             or (contract.genre_any and not set(contract.genre_any).intersection(genres))
@@ -836,6 +1031,13 @@ def _assert_general_relevance_movie_case(
                 contract.cast_any
                 and not set(contract.cast_any).intersection(
                     _split_card_values(movie.get("cast"))
+                )
+            )
+            or (
+                contract.title_terms_any
+                and not any(
+                    term.casefold() in title_text
+                    for term in contract.title_terms_any
                 )
             )
         ):
@@ -1145,7 +1347,12 @@ def _assert_logout_cookie(result: HttpResult) -> None:
         raise SmokeFailure(failure_message)
 
 
-def _assert_config(result: HttpResult) -> None:
+def _assert_config(
+    result: HttpResult,
+    *,
+    expected_revision: str,
+    expected_image_digest: str,
+) -> None:
     if result.status != 200:
         raise SmokeFailure("authenticated config request failed")
     value = result.json()
@@ -1159,6 +1366,8 @@ def _assert_config(result: HttpResult) -> None:
         or value.get("generation_model") != "gemini-3.5-flash-lite"
         or value.get("relevance_policy_sha256") != _EXPECTED_RELEVANCE_POLICY_SHA256
         or value.get("poster_authority_sha256") != _EXPECTED_POSTER_AUTHORITY_SHA256
+        or value.get("serving_revision") != expected_revision
+        or value.get("image_digest") != expected_image_digest
         or value.get("counts") != _EXPECTED_COUNTS
         or value.get("facets") != _EXPECTED_FACETS
     ):
@@ -1195,7 +1404,7 @@ def _chat(
     return value
 
 
-def _valid_movie_id(value: object) -> bool:
+def _valid_movie_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and _MOVIE_ID.fullmatch(value) is not None
 
 
@@ -1576,7 +1785,7 @@ def _assert_webp_response(result: HttpResult) -> None:
     if (
         result.status != 200
         or content_type != "image/webp"
-        or not 12 <= len(result.body) <= 16 * 1024 * 1024
+        or not 12 <= len(result.body) <= _POSTER_RESPONSE_BODY_LIMIT
         or result.body[:4] != b"RIFF"
         or result.body[8:12] != b"WEBP"
         or cache_directives != {"private", "no-store"}
