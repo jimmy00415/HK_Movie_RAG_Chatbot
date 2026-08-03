@@ -13,7 +13,12 @@ from importlib import resources
 from types import MappingProxyType
 from typing import cast
 
-from .retrieval import has_governed_movie_filter, normalize_query_text
+from .retrieval import (
+    has_controlled_movie_list_intent,
+    has_explicit_recommendation_intent,
+    normalize_query_text,
+    unambiguous_movie_genres,
+)
 
 _POLICY_PACKAGE = "hk_movie_rag.policies"
 _POLICY_RESOURCE = "general_relevance_policy.json"
@@ -97,6 +102,29 @@ _CREDIT_OR_METADATA_TERMS = (
     "release date",
     "runtime",
 )
+_EXPLICIT_NON_MOVIE_OBJECT_TERMS = (
+    "小說",
+    "小说",
+    "小説",
+    "書籍",
+    "书籍",
+    "這本書",
+    "这本书",
+    "遊戲",
+    "游戏",
+    "電子遊戲",
+    "电子游戏",
+    "電視劇",
+    "电视剧",
+    "劇集",
+    "剧集",
+    "novel",
+    "book",
+    "video game",
+    "game",
+    "tv show",
+    "tv series",
+)
 _UNAMBIGUOUS_OOD_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
@@ -104,6 +132,17 @@ _UNAMBIGUOUS_OOD_PATTERNS = tuple(
         r"(?:推薦|推荐|recommend|suggest).{0,12}(?:歌|歌曲|song|music)",
         r"(?:推薦|推荐|recommend|suggest).{0,16}(?:遊戲|游戏|video game|game)",
         r"(?:推薦|推荐|recommend|suggest).{0,16}(?:餐廳|餐厅|restaurant)",
+        r"(?:這本|这本|一本|一部)\s*(?:小說|小说|小説|novel|book)",
+        (
+            r"(?:這部|这部|一款)\s*"
+            r"(?:遊戲|游戏|電子遊戲|电子游戏|電視劇|电视剧|劇集|剧集|"
+            r"video game|game|tv show|tv series)"
+        ),
+        (
+            r"(?:的|about\s+)(?:小說|小说|小説|遊戲|游戏|電視劇|电视剧|"
+            r"劇集|剧集|novel|book|video game|game|tv show|tv series)"
+            r"(?:的)?(?:劇情|剧情|plot|story)"
+        ),
         r"(?:今天|今日|明天|這週|这周).{0,8}(?:天氣|天气)",
         r"(?:天氣|天气).{0,8}(?:怎麼樣|怎么样|如何|預報|预报)",
         (
@@ -191,11 +230,29 @@ def has_static_movie_domain_signal(question: str) -> bool:
         return False
     normalized = normalize_query_text(question).casefold()
     explicit_movie = any(_contains_term(normalized, term.casefold()) for term in _EXPLICIT_MOVIE_TERMS)
-    governed_filter = has_governed_movie_filter(normalized)
+    cinematic_genres = unambiguous_movie_genres(normalized)
+    recommendation_intent = has_explicit_recommendation_intent(normalized)
+    controlled_list_intent = has_controlled_movie_list_intent(normalized)
+    hong_kong_context = "香港" in normalized or "hong kong" in normalized
     credit_or_metadata = has_movie_credit_or_metadata_signal(normalized)
     if has_strong_out_of_domain_signal(normalized):
         return False
-    return explicit_movie or governed_filter or credit_or_metadata
+    explicit_non_movie_object = any(
+        _contains_term(normalized, term.casefold())
+        for term in _EXPLICIT_NON_MOVIE_OBJECT_TERMS
+    )
+    if explicit_non_movie_object and not explicit_movie:
+        return False
+    return bool(
+        explicit_movie
+        or credit_or_metadata
+        or (recommendation_intent and bool(cinematic_genres))
+        or (
+            hong_kong_context
+            and bool(cinematic_genres)
+            and (controlled_list_intent or len(cinematic_genres) >= 2)
+        )
+    )
 
 
 def _contains_term(text: str, term: str) -> bool:

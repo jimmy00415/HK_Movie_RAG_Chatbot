@@ -15,7 +15,11 @@ from google import genai
 from google.auth.credentials import Credentials
 from google.genai import types
 
-from .retrieval import has_deep_analysis_intent, normalize_title_text
+from .identity_security import (
+    contains_adversarial_identity,
+    has_forbidden_identity_controls,
+)
+from .retrieval import has_deep_analysis_intent
 
 if TYPE_CHECKING:
     from .rag_query import EvidencePassage, GeneratedAnswer
@@ -310,9 +314,6 @@ def _recommendation_response_schema(
 ) -> dict[str, object]:
     reason_schema: dict[str, object] = {
         "type": "string",
-        "minLength": 1,
-        "maxLength": _MAX_RECOMMENDATION_REASON_CHARACTERS,
-        "pattern": r"^[^\r\n]+$",
     }
 
     def item_schema(citation_values: list[str] | None = None) -> dict[str, object]:
@@ -395,8 +396,11 @@ def _validated_recommendation_payload(
             not normalized_reason
             or len(normalized_reason) > _MAX_RECOMMENDATION_REASON_CHARACTERS
             or any(character in normalized_reason for character in "\r\n")
+            or has_forbidden_identity_controls(normalized_reason)
             or _contains_uri_or_path(normalized_reason)
-            or _contains_identity(normalized_reason, forbidden_identities)
+            or contains_adversarial_identity(
+                normalized_reason, forbidden_identities
+            )
             or re.search(r"\[[^\[\]\r\n]+\]", normalized_reason) is not None
         ):
             raise VertexGenerationError("recommendation reason is invalid")
@@ -428,11 +432,6 @@ def _recommendation_title(passage: EvidencePassage) -> str:
 def _passage_movie_text(passage: EvidencePassage, key: str) -> str:
     value = passage.movie.get(key)
     return value if isinstance(value, str) else ""
-
-
-def _contains_identity(text: str, identities: Sequence[str]) -> bool:
-    folded = normalize_title_text(text)
-    return any(normalize_title_text(identity) in folded for identity in identities)
 
 
 _URI_SCHEME = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")

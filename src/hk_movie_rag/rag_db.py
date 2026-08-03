@@ -19,13 +19,13 @@ from pgvector import Vector
 from psycopg_pool import ConnectionPool
 
 from .retrieval import (
-    TITLE_DELIMITERS,
     PersonRole,
     RecommendationPlan,
     RecommendationSearch,
     ResolvedPerson,
     credit_equivalence_key,
     credit_query_alias,
+    explicit_title_intent_position,
     infer_person_role,
     normalize_query_text,
     sql_title_normalization,
@@ -42,6 +42,7 @@ _POSTER_SEMANTIC_LABELS = (
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MOVIE_ID = re.compile(r"[0-9]{4}_[A-Z0-9]+_[0-9]{3}")
 _MAX_TARGET_MOVIE_IDS = 8
+_MAX_EXPLICIT_TITLE_CANDIDATES = 64
 DB_POOL_CHECKOUT_TIMEOUT_SECONDS = 10.0
 DB_POOL_STARTUP_TIMEOUT_SECONDS = 10.0
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
@@ -72,30 +73,10 @@ _CREDIT_TOKEN_PREDICATE = """
 """
 
 
-def _exact_position_lateral_sql(
-    *, include_target_movie_ids: bool
-) -> tuple[str, tuple[object, ...]]:
-    """Build the shared exact-ID/title ranking expression for active-release movies."""
+def _broad_title_candidate_lateral_sql() -> tuple[str, tuple[object, ...]]:
+    """Build a bounded broad-candidate expression; Python owns title intent."""
     normalized_title_sql, normalized_title_params = sql_title_normalization(
         "COALESCE(movie.payload ->> 'chinese_title', '')"
-    )
-    delimiter_match_sql = ",\n".join(
-        """NULLIF(strpos(
-                                query_input.normalized_question,
-                                concat(%s::text, normalized_title.chinese_title, %s::text)
-                            ), 0)"""
-        for _ in TITLE_DELIMITERS
-    )
-    delimiter_params = tuple(
-        delimiter for pair in TITLE_DELIMITERS for delimiter in pair
-    )
-    target_movie_id_sql = (
-        """(CASE
-                WHEN movie.movie_id = ANY(query_input.target_movie_ids)
-                THEN array_position(query_input.target_movie_ids, movie.movie_id)
-             END),"""
-        if include_target_movie_ids
-        else ""
     )
     return (
         f"""
@@ -103,52 +84,31 @@ def _exact_position_lateral_sql(
             SELECT {normalized_title_sql} AS chinese_title
         ) AS normalized_title
         CROSS JOIN LATERAL (
-            SELECT MIN(term.position) AS exact_position
+            SELECT MIN(term.position) AS broad_position
             FROM (VALUES
-                {target_movie_id_sql}
                 (NULLIF(strpos(lower(query_input.question),
                                lower(movie.movie_id)), 0)),
-                (CASE
-                    WHEN COALESCE(movie.payload ->> 'chinese_title', '') <> ''
-                    THEN CASE
-                        WHEN char_length(normalized_title.chinese_title) = 1
-                        THEN COALESCE(
-                            CASE WHEN btrim(
-                                query_input.normalized_question,
-                                E' \\t\\r\\n。！？!?，,'
-                            ) = normalized_title.chinese_title THEN 1 END,
-                            {delimiter_match_sql}
-                        )
-                        ELSE NULLIF(strpos(
-                            query_input.normalized_question,
-                            normalized_title.chinese_title
-                        ), 0)
-                    END
-                 END),
-                (CASE
-                    WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
-                    THEN CASE
-                        WHEN movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{{1,2}}$'
-                        THEN NULLIF(regexp_instr(
-                            lower(query_input.question),
-                            concat(
-                                '(^|[^a-z0-9])',
-                                '(', lower(movie.payload ->> 'english_title'), ')',
-                                '([^a-z0-9]|$)'
-                            ),
-                            1, 1, 0, 'i', 2
-                        ), 0)
-                        ELSE NULLIF(strpos(
-                            lower(query_input.question),
-                            lower(movie.payload ->> 'english_title')
-                        ), 0)
-                    END
-                 END)
+                (NULLIF(strpos(
+                    query_input.normalized_question,
+                    NULLIF(normalized_title.chinese_title, '')
+                ), 0)),
+                (NULLIF(strpos(
+                    lower(query_input.question),
+                    NULLIF(lower(movie.payload ->> 'english_title'), '')
+                ), 0))
             ) AS term(position)
-        ) AS exact_match
+        ) AS broad_match
         """,
-        (*normalized_title_params, *delimiter_params),
+        normalized_title_params,
     )
+
+
+def _explicit_movie_id_position(question: str, movie_id: str) -> int:
+    match = re.search(
+        rf"(?i)(?<![a-z0-9_]){re.escape(movie_id)}(?![a-z0-9_])",
+        question,
+    )
+    return match.start() if match is not None else -1
 
 
 class RagDatabaseError(RuntimeError):
@@ -1260,55 +1220,74 @@ class RagRepository:
         normalized_question_sql, normalized_question_params = sql_title_normalization(
             "%s::text"
         )
-        exact_match_sql, exact_match_params = _exact_position_lateral_sql(
-            include_target_movie_ids=False
-        )
+        broad_match_sql, broad_match_params = _broad_title_candidate_lateral_sql()
         with self._cursor() as cursor:
             cursor.execute(
                 f"""
                 WITH query_input AS (
                     SELECT %s::text AS question,
                            {normalized_question_sql} AS normalized_question
-                ), scored AS (
-                    SELECT movie.movie_id, exact_match.exact_position AS explicit_position
+                ), candidates AS (
+                    SELECT movie.movie_id,
+                           COALESCE(movie.payload ->> 'chinese_title', '') AS chinese_title,
+                           COALESCE(movie.payload ->> 'english_title', '') AS english_title,
+                           broad_match.broad_position
                     FROM movies AS movie
                     JOIN rag_releases AS release
                       ON release.release_id = movie.release_id
                      AND release.status = 'active'
                     CROSS JOIN query_input
-                    {exact_match_sql}
+                    {broad_match_sql}
                     WHERE movie.release_id = %s
-                      AND exact_match.exact_position IS NOT NULL
+                      AND broad_match.broad_position IS NOT NULL
                 )
-                SELECT movie_id, explicit_position
-                FROM scored
-                ORDER BY explicit_position, movie_id
+                SELECT movie_id, chinese_title, english_title, broad_position
+                FROM candidates
+                ORDER BY GREATEST(char_length(chinese_title), char_length(english_title)) DESC,
+                         broad_position,
+                         movie_id
                 LIMIT %s
                 """,
                 (
                     question,
-                    question,
+                    normalize_query_text(question),
                     *normalized_question_params,
-                    *exact_match_params,
+                    *broad_match_params,
                     release_id,
-                    _MAX_TARGET_MOVIE_IDS,
+                    _MAX_EXPLICIT_TITLE_CANDIDATES,
                 ),
             )
             rows = cursor.fetchall()
-        movie_ids: list[str] = []
+        matches: list[tuple[int, int, str]] = []
         for row in rows:
             if (
-                len(row) != 2
+                len(row) != 4
                 or not isinstance(row[0], str)
                 or _MOVIE_ID.fullmatch(row[0]) is None
-                or not isinstance(row[1], int)
-                or isinstance(row[1], bool)
-                or row[1] < 1
+                or not isinstance(row[1], str)
+                or not isinstance(row[2], str)
+                or not isinstance(row[3], int)
+                or isinstance(row[3], bool)
+                or row[3] < 1
             ):
                 raise RagDatabaseError("explicit target result is invalid")
-            if row[0] not in movie_ids:
-                movie_ids.append(row[0])
-        return tuple(movie_ids)
+            positions = [
+                position
+                for position in (
+                    _explicit_movie_id_position(question, row[0]),
+                    explicit_title_intent_position(question, row[1]),
+                    explicit_title_intent_position(question, row[2]),
+                )
+                if position >= 0
+            ]
+            if positions:
+                matches.append(
+                    (min(positions), -max(len(row[1]), len(row[2])), row[0])
+                )
+        ordered_movie_ids = dict.fromkeys(
+            movie_id for _, _, movie_id in sorted(matches)
+        )
+        return tuple(ordered_movie_ids)[:_MAX_TARGET_MOVIE_IDS]
 
     def search(
         self,
@@ -1407,18 +1386,10 @@ class RagRepository:
             if cursor.fetchone() is None:
                 raise RagDatabaseError("active release query embedding contract changed")
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
-            normalized_question_sql, normalized_question_params = sql_title_normalization(
-                "%s::text"
-            )
-            exact_match_sql, exact_match_params = _exact_position_lateral_sql(
-                include_target_movie_ids=True
-            )
             cursor.execute(
-                f"""
+                """
                 WITH query_input AS (
-                    SELECT %s::text AS question,
-                           {normalized_question_sql} AS normalized_question,
-                           %s::vector AS query_embedding,
+                    SELECT %s::vector AS query_embedding,
                            %s::text[] AS target_movie_ids
                 ), scored AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
@@ -1438,13 +1409,16 @@ class RagRepository:
                                  AND asset.is_primary
                                  AND asset.derived_object_uri =
                                      'assets/posters/derived/' || asset.movie_id || '.webp'
-                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{{64}}$'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
                                  AND asset.derived_byte_length > 0
                                  AND asset.derived_mime_type = 'image/webp'
                                  AND asset.payload ->> 'quality_status'
                                      IN ('machine_passed', 'manual_approved')
                            ) AS poster_available,
-                           exact_match.exact_position,
+                           CASE
+                               WHEN chunk.movie_id = ANY(query_input.target_movie_ids)
+                               THEN array_position(query_input.target_movie_ids, chunk.movie_id)
+                           END AS exact_position,
                            chunk.embedding <=> query_input.query_embedding AS distance
                     FROM document_chunks AS chunk
                     JOIN rag_releases AS release
@@ -1458,7 +1432,6 @@ class RagRepository:
                       ON document.release_id = chunk.release_id
                      AND document.document_id = chunk.document_id
                     CROSS JOIN query_input
-                    {exact_match_sql}
                     WHERE chunk.release_id = %s AND chunk.embedding IS NOT NULL
                       AND (
                           cardinality(query_input.target_movie_ids) = 0
@@ -1477,14 +1450,10 @@ class RagRepository:
                 LIMIT %s
                 """,
                 (
-                    question,
-                    question,
-                    *normalized_question_params,
                     self._vector(embedding),
                     list(target_movie_ids),
                     embedding_model,
                     embedding_dimension,
-                    *exact_match_params,
                     release_id,
                     limit,
                 ),

@@ -47,6 +47,21 @@ _GENRE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("新聞", ("新聞", "新闻", "news")),
     ("災難", ("災難", "灾难", "disaster")),
 )
+_AMBIGUOUS_STANDALONE_GENRES = frozenset(
+    {
+        "劇情",
+        "家庭",
+        "犯罪",
+        "音樂",
+        "歷史",
+        "傳記",
+        "運動",
+        "戰爭",
+        "青春",
+        "西部",
+        "新聞",
+    }
+)
 _RECOMMENDATION_WORDS = (
     "推薦",
     "推荐",
@@ -500,6 +515,49 @@ def has_governed_movie_filter(question: str) -> bool:
     )
 
 
+def has_governed_genre_filter(question: str) -> bool:
+    """Return whether text names one of the governed Release genres."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    return bool(_question_constraints(question).genres)
+
+
+def has_unambiguous_movie_genre_filter(question: str) -> bool:
+    """Return whether text contains a genre that is movie-specific enough alone."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    return bool(unambiguous_movie_genres(question))
+
+
+def unambiguous_movie_genres(question: str) -> tuple[str, ...]:
+    """Return governed genres safe enough to contribute to implicit movie intent."""
+    if not isinstance(question, str) or not question.strip():
+        return ()
+    return tuple(
+        genre
+        for genre in _question_constraints(question).genres
+        if genre not in _AMBIGUOUS_STANDALONE_GENRES
+    )
+
+
+def has_controlled_movie_list_intent(question: str) -> bool:
+    """Return whether bounded wording explicitly asks for a representative list."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    folded = question.casefold()
+    return any(word in folded for word in _LIST_WORDS) or re.search(
+        r"(?:有什麼|有什么).{0,6}(?:代表|經典|经典)", folded
+    ) is not None
+
+
+def has_explicit_recommendation_intent(question: str) -> bool:
+    """Require an explicit recommendation verb, not an ambiguous list phrase."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    folded = question.casefold()
+    return any(word in folded for word in _RECOMMENDATION_WORDS)
+
+
 def _count_value(raw: str) -> int:
     if raw.isascii() and raw.isdigit():
         return int(raw)
@@ -538,6 +596,200 @@ def normalize_title_text(text: str) -> str:
 def normalize_query_text(text: str) -> str:
     """Convert only user query text to governed Hong Kong traditional characters."""
     return _QUERY_CONVERTER.convert(text)
+
+
+_TITLE_CONTEXT_TERMS = (
+    *_MOVIE_WORDS,
+    *_ACTOR_ROLE_WORDS,
+    *_DIRECTOR_ROLE_WORDS,
+    *_DEEP_ANALYSIS_WORDS,
+    *_DEEP_ANALYSIS_ENGLISH_ALIASES,
+    "編劇",
+    "编剧",
+    "上映",
+    "哪年",
+    "年份",
+    "片長",
+    "片长",
+    "票房",
+    "卡司",
+    "劇情",
+    "剧情",
+    "畫面",
+    "画面",
+    "呈現",
+    "呈现",
+    "色彩",
+    "colour",
+    "color",
+    "類型",
+    "类型",
+    "好看",
+    "資料",
+    "资料",
+    "information",
+    "basic information",
+    "rating",
+    "language",
+    "語言",
+    "语言",
+    "介紹",
+    "介绍",
+    "比較",
+    "比较",
+    "對比",
+    "对比",
+    "release date",
+    "runtime",
+    "screenwriter",
+    "plot",
+    "ending",
+    "about this movie",
+    "what about this movie",
+    "directed",
+    "stars",
+    "stars in",
+    " / ",
+    " vs ",
+    "怎麼樣",
+    "怎么样",
+    "好不好看",
+    "值得看",
+    "講什麼",
+    "讲什么",
+    "誰演的",
+    "谁演的",
+)
+_TITLE_LEFT_CONTEXT_SUFFIXES = (
+    *_MOVIE_WORDS,
+    "比較",
+    "比较",
+    "對比",
+    "对比",
+    "分析",
+    "介紹",
+    "介绍",
+    "請問",
+    "请问",
+    "叫",
+    "名為",
+    "名为",
+    "與",
+    "与",
+    "和",
+    "跟",
+)
+_TITLE_RIGHT_CONTEXT_PREFIXES = (
+    "的",
+    "的導演",
+    "的导演",
+    "的主演",
+    "的演員",
+    "的演员",
+    "的編劇",
+    "的编剧",
+    "的資料",
+    "的资料",
+    "的劇情",
+    "的剧情",
+    "的片長",
+    "的片长",
+    "是哪年",
+    "是",
+    "哪年",
+    "何時上映",
+    "何时上映",
+    "好看",
+    "怎麼樣",
+    "怎么样",
+    "好不好看",
+    "值得看",
+    "講什麼",
+    "讲什么",
+    "誰演的",
+    "谁演的",
+    "這部",
+    "这部",
+    "透過",
+    "通过",
+    "使用",
+    "use ",
+    "如何",
+    "怎麼",
+    "怎么",
+    "導演",
+    "导演",
+    "與",
+    "与",
+    "和",
+    "跟",
+    "vs",
+)
+_TRIMMED_TITLE_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
+
+
+def explicit_title_intent_position(question: str, title: str) -> int:
+    """Resolve a title only when its occurrence carries explicit movie intent.
+
+    This deliberately rejects a governed short title embedded in an unrelated
+    longer CJK or ASCII token (for example, ``英雄`` inside ``英雄聯盟``).
+    """
+    if not isinstance(question, str) or not isinstance(title, str):
+        return -1
+    normalized_question = normalize_title_text(normalize_query_text(question))
+    normalized_title = normalize_title_text(title.strip())
+    if not normalized_question.strip() or not normalized_title:
+        return -1
+    if normalized_question.strip(_TRIMMED_TITLE_PUNCTUATION) == normalized_title:
+        return max(0, normalized_question.find(normalized_title))
+    delimited_positions = [
+        position
+        for left, right in TITLE_DELIMITERS
+        if (position := normalized_question.find(f"{left}{normalized_title}{right}"))
+        >= 0
+    ]
+    if delimited_positions:
+        return min(delimited_positions)
+    if not _has_title_specific_context(normalized_question):
+        return -1
+    start = 0
+    while (position := normalized_question.find(normalized_title, start)) >= 0:
+        end = position + len(normalized_title)
+        prefix = normalized_question[:position]
+        suffix = normalized_question[end:]
+        left_safe = (
+            not prefix
+            or not _is_title_continuation_character(prefix[-1])
+            or any(prefix.endswith(term) for term in _TITLE_LEFT_CONTEXT_SUFFIXES)
+        )
+        right_safe = (
+            not suffix
+            or not _is_title_continuation_character(suffix[0])
+            or any(suffix.startswith(term) for term in _TITLE_RIGHT_CONTEXT_PREFIXES)
+        )
+        if left_safe and right_safe:
+            return position
+        start = position + 1
+    return -1
+
+
+def _has_title_specific_context(question: str) -> bool:
+    folded = question.casefold()
+    return (
+        " / " in folded
+        or " vs " in folded
+        or any(
+            _contains_alias(folded, term.casefold())
+            for term in _TITLE_CONTEXT_TERMS
+        )
+    )
+
+
+def _is_title_continuation_character(character: str) -> bool:
+    return (
+        "\u3400" <= character <= "\u9fff"
+        or (character.isascii() and character.isalnum())
+    )
 
 
 def credit_query_alias(text: str) -> str:

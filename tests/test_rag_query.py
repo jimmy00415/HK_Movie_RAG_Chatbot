@@ -998,6 +998,14 @@ def test_no_retrieved_evidence_returns_deterministic_insufficient_answer() -> No
         "如何學好粵語？",
         "如何学好粤语？",
         "how can I learn Cantonese?",
+        "1995年香港發生了什麼大事？",
+        "家庭理財有哪些方法？",
+        "如何分析一部小說的劇情？",
+        "香港家庭理財有哪些方法？",
+        "誰是這本小說的導演？",
+        "這部遊戲的劇情怎麼樣？",
+        "香港犯罪率是多少？",
+        "香港戰爭歷史",
     ],
 )
 def test_non_movie_domains_are_rejected_before_embedding_generation_or_search(
@@ -1206,6 +1214,85 @@ def test_fresh_exact_title_resolution_precedes_movie_domain_gate_and_cutoff() ->
     assert [item.passage_id for item in generator.calls[0][1]] == [
         "metadata:1978_ZQ_001"
     ]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "醉拳怎麼樣？",
+        "醉拳好不好看？",
+        "醉拳值得看嗎？",
+        "醉拳講什麼？",
+        "醉拳誰演的？",
+        "電影醉拳的導演是誰？",
+        "影片醉拳的導演是誰？",
+    ],
+)
+def test_common_title_first_movie_questions_resolve_the_exact_release_title(
+    question: str,
+) -> None:
+    evidence = (
+        _evidence_from_record(
+            _passage(
+                "metadata:1978_ZQ_001",
+                "1978_ZQ_001",
+                chinese_title="醉拳",
+                english_title="Drunken Master",
+            )
+        ),
+    )
+
+    assert _exact_target_movie_ids(question, evidence) == ("1978_ZQ_001",)
+
+
+def test_exact_title_cannot_authorize_a_title_owned_non_movie_object() -> None:
+    passage = _passage(
+        "metadata:1980_YX_001",
+        "1980_YX_001",
+        chinese_title="英雄",
+        english_title="Hero",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer("英雄的小說劇情是什麼？")
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize("question", ["英雄联盟怎麼玩？", "英雄聯盟怎麼玩？"])
+def test_short_release_title_inside_non_movie_phrase_is_not_an_explicit_target(
+    question: str,
+) -> None:
+    """Breaks if a short release title can authorize an unrelated product phrase."""
+    passage = _passage(
+        "metadata:1980_YX_001",
+        "1980_YX_001",
+        chinese_title="英雄",
+        english_title="Hero",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
 
 
 def test_generic_search_filters_only_records_beyond_the_policy_cutoff() -> None:
@@ -3200,6 +3287,74 @@ def test_short_ascii_titles_require_token_boundaries_in_python_policy() -> None:
     )
 
 
+def test_long_explicit_title_does_not_also_resolve_its_short_title_prefix() -> None:
+    evidence = (
+        EvidencePassage(
+            passage_id="metadata:hero",
+            movie_id="hero",
+            source_kind="movie_metadata",
+            body="movie_id: hero\nchinese_title: 英雄",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "hero", "chinese_title": "英雄"},
+            poster_available=False,
+        ),
+        EvidencePassage(
+            passage_id="metadata:heroic-colors",
+            movie_id="heroic-colors",
+            source_kind="movie_metadata",
+            body="movie_id: heroic-colors\nchinese_title: 英雄本色",
+            page_number=None,
+            source_filename=None,
+            movie={"movie_id": "heroic-colors", "chinese_title": "英雄本色"},
+            poster_available=False,
+        ),
+    )
+
+    assert _exact_target_movie_ids("比較英雄本色與其他電影", evidence) == (
+        "heroic-colors",
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "避免影射第\u200b二部",
+        "避免影射第 二 部",
+        "避免影射第-二部",
+        "避免影射第\ufe0f二部",
+        "避免影射第\u034f二部",
+        "正常理由\u202e",
+        "Use Ｓｅｃｏｎｄ as a hidden identity",
+        "",
+    ],
+    ids=[
+        "zero-width",
+        "spaced-identity",
+        "punctuated-identity",
+        "variation-selector",
+        "combining-grapheme-joiner",
+        "bidi-control",
+        "fullwidth-identity",
+        "empty",
+    ],
+)
+def test_query_service_rejects_unicode_identity_injection_in_model_reason(
+    reason: str,
+) -> None:
+    service, *_ = _service(
+        _two_citation_passages(),
+        (
+            f"《第一部》：{reason}。[metadata:first]\n"
+            "《第二部》：正常理由。[metadata:second]"
+        ),
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError, match="recommendation line identity"):
+        service.answer("推薦2部電影")
+
+
 class _GenerationModels:
     def __init__(self, response: object | None = None) -> None:
         self.calls: list[dict[str, object]] = []
@@ -3473,7 +3628,7 @@ class _SearchConnection:
     contract_matches: bool = True
     facet_stats: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
     explicit_target_rows: list[tuple[object, ...]] = field(
-        default_factory=lambda: [("1978_ZQ_001", 1)]
+        default_factory=lambda: [("1978_ZQ_001", "醉拳", "Drunken Master", 1)]
     )
 
     @contextmanager
@@ -3500,7 +3655,7 @@ class _SearchCursor:
         return (RELEASE_ID,) if self.connection.contract_matches else None
 
     def fetchall(self) -> list[tuple[object, ...]]:
-        if "AS explicit_position" in self.sql:
+        if "broad_match.broad_position" in self.sql:
             return self.connection.explicit_target_rows
         return [
             (
@@ -3525,7 +3680,7 @@ class _SearchCursor:
         ]
 
 
-def test_repository_question_search_returns_grounding_records_and_exact_match_sql() -> None:
+def test_repository_question_search_returns_grounding_records_and_target_id_sql() -> None:
     connection = _SearchConnection()
     repository = RagRepository(connection)
 
@@ -3554,24 +3709,10 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "FROM movie_facets" in connection.calls[1].sql
     call = connection.calls[2]
     assert "exact_position" in call.sql
-    assert "payload ->> 'chinese_title'" in call.sql
-    assert "char_length" in call.sql
-    assert call.sql.count(
-        "concat(%s::text, normalized_title.chinese_title, %s::text)"
-    ) == 4
-    assert "replace" in call.sql
-    assert retrieval.TITLE_DELIMITERS == (
-        ("《", "》"),
-        ("「", "」"),
-        ("『", "』"),
-        ("【", "】"),
-    )
-    for replacement in retrieval.TITLE_NORMALIZATION_REPLACEMENTS:
-        assert replacement[0] in call.params
-        assert replacement[1] in call.params
-    for delimiters in retrieval.TITLE_DELIMITERS:
-        assert delimiters[0] in call.params
-        assert delimiters[1] in call.params
+    assert "array_position(query_input.target_movie_ids, chunk.movie_id)" in call.sql
+    assert "normalized_question" not in call.sql
+    assert "payload ->> 'chinese_title'" not in call.sql
+    assert "payload ->> 'english_title'" not in call.sql
     assert call.sql.count("%s") == len(call.params)
     assert "quality_status" in call.sql
     assert "asset.is_primary" in call.sql
@@ -3579,7 +3720,7 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "asset.derived_byte_length > 0" in call.sql
     assert "asset.derived_mime_type = 'image/webp'" in call.sql
     assert call.params[-1] == 8
-    assert "比較醉拳與其他電影" in call.params
+    assert "比較醉拳與其他電影" not in call.params
 
 
 def test_repository_resolves_current_explicit_targets_before_history_fallback() -> None:
@@ -3592,16 +3733,48 @@ def test_repository_resolves_current_explicit_targets_before_history_fallback() 
 
     assert result == ("1978_ZQ_001",)
     call = connection.calls[-1]
-    assert "AS explicit_position" in call.sql
-    assert "exact_match.exact_position IS NOT NULL" in call.sql
+    assert "broad_match.broad_position" in call.sql
+    assert "broad_match.broad_position IS NOT NULL" in call.sql
     assert "movie.payload ->> 'chinese_title'" in call.sql
     assert "movie.payload ->> 'english_title'" in call.sql
-    assert "regexp_instr" in call.sql
+    assert "GREATEST(char_length(chinese_title), char_length(english_title)) DESC" in call.sql
+    assert call.params[-1] == 64
     assert call.sql.count("%s") == len(call.params)
 
 
-def test_repository_exact_title_delimiters_are_text_typed_in_both_query_paths() -> None:
-    """PostgreSQL must infer types for shared exact-title delimiter parameters."""
+def test_repository_broad_title_candidates_receive_opencc_normalized_question() -> None:
+    """Breaks if candidate SQL misses a simplified title outside hand-written mappings."""
+    question = "最佳拍档的導演是誰？"
+    connection = _SearchConnection(
+        explicit_target_rows=[
+            ("1982_ZJPD_001", "最佳拍檔", "Aces Go Places", 1)
+        ]
+    )
+    repository = RagRepository(connection)
+
+    result = repository.resolve_explicit_movie_ids(RELEASE_ID, question)
+
+    assert result == ("1982_ZJPD_001",)
+    call = connection.calls[-1]
+    assert call.params[0] == question
+    assert call.params[1] == retrieval.normalize_query_text(question)
+    assert call.params[1] != question
+
+
+def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase() -> None:
+    connection = _SearchConnection(
+        explicit_target_rows=[("1980_YX_001", "英雄", "Hero", 1)]
+    )
+    repository = RagRepository(connection)
+
+    result = repository.resolve_explicit_movie_ids(
+        RELEASE_ID, "英雄联盟怎麼玩？"
+    )
+
+    assert result == ()
+
+
+def test_repository_search_trusts_resolved_target_ids_without_wide_title_matching() -> None:
     connection = _SearchConnection()
     repository = RagRepository(connection)
 
@@ -3609,24 +3782,32 @@ def test_repository_exact_title_delimiters_are_text_typed_in_both_query_paths() 
         RELEASE_ID,
         [0.1] * 768,
         limit=8,
-        question="比較《醉拳》與其他電影",
+        question="英雄联盟怎麼玩？",
         embedding_model="gemini-embedding-2",
         embedding_dimension=768,
+        target_movie_ids=("1980_YX_001",),
     )
-    repository.resolve_explicit_movie_ids(RELEASE_ID, "比較《醉拳》與其他電影")
 
-    typed_delimiter_pair = re.compile(
-        r"concat\(\s*%s\s*::\s*text\s*,\s*"
-        r"normalized_title\.chinese_title\s*,\s*%s\s*::\s*text\s*\)"
+    call = connection.calls[-1]
+    assert "array_position(query_input.target_movie_ids, chunk.movie_id)" in call.sql
+    assert "normalized_question" not in call.sql
+    assert "payload ->> 'chinese_title'" not in call.sql
+    assert "payload ->> 'english_title'" not in call.sql
+
+
+def test_repository_exact_title_delimiters_are_validated_by_shared_python_policy() -> None:
+    """Delimiter authority lives in the strict shared policy, not broad candidate SQL."""
+    connection = _SearchConnection()
+    repository = RagRepository(connection)
+
+    result = repository.resolve_explicit_movie_ids(
+        RELEASE_ID, "比較《醉拳》與其他電影"
     )
-    search_call = next(call for call in connection.calls if "query_embedding" in call.sql)
-    explicit_target_call = next(
-        call for call in connection.calls if "AS explicit_position" in call.sql
-    )
-    for call in (search_call, explicit_target_call):
-        assert len(typed_delimiter_pair.findall(call.sql)) == len(
-            retrieval.TITLE_DELIMITERS
-        )
+
+    assert result == ("1978_ZQ_001",)
+    call = connection.calls[-1]
+    assert "broad_position" in call.sql
+    assert "concat(%s::text, normalized_title.chinese_title" not in call.sql
 
 
 def test_repository_question_search_filters_fresh_records_to_exact_target_ids() -> None:
@@ -3649,7 +3830,8 @@ def test_repository_question_search_filters_fresh_records_to_exact_target_ids() 
     assert "cardinality(query_input.target_movie_ids) = 0" in call.sql
     assert ["1978_ZQ_001"] in call.params
     assert "1978_ZQ_001" not in call.params
-    assert "第二部的導演是誰？" in call.params
+    assert "第二部的導演是誰？" not in call.params
+    assert "normalized_question" not in call.sql
 
 
 @pytest.mark.parametrize(
@@ -3692,30 +3874,21 @@ def test_repository_rejects_unbounded_or_invalid_target_movie_ids_before_sql(
         ("AV / EX", "AV", True),
     ],
 )
-def test_repository_short_ascii_title_uses_token_boundaries_or_delimiters(
+def test_repository_short_ascii_title_uses_shared_strict_python_policy(
     question: str, governed_title: str, expected_match: bool
 ) -> None:
-    """Breaks if EX/AV exact-title SQL treats explain/have substrings as governed titles."""
-    connection = _SearchConnection()
+    """Breaks if broad EX/AV candidates bypass the shared strict title policy."""
+    connection = _SearchConnection(
+        explicit_target_rows=[("1978_TEST_001", "", governed_title, 1)]
+    )
     repository = RagRepository(connection)
 
-    repository.search(
-        RELEASE_ID,
-        [0.1] * 768,
-        limit=8,
-        question=question,
-        embedding_model="gemini-embedding-2",
-        embedding_dimension=768,
-    )
+    result = repository.resolve_explicit_movie_ids(RELEASE_ID, question)
 
     call = connection.calls[-1]
-    assert "movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{1,2}$'" in call.sql
-    assert "'(^|[^a-z0-9])'" in call.sql
-    assert "'([^a-z0-9]|$)'" in call.sql
-    assert "regexp_instr" in call.sql
+    assert "broad_match.broad_position" in call.sql
     assert question in call.params
-    token_pattern = re.compile(rf"(?i)(?<![a-z0-9]){re.escape(governed_title)}(?![a-z0-9])")
-    assert (token_pattern.search(question) is not None) is expected_match
+    assert bool(result) is expected_match
 
 
 def test_repository_question_search_fails_if_active_contract_changes_before_search() -> None:

@@ -176,6 +176,27 @@ def test_how_movies_are_made_is_not_misclassified_as_a_recipe(question: str) -> 
     assert has_static_movie_domain_signal(question) is True
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("香港動作喜劇有哪些？", True),
+        ("香港喜劇有哪些？", True),
+        ("香港犯罪率是多少？", False),
+        ("香港戰爭歷史", False),
+        ("香港家庭理財有哪些方法？", False),
+        ("推薦香港犯罪片", True),
+        ("有没有好的喜剧推荐", True),
+        ("推薦家庭理財方法", False),
+        ("推薦1995年新聞", False),
+        ("推薦S級", False),
+    ],
+)
+def test_hong_kong_genre_words_require_movie_or_controlled_list_semantics(
+    question: str, expected: bool
+) -> None:
+    assert has_static_movie_domain_signal(question) is expected
+
+
 def test_offline_evaluator_emits_redacted_machine_report_without_question_text() -> None:
     """Breaks if evaluation needs cloud access or leaks raw user questions into its report."""
     report = evaluate_general_relevance(GOLDEN_PATH, live=False)

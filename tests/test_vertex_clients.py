@@ -160,6 +160,14 @@ def test_recommendation_generation_revalidates_exact_ordered_citation_items(
         "詳見 /private/source.pdf",
         "理由\n第二行",
         "字" * 241,
+        "避免影射第\u200b二部",
+        "避免影射第 二 部",
+        "避免影射第-二部",
+        "避免影射第\ufe0f二部",
+        "避免影射第\u034f二部",
+        "正常理由\u202e",
+        "Use Ｓｅｃｏｎｄ Ｆｉｌｍ as a hidden identity",
+        "",
     ],
     ids=[
         "citation-marker",
@@ -171,6 +179,14 @@ def test_recommendation_generation_revalidates_exact_ordered_citation_items(
         "path",
         "newline",
         "overlong",
+        "zero-width",
+        "spaced-identity",
+        "punctuated-identity",
+        "variation-selector",
+        "combining-grapheme-joiner",
+        "bidi-control",
+        "fullwidth-identity",
+        "empty",
     ],
 )
 def test_recommendation_reason_rejects_model_controlled_identity_or_location(
@@ -286,6 +302,46 @@ def _real_transport_client(
     finally:
         for client in clients:
             client.close()
+
+
+def test_real_sdk_recommendation_request_uses_only_vertex_supported_schema_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if the SDK sends JSON Schema string keywords rejected by Vertex."""
+    observed: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.update(json.loads(request.content))
+        return _vertex_success(
+            {
+                "items": [
+                    {"citation_id": "metadata:first", "reason": "受控理由"},
+                    {"citation_id": "metadata:second", "reason": "另一受控理由"},
+                ]
+            }
+        )
+
+    with _real_transport_client(monkeypatch, handler) as client:
+        client.generate_grounded(
+            "推薦兩部電影",
+            _evidence(),
+            mode="recommendation",
+            conversation_context=(),
+            required_citation_ids=("metadata:first", "metadata:second"),
+        )
+
+    schema = observed["generationConfig"]["responseJsonSchema"]  # type: ignore[index]
+    encoded = json.dumps(schema, ensure_ascii=False)
+    assert '"minLength"' not in encoded
+    assert '"maxLength"' not in encoded
+    assert '"pattern"' not in encoded
+    item_schema = schema["properties"]["items"]  # type: ignore[index]
+    assert item_schema["minItems"] == 2
+    assert item_schema["maxItems"] == 2
+    assert [
+        item["properties"]["citation_id"]["enum"]
+        for item in item_schema["prefixItems"]
+    ] == [["metadata:first"], ["metadata:second"]]
 
 
 def test_sdk_retries_transient_http_to_success_without_logging_remote_detail(

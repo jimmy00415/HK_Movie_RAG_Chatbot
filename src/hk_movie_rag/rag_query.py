@@ -9,6 +9,10 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 from urllib.parse import quote
 
+from .identity_security import (
+    contains_adversarial_identity,
+    has_forbidden_identity_controls,
+)
 from .rag_db import RagDatabaseError
 from .relevance import (
     RelevancePolicyError,
@@ -26,6 +30,7 @@ from .retrieval import (
     _effective_recommendation_constraints,
     _merged_recommendation_constraints,
     _question_constraints,
+    explicit_title_intent_position,
     normalize_query_text,
     normalize_title_text,
     plan_recommendation,
@@ -1558,7 +1563,8 @@ def _validate_recommendation_line_identity(
             or len(reason) > _MAX_RECOMMENDATION_REASON_CHARACTERS + 1
             or not any(character.isalnum() for character in reason)
             or _BRACKETED_TOKEN.search(reason) is not None
-            or _contains_any_identity(reason, forbidden_identities)
+            or has_forbidden_identity_controls(reason)
+            or contains_adversarial_identity(reason, forbidden_identities)
         ):
             raise GroundingError("recommendation line identity is invalid")
 
@@ -1570,11 +1576,6 @@ def _recommendation_evidence_title(passage: EvidencePassage) -> str:
     if not title.strip() or any(character in title for character in "\r\n《》"):
         raise GroundingError("recommendation evidence title is invalid")
     return title
-
-
-def _contains_any_identity(text: str, identities: Sequence[str]) -> bool:
-    folded = normalize_title_text(text)
-    return any(normalize_title_text(identity) in folded for identity in identities)
 
 
 def _normalized_recommendation_candidate_lines(
@@ -1868,41 +1869,18 @@ def _exact_target_movie_ids(
 
 
 def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:
+    if is_title:
+        return explicit_title_intent_position(question, term)
     normalized_question = _normalized_domain_text(question)
     normalized_term = _normalized_domain_text(term)
     if not normalized_term:
         return -1
-    if (
-        is_title
-        and normalized_term.isascii()
-        and normalized_term.isalnum()
-        and len(normalized_term) <= 2
-    ):
-        match = re.search(
-            rf"(?<![a-z0-9]){re.escape(normalized_term)}(?![a-z0-9])",
-            normalized_question,
-        )
-        return match.start() if match is not None else -1
-    if is_title and len(normalized_term) == 1 and _is_cjk(normalized_term):
-        if normalized_question.strip(" \t\r\n。！？!?，,") == normalized_term:
-            return 0
-        positions = [
-            position
-            for left, right in TITLE_DELIMITERS
-            if (
-                position := normalized_question.find(
-                    f"{left}{normalized_term}{right}"
-                )
-            )
-            >= 0
-        ]
-        return min(positions) if positions else -1
-    return normalized_question.find(normalized_term)
+    match = re.search(
+        rf"(?<![a-z0-9_]){re.escape(normalized_term)}(?![a-z0-9_])",
+        normalized_question,
+    )
+    return match.start() if match is not None else -1
 
 
 def _normalized_domain_text(text: str) -> str:
     return normalize_title_text(text)
-
-
-def _is_cjk(text: str) -> bool:
-    return all("\u3400" <= character <= "\u9fff" for character in text)
