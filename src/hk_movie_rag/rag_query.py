@@ -833,7 +833,9 @@ def _deep_recommendation_plan(
         return None
     bounded_history = tuple(history)[-4:]
     previous = (
-        _effective_recommendation_constraints(bounded_history)
+        _effective_recommendation_constraints(
+            bounded_history, include_deep_analysis=True
+        )
         if constraints.continuation
         else None
     )

@@ -1889,7 +1889,7 @@ def test_deep_recommendation_continuation_inherits_prior_structured_constraints(
     )
     history = (
         ConversationExchange(
-            "推荐2部1980年代S级喜剧电影",
+            "推荐2部1980年代S级摄影出色的喜剧电影",
             "上一輪。",
             ("old-1", "old-2"),
         ),

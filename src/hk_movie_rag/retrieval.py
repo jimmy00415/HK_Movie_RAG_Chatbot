@@ -324,11 +324,13 @@ def plan_recommendation(
 
 def _effective_recommendation_constraints(
     history: Sequence[ConversationExchange],
+    *,
+    include_deep_analysis: bool = False,
 ) -> _QuestionConstraints | None:
     effective: _QuestionConstraints | None = None
     for exchange in history:
         constraints = _question_constraints(exchange.question)
-        if constraints.deep_analysis_intent:
+        if constraints.deep_analysis_intent and not include_deep_analysis:
             continue
         if not constraints.recommendation_intent and not (
             effective is not None
