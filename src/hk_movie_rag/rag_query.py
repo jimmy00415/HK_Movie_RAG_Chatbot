@@ -1099,7 +1099,15 @@ def _validated_generated_answer(
         raise GroundingError("unknown citation ID")
     if set(inline_ids) != set(citation_ids):
         raise GroundingError("inline citations do not exactly match declared citation IDs")
+    without_citations = answer_markdown
+    for citation_id in set(inline_ids):
+        without_citations = without_citations.replace(f"[{citation_id}]", "")
+    if _contains_uri_or_path(without_citations):
+        raise GroundingError("generated answer contains a URL or Markdown link")
     if required_citation_ids:
+        answer_markdown = _normalized_recommendation_candidate_lines(
+            answer_markdown, required_citation_ids
+        )
         recommendation_lines = [
             line for line in answer_markdown.splitlines() if line.strip()
         ]
@@ -1123,6 +1131,35 @@ def _validated_generated_answer(
         if line.strip() and not any(marker in line for marker in markers):
             raise GroundingError("uncited generated claim")
     return answer_markdown, citation_ids
+
+
+def _normalized_recommendation_candidate_lines(
+    answer_markdown: str, required_citation_ids: tuple[str, ...]
+) -> str:
+    nonempty_lines = [line for line in answer_markdown.splitlines() if line.strip()]
+    if len(required_citation_ids) < 2 or len(nonempty_lines) != 1:
+        return answer_markdown
+
+    marker_matches = tuple(_BRACKETED_TOKEN.finditer(answer_markdown))
+    if tuple(match.group(1) for match in marker_matches) != required_citation_ids:
+        return answer_markdown
+
+    candidate_lines: list[str] = []
+    candidate_start = 0
+    for marker_match in marker_matches:
+        candidate_text = answer_markdown[candidate_start : marker_match.start()]
+        if not any(character.isalnum() for character in candidate_text):
+            return answer_markdown
+        candidate_lines.append(
+            answer_markdown[candidate_start : marker_match.end()].strip()
+        )
+        candidate_start = marker_match.end()
+
+    trailing_text = answer_markdown[candidate_start:]
+    if any(character.isalnum() for character in trailing_text):
+        return answer_markdown
+    candidate_lines[-1] = f"{candidate_lines[-1]}{trailing_text}"
+    return "\n".join(candidate_lines)
 
 
 def _normalized_grouped_citations(answer_markdown: str, known: set[str]) -> str:

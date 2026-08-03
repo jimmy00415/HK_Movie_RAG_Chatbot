@@ -2136,6 +2136,122 @@ def test_recommendation_requires_one_ordered_citation_line_per_candidate() -> No
         service.answer("推薦2部電影")
 
 
+def test_recommendation_normalizes_one_line_with_ordered_candidate_citations() -> None:
+    """Breaks if a safe one-line Vertex recommendation cannot reach the client."""
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage(
+            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+        ),
+        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+    ]
+    service, *_ = _service(
+        passages,
+        (
+            "第一部輕鬆有趣。[metadata:first]"
+            "第二部節奏明快。[metadata:second]"
+            "第三部笑料密集。[metadata:third]"
+        ),
+        ("metadata:first", "metadata:second", "metadata:third"),
+    )
+
+    result = service.answer("請推薦三部喜劇電影。")
+
+    assert result.answer_markdown == (
+        "第一部輕鬆有趣。[metadata:first]\n"
+        "第二部節奏明快。[metadata:second]\n"
+        "第三部笑料密集。[metadata:third]"
+    )
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:first",
+        "metadata:second",
+        "metadata:third",
+    ]
+    assert [movie.movie_id for movie in result.movies] == ["first", "second", "third"]
+
+
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        (
+            "第一部有完整推薦。[metadata:first]"
+            "[metadata:second]"
+            "第三部有完整推薦。[metadata:third]"
+        ),
+        (
+            "第二部排在前面。[metadata:second]"
+            "第一部排在後面。[metadata:first]"
+            "第三部維持最後。[metadata:third]"
+        ),
+        (
+            "第一部重複引用。[metadata:first]"
+            "第二部第一次引用。[metadata:second]"
+            "第二部再次引用。[metadata:second]"
+            "第三部完整引用。[metadata:third]"
+        ),
+        (
+            "第一部有完整推薦。[metadata:first]"
+            "第二部有完整推薦。[metadata:second]"
+            "第三部有完整推薦。[metadata:third]"
+            "另外還推薦第四部。"
+        ),
+        (
+            "推薦如下：\n"
+            "第一部有完整推薦。[metadata:first]\n"
+            "第二部有完整推薦。[metadata:second]\n"
+            "第三部有完整推薦。[metadata:third]"
+        ),
+    ],
+    ids=[
+        "empty-grouped-marker-segment",
+        "out-of-order-markers",
+        "duplicate-marker",
+        "substantive-trailing-claim",
+        "extra-uncited-header-line",
+    ],
+)
+def test_recommendation_rejects_unsafe_line_normalization(
+    answer_markdown: str,
+) -> None:
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage(
+            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+        ),
+        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+    ]
+    service, *_ = _service(
+        passages,
+        answer_markdown,
+        ("metadata:first", "metadata:second", "metadata:third"),
+    )
+
+    with pytest.raises(GroundingError, match="one cited line per candidate"):
+        service.answer("請推薦三部喜劇電影。")
+
+
+def test_recommendation_normalization_preserves_uri_rejection() -> None:
+    passages = [
+        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
+        _passage(
+            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+        ),
+        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+    ]
+    service, *_ = _service(
+        passages,
+        (
+            "urn[metadata:first]"
+            ":uuid，第二部有完整推薦。[metadata:second]"
+            "第三部有完整推薦。[metadata:third]"
+        ),
+        ("metadata:first", "metadata:second", "metadata:third"),
+    )
+
+    with pytest.raises(GroundingError, match="URL or Markdown link"):
+        service.answer("請推薦三部喜劇電影。")
+
+
 def test_generic_movie_word_never_exact_matches_one_character_title() -> None:
     evidence = (
         EvidencePassage(
