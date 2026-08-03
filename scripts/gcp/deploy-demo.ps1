@@ -802,6 +802,7 @@ function Assert-CloudRunV2Traffic {
     }
     if (
         -not [string]::IsNullOrEmpty($ExpectedUrl) -and
+        (Test-ObjectProperty -Object $entry -Name 'uri') -and
         -not (Test-ExactString `
             -Actual (Get-ObjectProperty -Object $entry -Name 'uri') `
             -Expected $ExpectedUrl)
@@ -814,12 +815,27 @@ function Assert-CloudRunV2ServiceState {
     param(
         [Parameter(Mandatory = $true)][pscustomobject]$Description,
         [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
-        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
         [Parameter(Mandatory = $true)][string]$ExpectedUrl,
         [AllowEmptyString()][string]$ExpectedEtag = ''
     )
     $serviceName = "projects/$ProjectId/locations/$Region/services/$service"
-    $latestRevisionName = "$serviceName/revisions/$ExpectedLatestRevision"
+    $latestCreatedRevisionName = "$serviceName/revisions/$ExpectedLatestCreatedRevision"
+    $latestReadyRevision = Get-ObjectProperty `
+        -Object $Description `
+        -Name 'latestReadyRevision'
+    $latestReadyMatches = $false
+    foreach ($expectedLatestReadyRevision in $ExpectedLatestReadyRevisions) {
+        if (
+            Test-ExactString `
+                -Actual $latestReadyRevision `
+                -Expected "$serviceName/revisions/$expectedLatestReadyRevision"
+        ) {
+            $latestReadyMatches = $true
+            break
+        }
+    }
     $generation = Get-ObjectProperty -Object $Description -Name 'generation'
     $observedGeneration = Get-ObjectProperty -Object $Description -Name 'observedGeneration'
     $etag = Get-ObjectProperty -Object $Description -Name 'etag'
@@ -839,10 +855,8 @@ function Assert-CloudRunV2ServiceState {
             -Expected $ExpectedUrl) -or
         -not (Test-ExactString `
             -Actual (Get-ObjectProperty -Object $Description -Name 'latestCreatedRevision') `
-            -Expected $latestRevisionName) -or
-        -not (Test-ExactString `
-            -Actual (Get-ObjectProperty -Object $Description -Name 'latestReadyRevision') `
-            -Expected $latestRevisionName)
+            -Expected $latestCreatedRevisionName) -or
+        -not $latestReadyMatches
     ) {
         throw 'Cloud Run v2 service identity, generation, URL, revision, or etag is not exact'
     }
@@ -885,7 +899,8 @@ function Assert-CloudRunV2ServiceState {
 function Get-CloudRunV2ServiceState {
     param(
         [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
-        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
         [Parameter(Mandatory = $true)][string]$ExpectedUrl,
         [AllowEmptyString()][string]$ExpectedEtag = ''
     )
@@ -895,7 +910,8 @@ function Get-CloudRunV2ServiceState {
     return Assert-CloudRunV2ServiceState `
         -Description $description `
         -ExpectedTrafficRevision $ExpectedTrafficRevision `
-        -ExpectedLatestRevision $ExpectedLatestRevision `
+        -ExpectedLatestCreatedRevision $ExpectedLatestCreatedRevision `
+        -ExpectedLatestReadyRevisions $ExpectedLatestReadyRevisions `
         -ExpectedUrl $ExpectedUrl `
         -ExpectedEtag $ExpectedEtag
 }
@@ -960,7 +976,8 @@ function Invoke-CloudRunV2TrafficCas {
     param(
         [Parameter(Mandatory = $true)][string]$ExpectedEtag,
         [Parameter(Mandatory = $true)][string]$TargetRevision,
-        [Parameter(Mandatory = $true)][string]$ExpectedLatestRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
         [Parameter(Mandatory = $true)][string]$ExpectedUrl
     )
     $revisionPattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
@@ -993,7 +1010,8 @@ function Invoke-CloudRunV2TrafficCas {
     return Assert-CloudRunV2ServiceState `
         -Description $response `
         -ExpectedTrafficRevision $TargetRevision `
-        -ExpectedLatestRevision $ExpectedLatestRevision `
+        -ExpectedLatestCreatedRevision $ExpectedLatestCreatedRevision `
+        -ExpectedLatestReadyRevisions $ExpectedLatestReadyRevisions `
         -ExpectedUrl $ExpectedUrl
 }
 
@@ -1654,6 +1672,28 @@ $priorRevision = Get-ExactPinnedTrafficRevision -Status $priorService.Status
 $priorLatestCreatedRevision = Get-ServiceRevisionName `
     -Status $priorService.Status `
     -Name 'latestCreatedRevisionName'
+$priorLatestReadyRevision = Get-ServiceRevisionName `
+    -Status $priorService.Status `
+    -Name 'latestReadyRevisionName'
+if (
+    $priorLatestReadyRevision -cne $priorRevision -and
+    $priorLatestReadyRevision -cne $priorLatestCreatedRevision
+) {
+    throw 'Cloud Run prior ready revision is outside the captured serving/candidate set'
+}
+$capturedReusableCandidateV2 = $null
+if ($priorLatestCreatedRevision -cne $priorRevision) {
+    # A rerun may encounter the same verified no-traffic candidate. Capture its
+    # v2 etag before any mutation so reuse cannot hide a concurrent owner.
+    $capturedReusableCandidateV2 = Get-CloudRunV2ServiceState `
+        -ExpectedTrafficRevision $priorRevision `
+        -ExpectedLatestCreatedRevision $priorLatestCreatedRevision `
+        -ExpectedLatestReadyRevisions @(
+            $priorRevision,
+            $priorLatestCreatedRevision
+        ) `
+        -ExpectedUrl $priorServiceUrl
+}
 $dbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
 $demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 
@@ -1872,9 +1912,10 @@ $deploymentObservation = Assert-ServiceObservation `
 $candidateRevision = Get-ServiceRevisionName `
     -Status $deploymentObservation.Status `
     -Name 'latestCreatedRevisionName'
-if ($candidateRevision -ceq $priorLatestCreatedRevision) {
-    throw 'Cloud Run deploy did not create a distinct candidate revision'
+if ($candidateRevision -ceq $priorRevision) {
+    throw 'Cloud Run deploy did not produce a distinct no-traffic candidate revision'
 }
+$reusingCapturedCandidate = $candidateRevision -ceq $priorLatestCreatedRevision
 
 $candidateServiceDescription = Invoke-GcloudObject -Arguments @(
     'run', 'services', 'describe', $service,
@@ -1892,9 +1933,12 @@ $latestReadyRevision = Get-ServiceRevisionName `
     -Name 'latestReadyRevisionName'
 if (
     $latestCreatedRevision -cne $candidateRevision -or
-    $latestCreatedRevision -cne $latestReadyRevision
+    (
+        $latestReadyRevision -cne $priorRevision -and
+        $latestReadyRevision -cne $candidateRevision
+    )
 ) {
-    throw 'Cloud Run candidate is not the exact latest created and ready revision'
+    throw 'Cloud Run candidate service contains an unexpected created or ready revision'
 }
 $unchangedPriorRevision = Get-ExactPinnedTrafficRevision -Status $candidateService.Status
 if ($unchangedPriorRevision -cne $priorRevision) {
@@ -1927,19 +1971,32 @@ if (
 $promotionOwned = $false
 $promotedEtag = ''
 try {
+    $expectedPrePromotionEtag = if ($reusingCapturedCandidate) {
+        if ($null -eq $capturedReusableCandidateV2) {
+            throw 'Cloud Run reusable candidate has no captured v2 ownership snapshot'
+        }
+        $capturedReusableCandidateV2.Etag
+    }
+    else {
+        ''
+    }
     $prePromotionV2 = Get-CloudRunV2ServiceState `
         -ExpectedTrafficRevision $priorRevision `
-        -ExpectedLatestRevision $candidateRevision `
-        -ExpectedUrl $priorServiceUrl
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedEtag $expectedPrePromotionEtag
     $promotionCas = Invoke-CloudRunV2TrafficCas `
         -ExpectedEtag $prePromotionV2.Etag `
         -TargetRevision $candidateRevision `
-        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($candidateRevision) `
         -ExpectedUrl $priorServiceUrl
     $promotedEtag = $promotionCas.Etag
     $null = Get-CloudRunV2ServiceState `
         -ExpectedTrafficRevision $candidateRevision `
-        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($candidateRevision) `
         -ExpectedUrl $priorServiceUrl `
         -ExpectedEtag $promotedEtag
     $promotionOwned = $true
@@ -1980,7 +2037,8 @@ try {
         -DemoSecretVersion $demoSecretVersion
     $null = Get-CloudRunV2ServiceState `
         -ExpectedTrafficRevision $candidateRevision `
-        -ExpectedLatestRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($candidateRevision) `
         -ExpectedUrl $priorServiceUrl `
         -ExpectedEtag $promotedEtag
 }
@@ -1991,7 +2049,8 @@ catch {
         try {
             $null = Get-CloudRunV2ServiceState `
                 -ExpectedTrafficRevision $candidateRevision `
-                -ExpectedLatestRevision $candidateRevision `
+                -ExpectedLatestCreatedRevision $candidateRevision `
+                -ExpectedLatestReadyRevisions @($candidateRevision) `
                 -ExpectedUrl $priorServiceUrl `
                 -ExpectedEtag $promotedEtag
             $stillOwned = $true
@@ -2006,11 +2065,13 @@ catch {
                 $rollbackCas = Invoke-CloudRunV2TrafficCas `
                     -ExpectedEtag $promotedEtag `
                     -TargetRevision $priorRevision `
-                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
                     -ExpectedUrl $priorServiceUrl
                 $null = Get-CloudRunV2ServiceState `
                     -ExpectedTrafficRevision $priorRevision `
-                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
                     -ExpectedUrl $priorServiceUrl `
                     -ExpectedEtag $rollbackCas.Etag
                 $rollbackServiceDescription = Invoke-GcloudObject -Arguments @(
@@ -2021,14 +2082,28 @@ catch {
                 $rollbackService = Assert-ServiceObservation `
                     -Description $rollbackServiceDescription `
                     -ExpectedUrl $priorServiceUrl
+                $rollbackCreatedRevision = Get-ServiceRevisionName `
+                    -Status $rollbackService.Status `
+                    -Name 'latestCreatedRevisionName'
+                $rollbackReadyRevision = Get-ServiceRevisionName `
+                    -Status $rollbackService.Status `
+                    -Name 'latestReadyRevisionName'
                 $rollbackTrafficRevision = Get-ExactPinnedTrafficRevision `
                     -Status $rollbackService.Status
-                if ($rollbackTrafficRevision -cne $priorRevision) {
-                    throw 'Cloud Run rollback did not restore the captured prior traffic'
+                if (
+                    $rollbackCreatedRevision -cne $candidateRevision -or
+                    (
+                        $rollbackReadyRevision -cne $priorRevision -and
+                        $rollbackReadyRevision -cne $candidateRevision
+                    ) -or
+                    $rollbackTrafficRevision -cne $priorRevision
+                ) {
+                    throw 'Cloud Run rollback state contains an unexpected revision'
                 }
                 $null = Get-CloudRunV2ServiceState `
                     -ExpectedTrafficRevision $priorRevision `
-                    -ExpectedLatestRevision $candidateRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
                     -ExpectedUrl $priorServiceUrl `
                     -ExpectedEtag $rollbackCas.Etag
                 $rollbackStatus = 'rollback_verified'

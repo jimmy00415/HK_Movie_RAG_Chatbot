@@ -103,6 +103,24 @@ class _FakeCloudRunV2:
     def _service(self) -> dict[str, object]:
         revision = _OLD_REVISION if self.state in {"prior", "rollback"} else _NEW_REVISION
         generation = {"prior": "8", "candidate": "9", "rollback": "10"}[self.state]
+        latest_ready_revision = (
+            _OLD_REVISION if self.state == "prior" else _NEW_REVISION
+        )
+        if self.scenario in {
+            "candidate-ready-is-candidate",
+            "preexisting-candidate-is-ready",
+        } and self.state == "prior":
+            latest_ready_revision = _NEW_REVISION
+        if (
+            self.scenario == "post-state-mismatch-rollback-ready-prior"
+            and self.state == "rollback"
+        ):
+            latest_ready_revision = _OLD_REVISION
+        elif (
+            self.scenario == "post-state-mismatch-rollback-ready-third"
+            and self.state == "rollback"
+        ):
+            latest_ready_revision = "hk-movie-rag-demo-00005-stale"
         target: dict[str, object] = {
             "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
             "revision": revision,
@@ -114,12 +132,27 @@ class _FakeCloudRunV2:
             "observedGeneration": generation,
             "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
             "latestCreatedRevision": f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}",
-            "latestReadyRevision": f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}",
+            "latestReadyRevision": (
+                f"{_V2_SERVICE_NAME}/revisions/{latest_ready_revision}"
+            ),
             "traffic": [dict(target)],
-            "trafficStatuses": [dict(target, uri=_SERVICE_URL)],
+            "trafficStatuses": [dict(target)],
             "uri": _SERVICE_URL,
             "etag": self._current_etag(),
         }
+        if (
+            self.scenario == "preexisting-no-traffic-candidate-etag-race"
+            and self.state == "prior"
+            and self.service_get_count >= 2
+        ):
+            value["etag"] = "fixture-etag-concurrent"
+        elif (
+            self.scenario == "preexisting-no-traffic-candidate-v2-traffic-race"
+            and self.state == "prior"
+            and self.service_get_count >= 2
+        ):
+            value["traffic"] = [dict(target, revision=_NEW_REVISION)]
+            value["trafficStatuses"] = [dict(target, revision=_NEW_REVISION)]
         if self.service_get_count == 1 and self.state == "prior":
             if self.scenario == "v2-pre-etag-missing":
                 value.pop("etag")
@@ -136,7 +169,7 @@ class _FakeCloudRunV2:
             elif self.scenario == "v2-pre-traffic-object":
                 value["traffic"] = dict(target)
             elif self.scenario == "v2-pre-status-object":
-                value["trafficStatuses"] = dict(target, uri=_SERVICE_URL)
+                value["trafficStatuses"] = dict(target)
             elif self.scenario == "v2-pre-string-percent":
                 value["traffic"] = [dict(target, percent="100")]
             elif self.scenario == "v2-pre-floating":
@@ -151,12 +184,31 @@ class _FakeCloudRunV2:
                 value["traffic"] = [dict(target, tag="stable")]
             elif self.scenario == "v2-pre-status-mismatch":
                 value["trafficStatuses"] = [
-                    dict(target, revision=_NEW_REVISION, uri=_SERVICE_URL)
+                    dict(target, revision=_NEW_REVISION)
                 ]
-            elif self.scenario == "v2-pre-latest-mismatch":
+            elif self.scenario in {
+                "v2-pre-latest-mismatch",
+                "v2-pre-latest-ready-mismatch",
+            }:
                 value["latestReadyRevision"] = (
                     f"{_V2_SERVICE_NAME}/revisions/hk-movie-rag-demo-00005-stale"
                 )
+            elif self.scenario == "v2-pre-latest-created-mismatch":
+                value["latestCreatedRevision"] = (
+                    f"{_V2_SERVICE_NAME}/revisions/hk-movie-rag-demo-00005-stale"
+                )
+            elif self.scenario == "v2-pre-ready-changed-after-v1":
+                value["latestReadyRevision"] = (
+                    f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}"
+                )
+            elif self.scenario == "v2-pre-status-tagged":
+                value["trafficStatuses"] = [dict(target, tag="stable")]
+            elif self.scenario == "v2-pre-status-uri-mismatch":
+                value["trafficStatuses"] = [
+                    dict(target, uri="https://changed-abc-uc.a.run.app")
+                ]
+            elif self.scenario == "v2-observed-uri-present":
+                value["trafficStatuses"] = [dict(target, uri=_SERVICE_URL)]
             elif self.scenario == "v2-pre-url-mismatch":
                 value["uri"] = "https://changed-abc-uc.a.run.app"
         if self.scenario == "v2-post-readback-etag-missing" and self.state == "candidate":
@@ -899,13 +951,36 @@ elif key[:3] == ("run", "services", "describe"):
             traffic = {"revisionName": old_revision, "percent": 100}
         elif scenario == "prior-latest-created-outside-service":
             latest_created = "other-service-00004-old"
+        elif scenario in {
+            "preexisting-no-traffic-candidate",
+            "preexisting-no-traffic-candidate-spec-drift",
+            "preexisting-no-traffic-candidate-etag-race",
+            "preexisting-no-traffic-candidate-v1-traffic-race",
+            "preexisting-no-traffic-candidate-v2-traffic-race",
+        }:
+            latest_created = new_revision
+        elif scenario == "preexisting-candidate-is-ready":
+            latest_created = new_revision
+            latest_ready = new_revision
+        elif scenario == "prior-latest-ready-third":
+            latest_created = new_revision
+            latest_ready = "hk-movie-rag-demo-00005-stale"
     elif deployed and not promoted:
         latest_created = new_revision
-        latest_ready = new_revision
+        latest_ready = (
+            new_revision
+            if scenario in {
+                "candidate-ready-is-candidate",
+                "preexisting-candidate-is-ready",
+            }
+            else old_revision
+        )
         traffic = [{"revisionName": old_revision, "percent": 100, "latestRevision": None}]
         if scenario == "candidate-latest-mismatch":
             latest_ready = "hk-movie-rag-demo-00005-stale"
         elif scenario == "candidate-prior-traffic-changed":
+            traffic = [{"revisionName": new_revision, "percent": 100}]
+        elif scenario == "preexisting-no-traffic-candidate-v1-traffic-race":
             traffic = [{"revisionName": new_revision, "percent": 100}]
         elif scenario == "candidate-prior-traffic-floating":
             traffic[0]["latestRevision"] = True
@@ -913,6 +988,10 @@ elif key[:3] == ("run", "services", "describe"):
         latest_created = new_revision
         latest_ready = new_revision
         traffic = [{"revisionName": old_revision, "percent": 100, "latestRevision": None}]
+        if scenario == "post-state-mismatch-rollback-ready-prior":
+            latest_ready = old_revision
+        elif scenario == "post-state-mismatch-rollback-ready-third":
+            latest_ready = "hk-movie-rag-demo-00005-stale"
         if scenario == "rollback-verification-mismatch":
             traffic = [{"revisionName": new_revision, "percent": 100}]
     else:
@@ -921,6 +1000,8 @@ elif key[:3] == ("run", "services", "describe"):
         traffic = [{"revisionName": new_revision, "percent": 100, "latestRevision": None}]
         if scenario in {
             "post-state-mismatch",
+            "post-state-mismatch-rollback-ready-prior",
+            "post-state-mismatch-rollback-ready-third",
             "rollback-failure",
             "rollback-verification-mismatch",
             "rollback-url-mismatch",
@@ -1000,7 +1081,10 @@ elif key[:3] == ("run", "revisions", "describe"):
         revision_name = old_revision
     elif scenario == "revision-not-ready":
         ready_status = "False"
-    elif scenario == "revision-image-mismatch":
+    elif scenario in {
+        "revision-image-mismatch",
+        "preexisting-no-traffic-candidate-spec-drift",
+    }:
         image = image.replace("a" * 64, "b" * 64)
     elif scenario == "revision-service-account-mismatch":
         revision_service_account = "wrong@motionexpaiweb.iam.gserviceaccount.com"
@@ -1117,7 +1201,9 @@ elif key[:3] == ("run", "revisions", "describe"):
         },
         "status": {
             "observedGeneration": observed_generation,
-            "conditions": [{"type": "Ready", "status": ready_status}],
+            "conditions": [
+                {"type": "Ready", "status": ready_status, "reason": "Retired"}
+            ],
         },
     }
     if scenario == "revision-conditions-object":
@@ -1668,6 +1754,37 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
 @pytest.mark.parametrize(
     "scenario",
     [
+        "candidate-ready-is-candidate",
+        "preexisting-no-traffic-candidate",
+        "preexisting-candidate-is-ready",
+        "v2-observed-uri-present",
+        "v2-pre-ready-changed-after-v1",
+    ],
+)
+def test_deploy_accepts_both_no_traffic_ready_shapes_and_safe_candidate_reuse(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["revision"] == _NEW_REVISION
+    calls = _gcloud_calls(events)
+    deploy_call = next(
+        call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    assert "--no-traffic" in deploy_call
+    assert "--revision-suffix" not in deploy_call
+    assert any(
+        call[:4] == ["run", "revisions", "describe", _NEW_REVISION]
+        for call in calls
+    )
+    assert [patch["target_revision"] for patch in _v2_patches(events)] == [
+        _NEW_REVISION
+    ]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
         "prior-traffic-missing",
         "prior-traffic-split",
         "prior-traffic-tagged",
@@ -1677,6 +1794,7 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "prior-traffic-string-percent",
         "prior-traffic-object",
         "prior-latest-created-outside-service",
+        "prior-latest-ready-third",
         "pre-service-annotation-false",
         "pre-service-annotation-missing",
         "pre-service-annotation-bool",
@@ -1793,6 +1911,49 @@ def test_deploy_rejects_every_candidate_config_drift_before_promotion(
     assert not _traffic_calls(calls)
 
 
+def test_deploy_rejects_drifted_preexisting_candidate_before_promotion(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Safe reuse still validates the exact captured candidate before promotion."""
+    result, events = _run_apply(
+        deploy_fixture, "preexisting-no-traffic-candidate-spec-drift"
+    )
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    calls = _gcloud_calls(events)
+    assert any(
+        call[:4]
+        == ["run", "revisions", "describe", "hk-movie-rag-demo-00006-new"]
+        for call in calls
+    )
+    assert not _traffic_calls(calls)
+    assert not _v2_patches(events)
+
+
+@pytest.mark.parametrize(
+    "scenario,expected_v2_reads",
+    [
+        ("preexisting-no-traffic-candidate-v1-traffic-race", 1),
+        ("preexisting-no-traffic-candidate-v2-traffic-race", 2),
+        ("preexisting-no-traffic-candidate-etag-race", 2),
+    ],
+)
+def test_deploy_reuse_rejects_v1_v2_traffic_or_etag_races(
+    deploy_fixture: dict[str, object], scenario: str, expected_v2_reads: int
+) -> None:
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not _traffic_calls(_gcloud_calls(events))
+    assert not _v2_patches(events)
+    service_reads = [
+        event
+        for event in _v2_events(events)
+        if event.get("method") == "GET" and event.get("resource") == "service"
+    ]
+    assert len(service_reads) == expected_v2_reads
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -1809,6 +1970,10 @@ def test_deploy_rejects_every_candidate_config_drift_before_promotion(
         "v2-pre-tagged",
         "v2-pre-status-mismatch",
         "v2-pre-latest-mismatch",
+        "v2-pre-latest-ready-mismatch",
+        "v2-pre-latest-created-mismatch",
+        "v2-pre-status-tagged",
+        "v2-pre-status-uri-mismatch",
         "v2-pre-url-mismatch",
     ],
 )
@@ -1886,6 +2051,8 @@ def test_deploy_times_out_an_unowned_promotion_without_blind_rollback(
     "scenario",
     [
         "post-state-mismatch",
+        "post-state-mismatch-rollback-ready-prior",
+        "post-state-mismatch-rollback-ready-third",
         "post-url-mismatch",
         "post-traffic-floating",
         "post-service-stale-generation",
@@ -1928,6 +2095,7 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
         "rollback-service-not-ready",
         "v2-concurrent-rollback-race",
         "v2-rollback-same-state-etag-race",
+        "post-state-mismatch-rollback-ready-third",
         "v2-rollback-post-validation-same-state-etag-race",
     }
     if scenario == "v2-concurrent-before-rollback":
@@ -1955,6 +2123,7 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
         "v2-concurrent-before-rollback",
         "v2-concurrent-rollback-race",
         "v2-rollback-same-state-etag-race",
+        "post-state-mismatch-rollback-ready-third",
     }:
         assert len(service_describes) == 3
     else:
