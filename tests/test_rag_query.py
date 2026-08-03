@@ -14,6 +14,7 @@ import pytest
 from hk_movie_rag import retrieval
 from hk_movie_rag.rag_db import RagDatabaseError, RagRepository, ReleaseState
 from hk_movie_rag.rag_query import (
+    ChatAnswer,
     EvidencePassage,
     GeneratedAnswer,
     GroundingError,
@@ -297,6 +298,16 @@ def _two_citation_passages() -> list[dict[str, object]]:
     ]
 
 
+def test_query_service_validates_relevance_policy_identity_at_construction() -> None:
+    """Breaks if a mismatched embedding model survives until the first user request."""
+    repository = FakeRepository([])
+    embedder = FakeEmbeddingClient(model="other-embedding-model")
+    generator = FakeGenerationClient(GeneratedAnswer("unused", ()))
+
+    with pytest.raises(GroundingError, match="relevance policy"):
+        QueryService(RELEASE_ID, repository, embedder, generator)
+
+
 @pytest.mark.parametrize("question", ["", "  \n\t  ", "問" * 1001])
 def test_answer_rejects_empty_or_overlong_questions_before_remote_calls(question: str) -> None:
     service, repository, embedder, generator = _service([], "", ())
@@ -391,7 +402,7 @@ def test_query_requires_active_release_with_exact_client_dimension(
     repository.embedding_dimension = dimension
 
     with pytest.raises(GroundingError, match="query embedding contract"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
     assert repository.calls == []
     assert embedder.calls == []
@@ -443,7 +454,7 @@ def test_retrieval_deduplicates_passages_and_never_supplies_more_than_eight() ->
         ("metadata:movie-0",),
     )
 
-    service.answer("請解釋這批資料彼此的關係")
+    service.answer("請解釋這批香港電影資料彼此的關係")
 
     evidence = generator.calls[0][1]
     assert len(evidence) == 8
@@ -460,7 +471,7 @@ def test_answer_rejects_model_citation_not_in_retrieval() -> None:
     service, *_ = _service([passage], "unsupported [P:missing]", ("P:missing",))
 
     with pytest.raises(GroundingError, match="unknown citation"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
 
 def test_answer_rejects_duplicate_citation_ids() -> None:
@@ -477,7 +488,7 @@ def test_answer_rejects_duplicate_citation_ids() -> None:
     )
 
     with pytest.raises(GroundingError, match="duplicate citation"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
 
 def test_answer_rejects_uncited_generated_claim_line() -> None:
@@ -494,7 +505,7 @@ def test_answer_rejects_uncited_generated_claim_line() -> None:
     )
 
     with pytest.raises(GroundingError, match="uncited generated claim"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
 
 @pytest.mark.parametrize(
@@ -526,7 +537,7 @@ def test_answer_rejects_urls_and_markdown_links(answer_markdown: str) -> None:
     )
 
     with pytest.raises(GroundingError, match="URL or Markdown link"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
 
 @pytest.mark.parametrize(
@@ -563,7 +574,7 @@ def test_answer_rejects_citation_markers_without_substantive_text() -> None:
     )
 
     with pytest.raises(GroundingError, match="substantive"):
-        service.answer("問題")
+        service.answer("香港電影問題")
 
 
 @pytest.mark.parametrize("separator", [",", ", ", "，", "， "])
@@ -937,11 +948,368 @@ def test_metadata_whitelist_still_refuses_fields_absent_from_the_passage(questio
 def test_no_retrieved_evidence_returns_deterministic_insufficient_answer() -> None:
     service, _, _, generator = _service([], "must not be used", ())
 
-    result = service.answer("資料庫完全沒有命中的問題")
+    result = service.answer("香港電影資料庫完全沒有命中的問題")
 
     assert result.answer_markdown == "目前沒有足夠的檢索證據回答這個問題。"
     assert result.citations == ()
     assert result.movies == ()
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "推荐一本好书。",
+        "推薦一部好看的小說。",
+        "recommend a good novel",
+        "推薦一首好歌。",
+        "推荐一首流行歌曲。",
+        "recommend a good song",
+        "推薦一款好玩的電子遊戲。",
+        "推荐一个好玩的游戏。",
+        "recommend a fun video game",
+        "推薦一家北京餐廳。",
+        "推荐一家好吃的餐厅。",
+        "recommend a restaurant",
+        "今天天氣怎麼樣？",
+        "今天天气怎么样？",
+        "what is the weather today?",
+        "最近哪隻股票值得買？",
+        "比特币今天多少钱？",
+        "which crypto should I buy?",
+        "幫我寫一封請假郵件。",
+        "把這段中文改寫成英文。",
+        "rewrite this email in English",
+        "幫我總結這份合同。",
+        "帮我总结这份合同。",
+        "summarize this contract",
+        "頭痛應該吃什麼藥？",
+        "头痛应该吃什么药？",
+        "what medicine should I take for a headache?",
+        "幫我制定健身計劃。",
+        "帮我制定健身计划。",
+        "make me a fitness plan",
+        "這週 NBA 比賽結果。",
+        "这周足球比赛结果。",
+        "what was the sports result?",
+        "番茄炒蛋怎麼做？",
+        "番茄炒蛋怎么做？",
+        "give me a recipe",
+        "如何學好粵語？",
+        "如何学好粤语？",
+        "how can I learn Cantonese?",
+    ],
+)
+def test_non_movie_domains_are_rejected_before_embedding_generation_or_search(
+    question: str,
+) -> None:
+    """Breaks if recommendation wording or nearest neighbours can bypass the movie gate."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert embedder.calls == []
+    assert generator.calls == []
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+
+
+def test_exact_release_title_cannot_override_an_explicit_non_movie_object() -> None:
+    """Breaks if a known movie title turns a book request into movie retrieval."""
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer("推薦一本關於《醉拳》的好書")
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("title", "movie_id"),
+    [
+        ("合約情人", "2007_CONTRACT_LOVER_001"),
+        ("生化藥屍", "2017_BIO_RAIDERS_001"),
+    ],
+)
+def test_exact_title_with_credit_question_overrides_title_token_ood_collision(
+    title: str, movie_id: str
+) -> None:
+    """Breaks if an OOD word inside a release title blocks its movie metadata."""
+    citation_id = f"metadata:{movie_id}"
+    passage = _passage(
+        citation_id,
+        movie_id,
+        chinese_title=title,
+        english_title="Collision Title",
+    )
+    service, repository, embedder, generator = _service(
+        [passage],
+        f"《{title}》的導演有受控資料。[{citation_id}]",
+        (citation_id,),
+    )
+
+    result = service.answer(f"{title}的導演是誰？")
+
+    assert result.citations[0].citation_id == citation_id
+    assert repository.calls[0]["target_movie_ids"] == (movie_id,)
+    assert len(embedder.calls) == 1
+    assert len(generator.calls) == 1
+
+
+def test_analyze_exact_contract_title_is_not_misclassified_as_legal_ood() -> None:
+    """Breaks if an analysis verb plus a movie title is treated as a legal task."""
+    passage = _passage(
+        "metadata:2007_CONTRACT_LOVER_001",
+        "2007_CONTRACT_LOVER_001",
+        chinese_title="合約情人",
+        english_title="Contract Lover",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer("分析合約情人的導演風格")
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert result.citations[0].citation_id == "metadata:2007_CONTRACT_LOVER_001"
+    assert repository.calls[0]["target_movie_ids"] == ("2007_CONTRACT_LOVER_001",)
+    assert len(embedder.calls) == 1
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("english_title", "movie_id"),
+    [
+        ("How is the weather to-day?", "1974_WEATHER_001"),
+        ("Just like weather", "1986_WEATHER_001"),
+        ("Fitness Tour", "1997_FITNESS_001"),
+        ("Love recipe", "1994_RECIPE_001"),
+    ],
+)
+@pytest.mark.parametrize(
+    "question_template",
+    [
+        "Who directed {title}",
+        "{title} 的導演是誰？",
+    ],
+)
+def test_exact_english_title_with_director_question_overrides_ood_word_collision(
+    english_title: str, movie_id: str, question_template: str
+) -> None:
+    """Breaks if a release title's English words are treated as a non-movie task."""
+    citation_id = f"metadata:{movie_id}"
+    passage = _passage(
+        citation_id,
+        movie_id,
+        chinese_title=f"受控片{movie_id[-3:]}",
+        english_title=english_title,
+    )
+    service, repository, embedder, generator = _service(
+        [passage],
+        f"The director is governed.[{citation_id}]",
+        (citation_id,),
+    )
+
+    result = service.answer(question_template.format(title=english_title))
+
+    assert result.citations[0].citation_id == citation_id
+    assert repository.calls[0]["target_movie_ids"] == (movie_id,)
+    assert len(embedder.calls) == 1
+    assert len(generator.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "合約情人今天天氣？",
+        "合約情人的導演是誰？另外今天天氣？",
+    ],
+)
+def test_exact_title_cannot_override_explicit_weather_ood(question: str) -> None:
+    """Breaks if exact-title presence alone bypasses an unrelated weather request."""
+    passage = _passage(
+        "metadata:2007_CONTRACT_LOVER_001",
+        "2007_CONTRACT_LOVER_001",
+        chinese_title="合約情人",
+        english_title="Contract Lover",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_person_biography_does_not_fall_back_to_generic_movie_vectors() -> None:
+    """Breaks if the existence of a release credit turns biography into movie evidence."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.person_resolutions["周星馳收入多少？"] = ("周星馳", None)
+
+    result = service.answer("周星馳收入多少？")
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert result.citations == ()
+    assert result.movies == ()
+    assert embedder.calls == []
+    assert generator.calls == []
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+
+
+def test_fresh_exact_title_resolution_precedes_movie_domain_gate_and_cutoff() -> None:
+    """Breaks if an exact release title without a generic movie word is rejected or tail-filtered."""
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+        distance=0.91,
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        "《醉拳》於 1978 年上映。[metadata:1978_ZQ_001]",
+        ("metadata:1978_ZQ_001",),
+    )
+
+    result = service.answer("醉拳是哪年")
+
+    assert result.movies[0].movie_id == "1978_ZQ_001"
+    assert repository.explicit_target_calls == [(RELEASE_ID, "醉拳是哪年")]
+    assert repository.calls[0]["target_movie_ids"] == ("1978_ZQ_001",)
+    assert [item.passage_id for item in generator.calls[0][1]] == [
+        "metadata:1978_ZQ_001"
+    ]
+
+
+def test_generic_search_filters_only_records_beyond_the_policy_cutoff() -> None:
+    """Breaks if generic nearest-neighbour tails can be supplied as grounded evidence."""
+    kept = _passage(
+        "metadata:kept",
+        "kept",
+        chinese_title="保留電影",
+        english_title="Kept Film",
+        distance=0.36,
+    )
+    dropped = _passage(
+        "metadata:dropped",
+        "dropped",
+        chinese_title="尾部電影",
+        english_title="Tail Film",
+        distance=0.360001,
+    )
+    service, _, _, generator = _service(
+        [kept, dropped],
+        "香港電影有受控資料。[metadata:kept]",
+        ("metadata:kept",),
+    )
+
+    result = service.answer("香港電影類型通常是什麼？")
+
+    assert result.citations[0].citation_id == "metadata:kept"
+    assert [passage.passage_id for passage in generator.calls[0][1]] == [
+        "metadata:kept"
+    ]
+    assert generator.calls[0][1][0].distance == 0.36
+
+
+@pytest.mark.parametrize(
+    ("distance", "remove_distance"),
+    [
+        (True, False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (-0.000001, False),
+        (2.000001, False),
+        (0.2, True),
+    ],
+)
+def test_generic_search_rejects_missing_or_invalid_cosine_distance(
+    distance: object, remove_distance: bool
+) -> None:
+    """Breaks if malformed repository distance metadata is ignored or coerced."""
+    passage = _passage(
+        "metadata:movie",
+        "movie",
+        chinese_title="電影",
+        english_title="Film",
+    )
+    passage["distance"] = distance
+    if remove_distance:
+        passage.pop("distance")
+    service, _, _, generator = _service(
+        [passage],
+        "不應生成。[metadata:movie]",
+        ("metadata:movie",),
+    )
+
+    with pytest.raises(GroundingError, match="distance"):
+        service.answer("香港電影資料")
+
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("question", "passage_kind", "source_filename"),
+    [
+        ("推薦1部喜劇電影", "metadata", None),
+        ("推薦1部攝影出色的喜劇電影", "pdf", "deep.pdf"),
+    ],
+    ids=["structured-recommendation", "deep-recommendation"],
+)
+def test_structured_searches_reject_malformed_distance_without_applying_cutoff(
+    question: str,
+    passage_kind: str,
+    source_filename: str | None,
+) -> None:
+    """Breaks if predicate-constrained retrieval bypasses distance validation too."""
+    passage = _passage(
+        "metadata:movie" if passage_kind == "metadata" else "pdf:movie:p1",
+        "movie",
+        chinese_title="受控喜劇",
+        english_title="Governed Comedy",
+        genre="喜劇",
+        passage_kind=passage_kind,
+        page_number=1 if passage_kind == "pdf" else 0,
+        source_filename=source_filename,
+    )
+    passage["distance"] = float("nan")
+    citation_id = str(passage["passage_id"])
+    service, _, _, generator = _service(
+        [passage],
+        f"《受控喜劇》：符合受控條件。[{citation_id}]",
+        (citation_id,),
+    )
+
+    with pytest.raises(GroundingError, match="distance"):
+        service.answer(question)
+
     assert generator.calls == []
 
 
@@ -1184,7 +1552,7 @@ def test_actor_only_and_director_only_requests_preserve_the_resolved_role(
     )
     service, repository, _, generator = _service(
         [passage],
-        "《角色命中》符合指定人物。[metadata:role-match]",
+        "《角色命中》：符合指定人物條件。[metadata:role-match]",
         ("metadata:role-match",),
     )
     repository.person_resolutions[question] = ("周星馳", role)
@@ -1211,7 +1579,7 @@ def test_equivalent_credit_token_passes_service_validation_and_reaches_generatio
     )
     service, repository, _, generator = _service(
         [passage],
-        "《等價字形電影》符合人物條件。[metadata:equivalent-credit]",
+        "《等價字形電影》：符合指定人物條件。[metadata:equivalent-credit]",
         ("metadata:equivalent-credit",),
     )
     repository.person_resolutions[question] = (
@@ -1282,7 +1650,7 @@ def test_person_continuation_inherits_the_newest_resolvable_history_turn() -> No
     )
     service, repository, _, _ = _service(
         [passage],
-        "下一部是《下一部周星馳電影》。[metadata:next-stephen-chow]",
+        "《下一部周星馳電影》：符合延續的人物條件。[metadata:next-stephen-chow]",
         ("metadata:next-stephen-chow",),
     )
     repository.person_resolutions[previous] = ("周星馳", "actor")
@@ -1337,7 +1705,7 @@ def test_continuation_resolves_each_successful_chain_turn_before_heuristic_fallb
     )
     service, repository, _, _ = _service(
         [passage],
-        "下一部是《另一部周星馳電影》。[metadata:next-canonical-only]",
+        "《另一部周星馳電影》：符合延續的人物條件。[metadata:next-canonical-only]",
         ("metadata:next-canonical-only",),
     )
     repository.person_resolutions[previous] = ("周星馳", None)
@@ -1367,7 +1735,7 @@ def test_non_recommendation_role_question_does_not_break_person_continuation() -
     )
     service, repository, _, _ = _service(
         [passage],
-        "下一部是《後續推薦》。[metadata:after-metadata]",
+        "《後續推薦》：符合延續的人物條件。[metadata:after-metadata]",
         ("metadata:after-metadata",),
     )
     repository.person_resolutions[recommendation] = ("周星馳", "actor")
@@ -1399,7 +1767,7 @@ def test_later_successful_generic_recommendation_resets_an_older_person_chain() 
     )
     service, repository, _, _ = _service(
         [passage],
-        "下一部是《通用喜劇》。[metadata:generic-reset]",
+        "《通用喜劇》：符合延續的喜劇條件。[metadata:generic-reset]",
         ("metadata:generic-reset",),
     )
     repository.person_resolutions[old_person_question] = ("周星馳", "actor")
@@ -1429,7 +1797,7 @@ def test_current_actor_switch_wins_without_resolving_an_older_person() -> None:
     )
     service, repository, _, _ = _service(
         [passage],
-        "改為《成龍電影》。[metadata:jackie-chan]",
+        "《成龍電影》：符合当前人物條件。[metadata:jackie-chan]",
         ("metadata:jackie-chan",),
     )
     repository.person_resolutions[current] = ("成龍", "actor")
@@ -1457,7 +1825,7 @@ def test_continuation_inherits_the_latest_person_switch_inside_the_active_chain(
     )
     service, repository, _, _ = _service(
         [passage],
-        "下一部是《另一部成龍電影》。[metadata:after-jackie-switch]",
+        "《另一部成龍電影》：符合延續的人物條件。[metadata:after-jackie-switch]",
         ("metadata:after-jackie-switch",),
     )
     repository.person_resolutions[reset_question] = ("周星馳", "actor")
@@ -1609,9 +1977,9 @@ def test_comedy_recommendation_selects_requested_count_and_requires_all_citation
     service, repository, _, generator = _service(
         passages,
         (
-            "《喜劇甲》屬喜劇及 S 級。[metadata:comedy-s]\n"
-            "《喜劇乙》屬喜劇及 A 級。[metadata:comedy-a]\n"
-            "《喜劇丙》屬喜劇及 B 級。[metadata:comedy-b]"
+            "《喜劇甲》：屬喜劇及 S 級。[metadata:comedy-s]\n"
+            "《喜劇乙》：屬喜劇及 A 級。[metadata:comedy-a]\n"
+            "《喜劇丙》：屬喜劇及 B 級。[metadata:comedy-b]"
         ),
         ("metadata:comedy-s", "metadata:comedy-a", "metadata:comedy-b"),
     )
@@ -1652,7 +2020,7 @@ def test_s_tier_follow_up_keeps_tier_and_excludes_prior_ids() -> None:
     )
     service, repository, embedder, generator = _service(
         [passage],
-        "另一部是《第二部S級片》。[metadata:s-two]",
+        "《第二部S級片》：符合 S 級條件。[metadata:s-two]",
         ("metadata:s-two",),
     )
     history = (ConversationExchange("推薦一部S級電影", "上一輪。", ("s-one",)),)
@@ -1874,9 +2242,7 @@ def test_delimited_explicit_title_suppresses_generic_pronoun_resolution(
 
     result = service.answer("《醉拳》这部电影的导演是谁？", history)
 
-    assert repository.calls[0]["target_movie_ids"] == (
-        ("drunken",) if history else ()
-    )
+    assert repository.calls[0]["target_movie_ids"] == ("drunken",)
     assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
     assert [item.movie_id for item in result.movies] == ["drunken"]
 
@@ -2054,9 +2420,9 @@ def test_generic_deep_recommendation_uses_only_matching_genre_pdf_evidence() -> 
     service, repository, _, generator = _service(
         [action_pdf, comedy_metadata, *comedy_pdfs],
         (
-            "喜劇一有深度文檔。[pdf:comedy-1:p1]\n"
-            "喜劇二有深度文檔。[pdf:comedy-2:p1]\n"
-            "喜劇三有深度文檔。[pdf:comedy-3:p1]"
+            "《喜劇片1》：有匹配的深度文檔。[pdf:comedy-1:p1]\n"
+            "《喜劇片2》：有匹配的深度文檔。[pdf:comedy-2:p1]\n"
+            "《喜劇片3》：有匹配的深度文檔。[pdf:comedy-3:p1]"
         ),
         ("pdf:comedy-1:p1", "pdf:comedy-2:p1", "pdf:comedy-3:p1"),
     )
@@ -2194,7 +2560,8 @@ def test_deep_recommendation_uses_pdf_sql_boundary_before_generic_top_eight() ->
     ]
     service, repository, _, generator = _service(
         [*crowded, *eligible],
-        "深度一。[pdf:eligible-1:p1]\n深度二。[pdf:eligible-2:p1]",
+        "《深度喜劇1》：有匹配的深度文檔。[pdf:eligible-1:p1]\n"
+        "《深度喜劇2》：有匹配的深度文檔。[pdf:eligible-2:p1]",
         ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
     )
 
@@ -2229,7 +2596,8 @@ def test_unfiltered_deep_recommendation_uses_pdf_boundary_and_default_count() ->
     service, repository, _, generator = _service(
         passages,
         "\n".join(
-            f"深度推薦{index}。[pdf:deep-{index}:p1]" for index in range(1, 6)
+            f"《深度片{index}》：有匹配的深度文檔。[pdf:deep-{index}:p1]"
+            for index in range(1, 6)
         ),
         citation_ids,
     )
@@ -2286,7 +2654,8 @@ def test_deep_recommendation_preserves_all_structured_plan_constraints() -> None
     ]
     service, repository, _, _ = _service(
         [*ineligible, *eligible],
-        "一。[pdf:eligible-1:p1]\n二。[pdf:eligible-2:p1]",
+        "《八十年代深度片1》：符合受控條件。[pdf:eligible-1:p1]\n"
+        "《八十年代深度片2》：符合受控條件。[pdf:eligible-2:p1]",
         ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
     )
 
@@ -2334,7 +2703,8 @@ def test_deep_recommendation_continuation_inherits_prior_structured_constraints(
     ]
     service, repository, _, _ = _service(
         eligible,
-        "一。[pdf:eligible-1:p1]\n二。[pdf:eligible-2:p1]",
+        "《八十年代深度片1》：符合受控條件。[pdf:eligible-1:p1]\n"
+        "《八十年代深度片2》：符合受控條件。[pdf:eligible-2:p1]",
         ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
     )
     history = (
@@ -2373,7 +2743,7 @@ def test_deep_recommendation_preserves_exact_before_and_after_years(
     passages = [
         _passage(
             f"pdf:{year}:p1",
-            str(year),
+            f"movie-{year}",
             chinese_title=f"{year}深度片",
             english_title=f"Deep Film {year}",
             genre="劇情",
@@ -2386,7 +2756,7 @@ def test_deep_recommendation_preserves_exact_before_and_after_years(
     ]
     service, repository, _, _ = _service(
         passages,
-        f"有深度證據。[{expected_citation}]",
+        f"《{expected_citation.split(':')[1]}深度片》：有匹配的深度證據。[{expected_citation}]",
         (expected_citation,),
     )
 
@@ -2425,7 +2795,7 @@ def test_deep_recommendation_continuation_preserves_diversity_and_exclusions() -
     ]
     service, repository, _, _ = _service(
         passages,
-        "新的深度推薦。[pdf:new:p1]",
+        "《新推薦》：有匹配的深度證據。[pdf:new:p1]",
         ("pdf:new:p1",),
     )
     history = (
@@ -2502,9 +2872,9 @@ def test_different_decades_selects_ranked_candidates_from_distinct_decades_first
     service, repository, _, _ = _service(
         passages,
         (
-            "首選。[metadata:1981-first]\n"
-            "跨年代次選。[metadata:1992-third]\n"
-            "跨年代三選。[metadata:2001-fourth]"
+            "《八十年代甲》：符合不同年代條件。[metadata:1981-first]\n"
+            "《九十年代甲》：符合不同年代條件。[metadata:1992-third]\n"
+            "《千禧年代甲》：符合不同年代條件。[metadata:2001-fourth]"
         ),
         ("metadata:1981-first", "metadata:1992-third", "metadata:2001-fourth"),
     )
@@ -2570,6 +2940,79 @@ def test_recommendation_rejects_missing_required_candidate_citation() -> None:
         service.answer("推薦2部電影")
 
 
+def test_recommendation_rejects_swapped_server_title_and_citation_identity() -> None:
+    """Breaks if movie B can be named on movie A's citation/card line."""
+    passages = _two_citation_passages()
+    service, *_ = _service(
+        passages,
+        (
+            "《第二部》：模型把第二部名稱放到第一部證據上。[metadata:first]\n"
+            "《第一部》：模型把第一部名稱放到第二部證據上。[metadata:second]"
+        ),
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError, match="recommendation line identity"):
+        service.answer("推薦2部電影")
+
+
+def test_recommendation_line_citation_and_card_orders_share_one_evidence_identity() -> None:
+    """Breaks if validated answer order can diverge from citation or card order."""
+    passages = _two_citation_passages()
+    service, *_ = _service(
+        passages,
+        (
+            "《第一部》：符合受控條件的推薦理由。[metadata:first]\n"
+            "《第二部》：也符合受控條件。[metadata:second]"
+        ),
+        ("metadata:first", "metadata:second"),
+    )
+
+    result = service.answer("推薦2部電影")
+
+    assert result.answer_markdown.splitlines() == [
+        "《第一部》：符合受控條件的推薦理由。[metadata:first]",
+        "《第二部》：也符合受控條件。[metadata:second]",
+    ]
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:first",
+        "metadata:second",
+    ]
+    assert [citation.movie_id for citation in result.citations] == ["first", "second"]
+    assert [movie.movie_id for movie in result.movies] == ["first", "second"]
+
+
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        (
+            "《第一部》：理由後有額外引用。[metadata:second][metadata:first]\n"
+            "《第二部》：正常理由。[metadata:second]"
+        ),
+        (
+            "《第一部》：理由後引用不是唯一結尾。[metadata:first] extra\n"
+            "《第二部》：正常理由。[metadata:second]"
+        ),
+        (
+            "前綴《第一部》：理由。[metadata:first]\n"
+            "《第二部》：正常理由。[metadata:second]"
+        ),
+    ],
+)
+def test_recommendation_rejects_nonsole_marker_or_nonexact_title_prefix(
+    answer_markdown: str,
+) -> None:
+    """Breaks if foreign identity text can hide around an otherwise valid marker."""
+    service, *_ = _service(
+        _two_citation_passages(),
+        answer_markdown,
+        ("metadata:first", "metadata:second"),
+    )
+
+    with pytest.raises(GroundingError):
+        service.answer("推薦2部電影")
+
+
 def test_recommendation_requires_one_ordered_citation_line_per_candidate() -> None:
     """Breaks if one model sentence can collapse the server-selected recommendation set."""
     passages = [
@@ -2598,9 +3041,9 @@ def test_recommendation_normalizes_one_line_with_ordered_candidate_citations() -
     service, *_ = _service(
         passages,
         (
-            "第一部輕鬆有趣。[metadata:first]"
-            "第二部節奏明快。[metadata:second]"
-            "第三部笑料密集。[metadata:third]"
+            "《第一部》：輕鬆有趣。[metadata:first]"
+            "《第二部》：節奏明快。[metadata:second]"
+            "《第三部》：笑料密集。[metadata:third]"
         ),
         ("metadata:first", "metadata:second", "metadata:third"),
     )
@@ -2608,9 +3051,9 @@ def test_recommendation_normalizes_one_line_with_ordered_candidate_citations() -
     result = service.answer("請推薦三部喜劇電影。")
 
     assert result.answer_markdown == (
-        "第一部輕鬆有趣。[metadata:first]\n"
-        "第二部節奏明快。[metadata:second]\n"
-        "第三部笑料密集。[metadata:third]"
+        "《第一部》：輕鬆有趣。[metadata:first]\n"
+        "《第二部》：節奏明快。[metadata:second]\n"
+        "《第三部》：笑料密集。[metadata:third]"
     )
     assert [citation.citation_id for citation in result.citations] == [
         "metadata:first",
@@ -2762,8 +3205,12 @@ class _GenerationModels:
         self.calls: list[dict[str, object]] = []
         self.response = response or SimpleNamespace(
             parsed={
-                "answer_markdown": "有證據。[metadata:movie]",
-                "citation_ids": ["metadata:movie"],
+                "items": [
+                    {
+                        "citation_id": "metadata:movie",
+                        "reason": "符合受控條件",
+                    }
+                ],
             },
             text=None,
         )
@@ -2812,7 +3259,9 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
         required_citation_ids=("metadata:movie",),
     )
 
-    assert result == GeneratedAnswer("有證據。[metadata:movie]", ("metadata:movie",))
+    assert result == GeneratedAnswer(
+        "《電影》：符合受控條件。[metadata:movie]", ("metadata:movie",)
+    )
     assert observed_client["vertexai"] is True
     assert observed_client["project"] == "motionexpaiweb"
     assert observed_client["location"] == "global"
@@ -2821,7 +3270,13 @@ def test_vertex_generation_uses_fixed_model_json_schema_and_no_custom_sampling(
     config = call["config"]
     assert config.max_output_tokens == 1024
     assert config.response_mime_type == "application/json"
-    assert config.response_json_schema["required"] == ["answer_markdown", "citation_ids"]
+    assert config.response_json_schema["required"] == ["items"]
+    item_schema = config.response_json_schema["properties"]["items"]
+    assert item_schema["minItems"] == 1
+    assert item_schema["maxItems"] == 1
+    assert item_schema["prefixItems"][0]["properties"]["citation_id"]["enum"] == [
+        "metadata:movie"
+    ]
     assert config.temperature is None
     assert config.top_k is None
     assert config.top_p is None
@@ -2882,10 +3337,16 @@ def test_vertex_deep_recommendation_mode_requires_all_ordered_pdf_passages(
     )
     response = SimpleNamespace(
         parsed={
-            "answer_markdown": (
-                "第一部。[pdf:movie-1:p1]\n第二部。[pdf:movie-2:p1]"
-            ),
-            "citation_ids": ["pdf:movie-1:p1", "pdf:movie-2:p1"],
+            "items": [
+                {
+                    "citation_id": "pdf:movie-1:p1",
+                    "reason": "深度證據符合條件",
+                },
+                {
+                    "citation_id": "pdf:movie-2:p1",
+                    "reason": "另一份深度證據也符合條件",
+                },
+            ],
         },
         text=None,
     )

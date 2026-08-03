@@ -14,6 +14,7 @@ expected_pilot_count: 24
 embedding_model: gemini-embedding-2
 embedding_dimension: 768
 generation_model: gemini-3.5-flash-lite
+relevance_policy_sha256: 5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2
 access_mode: restricted_demo
 deep_documents:
   - movie_id: 1978_ZQ_001

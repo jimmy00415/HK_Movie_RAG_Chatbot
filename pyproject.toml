@@ -32,6 +32,8 @@ hk-movie-rag = "hk_movie_rag.cli:main"
 packages = ["src/hk_movie_rag"]
 include = [
   "src/hk_movie_rag/migrations/*.sql",
+  "src/hk_movie_rag/policies/*.json",
+  "src/hk_movie_rag/policies/*.jsonl",
   "src/hk_movie_rag/schemas/*.json",
   "src/hk_movie_rag/static/*.html",
   "src/hk_movie_rag/static/*.js",

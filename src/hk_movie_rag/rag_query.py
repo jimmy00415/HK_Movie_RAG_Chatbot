@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -9,6 +10,12 @@ from typing import Literal, Protocol
 from urllib.parse import quote
 
 from .rag_db import RagDatabaseError
+from .relevance import (
+    RelevancePolicyError,
+    has_static_movie_domain_signal,
+    has_strong_out_of_domain_signal,
+    load_general_relevance_policy,
+)
 from .retrieval import (
     TITLE_DELIMITERS,
     ConversationExchange,
@@ -27,6 +34,8 @@ from .retrieval import (
 _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
 _MAX_HISTORY_CHARACTERS = 12_000
+_DOMAIN_REJECTION = "我目前只能回答这个 Release 内的香港电影问题。"
+_MAX_RECOMMENDATION_REASON_CHARACTERS = 240
 _CHINESE_ORDINAL_PATTERN = re.compile(
     r"第(?P<ordinal>[一二三四五六七八1-8])\s*(?:部|套|齣|出|個|个)"
 )
@@ -228,6 +237,7 @@ _METADATA_INTENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "上映时间",
             "上映",
             "年份",
+            "哪年",
         ),
     ),
     (
@@ -417,6 +427,7 @@ class EvidencePassage:
     source_filename: str | None
     movie: Mapping[str, object]
     poster_available: bool
+    distance: float | None = None
 
 
 @dataclass(frozen=True)
@@ -542,10 +553,25 @@ class QueryService:
     ) -> None:
         if not release_id.strip():
             raise QueryValidationError("release ID must be non-empty")
+        try:
+            policy = load_general_relevance_policy()
+            embedding_model, embedding_dimension = _validated_query_contract(
+                embedding_client
+            )
+        except (RelevancePolicyError, GroundingError):
+            raise GroundingError("relevance policy contract is invalid") from None
+        if (
+            policy.release_id != release_id
+            or policy.embedding_model != embedding_model
+            or policy.embedding_dimension != embedding_dimension
+            or policy.distance_metric != "pgvector_cosine_distance"
+        ):
+            raise GroundingError("relevance policy contract is invalid")
         self.release_id = release_id
         self.repository = repository
         self.embedding_client = embedding_client
         self.generator = generator
+        self.relevance_policy = policy
 
     def _resolved_recommendation_plan(
         self,
@@ -599,12 +625,10 @@ class QueryService:
         normalized = _validated_question(question)
         bounded_history = _validated_history(history)
         conversation_context = tuple(exchange.question for exchange in bounded_history)
-        target_movie_ids: tuple[str, ...] = ()
+        target_movie_ids = self.repository.resolve_explicit_movie_ids(
+            self.release_id, normalized
+        )
         needs_target_clarification = False
-        if _has_history_reference_candidate(normalized, bounded_history):
-            target_movie_ids = self.repository.resolve_explicit_movie_ids(
-                self.release_id, normalized
-            )
         if not target_movie_ids:
             target_movie_ids, needs_target_clarification = _history_target_movie_ids(
                 normalized, bounded_history
@@ -625,20 +649,6 @@ class QueryService:
             if target_movie_ids or deep_recommendation_plan is not None
             else plan_recommendation(normalized, bounded_history)
         )
-        embedding_model, embedding_dimension = _validated_query_contract(
-            self.embedding_client
-        )
-        try:
-            self.repository.assert_query_ready(self.release_id)
-        except RagDatabaseError as exc:
-            raise GroundingError("active release facet contract is incomplete") from exc
-        release_state = self.repository.release_state(self.release_id)
-        if (
-            release_state.status != "active"
-            or release_state.embedding_model != embedding_model
-            or release_state.embedding_dimension != embedding_dimension
-        ):
-            raise GroundingError("active release does not match query embedding contract")
         active_recommendation_plan = (
             deep_recommendation_plan
             if deep_recommendation_plan is not None
@@ -663,6 +673,49 @@ class QueryService:
                 deep_recommendation_plan = resolved_plan
             else:
                 recommendation_plan = resolved_plan
+        active_recommendation_plan = (
+            deep_recommendation_plan
+            if deep_recommendation_plan is not None
+            else recommendation_plan
+        )
+        strong_ood = has_strong_out_of_domain_signal(normalized)
+        successful_continuation = bool(
+            active_recommendation_plan is not None
+            and active_recommendation_plan.continuation
+            and _latest_successful_recommendation_chain(bounded_history)
+        )
+        resolved_person_semantics = bool(
+            active_recommendation_plan is not None
+            and active_recommendation_plan.person_name
+        )
+        static_movie_signal = has_static_movie_domain_signal(normalized)
+        if strong_ood or (
+            not target_movie_ids
+            and not (
+                static_movie_signal
+                or resolved_person_semantics
+                or successful_continuation
+            )
+        ):
+            return ChatAnswer(
+                answer_markdown=_DOMAIN_REJECTION,
+                citations=(),
+                movies=(),
+            )
+        embedding_model, embedding_dimension = _validated_query_contract(
+            self.embedding_client
+        )
+        try:
+            self.repository.assert_query_ready(self.release_id)
+        except RagDatabaseError as exc:
+            raise GroundingError("active release facet contract is incomplete") from exc
+        release_state = self.repository.release_state(self.release_id)
+        if (
+            release_state.status != "active"
+            or release_state.embedding_model != embedding_model
+            or release_state.embedding_dimension != embedding_dimension
+        ):
+            raise GroundingError("active release does not match query embedding contract")
         context_text = (
             deep_recommendation_plan.context_text
             if deep_recommendation_plan is not None
@@ -757,7 +810,15 @@ class QueryService:
             embedding_dimension=embedding_dimension,
             target_movie_ids=target_movie_ids,
         )
-        evidence = _ordered_unique_evidence(normalized, records)
+        evidence = _ordered_unique_evidence(
+            normalized,
+            records,
+            distance_cutoff=(
+                None
+                if target_movie_ids
+                else self.relevance_policy.distance_cutoff
+            ),
+        )
         if target_movie_ids and any(
             passage.movie_id not in target_movie_ids for passage in evidence
         ):
@@ -1015,9 +1076,21 @@ def _validated_query_contract(client: QueryEmbeddingClient) -> tuple[str, int]:
 
 
 def _ordered_unique_evidence(
-    question: str, records: Sequence[Mapping[str, object]]
+    question: str,
+    records: Sequence[Mapping[str, object]],
+    *,
+    distance_cutoff: float | None,
 ) -> tuple[EvidencePassage, ...]:
-    parsed = [_evidence_from_record(record) for record in records]
+    parsed = [
+        _evidence_from_record(record, require_distance=True)
+        for record in records
+    ]
+    if distance_cutoff is not None:
+        parsed = [
+            passage
+            for passage in parsed
+            if passage.distance is not None and passage.distance <= distance_cutoff
+        ]
     indexed = list(enumerate(parsed))
     indexed.sort(key=lambda item: _evidence_order(question, item[1], item[0]))
     unique: list[EvidencePassage] = []
@@ -1046,7 +1119,7 @@ def _selected_recommendation_evidence(
     seen_passages: set[str] = set()
     seen_movies: set[str] = set()
     for record in search.records:
-        passage = _evidence_from_record(record)
+        passage = _evidence_from_record(record, require_distance=True)
         if passage.source_kind != "movie_metadata":
             raise GroundingError("recommendation evidence must be movie metadata")
         if not _matches_person_constraint(passage.movie, plan):
@@ -1144,7 +1217,7 @@ def _selected_deep_recommendation_evidence(
     seen_passages: set[str] = set()
     seen_movies: set[str] = set()
     for record in search.records:
-        passage = _evidence_from_record(record)
+        passage = _evidence_from_record(record, require_distance=True)
         if (
             passage.source_kind != "pdf_page"
             or passage.passage_id in seen_passages
@@ -1310,7 +1383,9 @@ def _evidence_order(
     return (1, original_index, original_index)
 
 
-def _evidence_from_record(record: Mapping[str, object]) -> EvidencePassage:
+def _evidence_from_record(
+    record: Mapping[str, object], *, require_distance: bool = False
+) -> EvidencePassage:
     passage_id = _required_record_text(record, "passage_id")
     movie_id = _required_record_text(record, "movie_id")
     body = _required_record_text(record, "body")
@@ -1324,6 +1399,18 @@ def _evidence_from_record(record: Mapping[str, object]) -> EvidencePassage:
     poster_available = record.get("poster_available", False)
     if not isinstance(poster_available, bool):
         raise GroundingError("repository passage poster state is invalid")
+    distance: float | None = None
+    if require_distance:
+        raw_distance = record.get("distance")
+        if (
+            isinstance(raw_distance, bool)
+            or not isinstance(raw_distance, (int, float))
+            or not math.isfinite(float(raw_distance))
+            or float(raw_distance) < 0
+            or float(raw_distance) > 2
+        ):
+            raise GroundingError("repository passage distance is invalid")
+        distance = float(raw_distance)
 
     if passage_kind == "metadata":
         source_kind: Literal["movie_metadata", "pdf_page"] = "movie_metadata"
@@ -1351,6 +1438,7 @@ def _evidence_from_record(record: Mapping[str, object]) -> EvidencePassage:
         source_filename=source_filename,
         movie=movie_record,
         poster_available=poster_available,
+        distance=distance,
     )
 
 
@@ -1418,6 +1506,11 @@ def _validated_generated_answer(
             raise GroundingError(
                 "recommendation answer must contain one cited line per candidate"
             )
+        _validate_recommendation_line_identity(
+            recommendation_lines,
+            evidence,
+            required_citation_ids,
+        )
     without_citations = answer_markdown
     for citation_id in set(inline_ids):
         without_citations = without_citations.replace(f"[{citation_id}]", "")
@@ -1429,6 +1522,59 @@ def _validated_generated_answer(
         if line.strip() and not any(marker in line for marker in markers):
             raise GroundingError("uncited generated claim")
     return answer_markdown, citation_ids
+
+
+def _validate_recommendation_line_identity(
+    lines: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+    required_citation_ids: tuple[str, ...],
+) -> None:
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    if len(evidence_by_id) != len(evidence):
+        raise GroundingError("recommendation evidence identity is invalid")
+    forbidden_identities = tuple(
+        identity
+        for passage in evidence
+        for identity in (
+            passage.passage_id,
+            passage.movie_id,
+            _movie_text(passage.movie, "chinese_title"),
+            _movie_text(passage.movie, "english_title"),
+        )
+        if identity
+    )
+    for line, citation_id in zip(lines, required_citation_ids, strict=True):
+        passage = evidence_by_id.get(citation_id)
+        if passage is None:
+            raise GroundingError("recommendation line identity is invalid")
+        title = _recommendation_evidence_title(passage)
+        prefix = f"《{title}》："
+        suffix = f"[{citation_id}]"
+        if not line.startswith(prefix) or not line.endswith(suffix):
+            raise GroundingError("recommendation line identity is invalid")
+        reason = line[len(prefix) : -len(suffix)].strip()
+        if (
+            not reason
+            or len(reason) > _MAX_RECOMMENDATION_REASON_CHARACTERS + 1
+            or not any(character.isalnum() for character in reason)
+            or _BRACKETED_TOKEN.search(reason) is not None
+            or _contains_any_identity(reason, forbidden_identities)
+        ):
+            raise GroundingError("recommendation line identity is invalid")
+
+
+def _recommendation_evidence_title(passage: EvidencePassage) -> str:
+    title = _movie_text(passage.movie, "chinese_title") or _movie_text(
+        passage.movie, "english_title"
+    )
+    if not title.strip() or any(character in title for character in "\r\n《》"):
+        raise GroundingError("recommendation evidence title is invalid")
+    return title
+
+
+def _contains_any_identity(text: str, identities: Sequence[str]) -> bool:
+    folded = normalize_title_text(text)
+    return any(normalize_title_text(identity) in folded for identity in identities)
 
 
 def _normalized_recommendation_candidate_lines(

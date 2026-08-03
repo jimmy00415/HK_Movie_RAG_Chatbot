@@ -487,6 +487,19 @@ def has_deep_analysis_intent(question: str) -> bool:
     )
 
 
+def has_governed_movie_filter(question: str) -> bool:
+    """Return whether text contains a governed genre, tier, year, or decade filter."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    constraints = _question_constraints(question)
+    return bool(
+        constraints.genres
+        or constraints.tier is not None
+        or constraints.has_year_constraint
+        or constraints.diversify_decades
+    )
+
+
 def _count_value(raw: str) -> int:
     if raw.isascii() and raw.isdigit():
         return int(raw)

@@ -46,6 +46,38 @@ conversation exchanges, bounded to 12,000 total history characters; history is n
 profile or durable user memory. Cards expose a same-origin poster path only when the governed row
 is approved, otherwise `poster_url` is `null`.
 
+### Query relevance and grounded-answer contract
+
+Before embedding, a deterministic positive domain gate accepts only a release movie title/person,
+an explicit movie signal, a governed movie facet, or a bounded successful movie continuation.
+Clear non-movie requests return the fixed domain message with no embedding, semantic/recommendation
+retrieval, Vertex generation, citation, or card. Similarity is not the domain classifier: after
+that gate, generic vector rows
+must carry finite pgvector cosine distance in `[0, 2]`, and rows above `0.36` are discarded. Exact
+title/history targets and structured recommendation/person/deep searches bypass only the cutoff;
+their distances remain mandatory and validated.
+
+Recommendation generation returns ordered `{citation_id, reason}` items. The server, not the
+model, renders each line's title and final citation marker from the same ordered evidence tuple used
+for Citation and MovieCard objects. Missing, duplicate, reordered, foreign, or identity-bearing
+items fail closed. Vertex generation has a 20-second request timeout and three total SDK attempts
+only for HTTP `408`, `429`, `500`, `502`, `503`, and `504`; permanent and exhausted failures expose
+one fixed redacted error. Runtime startup also requires `RAG_RELEVANCE_POLICY_SHA256` to equal the
+packaged release/model/dimension/metric/cutoff/golden policy digest; `/api/config` exposes that
+non-secret digest for verification.
+
+Run the immutable 30-calibration/10-holdout domain evaluation offline:
+
+```powershell
+uv run python -m hk_movie_rag.relevance_eval `
+  --golden evals/general_relevance_golden.jsonl
+```
+
+An explicitly requested diagnostic run may add `--live --observations <canonical-jsonl>`. Those
+pre-captured distances are reported by case ID only and do not imply a deployment, live traffic,
+or production-readiness claim; observed OOD distances are pre-gate diagnostics, while the runtime
+gate still rejects OOD questions before embedding.
+
 ## Reproducible GCP deployment
 
 Run a redacted authentication preflight without printing account names or token material:

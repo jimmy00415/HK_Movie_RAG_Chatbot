@@ -38,6 +38,7 @@ from .rag_query import (
     QueryService,
     QueryValidationError,
 )
+from .relevance import GENERAL_RELEVANCE_POLICY_SHA256
 from .retrieval import ConversationExchange
 from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
 
@@ -82,6 +83,7 @@ class DemoSettings:
     embedding_dimension: int
     generation_model: str
     poster_bucket: str
+    relevance_policy_sha256: str
     access_key: str = field(repr=False)
     session_ttl_seconds: int = 3600
 
@@ -93,6 +95,7 @@ class DemoSettings:
             "RAG_EMBEDDING_MODEL": self.embedding_model,
             "RAG_GENERATION_MODEL": self.generation_model,
             "RAG_RELEASE_BUCKET": self.poster_bucket,
+            "RAG_RELEVANCE_POLICY_SHA256": self.relevance_policy_sha256,
             "RAG_DEMO_ACCESS_KEY": self.access_key,
         }
         missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
@@ -104,6 +107,8 @@ class DemoSettings:
             raise DemoConfigurationError("embedding dimension must be 768")
         if self.generation_model != "gemini-3.5-flash-lite":
             raise DemoConfigurationError("generation model is not approved for this demo")
+        if self.relevance_policy_sha256 != GENERAL_RELEVANCE_POLICY_SHA256:
+            raise DemoConfigurationError("relevance policy digest is invalid")
         if self.session_ttl_seconds < 1:
             raise DemoConfigurationError("session TTL must be positive")
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", self.poster_bucket):
@@ -120,10 +125,13 @@ class DemoSettings:
             "RAG_EMBEDDING_DIMENSION",
             "RAG_GENERATION_MODEL",
             "RAG_RELEASE_BUCKET",
+            "RAG_RELEVANCE_POLICY_SHA256",
             "RAG_DEMO_ACCESS_KEY",
         )
         missing = [name for name in required if not values.get(name)]
         if missing:
+            if "RAG_RELEVANCE_POLICY_SHA256" in missing:
+                raise DemoConfigurationError("relevance policy digest is invalid")
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         try:
             dimension = int(values["RAG_EMBEDDING_DIMENSION"])
@@ -138,6 +146,7 @@ class DemoSettings:
             embedding_dimension=dimension,
             generation_model=values["RAG_GENERATION_MODEL"],
             poster_bucket=values["RAG_RELEASE_BUCKET"],
+            relevance_policy_sha256=values["RAG_RELEVANCE_POLICY_SHA256"],
             access_key=values["RAG_DEMO_ACCESS_KEY"],
             session_ttl_seconds=ttl,
         )
@@ -479,6 +488,7 @@ def create_app(
             "embedding_model": release.embedding_model,
             "embedding_dimension": release.embedding_dimension,
             "generation_model": services.settings.generation_model,
+            "relevance_policy_sha256": services.settings.relevance_policy_sha256,
             "facets": {
                 "total": facets.total,
                 "tier_s": facets.tier_s,
@@ -884,6 +894,7 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             embedding_dimension=768,
             generation_model="gemini-3.5-flash-lite",
             poster_bucket="offline-private-bucket",
+            relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
             access_key=access_key,
         ),
         query_service=_OfflineQueryService(),

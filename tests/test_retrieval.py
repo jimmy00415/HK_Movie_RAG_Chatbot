@@ -156,6 +156,22 @@ def test_person_wording_routes_to_a_plan_with_backward_compatible_defaults(
     assert plan.person_exact_names == ()
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("香港動作喜劇有什麼代表特色？", True),
+        ("經典武俠片有哪些？", True),
+        ("推薦一本小說", False),
+        ("今天天氣怎麼樣？", False),
+    ],
+)
+def test_public_governed_movie_filter_signal_has_no_recommendation_side_effects(
+    question: str, expected: bool
+) -> None:
+    """Breaks if the domain gate must import retrieval's private planning internals."""
+    assert retrieval.has_governed_movie_filter(question) is expected
+
+
 def test_resolved_person_is_an_immutable_typed_value() -> None:
     """Breaks if repository resolution can return an untyped or mutable person result."""
     resolved_type = getattr(retrieval, "ResolvedPerson", None)

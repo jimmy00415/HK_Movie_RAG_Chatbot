@@ -25,6 +25,7 @@ from hk_movie_rag.demo_api import (
 from hk_movie_rag.demo_auth import SessionAuth
 from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
+from hk_movie_rag.relevance import load_general_relevance_policy
 from hk_movie_rag.retrieval import ConversationExchange
 
 _ACCESS_CODE = "correct-demo-code"
@@ -168,6 +169,7 @@ class FakePosterStorage:
 
 @pytest.fixture
 def settings() -> DemoSettings:
+    policy_sha256 = load_general_relevance_policy().artifact_sha256
     return DemoSettings(
         project_id="motionexpaiweb",
         vertex_location="global",
@@ -176,6 +178,7 @@ def settings() -> DemoSettings:
         embedding_dimension=768,
         generation_model="gemini-3.5-flash-lite",
         poster_bucket="private-demo-bucket",
+        relevance_policy_sha256=policy_sha256,
         access_key=_ACCESS_CODE,
         session_ttl_seconds=3600,
     )
@@ -359,6 +362,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
         "embedding_model": "gemini-embedding-2",
         "embedding_dimension": 768,
         "generation_model": "gemini-3.5-flash-lite",
+        "relevance_policy_sha256": load_general_relevance_policy().artifact_sha256,
         "facets": {
             "total": 4658,
             "tier_s": 50,
@@ -558,12 +562,28 @@ def _runtime_environ() -> dict[str, str]:
         "RAG_EMBEDDING_DIMENSION": "768",
         "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
         "RAG_RELEASE_BUCKET": "private-demo-bucket",
+        "RAG_RELEVANCE_POLICY_SHA256": load_general_relevance_policy().artifact_sha256,
         "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
         "DB_NAME": "rag",
         "DB_USER": "rag_user",
         "DB_PASSWORD": "runtime-db-secret",
         "INSTANCE_CONNECTION_NAME": "project:region:instance",
     }
+
+
+@pytest.mark.parametrize("configured", [None, "0" * 64])
+def test_demo_settings_require_exact_packaged_relevance_policy_digest(
+    configured: str | None,
+) -> None:
+    """Breaks if a revision can serve with a missing or unreviewed relevance policy."""
+    environ = _runtime_environ()
+    if configured is None:
+        environ.pop("RAG_RELEVANCE_POLICY_SHA256")
+    else:
+        environ["RAG_RELEVANCE_POLICY_SHA256"] = configured
+
+    with pytest.raises(DemoConfigurationError, match="relevance policy"):
+        DemoSettings.from_env(environ)
 
 
 def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(

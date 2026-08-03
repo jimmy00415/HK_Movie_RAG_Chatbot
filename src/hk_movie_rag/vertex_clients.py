@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
+import re
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
@@ -13,13 +15,17 @@ from google import genai
 from google.auth.credentials import Credentials
 from google.genai import types
 
-from .retrieval import has_deep_analysis_intent
+from .retrieval import has_deep_analysis_intent, normalize_title_text
 
 if TYPE_CHECKING:
     from .rag_query import EvidencePassage, GeneratedAnswer
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_GENERATION_TRANSIENT_STATUS_CODES = [408, 429, 500, 502, 503, 504]
 _MAX_ATTEMPTS = 5
+_MAX_RECOMMENDATION_REASON_CHARACTERS = 240
+_SDK_RETRY_LOGGER = logging.getLogger("google_genai._api_client")
+_SDK_RETRY_LOGGER.setLevel(logging.WARNING)
 
 
 class VertexEmbeddingError(RuntimeError):
@@ -128,7 +134,15 @@ movie_metadata，必須回答
 當 answer_mode 是 deep_recommendation，每個 supplied_evidence 都是已篩選的 PDF 深度文檔
 段落；必須按 required_citation_ids 原順序每部電影恰好一行，且該行只能依據該片對應段落
 說明它如何符合問題中的深度條件，不可遺漏、合併或借用其他電影的證據。
-輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"""
+推薦理由不可包含任何候選片名、movie_id、citation_id、引用標記、URL 或路徑。"""
+_GENERAL_GROUNDING_SYSTEM_PROMPT = (
+    _GROUNDING_SYSTEM_PROMPT
+    + "\n輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"
+)
+_RECOMMENDATION_GROUNDING_SYSTEM_PROMPT = (
+    _GROUNDING_SYSTEM_PROMPT
+    + "\n推薦模式只輸出 items 陣列；每項只含 exact citation_id 與不含身份文字的 reason。"
+)
 _GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -166,7 +180,15 @@ class VertexGenerationClient:
             location=location,
             credentials=credentials,
             http_options=types.HttpOptions(
-                retry_options=types.HttpRetryOptions(attempts=1)
+                timeout=20_000,
+                retry_options=types.HttpRetryOptions(
+                    attempts=3,
+                    initial_delay=0.25,
+                    max_delay=1.0,
+                    exp_base=2.0,
+                    jitter=0.1,
+                    http_status_codes=list(_GENERATION_TRANSIENT_STATUS_CODES),
+                ),
             ),
         )
 
@@ -237,20 +259,37 @@ class VertexGenerationClient:
             sort_keys=True,
             separators=(",", ":"),
         )
+        is_recommendation = mode in {"recommendation", "deep_recommendation"}
+        response_schema = (
+            _recommendation_response_schema(required_citation_ids)
+            if is_recommendation
+            else _GENERATION_RESPONSE_SCHEMA
+        )
+        system_prompt = (
+            _RECOMMENDATION_GROUNDING_SYSTEM_PROMPT
+            if is_recommendation
+            else _GENERAL_GROUNDING_SYSTEM_PROMPT
+        )
         try:
             response = self._client.models.generate_content(
                 model=self.model,
                 contents=contents,
                 config=types.GenerateContentConfig(
-                    system_instruction=_GROUNDING_SYSTEM_PROMPT,
+                    system_instruction=system_prompt,
                     response_mime_type="application/json",
-                    response_json_schema=_GENERATION_RESPONSE_SCHEMA,
+                    response_json_schema=response_schema,
                     max_output_tokens=1024,
                 ),
             )
-        except Exception as exc:
-            raise VertexGenerationError("grounded generation request failed") from exc
+        except Exception:  # noqa: BLE001 - SDK/provider failures cross a redacted boundary
+            raise VertexGenerationError("grounded generation request failed") from None
         payload = _generation_payload(response)
+        if is_recommendation:
+            return _validated_recommendation_payload(
+                payload,
+                passages,
+                required_citation_ids,
+            )
         if set(payload) != {"answer_markdown", "citation_ids"}:
             raise VertexGenerationError("generation response has unexpected JSON keys")
         answer = payload.get("answer_markdown")
@@ -264,6 +303,153 @@ class VertexGenerationClient:
         from .rag_query import GeneratedAnswer
 
         return GeneratedAnswer(answer_markdown=answer, citation_ids=tuple(citation_ids))
+
+
+def _recommendation_response_schema(
+    required_citation_ids: tuple[str, ...],
+) -> dict[str, object]:
+    reason_schema: dict[str, object] = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": _MAX_RECOMMENDATION_REASON_CHARACTERS,
+        "pattern": r"^[^\r\n]+$",
+    }
+
+    def item_schema(citation_values: list[str] | None = None) -> dict[str, object]:
+        citation_schema: dict[str, object] = {"type": "string"}
+        if citation_values is not None:
+            citation_schema["enum"] = citation_values
+        return {
+            "type": "object",
+            "properties": {
+                "citation_id": citation_schema,
+                "reason": dict(reason_schema),
+            },
+            "required": ["citation_id", "reason"],
+            "additionalProperties": False,
+        }
+
+    return {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": item_schema(),
+                "prefixItems": [
+                    item_schema([citation_id])
+                    for citation_id in required_citation_ids
+                ],
+                "minItems": len(required_citation_ids),
+                "maxItems": len(required_citation_ids),
+            }
+        },
+        "required": ["items"],
+        "additionalProperties": False,
+    }
+
+
+def _validated_recommendation_payload(
+    payload: Mapping[str, object],
+    passages: Sequence[EvidencePassage],
+    required_citation_ids: tuple[str, ...],
+) -> GeneratedAnswer:
+    if set(payload) != {"items"}:
+        raise VertexGenerationError("recommendation response has unexpected JSON keys")
+    raw_items = payload.get("items")
+    if (
+        not isinstance(raw_items, list)
+        or len(raw_items) != len(required_citation_ids)
+    ):
+        raise VertexGenerationError("recommendation response items are invalid")
+    passage_by_id = {passage.passage_id: passage for passage in passages}
+    if len(passage_by_id) != len(passages):
+        raise VertexGenerationError("recommendation evidence identity is invalid")
+    forbidden_identities = tuple(
+        identity
+        for passage in passages
+        for identity in (
+            passage.passage_id,
+            passage.movie_id,
+            _passage_movie_text(passage, "chinese_title"),
+            _passage_movie_text(passage, "english_title"),
+        )
+        if identity
+    )
+    lines: list[str] = []
+    for raw_item, expected_citation_id in zip(
+        raw_items, required_citation_ids, strict=True
+    ):
+        if not isinstance(raw_item, Mapping) or set(raw_item) != {
+            "citation_id",
+            "reason",
+        }:
+            raise VertexGenerationError("recommendation response item is invalid")
+        citation_id = raw_item.get("citation_id")
+        reason = raw_item.get("reason")
+        if citation_id != expected_citation_id:
+            raise VertexGenerationError("recommendation citation order is invalid")
+        if not isinstance(reason, str):
+            raise VertexGenerationError("recommendation reason is invalid")
+        normalized_reason = reason.strip()
+        if (
+            not normalized_reason
+            or len(normalized_reason) > _MAX_RECOMMENDATION_REASON_CHARACTERS
+            or any(character in normalized_reason for character in "\r\n")
+            or _contains_uri_or_path(normalized_reason)
+            or _contains_identity(normalized_reason, forbidden_identities)
+            or re.search(r"\[[^\[\]\r\n]+\]", normalized_reason) is not None
+        ):
+            raise VertexGenerationError("recommendation reason is invalid")
+        passage = passage_by_id.get(expected_citation_id)
+        if passage is None:
+            raise VertexGenerationError("recommendation evidence identity is invalid")
+        title = _recommendation_title(passage)
+        sentence = normalized_reason.rstrip("。！？!?;；,.，")
+        if not sentence:
+            raise VertexGenerationError("recommendation reason is invalid")
+        lines.append(f"《{title}》：{sentence}。[{expected_citation_id}]")
+    from .rag_query import GeneratedAnswer
+
+    return GeneratedAnswer(
+        answer_markdown="\n".join(lines),
+        citation_ids=required_citation_ids,
+    )
+
+
+def _recommendation_title(passage: EvidencePassage) -> str:
+    title = _passage_movie_text(passage, "chinese_title") or _passage_movie_text(
+        passage, "english_title"
+    )
+    if not title.strip() or any(character in title for character in "\r\n《》"):
+        raise VertexGenerationError("recommendation evidence title is invalid")
+    return title
+
+
+def _passage_movie_text(passage: EvidencePassage, key: str) -> str:
+    value = passage.movie.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _contains_identity(text: str, identities: Sequence[str]) -> bool:
+    folded = normalize_title_text(text)
+    return any(normalize_title_text(identity) in folded for identity in identities)
+
+
+_URI_SCHEME = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")
+_DOMAIN = re.compile(
+    r"(?i)\b(?:www\.|(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+)"
+    r"[a-z]{2,63}(?:[/?:#][^\s<>]*)?"
+)
+_PATH_REFERENCE = re.compile(
+    r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+"
+)
+
+
+def _contains_uri_or_path(text: str) -> bool:
+    return any(
+        pattern.search(text) is not None
+        for pattern in (_URI_SCHEME, _DOMAIN, _PATH_REFERENCE)
+    )
 
 
 def _generation_payload(response: object) -> Mapping[str, object]:
