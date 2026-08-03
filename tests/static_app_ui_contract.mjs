@@ -79,9 +79,18 @@ async function boot() {
     "#release-summary",
   ];
   const elements = Object.fromEntries(selectors.map((selector) => [selector, new FakeElement()]));
+  const timers = [];
+  const timerDelays = [];
   let responder = async () => response(401);
   const context = vm.createContext({
     console,
+    setTimeout(callback, delay) {
+      assert.equal(typeof callback, "function");
+      assert.equal(Number.isFinite(delay) && delay > 0, true);
+      timers.push(callback);
+      timerDelays.push(delay);
+      return timers.length;
+    },
     document: {
       querySelector(selector) {
         return elements[selector];
@@ -108,6 +117,15 @@ async function boot() {
     respondWith(nextResponder) {
       responder = nextResponder;
     },
+    runNextTimer() {
+      const callback = timers.shift();
+      assert.equal(typeof callback, "function", "missing scheduled timer");
+      callback();
+    },
+    pendingTimers() {
+      return timers.length;
+    },
+    timerDelays,
   };
 }
 
@@ -143,7 +161,7 @@ test("failed logout keeps the authenticated UI visible", async () => {
   assert.equal(app.elements["#chat-error"].textContent, "暫時無法登出，請再試一次。");
 });
 
-test("poster load error replaces broken image with an accessible unavailable state", async () => {
+test("poster load retries the exact governed path and can then succeed", async () => {
   const app = await boot();
   const card = vm.runInContext(
     `renderMovie({
@@ -163,10 +181,45 @@ test("poster load error replaces broken image with an accessible unavailable sta
   const image = card.children[0];
 
   await image.dispatch("error");
+  assert.equal(image.replacement, null);
+  assert.equal(app.pendingTimers(), 1);
+  app.runNextTimer();
 
-  assert.equal(image.replacement.textContent, "海报加载失败");
+  assert.equal(image.src, "/api/posters/1978_ZQ_001");
+  assert.equal(image.replacement, null);
+  assert.deepEqual(app.timerDelays, [200]);
+});
+
+test("poster retry exhaustion stops after two retries with accessible final text", async () => {
+  const app = await boot();
+  const card = vm.runInContext(
+    `renderMovie({
+      movie_id: "1978_ZQ_001",
+      chinese_title: "醉拳",
+      english_title: "Drunken Master",
+      release_date: "1978",
+      director: "袁和平",
+      cast: "成龍",
+      genre: "動作",
+      tier: "S",
+      pilot_movie: true,
+      poster_url: "/api/posters/1978_ZQ_001"
+    })`,
+    app.context,
+  );
+  const image = card.children[0];
+
+  await image.dispatch("error");
+  app.runNextTimer();
+  await image.dispatch("error");
+  app.runNextTimer();
+  await image.dispatch("error");
+
+  assert.equal(app.pendingTimers(), 0);
+  assert.deepEqual(app.timerDelays, [200, 500]);
+  assert.equal(image.replacement.textContent, "海報暫時無法載入");
   assert.equal(image.replacement.attributes.get("role"), "status");
-  assert.equal(image.replacement.attributes.get("aria-label"), "醉拳海报加载失败");
+  assert.equal(image.replacement.attributes.get("aria-label"), "醉拳海報暫時無法載入");
 });
 
 test("successful turns append bounded history while a failed turn preserves the transcript", async () => {

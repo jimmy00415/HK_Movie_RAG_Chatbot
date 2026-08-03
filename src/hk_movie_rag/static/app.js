@@ -14,6 +14,7 @@ const chatStatus = document.querySelector("#chat-status");
 const chatError = document.querySelector("#chat-error");
 const conversation = document.querySelector("#conversation");
 const releaseSummary = document.querySelector("#release-summary");
+const POSTER_RETRY_DELAYS_MS = [200, 500];
 let successfulHistory = [];
 
 function showAuthenticated(authenticated) {
@@ -195,17 +196,33 @@ function renderMovie(movie) {
   const card = document.createElement("article");
   card.className = "movie-card";
   if (isSameOriginPosterPath(movie.poster_url)) {
+    const posterPath = movie.poster_url;
     const image = document.createElement("img");
-    image.src = movie.poster_url;
+    image.src = posterPath;
     image.alt = `${movie.chinese_title || movie.movie_id} 海報（受限演示）`;
     image.loading = "lazy";
+    let retryCount = 0;
+    let retryScheduled = false;
+    let finalized = false;
     image.addEventListener("error", () => {
+      if (finalized || retryScheduled) return;
+      if (retryCount < POSTER_RETRY_DELAYS_MS.length) {
+        const delay = POSTER_RETRY_DELAYS_MS[retryCount];
+        retryCount += 1;
+        retryScheduled = true;
+        setTimeout(() => {
+          retryScheduled = false;
+          image.src = posterPath;
+        }, delay);
+        return;
+      }
+      finalized = true;
       const unavailable = document.createElement("div");
       const title = movie.chinese_title || movie.english_title || movie.movie_id;
       unavailable.className = "poster-unavailable";
       unavailable.setAttribute("role", "status");
-      unavailable.setAttribute("aria-label", `${title}海报加载失败`);
-      unavailable.textContent = "海报加载失败";
+      unavailable.setAttribute("aria-label", `${title}海報暫時無法載入`);
+      unavailable.textContent = "海報暫時無法載入";
       image.replaceWith(unavailable);
     });
     card.append(image);

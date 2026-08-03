@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from hk_movie_rag import demo_api, rag_db
 from hk_movie_rag.demo_api import (
     DemoConfigurationError,
     DemoSettings,
@@ -20,7 +22,7 @@ from hk_movie_rag.demo_api import (
     create_offline_app,
 )
 from hk_movie_rag.demo_auth import SessionAuth
-from hk_movie_rag.rag_db import FacetStats, ReleaseState, ReleaseStats
+from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
 from hk_movie_rag.retrieval import ConversationExchange
 
@@ -544,6 +546,237 @@ def test_config_refuses_incomplete_facet_health(
 
     assert response.status_code == 503
     assert response.json() == {"detail": "configuration temporarily unavailable"}
+
+
+def _runtime_environ() -> dict[str, str]:
+    return {
+        "GOOGLE_CLOUD_PROJECT": "motionexpaiweb",
+        "VERTEX_LOCATION": "global",
+        "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
+        "RAG_EMBEDDING_DIMENSION": "768",
+        "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
+        "RAG_RELEASE_BUCKET": "private-demo-bucket",
+        "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
+        "DB_NAME": "rag",
+        "DB_USER": "rag_user",
+        "DB_PASSWORD": "runtime-db-secret",
+        "INSTANCE_CONNECTION_NAME": "project:region:instance",
+    }
+
+
+def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+) -> None:
+    """Breaks if runtime retains a shared connection or lifespan leaks its opened pool."""
+
+    class Pool:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    pool = Pool()
+    observed: dict[str, object] = {}
+
+    def from_pool(cls: type[object], received_pool: object) -> FakeRepository:
+        observed["repository_class"] = cls
+        observed["pool"] = received_pool
+        return repository
+
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)
+    monkeypatch.setattr(
+        demo_api.RagRepository, "from_pool", classmethod(from_pool), raising=False
+    )
+    monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+
+    application = create_app(environ=_runtime_environ())
+    with TestClient(application, base_url="https://testserver") as test_client:
+        assert test_client.get("/health").json() == {"status": "ok"}
+        services = application.state.demo_services
+        assert services.repository is repository
+        assert services.query_service is query_service
+        assert services.closeable is pool
+        assert pool.close_calls == 0
+
+    assert observed == {"repository_class": demo_api.RagRepository, "pool": pool}
+    assert pool.close_calls == 1
+
+
+def test_runtime_service_construction_failure_closes_pool_and_redacts_error(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+) -> None:
+    """Breaks if startup after pool readiness leaks the pool or dependency details."""
+
+    class Pool:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+        raising=False,
+    )
+
+    def fail_embedding(*_args: object) -> object:
+        raise RuntimeError("postgresql://rag_user:runtime-db-secret@cloudsql/rag")
+
+    monkeypatch.setattr(demo_api, "VertexEmbeddingClient", fail_embedding)
+
+    with pytest.raises(RagDatabaseError, match="runtime service startup failed") as raised:
+        demo_api._runtime_services(_runtime_environ())
+
+    assert pool.close_calls == 1
+    assert "runtime-db-secret" not in str(raised.value)
+    assert "postgresql" not in str(raised.value)
+
+
+def _assert_redacted_stage_log(
+    caplog: pytest.LogCaptureFixture, *, stage: str, exception_type: str, secret: str
+) -> None:
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "hk_movie_rag.demo_api"
+    ]
+    assert messages == [f"stage={stage} exception_type={exception_type}"]
+    assert secret not in caplog.text
+    assert "postgresql" not in caplog.text
+
+
+def test_pool_checkout_timeout_is_controlled_503_with_redacted_config_db_log(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    storage: FakePosterStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Breaks if pool pressure becomes a 500 or exposes checkout/connection details."""
+    secret = "postgresql://rag_user:checkout-secret@cloudsql/rag"
+
+    class TimeoutPool:
+        def connection(self, *, timeout: float) -> object:
+            assert 0 < timeout <= 30
+            raise TimeoutError(secret)
+
+    repository = rag_db.RagRepository.from_pool(TimeoutPool())
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=repository,
+        poster_storage=storage,
+    )
+    caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.get("/api/config")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "configuration temporarily unavailable"}
+    assert "checkout-secret" not in response.text
+    _assert_redacted_stage_log(
+        caplog, stage="config_db", exception_type="RagDatabaseError", secret="checkout-secret"
+    )
+
+
+def test_chat_backend_failure_logs_only_stage_and_exception_type(
+    settings: DemoSettings,
+    repository: FakeRepository,
+    storage: FakePosterStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "postgresql://rag_user:chat-secret@cloudsql/rag"
+    application = create_app(
+        settings=settings,
+        query_service=FakeQueryService(failure=GroundingError(secret)),
+        repository=repository,
+        poster_storage=storage,
+    )
+    caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.post("/api/chat", json={"question": "醉拳的美學？"})
+
+    assert response.status_code == 503
+    _assert_redacted_stage_log(
+        caplog, stage="chat_backend", exception_type="GroundingError", secret="chat-secret"
+    )
+
+
+def test_poster_database_failure_logs_only_stage_and_exception_type(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    storage: FakePosterStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "postgresql://rag_user:poster-db-secret@cloudsql/rag"
+
+    class FailingRepository(FakeRepository):
+        def get_poster_asset(
+            self, release_id: str, movie_id: str
+        ) -> dict[str, object] | None:
+            del release_id, movie_id
+            raise RuntimeError(secret)
+
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=FailingRepository(),
+        poster_storage=storage,
+    )
+    caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.get("/api/posters/1978_ZQ_001")
+
+    assert response.status_code == 503
+    _assert_redacted_stage_log(
+        caplog, stage="poster_db", exception_type="RuntimeError", secret="poster-db-secret"
+    )
+
+
+def test_poster_storage_failure_logs_only_stage_and_exception_type(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    repository: FakeRepository,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "gs://private-demo-bucket/poster-storage-secret.webp"
+
+    class FailingStorage:
+        def open_object(self, *_args: object, **_kwargs: object) -> PosterContent:
+            raise RuntimeError(secret)
+
+    application = create_app(
+        settings=settings,
+        query_service=query_service,
+        repository=repository,
+        poster_storage=FailingStorage(),
+    )
+    caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        response = test_client.get("/api/posters/1978_ZQ_001")
+
+    assert response.status_code == 503
+    _assert_redacted_stage_log(
+        caplog,
+        stage="poster_storage",
+        exception_type="RuntimeError",
+        secret="poster-storage-secret",
+    )
 
 
 @pytest.mark.parametrize(

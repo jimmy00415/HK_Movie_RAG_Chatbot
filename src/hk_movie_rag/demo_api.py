@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import tempfile
@@ -11,7 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from io import BytesIO
-from typing import IO, Protocol, cast
+from typing import IO, Literal, Protocol, cast
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -23,10 +24,11 @@ from .demo_auth import SessionAuth
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
+    RagDatabaseError,
     RagRepository,
     ReleaseState,
     ReleaseStats,
-    connect_db,
+    create_db_pool,
 )
 from .rag_query import (
     ChatAnswer,
@@ -48,6 +50,8 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_HEADER_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
 _REQUIRED_FACET_COUNTS = FacetStats(4658, 50, 313, 4295, 24)
+_LOGGER = logging.getLogger(__name__)
+_FailureStage = Literal["config_db", "chat_backend", "poster_db", "poster_storage"]
 
 
 class DemoConfigurationError(RuntimeError):
@@ -60,6 +64,11 @@ class PosterNotFoundError(RuntimeError):
 
 class PosterStorageError(RuntimeError):
     """Raised when private object storage is temporarily unavailable."""
+
+
+def _log_stage_failure(stage: _FailureStage, exc: Exception) -> None:
+    """Emit only the fixed stage and exception class, never dependency text."""
+    _LOGGER.warning("stage=%s exception_type=%s", stage, type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -354,7 +363,11 @@ def create_app(
                 poster_storage=poster_storage,
             )
         else:
-            services = _runtime_services(environ)
+            try:
+                services = _runtime_services(environ)
+            except Exception as exc:
+                _log_stage_failure("config_db", exc)
+                raise
         application.state.demo_services = services
         try:
             yield
@@ -457,6 +470,7 @@ def create_app(
             ):
                 raise DemoConfigurationError("active release contract is unavailable")
         except Exception as exc:
+            _log_stage_failure("config_db", exc)
             raise HTTPException(status_code=503, detail="configuration temporarily unavailable") from exc
         return {
             "access_mode": "restricted_demo",
@@ -492,6 +506,7 @@ def create_app(
         except QueryValidationError as exc:
             raise HTTPException(status_code=422, detail="invalid request") from exc
         except Exception as exc:
+            _log_stage_failure("chat_backend", exc)
             raise HTTPException(status_code=503, detail="chat temporarily unavailable") from exc
         return _chat_payload(answer)
 
@@ -503,6 +518,7 @@ def create_app(
         try:
             asset = services.repository.get_poster_asset(services.settings.release_id, movie_id)
         except Exception as exc:
+            _log_stage_failure("poster_db", exc)
             raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
         identity = _approved_poster_identity(asset, movie_id)
         if identity is None:
@@ -520,6 +536,7 @@ def create_app(
         except PosterNotFoundError as exc:
             raise HTTPException(status_code=404, detail="poster not found") from exc
         except Exception as exc:
+            _log_stage_failure("poster_storage", exc)
             raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
         if not _valid_poster_content(
             content, expected_sha256, expected_size, expected_mime_type
@@ -547,31 +564,36 @@ def create_app(
 def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
     values = os.environ if environ is None else environ
     settings = DemoSettings.from_env(values)
-    connection = connect_db(DatabaseSettings.from_env(values))
-    repository = RagRepository(connection)
-    query_service = QueryService(
-        settings.release_id,
-        cast(QueryRepository, repository),
-        VertexEmbeddingClient(
-            settings.project_id,
-            settings.vertex_location,
-            settings.embedding_model,
-            settings.embedding_dimension,
-        ),
-        VertexGenerationClient(
-            settings.project_id,
-            settings.vertex_location,
-            settings.generation_model,
-        ),
-    )
-    return _DemoServices(
-        settings=settings,
-        auth=SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds),
-        query_service=query_service,
-        repository=repository,
-        poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
-        closeable=connection,
-    )
+    pool = create_db_pool(DatabaseSettings.from_env(values))
+    try:
+        repository = RagRepository.from_pool(pool)
+        query_service = QueryService(
+            settings.release_id,
+            cast(QueryRepository, repository),
+            VertexEmbeddingClient(
+                settings.project_id,
+                settings.vertex_location,
+                settings.embedding_model,
+                settings.embedding_dimension,
+            ),
+            VertexGenerationClient(
+                settings.project_id,
+                settings.vertex_location,
+                settings.generation_model,
+            ),
+        )
+        return _DemoServices(
+            settings=settings,
+            auth=SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds),
+            query_service=query_service,
+            repository=repository,
+            poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
+            closeable=pool,
+        )
+    except Exception as exc:
+        with suppress(Exception):
+            pool.close()
+        raise RagDatabaseError("runtime service startup failed") from exc
 
 
 def _new_poster_spool() -> IO[bytes]:

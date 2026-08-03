@@ -9,13 +9,14 @@ import os
 import re
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from importlib.resources import files
 from typing import Any, Protocol, cast
 
 import psycopg
 from pgvector import Vector
+from psycopg_pool import ConnectionPool
 
 from .retrieval import (
     TITLE_DELIMITERS,
@@ -41,6 +42,8 @@ _POSTER_SEMANTIC_LABELS = (
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MOVIE_ID = re.compile(r"[0-9]{4}_[A-Z0-9]+_[0-9]{3}")
 _MAX_TARGET_MOVIE_IDS = 8
+DB_POOL_CHECKOUT_TIMEOUT_SECONDS = 10.0
+DB_POOL_STARTUP_TIMEOUT_SECONDS = 10.0
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
@@ -199,7 +202,7 @@ class DatabaseSettings:
 
     dbname: str
     user: str
-    password: str
+    password: str = field(repr=False)
     host: str | None = None
     port: int | None = None
     instance_connection_name: str | None = None
@@ -253,6 +256,28 @@ def connect_db(settings: DatabaseSettings) -> psycopg.Connection[Any]:
         raise RagDatabaseError("database connection failed") from exc
 
 
+def create_db_pool(settings: DatabaseSettings) -> ConnectionPool[Any]:
+    """Open the bounded runtime pool without exposing connection details."""
+    pool: ConnectionPool[Any] | None = None
+    try:
+        pool = ConnectionPool(
+            kwargs=settings.connection_kwargs(),
+            min_size=1,
+            max_size=5,
+            open=False,
+            timeout=DB_POOL_CHECKOUT_TIMEOUT_SECONDS,
+            max_waiting=20,
+            check=ConnectionPool.check_connection,
+        )
+        pool.open(wait=True, timeout=DB_POOL_STARTUP_TIMEOUT_SECONDS)
+        return pool
+    except Exception as exc:
+        if pool is not None:
+            with suppress(Exception):
+                pool.close()
+        raise RagDatabaseError("database pool startup failed") from exc
+
+
 @dataclass(frozen=True)
 class ReleaseStats:
     movies: int
@@ -283,12 +308,20 @@ class FacetStats:
 class RagRepository:
     """Release-scoped SQL boundary; callers cannot read or write across releases."""
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, *, _pool: Any | None = None) -> None:
+        if connection is None and _pool is None:
+            raise TypeError("a direct connection or pool is required")
         self.connection = connection
+        self._pool = _pool
         self._person_lexicons: dict[
             str, tuple[tuple[str, PersonRole, str, str], ...]
         ] = {}
         self._person_lexicons_lock = threading.Lock()
+
+    @classmethod
+    def from_pool(cls, pool: Any) -> RagRepository:
+        """Build the request-safe repository path backed by per-operation checkout."""
+        return cls(None, _pool=pool)
 
     def migrate(self) -> None:
         migration = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql")
@@ -2069,6 +2102,12 @@ class RagRepository:
     @contextmanager
     def _cursor(self) -> Iterator[Any]:
         try:
+            if self._pool is not None:
+                with self._pool.connection(
+                    timeout=DB_POOL_CHECKOUT_TIMEOUT_SECONDS
+                ) as connection, connection.cursor() as cursor:
+                    yield cursor
+                return
             with self.connection.transaction(), self.connection.cursor() as cursor:
                 yield cursor
         except RagDatabaseError:

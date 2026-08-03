@@ -810,9 +810,15 @@ def _webp_bytes(color: tuple[int, int, int]) -> bytes:
 
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
+    session_token = "opaque-session-token-never-print"
     unavailable_movie_id = "1970_MTXD_001"
     extra_recommendation: ClassVar[str | None] = None
     requested_posters: ClassVar[list[str]] = []
+    poster_request_headers: ClassVar[list[tuple[str, str]]] = []
+    poster_barrier: ClassVar[threading.Barrier | None] = None
+    poster_active: ClassVar[int] = 0
+    poster_max_active: ClassVar[int] = 0
+    poster_lock: ClassVar[threading.Lock] = threading.Lock()
     posters: ClassVar[dict[str, bytes]] = {
         "1978_ZQ_001": _webp_bytes((255, 0, 0)),
         "1982_ZJPD_001": _webp_bytes((0, 0, 255)),
@@ -875,6 +881,22 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             if poster is None:
                 self._json(404, {"detail": "not found"})
                 return
+            handler = type(self)
+            handler.poster_request_headers.append(
+                (self.headers.get("Cookie", ""), self.headers.get("User-Agent", ""))
+            )
+            barrier = handler.poster_barrier
+            if barrier is not None:
+                with handler.poster_lock:
+                    handler.poster_active += 1
+                    handler.poster_max_active = max(
+                        handler.poster_max_active, handler.poster_active
+                    )
+                try:
+                    barrier.wait(timeout=5)
+                finally:
+                    with handler.poster_lock:
+                        handler.poster_active -= 1
             self.send_response(200)
             self.send_header("content-type", "image/webp")
             self.send_header("Content-Length", str(len(poster)))
@@ -893,7 +915,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "invalid demo code"})
                 return
             self.send_response(204)
-            self.send_header("Set-Cookie", "rag_demo_session=opaque; Path=/; HttpOnly")
+            self.send_header(
+                "Set-Cookie",
+                f"rag_demo_session={self.session_token}; Path=/; HttpOnly",
+            )
             self.end_headers()
             return
         if self.path == "/api/chat":
@@ -1030,7 +1055,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         self._json(404, {"detail": "not found"})
 
     def _authenticated(self) -> bool:
-        return "rag_demo_session=opaque" in self.headers.get("Cookie", "")
+        return (
+            f"rag_demo_session={self.session_token}"
+            in self.headers.get("Cookie", "")
+        )
 
     def _json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -1042,8 +1070,12 @@ class _SmokeHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _smoke_server() -> Iterator[str]:
+def _smoke_server(*, poster_barrier: threading.Barrier | None = None) -> Iterator[str]:
     _SmokeHandler.requested_posters = []
+    _SmokeHandler.poster_request_headers = []
+    _SmokeHandler.poster_barrier = poster_barrier
+    _SmokeHandler.poster_active = 0
+    _SmokeHandler.poster_max_active = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SmokeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1051,6 +1083,7 @@ def _smoke_server() -> Iterator[str]:
         host, port = server.server_address
         yield f"http://{host}:{port}"
     finally:
+        _SmokeHandler.poster_barrier = None
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
@@ -1083,6 +1116,43 @@ def test_live_smoke_request_casefolds_success_and_error_headers_without_changing
     assert result.headers["x-case-probe"] == "MiXeD Value, 123"
     assert result.headers["content-type"] == "application/octet-stream"
     assert all(name == name.casefold() for name in result.headers)
+
+
+def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_requests(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if poster workers share auth state, serialize, or omit the mobile contract."""
+    module_spec = importlib.util.spec_from_file_location("parallel_mobile_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    answer = {
+        "movies": [
+            {
+                "movie_id": movie_id,
+                "poster_url": f"/api/posters/{movie_id}",
+            }
+            for movie_id in ("1978_ZQ_001", "1982_ZJPD_001")
+        ]
+    }
+    cookie_header = f"rag_demo_session={_SmokeHandler.session_token}"
+
+    with _smoke_server(poster_barrier=threading.Barrier(2)) as base_url:
+        module._assert_returned_posters(base_url, answer, 5, cookie_header)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert _SmokeHandler.session_token not in captured.out + captured.err
+    assert _SmokeHandler.poster_max_active == 2
+    assert _SmokeHandler.poster_active == 0
+    assert len(_SmokeHandler.poster_request_headers) == 2
+    assert all(cookie == cookie_header for cookie, _user_agent in _SmokeHandler.poster_request_headers)
+    assert all(
+        "iPhone" in user_agent and "Mobile" in user_agent
+        for _cookie, user_agent in _SmokeHandler.poster_request_headers
+    )
 
 
 @pytest.mark.parametrize(
@@ -1298,10 +1368,13 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert exit_code == 0, captured.err
     assert _SmokeHandler.access_code not in captured.out
     assert _SmokeHandler.access_code not in captured.err
+    assert _SmokeHandler.session_token not in captured.out
+    assert _SmokeHandler.session_token not in captured.err
     assert output.is_file()
     assert not list(output.parent.glob(f".{output.name}.*.tmp"))
     assert output.read_text(encoding="utf-8").strip() == captured.out.strip()
     report = json.loads(captured.out)
+    assert _SmokeHandler.session_token not in json.dumps(report)
     assert report["passed"] is True
     assert report["access_code"] == "[REDACTED]"
     assert report["checks"] == {

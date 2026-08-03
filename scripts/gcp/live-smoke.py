@@ -14,9 +14,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _REFUSAL_LANGUAGE = re.compile(
@@ -26,6 +27,11 @@ _REFUSAL_LANGUAGE = re.compile(
     re.IGNORECASE,
 )
 _KNOWN_UNAVAILABLE_MOVIE_ID = "1970_MTXD_001"
+_IPHONE_USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+    "Mobile/15E148 Safari/604.1"
+)
 _EXPECTED_COUNTS = {
     "movies": 4658,
     "media_assets": 4658,
@@ -165,13 +171,20 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     )
     if login.status != 204 or not list(cookies):
         raise SmokeFailure("demo login failed")
+    session_cookie = _session_cookie_header(cookies)
     checks["login"] = True
 
     config = _request(authenticated, base_url, "GET", "/api/config", timeout=timeout)
     _assert_config(config)
     checks["authenticated_config"] = True
 
-    metadata = _chat(authenticated, base_url, "醉拳是哪一年上映，導演是誰？", timeout)
+    metadata = _chat(
+        authenticated,
+        base_url,
+        "醉拳是哪一年上映，導演是誰？",
+        timeout,
+        session_cookie=session_cookie,
+    )
     _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
     checks["metadata_answer"] = True
 
@@ -180,6 +193,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         base_url,
         "《滿天星斗》是哪一年上映，導演是誰？",
         timeout,
+        session_cookie=session_cookie,
     )
     _assert_citation(
         unavailable,
@@ -190,10 +204,10 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     _assert_null_poster_card(unavailable, _KNOWN_UNAVAILABLE_MOVIE_ID)
     checks["known_unavailable_poster_card"] = True
     _assert_missing_poster(
-        authenticated,
         base_url,
         _KNOWN_UNAVAILABLE_MOVIE_ID,
         timeout,
+        session_cookie,
     )
     checks["known_unavailable_poster"] = True
 
@@ -202,6 +216,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         base_url,
         "《醉拳》的動作美學如何結合喜劇節奏？",
         timeout,
+        session_cookie=session_cookie,
     )
     _assert_citation_prefix(
         drunken,
@@ -215,6 +230,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         base_url,
         "《最佳拍檔》的都市動作與喜劇風格有何特色？",
         timeout,
+        session_cookie=session_cookie,
     )
     _assert_citation_prefix(
         aces,
@@ -223,7 +239,13 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     )
     checks["deep_aces_go_places"] = True
 
-    comedy = _chat(authenticated, base_url, "請推薦三部喜劇電影。", timeout)
+    comedy = _chat(
+        authenticated,
+        base_url,
+        "請推薦三部喜劇電影。",
+        timeout,
+        session_cookie=session_cookie,
+    )
     comedy_cards = _movie_cards(comedy)
     if len(comedy_cards) != 3 or any("喜劇" not in card["genre"] for card in comedy_cards):
         raise SmokeFailure("comedy recommendation contract failed")
@@ -243,6 +265,7 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
                 "movie_ids": comedy_ordered_ids,
             }
         ],
+        session_cookie=session_cookie,
     )
     followup_cards = _movie_cards(followup)
     followup_ids = {card["movie_id"] for card in followup_cards}
@@ -254,7 +277,13 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
         raise SmokeFailure("history follow-up contract failed")
     checks["followup_inherits_comedy_and_excludes_prior"] = True
 
-    s_tier = _chat(authenticated, base_url, "只推薦 S 級電影三部。", timeout)
+    s_tier = _chat(
+        authenticated,
+        base_url,
+        "只推薦 S 級電影三部。",
+        timeout,
+        session_cookie=session_cookie,
+    )
     s_tier_cards = _movie_cards(s_tier)
     if (
         len(s_tier_cards) != 3
@@ -265,9 +294,13 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     checks["s_tier_only_excludes_b_tier"] = True
     checks["returned_posters"] = True
 
-    _assert_poster(authenticated, base_url, "1978_ZQ_001", timeout)
+    _assert_expected_posters(
+        base_url,
+        ("1978_ZQ_001", "1982_ZJPD_001"),
+        timeout,
+        session_cookie,
+    )
     checks["poster_drunken_master"] = True
-    _assert_poster(authenticated, base_url, "1982_ZJPD_001", timeout)
     checks["poster_aces_go_places"] = True
 
     logout = _request(authenticated, base_url, "DELETE", "/api/session", timeout=timeout)
@@ -298,17 +331,22 @@ def _request(
     path: str,
     *,
     payload: Mapping[str, object] | None = None,
+    headers: Mapping[str, str] | None = None,
     timeout: float,
 ) -> HttpResult:
     body = None
-    headers = {"Accept": "application/json", "User-Agent": "hk-rag-live-smoke/1"}
+    request_headers = {
+        "Accept": "application/json",
+        "User-Agent": "hk-rag-live-smoke/1",
+        **(headers or {}),
+    }
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        request_headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         urllib.parse.urljoin(f"{base_url}/", path.lstrip("/")),
         data=body,
-        headers=headers,
+        headers=request_headers,
         method=method,
     )
     try:
@@ -319,13 +357,32 @@ def _request(
                 response.read(),
             )
     except urllib.error.HTTPError as exc:
-        return HttpResult(exc.code, _casefolded_headers(exc.headers), exc.read())
+        return HttpResult(
+            exc.code,
+            _casefolded_headers(cast(Mapping[str, str], exc.headers)),
+            exc.read(),
+        )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SmokeFailure(f"HTTP request failed: {method} {path}") from exc
 
 
 def _casefolded_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {name.casefold(): value for name, value in headers.items()}
+
+
+def _session_cookie_header(cookies: http.cookiejar.CookieJar) -> str:
+    session_cookies = [
+        cookie
+        for cookie in cookies
+        if cookie.name == "rag_demo_session" and cookie.value
+    ]
+    if len(session_cookies) != 1:
+        raise SmokeFailure("demo session cookie is invalid")
+    cookie = session_cookies[0]
+    value = cookie.value
+    if not value or any(character in value for character in "\r\n;"):
+        raise SmokeFailure("demo session cookie is invalid")
+    return f"{cookie.name}={value}"
 
 
 def _assert_config(result: HttpResult) -> None:
@@ -351,6 +408,8 @@ def _chat(
     question: str,
     timeout: float,
     history: list[dict[str, object]] | None = None,
+    *,
+    session_cookie: str = "",
 ) -> Mapping[str, Any]:
     result = _request(
         opener,
@@ -368,7 +427,7 @@ def _chat(
     if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
         raise SmokeFailure("chat answer contains refusal language")
     _assert_ordered_citation_card_equality(value)
-    _assert_returned_posters(opener, base_url, value, timeout)
+    _assert_returned_posters(base_url, value, timeout, session_cookie)
     return value
 
 
@@ -392,14 +451,15 @@ def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
 
 
 def _assert_returned_posters(
-    opener: urllib.request.OpenerDirector,
     base_url: str,
     answer: Mapping[str, Any],
     timeout: float,
+    session_cookie: str,
 ) -> None:
     movies = answer.get("movies")
     if not isinstance(movies, list):  # guarded by ordered equality; retained fail-closed
         raise SmokeFailure("returned movie cards are invalid")
+    poster_paths: list[str] = []
     for movie in movies:
         if not isinstance(movie, dict):
             raise SmokeFailure("returned movie card is invalid")
@@ -412,8 +472,37 @@ def _assert_returned_posters(
         expected_url = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
         if poster_url != expected_url:
             raise SmokeFailure("returned poster URL is invalid")
-        result = _request(opener, base_url, "GET", expected_url, timeout=timeout)
+        poster_paths.append(expected_url)
+    for result in _parallel_mobile_poster_requests(
+        base_url, poster_paths, timeout, session_cookie
+    ):
         _assert_webp_response(result)
+
+
+def _parallel_mobile_poster_requests(
+    base_url: str,
+    poster_paths: list[str],
+    timeout: float,
+    session_cookie: str,
+) -> list[HttpResult]:
+    if not poster_paths:
+        return []
+    if not session_cookie:
+        raise SmokeFailure("demo session cookie is invalid")
+
+    def fetch(path: str) -> HttpResult:
+        opener = urllib.request.build_opener()
+        return _request(
+            opener,
+            base_url,
+            "GET",
+            path,
+            headers={"Cookie": session_cookie, "User-Agent": _IPHONE_USER_AGENT},
+            timeout=timeout,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(5, len(poster_paths))) as executor:
+        return list(executor.map(fetch, poster_paths))
 
 
 def _assert_null_poster_card(answer: Mapping[str, Any], movie_id: str) -> None:
@@ -532,40 +621,44 @@ def _assert_webp_response(result: HttpResult) -> None:
 
 
 def _assert_missing_poster(
-    opener: urllib.request.OpenerDirector, base_url: str, movie_id: str, timeout: float
+    base_url: str,
+    movie_id: str,
+    timeout: float,
+    session_cookie: str,
 ) -> None:
-    result = _request(
-        opener,
-        base_url,
-        "GET",
-        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}",
-        timeout=timeout,
-    )
+    path = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
+    result = _parallel_mobile_poster_requests(
+        base_url, [path], timeout, session_cookie
+    )[0]
     if result.status != 404:
         raise SmokeFailure("known unavailable poster was not absent")
 
 
-def _assert_poster(
-    opener: urllib.request.OpenerDirector, base_url: str, movie_id: str, timeout: float
+def _assert_expected_posters(
+    base_url: str,
+    movie_ids: tuple[str, ...],
+    timeout: float,
+    session_cookie: str,
 ) -> None:
-    result = _request(
-        opener,
-        base_url,
-        "GET",
-        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}",
-        timeout=timeout,
+    paths = [
+        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
+        for movie_id in movie_ids
+    ]
+    results = _parallel_mobile_poster_requests(
+        base_url, paths, timeout, session_cookie
     )
-    expected = _EXPECTED_POSTERS.get(movie_id)
-    if expected is None:
-        raise SmokeFailure("poster expectation is missing")
-    _assert_webp_response(result)
-    rights_status = result.headers.get("x-rag-rights-status", "")
-    if (
-        len(result.body) != expected["size"]
-        or hashlib.sha256(result.body).hexdigest() != expected["sha256"]
-        or rights_status != expected["rights_status"]
-    ):
-        raise SmokeFailure("poster proxy contract failed")
+    for movie_id, result in zip(movie_ids, results, strict=True):
+        expected = _EXPECTED_POSTERS.get(movie_id)
+        if expected is None:
+            raise SmokeFailure("poster expectation is missing")
+        _assert_webp_response(result)
+        rights_status = result.headers.get("x-rag-rights-status", "")
+        if (
+            len(result.body) != expected["size"]
+            or hashlib.sha256(result.body).hexdigest() != expected["sha256"]
+            or rights_status != expected["rights_status"]
+        ):
+            raise SmokeFailure("poster proxy contract failed")
 
 
 def _validated_base_url(raw: str) -> str:

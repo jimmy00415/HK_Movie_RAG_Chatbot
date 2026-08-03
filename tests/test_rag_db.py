@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import re
+import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from hk_movie_rag import rag_db
 from hk_movie_rag.rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -924,6 +928,118 @@ def test_connect_uses_explicit_local_host_and_port_only_without_instance(
     }
 
 
+def test_create_db_pool_opens_with_bounded_five_connection_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if runtime startup returns before pool readiness or can exceed five DB sessions."""
+    received: dict[str, object] = {}
+    events: list[tuple[object, ...]] = []
+
+    class FakePool:
+        check_connection = staticmethod(lambda _connection: None)
+
+        def __init__(self, **kwargs: object) -> None:
+            received.update(kwargs)
+
+        def open(self, *, wait: bool, timeout: float) -> None:
+            events.append(("open", wait, timeout))
+
+        def close(self) -> None:
+            events.append(("close",))
+
+    monkeypatch.setattr(rag_db, "ConnectionPool", FakePool, raising=False)
+    settings = DatabaseSettings(
+        dbname="rag", user="rag_user", password="pool-secret", host="127.0.0.1", port=5433
+    )
+
+    pool = rag_db.create_db_pool(settings)
+
+    assert isinstance(pool, FakePool)
+    assert "pool-secret" not in repr(settings)
+    assert received == {
+        "kwargs": settings.connection_kwargs(),
+        "min_size": 1,
+        "max_size": 5,
+        "open": False,
+        "timeout": rag_db.DB_POOL_CHECKOUT_TIMEOUT_SECONDS,
+        "max_waiting": 20,
+        "check": FakePool.check_connection,
+    }
+    assert events == [("open", True, rag_db.DB_POOL_STARTUP_TIMEOUT_SECONDS)]
+    assert 0 < rag_db.DB_POOL_CHECKOUT_TIMEOUT_SECONDS <= 30
+    assert 0 < rag_db.DB_POOL_STARTUP_TIMEOUT_SECONDS <= 30
+
+
+def test_create_db_pool_closes_and_redacts_a_failed_readiness_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if failed pool startup leaks connections or exception/connection details."""
+    events: list[tuple[object, ...]] = []
+
+    class FailingPool:
+        check_connection = staticmethod(lambda _connection: None)
+
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def open(self, *, wait: bool, timeout: float) -> None:
+            events.append(("open", wait, timeout))
+            raise RuntimeError("postgresql://rag_user:pool-secret@127.0.0.1/rag")
+
+        def close(self) -> None:
+            events.append(("close",))
+
+    monkeypatch.setattr(rag_db, "ConnectionPool", FailingPool, raising=False)
+    settings = DatabaseSettings(
+        dbname="rag", user="rag_user", password="pool-secret", host="127.0.0.1", port=5433
+    )
+
+    with pytest.raises(RagDatabaseError, match="database pool startup failed") as raised:
+        rag_db.create_db_pool(settings)
+
+    assert events == [
+        ("open", True, rag_db.DB_POOL_STARTUP_TIMEOUT_SECONDS),
+        ("close",),
+    ]
+    assert "pool-secret" not in str(raised.value)
+    assert "postgresql" not in str(raised.value)
+
+
+def test_pooled_repository_checks_out_once_per_operation_without_connection_overlap() -> None:
+    """Breaks if concurrent requests reuse one connection or fail to return pool checkouts."""
+    shared_connection = ExclusiveConnection()
+    direct_repository = RagRepository(shared_connection)
+    start = threading.Barrier(20)
+
+    def direct_read(_index: int) -> object:
+        start.wait(timeout=5)
+        return direct_repository.release_state(EXPECTED_RELEASE)
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        direct_futures = [executor.submit(direct_read, index) for index in range(20)]
+    direct_failures = [future.exception() for future in direct_futures]
+    assert any(isinstance(failure, RagDatabaseError) for failure in direct_failures)
+    assert shared_connection.overlap_rejections > 0
+
+    pool = ExclusivePool(size=5)
+    pooled_repository = rag_db.RagRepository.from_pool(pool)
+    pooled_start = threading.Barrier(20)
+
+    def pooled_read(_index: int) -> object:
+        pooled_start.wait(timeout=5)
+        return pooled_repository.release_state(EXPECTED_RELEASE)
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        pooled_results = list(executor.map(pooled_read, range(20)))
+
+    assert len(pooled_results) == 20
+    assert pool.checkout_count == 20
+    assert 2 <= pool.max_active <= 5
+    assert pool.active == 0
+    assert pool.available.qsize() == 5
+    assert all(connection.overlap_rejections == 0 for connection in pool.connections)
+
+
 def test_migrate_submits_the_full_ddl_as_one_transactional_operation(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -1611,3 +1727,51 @@ class RecordingCursor:
         if "ORDER BY chunk.embedding" in self.sql:
             return self.connection.search_rows
         return []
+
+
+class ExclusiveConnection(RecordingConnection):
+    """Connection double that exposes unsafe concurrent cursor ownership."""
+
+    def __init__(self) -> None:
+        super().__init__(release_status="active", release_embeddings=4664)
+        self._cursor_lock = threading.Lock()
+        self.overlap_rejections = 0
+
+    @contextmanager
+    def cursor(self) -> Iterator[RecordingCursor]:
+        if not self._cursor_lock.acquire(blocking=False):
+            self.overlap_rejections += 1
+            raise RuntimeError("overlapping connection work")
+        try:
+            time.sleep(0.01)
+            yield RecordingCursor(self)
+        finally:
+            self._cursor_lock.release()
+
+
+class ExclusivePool:
+    """Bounded pool double whose context owns checkout and return."""
+
+    def __init__(self, *, size: int) -> None:
+        self.connections = [ExclusiveConnection() for _ in range(size)]
+        self.available: queue.Queue[ExclusiveConnection] = queue.Queue()
+        for connection in self.connections:
+            self.available.put(connection)
+        self.checkout_count = 0
+        self.active = 0
+        self.max_active = 0
+        self._state_lock = threading.Lock()
+
+    @contextmanager
+    def connection(self, *, timeout: float) -> Iterator[ExclusiveConnection]:
+        connection = self.available.get(timeout=timeout)
+        with self._state_lock:
+            self.checkout_count += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            yield connection
+        finally:
+            with self._state_lock:
+                self.active -= 1
+            self.available.put(connection)
