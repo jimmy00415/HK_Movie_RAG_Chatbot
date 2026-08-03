@@ -748,7 +748,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         "--args": (
             "ingest-rag-bundle,gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
             "rag/v1.2-demo-mvp1/rag_release_manifest.json,"
-            "--require-embedded,0,--require-skipped,4664"
+            "--require-existing-active,--require-embedded,0,--require-skipped,4664"
         ),
     }
     expected_verifier_job_values = {
@@ -885,6 +885,31 @@ def test_deploy_propagates_poster_verifier_failure_before_service_promotion(
     assert result.returncode != 0
     assert "hk-movie-rag-poster-verify-abcde" in result.stderr
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    assert not any(call[:2] == ["run", "deploy"] for call in calls)
+
+
+def test_deploy_initial_ingest_failure_has_no_retry_path_to_wash_acceptance(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if a failed precondition/count run can retry after mutating the release active."""
+    result, events = _run_apply(deploy_fixture, "job-failure")
+    assert result.returncode != 0
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    ingest_job = next(
+        call
+        for call in calls
+        if call[:4] == ["run", "jobs", "deploy", "hk-movie-rag-ingest"]
+    )
+    assert "--max-retries=0" in ingest_job
+    args_value = ingest_job[ingest_job.index("--args") + 1]
+    assert "--require-existing-active" in args_value.split(",")
+    assert len(
+        [
+            call
+            for call in calls
+            if call[:4] == ["run", "jobs", "execute", "hk-movie-rag-ingest"]
+        ]
+    ) == 1
     assert not any(call[:2] == ["run", "deploy"] for call in calls)
 
 

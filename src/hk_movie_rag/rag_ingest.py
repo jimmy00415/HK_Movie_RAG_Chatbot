@@ -139,10 +139,23 @@ def ingest_bundle(
     bundle: IngestionBundle,
     repository: IngestionRepository,
     embedding_client: EmbeddingClient,
+    *,
+    require_existing_active: bool = False,
 ) -> IngestionSummary:
     """Load bundle records and immediately persist only missing passage embeddings."""
     _assert_client_matches_bundle(bundle, embedding_client)
     expected_passages = bundle.metadata_passage_count + bundle.pdf_passage_count
+    if require_existing_active:
+        try:
+            existing_state = repository.release_state(bundle.rag_release_id)
+            _assert_release_matches_bundle(bundle, existing_state)
+        except (RagDatabaseError, ValueError) as exc:
+            raise IngestionError("existing active release precondition failed") from exc
+        if (
+            existing_state.status != "active"
+            or existing_state.embeddings != expected_passages
+        ):
+            raise IngestionError("existing active release precondition failed")
     try:
         release_id = repository.begin_release(bundle)
         state = repository.release_state(release_id)

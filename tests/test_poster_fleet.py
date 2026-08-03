@@ -273,6 +273,31 @@ def test_fleet_rejects_worker_counts_outside_one_to_sixteen() -> None:
             verify_poster_fleet(_Repository([]), _Storage({}), _RELEASE, _BUCKET, workers=workers)
 
 
+@pytest.mark.parametrize(
+    "unsafe_release_id",
+    [
+        "https://user:secret@example.invalid/release",
+        "postgresql://db_user:db_password@db.internal/database",
+        "projects/demo/secrets/demo-key/versions/latest",
+    ],
+)
+def test_fleet_never_reads_or_emits_an_untrusted_release_id(unsafe_release_id: str) -> None:
+    """Breaks if caller-controlled URL, DB, or secret text reaches a fleet report."""
+    repository = _Repository([])
+
+    report = verify_poster_fleet(repository, _Storage({}), unsafe_release_id, _BUCKET)
+
+    encoded = json.dumps(report.to_dict(), sort_keys=True)
+    assert report.release_id == _RELEASE
+    assert [(item.movie_id, item.reason) for item in report.failures] == [
+        ("[fleet]", "release_id_invalid")
+    ]
+    assert unsafe_release_id not in encoded
+    assert "secret" not in encoded.lower()
+    assert "password" not in encoded.lower()
+    assert repository.reads == []
+
+
 def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -315,3 +340,49 @@ def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
         {"movie_id": "[fleet]", "reason": "primary_row_count_mismatch"}
     ]
     assert _BUCKET not in captured.out
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["verify-poster-fleet"],
+        ["verify-poster-fleet", "--bucket", _BUCKET, "--workers", "not-an-int"],
+        ["verify-poster-fleet", "--bucket", _BUCKET, "--unknown", "token-value"],
+        [
+            "verify-poster-fleet",
+            "--release-id",
+            "postgresql://user:db-password@db.internal/database",
+            "--bucket",
+            _BUCKET,
+        ],
+    ],
+)
+def test_verify_poster_fleet_cli_parse_failures_are_one_redacted_json_report(
+    arguments: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if argparse usage or caller-controlled values leak from the Job CLI."""
+    from hk_movie_rag import cli
+
+    monkeypatch.setattr(sys, "argv", ["hk-movie-rag", *arguments])
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+
+    captured = capsys.readouterr()
+    assert raised.value.code != 0
+    assert captured.err == ""
+    assert len(captured.out.splitlines()) == 1
+    report = json.loads(captured.out)
+    assert report == {
+        "approved": 0,
+        "failures": [{"movie_id": "[fleet]", "reason": "cli_arguments_invalid"}],
+        "passed": False,
+        "primary_rows": 0,
+        "release_id": _RELEASE,
+        "unavailable": 0,
+        "verified": 0,
+    }
+    assert "password" not in captured.out.lower()
+    assert "token-value" not in captured.out

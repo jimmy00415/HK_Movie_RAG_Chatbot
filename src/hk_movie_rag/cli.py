@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NoReturn
 
 from .cleanup import (
     CleanupError,
@@ -42,6 +44,7 @@ from .gcs_archive import (
 )
 from .inventory import build_inventory, write_inventory
 from .poster_fleet import (
+    POSTER_FLEET_RELEASE_ID,
     GcsPosterFleetStorage,
     PosterFleetFailure,
     PosterFleetReport,
@@ -58,8 +61,32 @@ from .staging import StagingError, validate_analysis_submission, validate_poster
 from .vertex_clients import VertexEmbeddingClient, VertexEmbeddingError
 
 
+class _RedactedArgumentParser(argparse.ArgumentParser):
+    """Keep poster-verifier command errors to one controlled JSON object."""
+
+    def error(self, message: str) -> NoReturn:
+        if len(sys.argv) > 1 and sys.argv[1] == "verify-poster-fleet":
+            del message
+            _emit_poster_fleet_cli_failure("cli_arguments_invalid")
+            raise SystemExit(2)
+        super().error(message)
+
+
+def _emit_poster_fleet_cli_failure(reason: str) -> None:
+    report = PosterFleetReport(
+        POSTER_FLEET_RELEASE_ID,
+        0,
+        0,
+        0,
+        0,
+        (PosterFleetFailure("[fleet]", reason),),
+        False,
+    )
+    print(json.dumps(report.to_dict(), sort_keys=True, separators=(",", ":")))
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="hk-movie-rag")
+    parser = _RedactedArgumentParser(prog="hk-movie-rag")
     subparsers = parser.add_subparsers(dest="command")
     inventory_parser = subparsers.add_parser("inventory")
     inventory_parser.add_argument("--output", required=True, type=Path)
@@ -76,12 +103,13 @@ def main() -> None:
     rag_verify_parser.add_argument("path", type=Path)
     rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
     rag_ingest_parser.add_argument("manifest")
+    rag_ingest_parser.add_argument("--require-existing-active", action="store_true")
     rag_ingest_parser.add_argument("--require-embedded", type=int)
     rag_ingest_parser.add_argument("--require-skipped", type=int)
     rag_stats_parser = subparsers.add_parser("rag-db-stats")
     rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
     poster_fleet_parser = subparsers.add_parser("verify-poster-fleet")
-    poster_fleet_parser.add_argument("--release-id", default="v1.2-demo")
+    poster_fleet_parser.add_argument("--release-id", default=POSTER_FLEET_RELEASE_ID)
     poster_fleet_parser.add_argument("--bucket", required=True)
     poster_fleet_parser.add_argument("--workers", type=int, default=16)
     staging_parser = subparsers.add_parser("validate-staging")
@@ -212,7 +240,12 @@ def main() -> None:
                     bundle.embedding_dimension,
                 )
                 with _repository_from_env() as repository:
-                    ingestion = ingest_bundle(bundle, repository, embedding_client)
+                    ingestion = ingest_bundle(
+                        bundle,
+                        repository,
+                        embedding_client,
+                        require_existing_active=args.require_existing_active,
+                    )
         except (
             IngestionError,
             OSError,
@@ -244,6 +277,9 @@ def main() -> None:
         )
         return
     if args.command == "verify-poster-fleet":
+        if args.release_id != POSTER_FLEET_RELEASE_ID:
+            _emit_poster_fleet_cli_failure("cli_arguments_invalid")
+            raise SystemExit(2)
         try:
             with _repository_from_env() as repository:
                 fleet = verify_poster_fleet(
@@ -255,7 +291,7 @@ def main() -> None:
                 )
         except Exception:  # noqa: BLE001 - the CLI must redact every provider/DB failure
             fleet = PosterFleetReport(
-                args.release_id,
+                POSTER_FLEET_RELEASE_ID,
                 0,
                 0,
                 0,

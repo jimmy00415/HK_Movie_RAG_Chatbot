@@ -77,22 +77,20 @@ pwsh scripts/gcp/deploy-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
 ```
 
-Then apply provisioning and deployment from a clean tracked worktree:
+The current `motionexpaiweb` environment is already provisioned and verified. Keep the
+provisioning command plan-only for audit; do not rerun provisioning in this existing environment.
+Apply only deployment from a clean tracked worktree:
 
 ```powershell
-pwsh scripts/gcp/provision-demo.ps1 `
-  -ProjectId motionexpaiweb -Region us-central1 -Apply
 pwsh scripts/gcp/deploy-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 `
   -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' -Apply
 ```
 
-Provisioning is create-if-absent and fails on incompatible drift. It generates the database and
-demo secrets cryptographically and writes canonical 43-byte versions through the official Secret
-Manager HTTPS API with in-memory request bodies. Exact legacy CRLF versions are replaced only after
-read-back verification and then disabled, not destroyed. No service-account key file or secret
-value is printed. The database password is written through the official Cloud SQL Admin HTTPS API
-with an in-memory request body; it is never passed to `gcloud` or a child-process argument.
+The deployment preserves the existing database secret, demo access-code secret, and their active
+versions. It neither generates nor replaces secret values, and no secret is hardcoded in this
+runbook. For a separately authorized fresh environment, the provisioning script is create-if-absent
+and fails on incompatible drift; it is not part of this existing-environment deployment procedure.
 Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, and uploads the
 upgraded manifest/bundle create-only beneath the new immutable `rag/v1.2-demo-mvp1/` prefix. It
 never overwrites the older `rag/v1.2-demo/` objects. It submits a commit-addressed image context extracted solely from
@@ -134,12 +132,14 @@ authentication/authorization.
 
 ## Live acceptance
 
-Load the access code into an environment variable without printing it, then run the fail-closed
-smoke against the deployment result URL:
+An operator must preload the existing access code into `RAG_DEMO_ACCESS_KEY` without printing it.
+This runbook does not read or change Secret Manager. Confirm the variable is present, then run the
+fail-closed smoke against the deployment result URL:
 
 ```powershell
-$env:RAG_DEMO_ACCESS_KEY = gcloud secrets versions access latest `
-  --secret=hk-rag-demo-key --project=motionexpaiweb
+if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
+  throw 'operator must preload RAG_DEMO_ACCESS_KEY'
+}
 uv run python scripts/gcp/live-smoke.py `
   --base-url 'https://SERVICE-URL.run.app' `
   --access-code-env RAG_DEMO_ACCESS_KEY `
@@ -162,8 +162,9 @@ optimality. Real cloud execution and traffic acceptance are a separately reviewe
 
 Cloud SQL is the main persistent cost even when Cloud Run scales to zero. GCS, Artifact Registry,
 Vertex embedding/generation, Cloud Build, and Cloud Run add storage or usage-based charges.
-Provisioning therefore requires billing awareness before `-Apply`. Cloud SQL storage auto-resize
-is disabled and deletion protection is enabled. Cleanup requires a separately reviewed action that
+Any separately authorized future provisioning requires a billing review. Cloud SQL storage
+auto-resize is disabled and deletion protection is enabled. Cleanup requires a separately reviewed
+action that
 first disables deletion protection for the exact instance; neither provisioning nor deployment
 performs that destructive transition.
 

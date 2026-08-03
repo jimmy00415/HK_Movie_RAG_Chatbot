@@ -22,6 +22,7 @@ _EXPECTED_UNAVAILABLE = 113
 _MAX_WORKERS = 16
 _MAX_POSTER_BYTES = 16 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
+POSTER_FLEET_RELEASE_ID = "v1.2-demo"
 
 
 class PosterFleetRepository(Protocol):
@@ -104,8 +105,8 @@ def verify_poster_fleet(
         or not 1 <= workers <= _MAX_WORKERS
     ):
         raise ValueError("workers must be between 1 and 16")
-    if not isinstance(release_id, str) or not release_id:
-        return _fleet_failure("", "release_id_invalid")
+    if release_id != POSTER_FLEET_RELEASE_ID:
+        return _fleet_failure(POSTER_FLEET_RELEASE_ID, "release_id_invalid")
     if not isinstance(bucket, str) or not bucket:
         return _fleet_failure(release_id, "bucket_invalid")
     try:

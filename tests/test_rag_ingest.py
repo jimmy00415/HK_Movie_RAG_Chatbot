@@ -77,8 +77,10 @@ class FakeRepository:
     reconciled_facets: list[dict[str, object]] = field(default_factory=list)
     started_runs: list[str] = field(default_factory=list)
     finished_runs: list[dict[str, object]] = field(default_factory=list)
+    begin_calls: int = 0
 
     def begin_release(self, bundle: FakeBundle) -> str:
+        self.begin_calls += 1
         if self.model != bundle.embedding_model:
             if self.existing_embeddings:
                 raise RagDatabaseError("embedding model is immutable after first stored embedding")
@@ -314,6 +316,35 @@ def test_active_release_rerun_is_idempotent_and_does_not_upsert_or_embed() -> No
     assert repository.finished_runs[0]["status"] == "complete"
 
 
+@pytest.mark.parametrize(
+    ("status", "embeddings"),
+    [("loading", 0), ("loading", EXPECTED_PASSAGES), ("active", EXPECTED_PASSAGES - 1)],
+)
+def test_required_existing_active_release_fails_before_any_ingestion_mutation(
+    status: str, embeddings: int
+) -> None:
+    """Breaks if an MVP upgrade can create/embed/activate before its precondition fails."""
+    repository = FakeRepository(existing_embeddings=embeddings, status=status)
+    client = FakeEmbeddingClient()
+
+    with pytest.raises(IngestionError, match="existing active release"):
+        ingest_bundle(
+            FakeBundle(),
+            repository,
+            client,
+            require_existing_active=True,
+        )
+
+    assert repository.begin_calls == 0
+    assert repository.started_runs == []
+    assert repository.upserted is False
+    assert repository.reconciled_facets == []
+    assert repository.stored == []
+    assert repository.finished_runs == []
+    assert repository.status == status
+    assert client.document_calls == []
+
+
 def test_active_release_rerun_reconciles_facets_without_reembedding() -> None:
     """Breaks if the facet migration leaves an already-active demo permanently incomplete."""
     facets = tuple(
@@ -526,11 +557,18 @@ def test_ingest_cli_uses_verified_gcs_bundle_and_declared_model(
                 dimension=dimension,
             )
 
-    def fake_ingest(bundle_arg: object, repository_arg: object, client_arg: object) -> object:
+    def fake_ingest(
+        bundle_arg: object,
+        repository_arg: object,
+        client_arg: object,
+        *,
+        require_existing_active: bool = False,
+    ) -> object:
         observed.update(
             bundle=bundle_arg,
             repository=repository_arg,
             client=client_arg,
+            require_existing_active=require_existing_active,
         )
         return IngestionSummary("v1.2-demo", "run-1", 14, 4650, True)
 
@@ -545,6 +583,7 @@ def test_ingest_cli_uses_verified_gcs_bundle_and_declared_model(
             "hk-movie-rag",
             "ingest-rag-bundle",
             "gs://demo/rag/v1.2-demo/rag_release_manifest.json",
+            "--require-existing-active",
         ],
     )
 
@@ -560,6 +599,7 @@ def test_ingest_cli_uses_verified_gcs_bundle_and_declared_model(
         "bundle": bundle,
         "repository": repository,
         "client": observed["client"],
+        "require_existing_active": True,
     }
     assert json.loads(capsys.readouterr().out) == {
         "active": True,
