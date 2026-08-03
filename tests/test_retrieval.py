@@ -153,6 +153,7 @@ def test_person_wording_routes_to_a_plan_with_backward_compatible_defaults(
     assert plan is not None
     assert plan.person_name is None
     assert plan.person_role is None
+    assert plan.person_exact_names == ()
 
 
 def test_resolved_person_is_an_immutable_typed_value() -> None:
@@ -162,5 +163,10 @@ def test_resolved_person_is_an_immutable_typed_value() -> None:
     assert resolved_type is not None
     person = resolved_type("周星馳", "actor")
     assert (person.name, person.role) == ("周星馳", "actor")
+    assert person.exact_names == ()
+    equivalent = resolved_type(
+        "廖啓智", "actor", ("廖啓智", "廖啟智")
+    )
+    assert equivalent.exact_names == ("廖啓智", "廖啟智")
     with pytest.raises(FrozenInstanceError):
         person.name = "成龍"

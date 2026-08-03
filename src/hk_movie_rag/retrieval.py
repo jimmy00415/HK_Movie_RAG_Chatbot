@@ -252,6 +252,7 @@ TITLE_DELIMITERS: tuple[tuple[str, str], ...] = (
 _TITLE_TRANSLATION_TABLE = str.maketrans(dict(TITLE_NORMALIZATION_REPLACEMENTS))
 _QUERY_CONVERTER = OpenCC("s2hk")
 _CREDIT_ALIAS_CONVERTER = OpenCC("hk2s")
+_CREDIT_EQUIVALENCE_CONVERTER = OpenCC("hk2t")
 
 PersonRole = Literal["actor", "director"]
 
@@ -269,6 +270,7 @@ class ResolvedPerson:
 
     name: str
     role: PersonRole | None
+    exact_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -284,6 +286,7 @@ class RecommendationPlan:
     context_text: str
     person_name: str | None = None
     person_role: PersonRole | None = None
+    person_exact_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -527,6 +530,11 @@ def normalize_query_text(text: str) -> str:
 def credit_query_alias(text: str) -> str:
     """Derive a transient simplified lookup alias without mutating stored credits."""
     return _CREDIT_ALIAS_CONVERTER.convert(text)
+
+
+def credit_equivalence_key(text: str) -> str:
+    """Return the traditional orthographic class key for one governed credit."""
+    return _CREDIT_EQUIVALENCE_CONVERTER.convert(text)
 
 
 def infer_person_role(text: str) -> PersonRole | None:

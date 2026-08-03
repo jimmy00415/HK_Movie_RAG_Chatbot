@@ -23,6 +23,7 @@ from .retrieval import (
     RecommendationPlan,
     RecommendationSearch,
     ResolvedPerson,
+    credit_equivalence_key,
     credit_query_alias,
     infer_person_role,
     normalize_query_text,
@@ -46,7 +47,7 @@ _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
 _CREDIT_TOKEN_PREDICATE = """
                       AND (
-                          %s::text IS NULL OR EXISTS (
+                          cardinality(%s::text[]) = 0 OR EXISTS (
                               SELECT 1
                               FROM (
                                   SELECT 'director'::text AS role, credit.name
@@ -61,7 +62,7 @@ _CREDIT_TOKEN_PREDICATE = """
                                       '[、,，/;；]'
                                   )) AS credit(name)
                               ) AS credit
-                              WHERE btrim(credit.name) = %s::text
+                              WHERE btrim(credit.name) = ANY(%s::text[])
                                 AND (%s::text IS NULL OR credit.role = %s::text)
                           )
                       )
@@ -285,7 +286,7 @@ class RagRepository:
     def __init__(self, connection: Any) -> None:
         self.connection = connection
         self._person_lexicons: dict[
-            str, tuple[tuple[str, PersonRole, str], ...]
+            str, tuple[tuple[str, PersonRole, str, str], ...]
         ] = {}
         self._person_lexicons_lock = threading.Lock()
 
@@ -869,35 +870,69 @@ class RagRepository:
         lexicon = self._release_credit_lexicon(release_id)
         if not lexicon:
             return None
-        simplified_question = credit_query_alias(normalized_question)
-        matches: dict[str, int] = {}
-        for canonical_name, role, simplified_alias in lexicon:
-            if requested_role is not None and role != requested_role:
-                continue
-            positions = (
-                question.find(canonical_name),
-                normalized_question.find(canonical_name),
-                simplified_question.find(simplified_alias),
-            )
-            position = min((value for value in positions if value >= 0), default=-1)
-            if position >= 0:
-                matches[canonical_name] = min(
-                    position, matches.get(canonical_name, position)
-                )
-        if not matches:
+        eligible = tuple(
+            entry
+            for entry in lexicon
+            if requested_role is None or entry[1] == requested_role
+        )
+        if not eligible:
             return None
-        canonical_name = min(
-            matches,
-            key=lambda name: (matches[name], -len(name), name),
+        direct_matches = tuple(
+            (position, canonical_name, simplified_alias, equivalence_key)
+            for canonical_name, _, simplified_alias, equivalence_key in eligible
+            if (position := question.find(canonical_name)) >= 0
+        )
+        if direct_matches:
+            _, canonical_name, simplified_alias, equivalence_key = min(
+                direct_matches,
+                key=lambda match: (match[0], -len(match[1]), match[1]),
+            )
+        else:
+            simplified_question = credit_query_alias(normalized_question)
+            alias_positions = {
+                simplified_alias: simplified_question.find(simplified_alias)
+                for _, _, simplified_alias, _ in eligible
+                if simplified_question.find(simplified_alias) >= 0
+            }
+            if not alias_positions:
+                return None
+            simplified_alias = min(
+                alias_positions,
+                key=lambda alias: (alias_positions[alias], -len(alias), alias),
+            )
+            equivalence_keys = {
+                entry_equivalence_key
+                for _, _, entry_alias, entry_equivalence_key in lexicon
+                if entry_alias == simplified_alias
+            }
+            if len(equivalence_keys) != 1:
+                return None
+            equivalence_key = next(iter(equivalence_keys))
+            canonical_name = min(
+                name
+                for name, _, entry_alias, entry_equivalence_key in eligible
+                if entry_alias == simplified_alias
+                and entry_equivalence_key == equivalence_key
+            )
+        exact_names = tuple(
+            sorted(
+                {
+                    name
+                    for name, _, entry_alias, entry_equivalence_key in lexicon
+                    if entry_alias == simplified_alias
+                    and entry_equivalence_key == equivalence_key
+                }
+            )
         )
         return ResolvedPerson(
             canonical_name,
             cast(PersonRole | None, requested_role),
+            exact_names,
         )
 
     def _release_credit_lexicon(
         self, release_id: str
-    ) -> tuple[tuple[str, PersonRole, str], ...]:
+    ) -> tuple[tuple[str, PersonRole, str, str], ...]:
         with self._person_lexicons_lock:
             cached = self._person_lexicons.get(release_id)
             if cached is not None:
@@ -935,7 +970,7 @@ class RagRepository:
                     (release_id, release_id),
                 )
                 rows = cursor.fetchall()
-            lexicon: list[tuple[str, PersonRole, str]] = []
+            lexicon: list[tuple[str, PersonRole, str, str]] = []
             for row in rows:
                 if len(row) != 2:
                     raise RagDatabaseError("person resolution result is invalid")
@@ -952,6 +987,7 @@ class RagRepository:
                         canonical_name,
                         cast(PersonRole, role),
                         credit_query_alias(canonical_name),
+                        credit_equivalence_key(canonical_name),
                     )
                 )
             immutable_lexicon = tuple(lexicon)
@@ -969,6 +1005,7 @@ class RagRepository:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
         genres = list(self._normalized_genres(plan.genres))
+        person_exact_names = list(self._plan_person_exact_names(plan))
         candidate_limit = 8 if plan.diversify_decades else plan.requested_count
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
@@ -1060,8 +1097,8 @@ class RagRepository:
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
-                    plan.person_name,
-                    plan.person_name,
+                    person_exact_names,
+                    person_exact_names,
                     plan.person_role,
                     plan.person_role,
                     list(plan.excluded_movie_ids),
@@ -1080,6 +1117,7 @@ class RagRepository:
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
+        person_exact_names = list(self._plan_person_exact_names(plan))
         with self._cursor() as cursor:
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
@@ -1169,8 +1207,8 @@ class RagRepository:
                     plan.year_from,
                     plan.year_to,
                     plan.year_to,
-                    plan.person_name,
-                    plan.person_name,
+                    person_exact_names,
+                    person_exact_names,
                     plan.person_role,
                     plan.person_role,
                     list(plan.excluded_movie_ids),
@@ -1790,10 +1828,22 @@ class RagRepository:
         if any(not isinstance(movie_id, str) or not movie_id for movie_id in plan.excluded_movie_ids):
             raise RagDatabaseError("recommendation exclusions are invalid")
         if plan.person_name is None:
-            if plan.person_role is not None:
+            if plan.person_role is not None or plan.person_exact_names:
                 raise RagDatabaseError("recommendation person role requires a person")
         elif not isinstance(plan.person_name, str) or not plan.person_name.strip():
             raise RagDatabaseError("recommendation person is invalid")
+        if not isinstance(plan.person_exact_names, tuple) or any(
+            not isinstance(name, str) or not name.strip()
+            for name in plan.person_exact_names
+        ):
+            raise RagDatabaseError("recommendation person exact names are invalid")
+        if len(set(plan.person_exact_names)) != len(plan.person_exact_names):
+            raise RagDatabaseError("recommendation person exact names are invalid")
+        if (
+            plan.person_exact_names
+            and plan.person_name not in plan.person_exact_names
+        ):
+            raise RagDatabaseError("recommendation person exact names are invalid")
         if plan.person_role not in {None, "actor", "director"}:
             raise RagDatabaseError("recommendation person role is invalid")
         for year in (plan.year_from, plan.year_to):
@@ -1803,6 +1853,12 @@ class RagRepository:
                 raise RagDatabaseError("recommendation year is invalid")
         if plan.year_from is not None and plan.year_to is not None and plan.year_from > plan.year_to:
             raise RagDatabaseError("recommendation year range is invalid")
+
+    @staticmethod
+    def _plan_person_exact_names(plan: RecommendationPlan) -> tuple[str, ...]:
+        if plan.person_name is None:
+            return ()
+        return plan.person_exact_names or (plan.person_name,)
 
     @staticmethod
     def _normalized_genres(genres: Sequence[str]) -> tuple[str, ...]:

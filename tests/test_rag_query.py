@@ -104,7 +104,7 @@ class FakeRepository:
     query_ready: bool = True
     readiness_calls: list[str] = field(default_factory=list)
     explicit_target_calls: list[tuple[str, str]] = field(default_factory=list)
-    person_resolutions: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    person_resolutions: dict[str, tuple[object, ...]] = field(default_factory=dict)
     person_resolution_calls: list[tuple[str, str]] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
@@ -1199,6 +1199,36 @@ def test_actor_only_and_director_only_requests_preserve_the_resolved_role(
     ]
 
 
+def test_equivalent_credit_token_passes_service_validation_and_reaches_generation() -> None:
+    """Breaks if service validation accepts only the display spelling of one person class."""
+    question = "推薦1部廖启智主演的電影"
+    passage = _passage(
+        "metadata:equivalent-credit",
+        "movie-equivalent-credit",
+        chinese_title="等價字形電影",
+        english_title="Equivalent Credit Film",
+        cast="廖啟智、其他演員",
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        "《等價字形電影》符合人物條件。[metadata:equivalent-credit]",
+        ("metadata:equivalent-credit",),
+    )
+    repository.person_resolutions[question] = (
+        "廖啓智",
+        "actor",
+        ("廖啓智", "廖啟智"),
+    )
+
+    result = service.answer(question)
+
+    plan = repository.recommendation_calls[0]
+    assert plan.person_name == "廖啓智"
+    assert plan.person_exact_names == ("廖啓智", "廖啟智")
+    assert [movie.movie_id for movie in result.movies] == ["movie-equivalent-credit"]
+    assert len(generator.calls) == 1
+
+
 def test_person_genre_year_filter_rejects_an_unrelated_repository_candidate() -> None:
     """Breaks if a vector-near non-credit movie can reach generation or movie cards."""
     unrelated = _passage(
@@ -1484,6 +1514,13 @@ def test_unresolved_explicit_person_fails_closed_before_embedding_or_vector_fall
         "推薦奧斯卡的好電影",
         "推薦九十年代的好電影",
         "推薦有內涵的好電影",
+        "推薦古裝的好電影",
+        "推薦田園的好電影",
+        "推薦方言的好電影",
+        "推薦白話的好電影",
+        "推薦演員演技好的電影",
+        "推薦導演功力好的電影",
+        "推薦主演表現好的電影",
     ),
 )
 def test_non_person_recommendation_phrases_do_not_trigger_person_fail_closed(

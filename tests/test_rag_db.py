@@ -337,6 +337,67 @@ def test_person_resolution_matches_simplified_alias_to_release_canonical_credit(
     assert canonical_name not in call.params
 
 
+def test_person_resolution_returns_every_token_in_one_hk2t_equivalence_class(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if one simplified alias silently drops an equivalent governed spelling."""
+    connection.person_rows = [("廖啓智", "actor"), ("廖啟智", "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "推荐廖启智的好电影"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == ("廖啓智", None)
+    assert resolved.exact_names == ("廖啓智", "廖啟智")
+
+
+@pytest.mark.parametrize(
+    ("question", "person_rows"),
+    (
+        ("推荐张冲的好电影", [("張沖", "actor"), ("張衝", "actor")]),
+        ("推荐陈冲的好电影", [("陳沖", "actor"), ("陳衝", "actor")]),
+    ),
+)
+def test_simplified_homograph_with_multiple_hk2t_classes_fails_closed(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+    person_rows: list[tuple[object, ...]],
+) -> None:
+    """Breaks if a simplified homograph guesses one unrelated traditional person."""
+    connection.person_rows = person_rows
+
+    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+
+
+@pytest.mark.parametrize(
+    ("exact_name", "other_name"),
+    (
+        ("張沖", "張衝"),
+        ("張衝", "張沖"),
+        ("陳沖", "陳衝"),
+        ("陳衝", "陳沖"),
+    ),
+)
+def test_exact_traditional_homograph_selects_only_its_hk2t_class(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    exact_name: str,
+    other_name: str,
+) -> None:
+    """Breaks if an exact governed spelling is overwritten by its simplified homograph."""
+    connection.person_rows = [(exact_name, "actor"), (other_name, "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, f"推薦{exact_name}的好電影"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == (exact_name, None)
+    assert resolved.exact_names == (exact_name,)
+
+
 def test_person_resolution_reuses_one_complete_immutable_release_credit_lexicon(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -399,10 +460,10 @@ def test_person_resolution_precomputes_each_credit_alias_once_per_release(
     monkeypatch.setattr("hk_movie_rag.rag_db.credit_query_alias", recording_alias)
 
     repository.resolve_recommendation_person(
-        EXPECTED_RELEASE, "推薦成龍主演的電影"
+        EXPECTED_RELEASE, "推荐成龙主演的电影"
     )
     repository.resolve_recommendation_person(
-        EXPECTED_RELEASE, "想看成龍主演的電影"
+        EXPECTED_RELEASE, "想看成龙主演的电影"
     )
 
     assert converted.count("成龍") == 1
@@ -425,10 +486,12 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
     passage_kind: str,
 ) -> None:
     """Breaks if either recommendation path uses substring matching or omits the person AND."""
+    exact_names = ("廖啓智", "廖啟智")
     plan = replace(
-        RecommendationPlan(1, ("喜劇",), None, None, None, False, False, (), "周星馳喜劇"),
-        person_name="周星馳",
+        RecommendationPlan(1, ("喜劇",), None, None, None, False, False, (), "廖啟智喜劇"),
+        person_name="廖啓智",
         person_role="actor",
+        person_exact_names=exact_names,
     )
 
     search = getattr(repository, method_name)
@@ -439,10 +502,10 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
     assert f"chunk.passage_kind = '{passage_kind}'" in sql
     assert "regexp_split_to_array( COALESCE(movie.payload ->> 'director', '')" in sql
     assert "regexp_split_to_array( COALESCE(movie.payload ->> 'cast', '')" in sql
-    assert "btrim(credit.name) = %s::text" in sql
+    assert "btrim(credit.name) = ANY(%s::text[])" in sql
     assert "(%s::text IS NULL OR credit.role = %s::text)" in sql
     assert "LIKE" not in sql.upper()
-    assert call.params.count("周星馳") == 2
+    assert call.params.count(list(exact_names)) == 2
     assert call.params.count("actor") == 2
 
 

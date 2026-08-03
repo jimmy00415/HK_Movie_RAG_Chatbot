@@ -124,6 +124,13 @@ _NON_PERSON_NAME_FRAGMENTS = (
     "類型",
     "風格",
     "題材",
+    "古裝",
+    "田園",
+    "方言",
+    "白話",
+    "演技",
+    "功力",
+    "表現",
 )
 _COMMON_CHINESE_SURNAME_INITIALS = frozenset(
     "陳林黃張李王吳劉蔡楊許鄭謝郭洪曾邱廖賴徐周葉蘇莊呂江何蕭羅高潘"
@@ -556,6 +563,7 @@ class QueryService:
                 plan,
                 person_name=resolved.name,
                 person_role=resolved.role,
+                person_exact_names=resolved.exact_names or (resolved.name,),
             ), None
         qualifier = _person_qualifier_label(question, plan)
         if qualifier is not None:
@@ -574,6 +582,7 @@ class QueryService:
                     plan,
                     person_name=resolved.name,
                     person_role=resolved.role,
+                    person_exact_names=resolved.exact_names or (resolved.name,),
                 ), None
             history_qualifier = _person_qualifier_label(
                 history_question, history_plan
@@ -811,6 +820,13 @@ def _validate_resolved_person(person: ResolvedPerson) -> None:
         or not isinstance(person.name, str)
         or not person.name.strip()
         or person.role not in {None, "actor", "director"}
+        or not isinstance(person.exact_names, tuple)
+        or any(
+            not isinstance(name, str) or not name.strip()
+            for name in person.exact_names
+        )
+        or len(set(person.exact_names)) != len(person.exact_names)
+        or (person.exact_names and person.name not in person.exact_names)
     ):
         raise GroundingError("resolved recommendation person is invalid")
 
@@ -824,9 +840,7 @@ def _person_qualifier_label(
         if match is None:
             continue
         candidate = match.group("name").strip()
-        if _plausible_person_name(
-            candidate, plan, require_surname=role is None
-        ):
+        if _plausible_person_name(candidate, plan):
             return _person_role_label(role)
     return None
 
@@ -834,14 +848,12 @@ def _person_qualifier_label(
 def _plausible_person_name(
     candidate: str,
     plan: RecommendationPlan,
-    *,
-    require_surname: bool,
 ) -> bool:
     if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
         fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
     ):
         return False
-    if require_surname and candidate[0] not in _COMMON_CHINESE_SURNAME_INITIALS:
+    if candidate[0] not in _COMMON_CHINESE_SURNAME_INITIALS:
         return False
     candidate_constraints = _question_constraints(candidate)
     return not (
@@ -1226,6 +1238,7 @@ def _matches_person_constraint(
 ) -> bool:
     if plan.person_name is None:
         return True
+    exact_names = set(plan.person_exact_names or (plan.person_name,))
     keys = (
         ("cast",)
         if plan.person_role == "actor"
@@ -1234,8 +1247,8 @@ def _matches_person_constraint(
         else ("cast", "director")
     )
     return any(
-        plan.person_name
-        in {
+        exact_names
+        & {
             token.strip()
             for token in re.split(r"[、,，/;；]", _movie_text(movie, key))
             if token.strip()
