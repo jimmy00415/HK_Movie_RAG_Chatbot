@@ -23,6 +23,7 @@ from hk_movie_rag.rag_query import (
     _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
+    _selected_recommendation_evidence,
 )
 from hk_movie_rag.relevance import has_strong_out_of_domain_signal
 from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
@@ -109,6 +110,8 @@ class FakeRepository:
     explicit_target_calls: list[tuple[str, str]] = field(default_factory=list)
     person_resolutions: dict[str, tuple[object, ...]] = field(default_factory=dict)
     person_resolution_calls: list[tuple[str, str]] = field(default_factory=list)
+    approved_poster_ids: frozenset[str] | None = None
+    poster_batch_calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.state_calls.append(release_id)
@@ -243,6 +246,23 @@ class FakeRepository:
             matching.append(passage)
         candidate_limit = 8 if plan.diversify_decades else plan.requested_count
         return RecommendationSearch(tuple(matching[:candidate_limit]), len(matching))
+
+    def get_approved_poster_assets(
+        self, release_id: str, movie_ids: tuple[str, ...]
+    ) -> dict[str, dict[str, object]]:
+        self.poster_batch_calls.append((release_id, movie_ids))
+        approved = self.approved_poster_ids
+        if approved is None:
+            approved = frozenset(
+                str(passage["movie_id"])
+                for passage in self.passages
+                if passage.get("poster_available") is True
+            )
+        return {
+            movie_id: {"movie_id": movie_id}
+            for movie_id in movie_ids
+            if movie_id in approved
+        }
 
 
 @dataclass
@@ -792,6 +812,41 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
     assert [movie.movie_id for movie in result.movies] == ["1978_ZQ_001", "1982_ZJPD_001"]
     assert result.movies[0].poster_url == "/api/posters/1978_ZQ_001"
     assert result.movies[1].poster_url is None
+
+
+@pytest.mark.parametrize(
+    ("retrieval_flag", "approved_ids", "expected_url"),
+    [
+        (False, frozenset({"poster-movie"}), "/api/posters/poster-movie"),
+        (True, frozenset(), None),
+    ],
+    ids=("batch-authority-adds-url", "batch-authority-removes-url"),
+)
+def test_movie_cards_use_one_batch_poster_authority_not_search_boolean(
+    retrieval_flag: bool,
+    approved_ids: frozenset[str],
+    expected_url: str | None,
+) -> None:
+    passage = _passage(
+        "metadata:poster-movie",
+        "poster-movie",
+        chinese_title="海報測試片",
+        english_title="Poster Test Film",
+        poster_available=retrieval_flag,
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "《海報測試片》在受控資料中。[metadata:poster-movie]",
+        ("metadata:poster-movie",),
+    )
+    repository.approved_poster_ids = approved_ids
+
+    result = service.answer("海報測試片是哪一年上映？")
+
+    assert result.movies[0].poster_url == expected_url
+    assert repository.poster_batch_calls == [
+        (RELEASE_ID, ("poster-movie",))
+    ]
 
 
 def test_metadata_only_movie_does_not_gain_deep_analysis() -> None:
@@ -2674,6 +2729,76 @@ def test_metadata_scope_cannot_hide_scoped_plan_authority(
     assert generator.calls == []
 
 
+@pytest.mark.parametrize(
+    ("plan_changes", "passage_changes"),
+    [
+        (
+            {"genres_all": ("喜劇",), "genres_any": ("動作", "功夫")},
+            {"genre": "喜劇"},
+        ),
+        ({"tier": "S"}, {"tier": "A"}),
+        ({"year_from": 1980, "year_to": 1989}, {"release_date": "1990-01-01"}),
+        ({"excluded_movie_ids": ("candidate",)}, {}),
+        (
+            {
+                "title_terms_any": ("賭", "千王", "雀聖", "麻雀", "撲克"),
+                "scope_label": "title_keyword_proxy",
+            },
+            {"chinese_title": "無關片名"},
+        ),
+        (
+            {
+                "credit_group_id": "female_directors_v1",
+                "credit_role": "director",
+                "credit_exact_names": (
+                    "許鞍華",
+                    "張婉婷",
+                    "张婉婷",
+                    "羅卓瑤",
+                    "麥曦茵",
+                    "麦曦茵",
+                    "黃真真",
+                    "岸西",
+                ),
+                "scope_label": "controlled_credit_group",
+            },
+            {"director": "王晶"},
+        ),
+    ],
+    ids=("genre-any", "tier", "year", "excluded", "title-proxy", "credit-group"),
+)
+def test_recommendation_postfilter_rejects_records_outside_typed_plan(
+    plan_changes: dict[str, object], passage_changes: dict[str, object]
+) -> None:
+    plan = replace(
+        RecommendationPlan(
+            1, (), None, None, None, False, False, (), "typed recommendation"
+        ),
+        **plan_changes,
+    )
+    passage_kwargs: dict[str, object] = {
+        "chinese_title": "受控候選",
+        "english_title": "Controlled Candidate",
+        "genre": "喜劇 / 動作",
+        "tier": "S",
+        "release_date": "1988-01-01",
+        "director": "許鞍華",
+        "cast": "測試演員",
+    }
+    passage_kwargs.update(passage_changes)
+    record = _passage(
+        "metadata:candidate",
+        "candidate",
+        **passage_kwargs,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GroundingError, match="typed constraints"):
+        _selected_recommendation_evidence(
+            RecommendationSearch((record,), 1),
+            plan,
+        )
+
+
 def test_scoped_recommendation_continuation_preserves_scope_without_vertex() -> None:
     passage = _passage(
         "metadata:new-zombie",
@@ -3407,6 +3532,31 @@ def test_deep_recommendation_preserves_all_structured_plan_constraints() -> None
     ]
 
 
+def test_deep_recommendation_preserves_typed_all_any_genre_constraints() -> None:
+    passage = _passage(
+        "pdf:martial-comedy:p1",
+        "martial-comedy",
+        chinese_title="武打喜劇",
+        english_title="Martial Comedy",
+        genre="喜劇 / 動作",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="martial-comedy.pdf",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "《武打喜劇》：有匹配的深度文檔。[pdf:martial-comedy:p1]",
+        ("pdf:martial-comedy:p1",),
+    )
+
+    service.answer("推荐1部摄影出色的武打喜剧")
+
+    plan = repository.deep_recommendation_calls[0]
+    assert plan.genres_all == ("喜劇",)
+    assert plan.genres_any == ("動作", "功夫", "武俠")
+    assert plan.scope_label == "metadata"
+
+
 @pytest.mark.parametrize(
     "question",
     (
@@ -3639,8 +3789,12 @@ def test_zero_recommendation_matches_does_not_fall_back_to_vector_search() -> No
 
 def test_partial_recommendation_matches_return_counts_without_generation_or_cards() -> None:
     passages = [
-        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
-        _passage("metadata:second", "second", chinese_title="第二部", english_title="Second"),
+        _passage(
+            "metadata:first", "first", chinese_title="第一部", english_title="First", genre="喜劇"
+        ),
+        _passage(
+            "metadata:second", "second", chinese_title="第二部", english_title="Second", genre="喜劇"
+        ),
     ]
     service, repository, _, generator = _service(passages, "must not be used", ())
     repository.recommendation_total_matches = 5
@@ -3763,11 +3917,19 @@ def test_recommendation_requires_one_ordered_citation_line_per_candidate() -> No
 def test_recommendation_normalizes_one_line_with_ordered_candidate_citations() -> None:
     """Breaks if a safe one-line Vertex recommendation cannot reach the client."""
     passages = [
-        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
         _passage(
-            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+            "metadata:first", "first", chinese_title="第一部", english_title="First", genre="喜劇"
         ),
-        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+        _passage(
+            "metadata:second",
+            "second",
+            chinese_title="第二部",
+            english_title="Second",
+            genre="喜劇",
+        ),
+        _passage(
+            "metadata:third", "third", chinese_title="第三部", english_title="Third", genre="喜劇"
+        ),
     ]
     service, *_ = _service(
         passages,
@@ -3838,11 +4000,19 @@ def test_recommendation_rejects_unsafe_line_normalization(
     answer_markdown: str,
 ) -> None:
     passages = [
-        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
         _passage(
-            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+            "metadata:first", "first", chinese_title="第一部", english_title="First", genre="喜劇"
         ),
-        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+        _passage(
+            "metadata:second",
+            "second",
+            chinese_title="第二部",
+            english_title="Second",
+            genre="喜劇",
+        ),
+        _passage(
+            "metadata:third", "third", chinese_title="第三部", english_title="Third", genre="喜劇"
+        ),
     ]
     service, *_ = _service(
         passages,
@@ -3856,11 +4026,19 @@ def test_recommendation_rejects_unsafe_line_normalization(
 
 def test_recommendation_normalization_preserves_uri_rejection() -> None:
     passages = [
-        _passage("metadata:first", "first", chinese_title="第一部", english_title="First"),
         _passage(
-            "metadata:second", "second", chinese_title="第二部", english_title="Second"
+            "metadata:first", "first", chinese_title="第一部", english_title="First", genre="喜劇"
         ),
-        _passage("metadata:third", "third", chinese_title="第三部", english_title="Third"),
+        _passage(
+            "metadata:second",
+            "second",
+            chinese_title="第二部",
+            english_title="Second",
+            genre="喜劇",
+        ),
+        _passage(
+            "metadata:third", "third", chinese_title="第三部", english_title="Third", genre="喜劇"
+        ),
     ]
     service, *_ = _service(
         passages,

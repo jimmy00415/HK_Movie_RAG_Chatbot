@@ -517,6 +517,28 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
 @pytest.mark.parametrize(
     "method_name", ("search_recommendations", "search_deep_recommendations")
 )
+def test_recommendation_sql_preserves_regex_quantifiers_inside_f_string(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+) -> None:
+    """Breaks if Python consumes SQL regex quantifiers while formatting fragments."""
+    plan = RecommendationPlan(
+        1, ("喜劇",), None, None, None, False, False, (), "推薦喜劇"
+    )
+
+    getattr(repository, method_name)(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    call = connection.calls[-1]
+    assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
+    assert "derived_content_sha256 ~ '^[0-9a-f]64$'" not in call.sql
+    assert "movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'" in call.sql
+    assert "movie.payload ->> 'release_date' ~ '^\\d4-\\d2-\\d2$'" not in call.sql
+
+
+@pytest.mark.parametrize(
+    "method_name", ("search_recommendations", "search_deep_recommendations")
+)
 def test_typed_genre_and_title_proxy_sql_uses_parameterized_all_any_and_strpos(
     repository: RagRepository,
     connection: RecordingConnection,
@@ -1872,7 +1894,11 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
         "rights_status": "unknown",
     }
     call = connection.calls[-1]
-    assert call.params == (EXPECTED_RELEASE, "1978_ZQ_001")
+    assert call.params == (
+        EXPECTED_RELEASE,
+        ["1978_ZQ_001"],
+        ["1978_ZQ_001"],
+    )
     assert "quality_status" in call.sql
     assert "machine_passed" in call.sql
     assert "manual_approved" in call.sql
@@ -1883,6 +1909,72 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     assert "payload ->> 'rights_status' AS rights_status" in call.sql
     assert "payload ->> 'rights_status' = 'unknown'" in call.sql
     assert "COALESCE" not in call.sql
+
+
+def test_approved_poster_batch_is_ordered_bounded_and_endpoint_shared(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    first = (
+        "poster:1978_ZQ_001:v1",
+        "1978_ZQ_001",
+        "assets/posters/derived/1978_ZQ_001.webp",
+        "a" * 64,
+        "d" * 64,
+        38140,
+        "image/webp",
+        "machine_passed",
+        "unknown",
+    )
+    second = (
+        "poster:1982_ZJPD_001:v1",
+        "1982_ZJPD_001",
+        "assets/posters/derived/1982_ZJPD_001.webp",
+        "b" * 64,
+        "e" * 64,
+        40000,
+        "image/webp",
+        "manual_approved",
+        "unknown",
+    )
+    connection.poster_rows = [first, second]
+
+    assets = repository.get_approved_poster_assets(
+        EXPECTED_RELEASE, ("1978_ZQ_001", "1982_ZJPD_001")
+    )
+
+    assert tuple(assets) == ("1978_ZQ_001", "1982_ZJPD_001")
+    assert assets["1978_ZQ_001"]["derived_content_sha256"] == "d" * 64
+    call = connection.calls[-1]
+    assert call.params == (
+        EXPECTED_RELEASE,
+        ["1978_ZQ_001", "1982_ZJPD_001"],
+        ["1978_ZQ_001", "1982_ZJPD_001"],
+    )
+    assert "JOIN rag_releases" in call.sql
+    assert "release.status = 'active'" in call.sql
+    assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
+    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+
+    connection.poster_rows = [first]
+    assert repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001") == assets[
+        "1978_ZQ_001"
+    ]
+
+
+@pytest.mark.parametrize(
+    "movie_ids",
+    [
+        (),
+        ("1978_ZQ_001", "1978_ZQ_001"),
+        ("../secret",),
+        tuple(f"2000_MOVIE_{index:03d}" for index in range(9)),
+    ],
+)
+def test_approved_poster_batch_rejects_invalid_or_unbounded_ids(
+    repository: RagRepository, movie_ids: tuple[str, ...]
+) -> None:
+    with pytest.raises(RagDatabaseError, match="poster lookup"):
+        repository.get_approved_poster_assets(EXPECTED_RELEASE, movie_ids)
 
 
 @dataclass(frozen=True)
@@ -1928,6 +2020,7 @@ class RecordingConnection:
     facet_rows: list[tuple[object, ...]] = field(default_factory=list)
     facet_stats_row: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
     poster_row: tuple[object, ...] | None = None
+    poster_rows: list[tuple[object, ...]] = field(default_factory=list)
     rolled_back: bool = False
     fail_next_execute: bool = False
     release_status: str = "loading"
@@ -2057,6 +2150,10 @@ class RecordingCursor:
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "ORDER BY array_position" in self.sql and "FROM media_assets AS asset" in self.sql:
+            if self.connection.poster_rows:
+                return self.connection.poster_rows
+            return [self.connection.poster_row] if self.connection.poster_row is not None else []
         if "credit_tokens AS" in self.sql:
             return self.connection.person_rows
         if "WITH persisted_records AS" in self.sql:

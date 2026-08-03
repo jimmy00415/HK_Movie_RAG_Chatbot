@@ -523,6 +523,10 @@ class QueryRepository(Protocol):
         plan: RecommendationPlan,
     ) -> RecommendationSearch: ...
 
+    def get_approved_poster_assets(
+        self, release_id: str, movie_ids: tuple[str, ...]
+    ) -> Mapping[str, Mapping[str, object]]: ...
+
 
 class QueryReleaseState(Protocol):
     """Minimum active-release contract needed before query embedding."""
@@ -764,6 +768,9 @@ class QueryService:
                     evidence,
                     plan=deep_recommendation_plan,
                     total_matches=deep_search.total_matches,
+                    approved_poster_movie_ids=self._approved_poster_movie_ids(
+                        tuple(dict.fromkeys(item.movie_id for item in evidence))
+                    ),
                 )
             required_citation_ids = tuple(
                 passage.passage_id for passage in evidence
@@ -784,7 +791,7 @@ class QueryService:
             return ChatAnswer(
                 answer_markdown=answer_markdown,
                 citations=citations,
-                movies=_build_movie_cards(citations, evidence),
+                movies=self._authoritative_movie_cards(citations, evidence),
             )
         if recommendation_plan is not None:
             search_plan = recommendation_plan
@@ -833,7 +840,7 @@ class QueryService:
             return ChatAnswer(
                 answer_markdown=answer_markdown,
                 citations=citations,
-                movies=_build_movie_cards(citations, evidence),
+                movies=self._authoritative_movie_cards(citations, evidence),
             )
 
         records = self.repository.search(
@@ -880,7 +887,7 @@ class QueryService:
                     f"{markers}"
                 ),
                 citations=citations,
-                movies=_build_movie_cards(citations, blocked_evidence),
+                movies=self._authoritative_movie_cards(citations, blocked_evidence),
             )
 
         generated = self.generator.generate_grounded(
@@ -895,7 +902,47 @@ class QueryService:
         return ChatAnswer(
             answer_markdown=answer_markdown,
             citations=citations,
-            movies=_build_movie_cards(citations, evidence),
+            movies=self._authoritative_movie_cards(citations, evidence),
+        )
+
+    def _approved_poster_movie_ids(
+        self, movie_ids: tuple[str, ...]
+    ) -> frozenset[str]:
+        if not movie_ids:
+            return frozenset()
+        if len(movie_ids) > _MAX_PASSAGES or len(set(movie_ids)) != len(movie_ids):
+            raise GroundingError("poster authority request is invalid")
+        try:
+            assets = self.repository.get_approved_poster_assets(
+                self.release_id, movie_ids
+            )
+        except RagDatabaseError as exc:
+            raise GroundingError("poster authority is unavailable") from exc
+        if not isinstance(assets, Mapping):
+            raise GroundingError("poster authority response is invalid")
+        approved: set[str] = set()
+        for movie_id, asset in assets.items():
+            if (
+                movie_id not in movie_ids
+                or movie_id in approved
+                or not isinstance(asset, Mapping)
+                or asset.get("movie_id") != movie_id
+            ):
+                raise GroundingError("poster authority response is invalid")
+            approved.add(movie_id)
+        return frozenset(approved)
+
+    def _authoritative_movie_cards(
+        self,
+        citations: Sequence[Citation],
+        evidence: Sequence[EvidencePassage],
+    ) -> tuple[MovieCard, ...]:
+        movie_ids = tuple(dict.fromkeys(citation.movie_id for citation in citations))
+        approved = self._approved_poster_movie_ids(movie_ids)
+        return _build_movie_cards(
+            citations,
+            evidence,
+            approved_poster_movie_ids=approved,
         )
 
 
@@ -1161,6 +1208,17 @@ def _selected_recommendation_evidence(
             raise GroundingError(
                 "person-qualified search returned an unrelated movie"
             )
+        if not _recommendation_evidence_matches_plan(
+            passage.movie_id, passage.movie, plan
+        ):
+            scope = (
+                "scoped recommendation"
+                if plan.scope_label != "metadata"
+                else "recommendation"
+            )
+            raise GroundingError(
+                f"{scope} search returned a movie outside typed constraints"
+            )
         if passage.passage_id in seen_passages or passage.movie_id in seen_movies:
             continue
         seen_passages.add(passage.passage_id)
@@ -1217,7 +1275,9 @@ def _deterministic_scoped_recommendation(
             passage.source_kind != "movie_metadata"
             or _movie_text(passage.movie, "movie_id") != passage.movie_id
             or passage.movie_id in plan.excluded_movie_ids
-            or not _scoped_evidence_matches_common_constraints(passage.movie, plan)
+            or not _recommendation_evidence_matches_plan(
+                passage.movie_id, passage.movie, plan
+            )
         ):
             raise GroundingError("scoped recommendation evidence is invalid")
         title = _recommendation_evidence_title(passage)
@@ -1285,18 +1345,44 @@ def _validate_metadata_recommendation_scope(plan: RecommendationPlan) -> None:
         raise GroundingError("recommendation scope is invalid")
 
 
-def _scoped_evidence_matches_common_constraints(
-    movie: Mapping[str, object], plan: RecommendationPlan
+def _recommendation_evidence_matches_plan(
+    movie_id: str, movie: Mapping[str, object], plan: RecommendationPlan
 ) -> bool:
-    genre_tokens = _metadata_tokens(_movie_text(movie, "genre"))
-    if not set(plan.genres_all).issubset(genre_tokens):
+    if movie_id in plan.excluded_movie_ids:
         return False
-    if plan.genres_any and not set(plan.genres_any).intersection(genre_tokens):
+    genre_tokens = {
+        token.casefold() for token in _metadata_tokens(_movie_text(movie, "genre"))
+    }
+    genres_all = {genre.strip().casefold() for genre in plan.genres_all}
+    genres_any = {genre.strip().casefold() for genre in plan.genres_any}
+    if not genres_all and not genres_any:
+        genres_any = {genre.strip().casefold() for genre in plan.genres}
+    if not genres_all.issubset(genre_tokens):
+        return False
+    if genres_any and not genres_any.intersection(genre_tokens):
         return False
     if plan.tier is not None and _movie_text(movie, "tier") != plan.tier:
         return False
     if not _matches_person_constraint(movie, plan):
         return False
+    if plan.title_terms_any:
+        title_text = "\n".join(
+            (
+                _movie_text(movie, "chinese_title"),
+                _movie_text(movie, "english_title"),
+            )
+        ).casefold()
+        if not any(term.strip().casefold() in title_text for term in plan.title_terms_any):
+            return False
+    if plan.credit_group_id is not None:
+        authority = controlled_credit_group(plan.credit_group_id)
+        if authority != (plan.credit_role, plan.credit_exact_names):
+            return False
+        field = "director" if plan.credit_role == "director" else "cast"
+        if not set(plan.credit_exact_names).intersection(
+            _metadata_tokens(_movie_text(movie, field))
+        ):
+            return False
     if plan.year_from is None and plan.year_to is None:
         return True
     release_date = _movie_text(movie, "release_date")
@@ -1396,6 +1482,13 @@ def _deep_recommendation_plan(
         continuation=constraints.continuation,
         excluded_movie_ids=excluded_movie_ids,
         context_text=context_text,
+        genres_all=effective.genres_all,
+        genres_any=effective.genres_any,
+        title_terms_any=effective.title_terms_any,
+        credit_group_id=effective.credit_group_id,
+        credit_role=effective.credit_role,
+        credit_exact_names=effective.credit_exact_names,
+        scope_label=effective.scope_label,
     )
 
 
@@ -1422,8 +1515,12 @@ def _selected_deep_recommendation_evidence(
             raise GroundingError(
                 "deep recommendation evidence must be one PDF passage per movie"
             )
-        if not _matches_person_constraint(passage.movie, plan):
-            raise GroundingError("deep recommendation returned an unrelated person")
+        if not _recommendation_evidence_matches_plan(
+            passage.movie_id, passage.movie, plan
+        ):
+            raise GroundingError(
+                "deep recommendation returned a movie outside typed constraints"
+            )
         seen_passages.add(passage.passage_id)
         seen_movies.add(passage.movie_id)
         candidates.append(passage)
@@ -1466,6 +1563,7 @@ def _insufficient_deep_recommendation(
     *,
     plan: RecommendationPlan,
     total_matches: int,
+    approved_poster_movie_ids: frozenset[str],
 ) -> ChatAnswer:
     person_detail = _person_plan_label(plan)
     if not evidence:
@@ -1491,7 +1589,11 @@ def _insufficient_deep_recommendation(
             f"{plan.requested_count} 部；不會用其他電影或結構化資料補足。{markers}"
         ),
         citations=citations,
-        movies=_build_movie_cards(citations, evidence),
+        movies=_build_movie_cards(
+            citations,
+            evidence,
+            approved_poster_movie_ids=approved_poster_movie_ids,
+        ),
     )
 
 
@@ -1839,7 +1941,10 @@ def _build_citations(
 
 
 def _build_movie_cards(
-    citations: Sequence[Citation], evidence: Sequence[EvidencePassage]
+    citations: Sequence[Citation],
+    evidence: Sequence[EvidencePassage],
+    *,
+    approved_poster_movie_ids: frozenset[str] | None = None,
 ) -> tuple[MovieCard, ...]:
     cited_movie_ids = dict.fromkeys(citation.movie_id for citation in citations)
     cards: list[MovieCard] = []
@@ -1848,7 +1953,11 @@ def _build_movie_cards(
         if not movie_passages:
             raise GroundingError("citation movie record is unavailable")
         movie = movie_passages[0].movie
-        poster_available = any(passage.poster_available for passage in movie_passages)
+        poster_available = (
+            movie_id in approved_poster_movie_ids
+            if approved_poster_movie_ids is not None
+            else any(passage.poster_available for passage in movie_passages)
+        )
         tier = _movie_text(movie, "tier")
         pilot_movie = movie.get("pilot_movie")
         if tier not in {"S", "A", "B"} or not isinstance(pilot_movie, bool):

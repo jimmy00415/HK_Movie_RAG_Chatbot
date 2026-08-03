@@ -130,6 +130,34 @@ _TITLE_TERMS_ANY_PREDICATE = """
                           )
                       )
 """
+_APPROVED_POSTER_ASSET_PREDICATE = """
+                                 AND asset.asset_type = 'poster'
+                                 AND asset.is_primary
+                                 AND asset.derived_object_uri =
+                                     'assets/posters/derived/' || asset.movie_id || '.webp'
+                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
+                                 AND asset.derived_byte_length > 0
+                                 AND asset.derived_mime_type = 'image/webp'
+                                 AND asset.payload ->> 'quality_status'
+                                     IN ('machine_passed', 'manual_approved')
+                                 AND asset.payload ->> 'rights_status' = 'unknown'
+"""
+_POSTER_AVAILABLE_PREDICATE = f"""
+                           EXISTS (
+                               SELECT 1 FROM media_assets AS asset
+                               WHERE asset.release_id = chunk.release_id
+                                 AND asset.movie_id = chunk.movie_id
+                                 {_APPROVED_POSTER_ASSET_PREDICATE}
+                           )
+"""
+_RELEASE_YEAR_LATERAL_SQL = r"""
+                    CROSS JOIN LATERAL (
+                        SELECT CASE
+                            WHEN movie.payload ->> 'release_date' ~ '^\d{4}-\d{2}-\d{2}$'
+                            THEN left(movie.payload ->> 'release_date', 4)::integer
+                        END AS release_year
+                    ) AS release_date
+"""
 
 
 def _broad_title_candidate_lateral_sql() -> tuple[str, tuple[object, ...]]:
@@ -1071,19 +1099,7 @@ class RagRepository:
                            chunk.page_number, chunk.document_id, document.source_filename,
                            movie.payload, facet.tier, facet.tier_reason, facet.human_review,
                            facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
-                           EXISTS (
-                               SELECT 1 FROM media_assets AS asset
-                               WHERE asset.release_id = chunk.release_id
-                                 AND asset.movie_id = chunk.movie_id
-                                 AND asset.asset_type = 'poster' AND asset.is_primary
-                                 AND asset.derived_object_uri =
-                                     'assets/posters/derived/' || asset.movie_id || '.webp'
-                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
-                                 AND asset.derived_byte_length > 0
-                                 AND asset.derived_mime_type = 'image/webp'
-                                 AND asset.payload ->> 'quality_status'
-                                     IN ('machine_passed', 'manual_approved')
-                           ) AS poster_available,
+                           {_POSTER_AVAILABLE_PREDICATE} AS poster_available,
                            chunk.embedding <=> %s::vector AS distance,
                            release_date.release_year
                     FROM document_chunks AS chunk
@@ -1097,12 +1113,7 @@ class RagRepository:
                       ON document.release_id = chunk.release_id
                      AND document.document_id = chunk.document_id
                      AND document.movie_id = chunk.movie_id
-                    CROSS JOIN LATERAL (
-                        SELECT CASE
-                            WHEN movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'
-                            THEN left(movie.payload ->> 'release_date', 4)::integer
-                        END AS release_year
-                    ) AS release_date
+                    {_RELEASE_YEAR_LATERAL_SQL}
                     WHERE chunk.release_id = %s AND chunk.passage_kind = 'pdf'
                       AND chunk.embedding IS NOT NULL
                       AND (%s::text IS NULL OR facet.tier = %s::text)
@@ -1179,19 +1190,7 @@ class RagRepository:
                            chunk.page_number, chunk.document_id, document.source_filename,
                            movie.payload, facet.tier, facet.tier_reason, facet.human_review,
                            facet.pilot_movie, facet.pilot_evidence, facet.content_sha256,
-                           EXISTS (
-                               SELECT 1 FROM media_assets AS asset
-                               WHERE asset.release_id = chunk.release_id
-                                 AND asset.movie_id = chunk.movie_id
-                                 AND asset.asset_type = 'poster' AND asset.is_primary
-                                 AND asset.derived_object_uri =
-                                     'assets/posters/derived/' || asset.movie_id || '.webp'
-                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
-                                 AND asset.derived_byte_length > 0
-                                 AND asset.derived_mime_type = 'image/webp'
-                                 AND asset.payload ->> 'quality_status'
-                                     IN ('machine_passed', 'manual_approved')
-                           ) AS poster_available,
+                           {_POSTER_AVAILABLE_PREDICATE} AS poster_available,
                            chunk.embedding <=> %s::vector AS distance,
                            release_date.release_year
                     FROM document_chunks AS chunk
@@ -1204,12 +1203,7 @@ class RagRepository:
                     LEFT JOIN movie_documents AS document
                       ON document.release_id = chunk.release_id
                      AND document.document_id = chunk.document_id
-                    CROSS JOIN LATERAL (
-                        SELECT CASE
-                            WHEN movie.payload ->> 'release_date' ~ '^\\d{4}-\\d{2}-\\d{2}$'
-                            THEN left(movie.payload ->> 'release_date', 4)::integer
-                        END AS release_year
-                    ) AS release_date
+                    {_RELEASE_YEAR_LATERAL_SQL}
                     WHERE chunk.release_id = %s AND chunk.passage_kind = 'metadata'
                       AND chunk.embedding IS NOT NULL
                       AND (%s::text IS NULL OR facet.tier = %s::text)
@@ -1434,7 +1428,7 @@ class RagRepository:
                 raise RagDatabaseError("active release query embedding contract changed")
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
-                """
+                f"""
                 WITH query_input AS (
                     SELECT %s::vector AS query_embedding,
                            %s::text[] AS target_movie_ids
@@ -1447,21 +1441,7 @@ class RagRepository:
                                'pilot_movie', facet.pilot_movie,
                                'pilot_evidence', facet.pilot_evidence
                            ) AS payload,
-                           EXISTS (
-                               SELECT 1
-                               FROM media_assets AS asset
-                               WHERE asset.release_id = chunk.release_id
-                                 AND asset.movie_id = chunk.movie_id
-                                 AND asset.asset_type = 'poster'
-                                 AND asset.is_primary
-                                 AND asset.derived_object_uri =
-                                     'assets/posters/derived/' || asset.movie_id || '.webp'
-                                 AND asset.derived_content_sha256 ~ '^[0-9a-f]{64}$'
-                                 AND asset.derived_byte_length > 0
-                                 AND asset.derived_mime_type = 'image/webp'
-                                 AND asset.payload ->> 'quality_status'
-                                     IN ('machine_passed', 'manual_approved')
-                           ) AS poster_available,
+                           {_POSTER_AVAILABLE_PREDICATE} AS poster_available,
                            CASE
                                WHEN chunk.movie_id = ANY(query_input.target_movie_ids)
                                THEN array_position(query_input.target_movie_ids, chunk.movie_id)
@@ -1526,44 +1506,64 @@ class RagRepository:
             )
         return results
 
-    def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
+    def get_approved_poster_assets(
+        self, release_id: str, movie_ids: Sequence[str]
+    ) -> dict[str, dict[str, object]]:
+        requested = tuple(movie_ids)
+        if (
+            not requested
+            or len(requested) > _MAX_TARGET_MOVIE_IDS
+            or len(set(requested)) != len(requested)
+            or any(
+                not isinstance(movie_id, str)
+                or _MOVIE_ID.fullmatch(movie_id) is None
+                for movie_id in requested
+            )
+        ):
+            raise RagDatabaseError("poster lookup movie IDs are invalid")
         with self._cursor() as cursor:
             cursor.execute(
-                """
-                SELECT asset_id, movie_id, derived_object_uri, content_sha256,
-                       derived_content_sha256, derived_byte_length, derived_mime_type,
-                       payload ->> 'quality_status' AS quality_status,
-                       payload ->> 'rights_status' AS rights_status
-                FROM media_assets
-                WHERE release_id = %s AND movie_id = %s
-                      AND asset_type = 'poster' AND is_primary
-                      AND derived_object_uri =
-                          'assets/posters/derived/' || movie_id || '.webp'
-                      AND derived_content_sha256 ~ '^[0-9a-f]{64}$'
-                      AND derived_byte_length > 0
-                      AND derived_mime_type = 'image/webp'
-                      AND payload ->> 'quality_status'
-                          IN ('machine_passed', 'manual_approved')
-                      AND payload ->> 'rights_status' = 'unknown'
+                f"""
+                SELECT asset.asset_id, asset.movie_id, asset.derived_object_uri,
+                       asset.content_sha256, asset.derived_content_sha256,
+                       asset.derived_byte_length, asset.derived_mime_type,
+                       asset.payload ->> 'quality_status' AS quality_status,
+                       asset.payload ->> 'rights_status' AS rights_status
+                FROM media_assets AS asset
+                JOIN rag_releases AS release
+                  ON release.release_id = asset.release_id AND release.status = 'active'
+                WHERE asset.release_id = %s
+                      AND asset.movie_id = ANY(%s::text[])
+                      {_APPROVED_POSTER_ASSET_PREDICATE}
+                ORDER BY array_position(%s::text[], asset.movie_id)
                 """,
-                (release_id, movie_id),
+                (release_id, list(requested), list(requested)),
             )
-            row = cursor.fetchone()
-        if row is None:
-            return None
-        if len(row) != 9:
-            raise RagDatabaseError("poster asset record is invalid")
-        return {
-            "asset_id": row[0],
-            "movie_id": row[1],
-            "derived_object_uri": row[2],
-            "content_sha256": row[3],
-            "derived_content_sha256": row[4],
-            "derived_byte_length": row[5],
-            "derived_mime_type": row[6],
-            "quality_status": row[7],
-            "rights_status": row[8],
-        }
+            rows = cursor.fetchall()
+        assets: dict[str, dict[str, object]] = {}
+        for row in rows:
+            if (
+                len(row) != 9
+                or not isinstance(row[1], str)
+                or row[1] not in requested
+                or row[1] in assets
+            ):
+                raise RagDatabaseError("poster asset record is invalid")
+            assets[row[1]] = {
+                "asset_id": row[0],
+                "movie_id": row[1],
+                "derived_object_uri": row[2],
+                "content_sha256": row[3],
+                "derived_content_sha256": row[4],
+                "derived_byte_length": row[5],
+                "derived_mime_type": row[6],
+                "quality_status": row[7],
+                "rights_status": row[8],
+            }
+        return assets
+
+    def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
+        return self.get_approved_poster_assets(release_id, (movie_id,)).get(movie_id)
 
     def poster_fleet_rows(self, release_id: str) -> list[dict[str, object]]:
         """Read every release-scoped primary poster state in one SQL query."""
