@@ -144,6 +144,12 @@ bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
 bundle_dir = pathlib.Path(os.environ["FAKE_BUNDLE_DIR"])
 manifest_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_release_manifest.json"
 bundle_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
+new_revision = "hk-movie-rag-demo-00006-new"
+default_revision = "hk-movie-rag-demo-00001-test"
+old_revision = "hk-movie-rag-demo-00004-old"
+immutable_image = (
+    "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + "a" * 64
+)
 
 def object_value(uri):
     local = bundle_dir / ("rag_release_manifest.json" if uri == manifest_uri else "rag_bundle.jsonl")
@@ -355,18 +361,70 @@ elif key[:2] == ("run", "deploy"):
         ):
             require_separate_argv(flag)
     value = {}
+elif key[:3] == ("run", "services", "update-traffic"):
+    value = {}
 elif key[:3] == ("run", "services", "describe"):
     annotations = {"run.googleapis.com/invoker-iam-disabled": "true"}
     if scenario == "service-annotation-false":
         annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
     elif scenario == "service-annotation-missing":
         annotations = {}
+    traffic_updated = any(
+        event["tool"] == "gcloud"
+        and event["args"][:4]
+        == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+        and "--to-latest" in event["args"]
+        for event in prior
+    )
+    if scenario == "pinned-old-traffic" and not traffic_updated:
+        latest_created = new_revision
+        latest_ready = "hk-movie-rag-demo-00005-stale"
+        traffic = [{"revisionName": old_revision, "percent": 100}]
+    else:
+        latest_created = new_revision if scenario.startswith("service-") else default_revision
+        latest_ready = latest_created
+        traffic = [{"revisionName": latest_ready, "percent": 100}]
+    if scenario == "pinned-old-traffic" and traffic_updated:
+        latest_created = new_revision
+        latest_ready = new_revision
+        traffic = [{"revisionName": new_revision, "percent": 100}]
+    elif scenario == "service-latest-mismatch":
+        latest_created = new_revision
+        latest_ready = "hk-movie-rag-demo-00005-stale"
+        traffic = [{"revisionName": latest_created, "percent": 100}]
+    elif scenario == "service-traffic-old":
+        traffic = [{"revisionName": old_revision, "percent": 100}]
+    elif scenario == "service-traffic-split":
+        traffic = [
+            {"revisionName": latest_ready, "percent": 90},
+            {"revisionName": old_revision, "percent": 10},
+        ]
+    elif scenario == "service-traffic-tagged":
+        traffic = [{"revisionName": latest_ready, "percent": 100, "tag": "stable"}]
     value = {
         "metadata": {"annotations": annotations},
         "status": {
             "url": "https://hk-movie-rag-demo-abc-uc.a.run.app",
-            "latestReadyRevisionName": "hk-movie-rag-demo-00001-test",
+            "latestCreatedRevisionName": latest_created,
+            "latestReadyRevisionName": latest_ready,
+            "traffic": traffic,
         },
+    }
+elif key[:3] == ("run", "revisions", "describe"):
+    requested_revision = key[3]
+    revision_name = requested_revision
+    ready_status = "True"
+    image = immutable_image
+    if scenario == "revision-name-mismatch":
+        revision_name = old_revision
+    elif scenario == "revision-not-ready":
+        ready_status = "False"
+    elif scenario == "revision-image-mismatch":
+        image = image.replace("a" * 64, "b" * 64)
+    value = {
+        "metadata": {"name": revision_name},
+        "spec": {"containers": [{"image": image}]},
+        "status": {"conditions": [{"type": "Ready", "status": ready_status}]},
     }
 else:
     print(json.dumps({"unexpected": args}), file=sys.stderr)
@@ -724,6 +782,81 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     )
     assert prefixes.index(("run", "deploy", "hk-movie-rag-demo")) < prefixes.index(
         ("run", "services", "describe")
+    )
+
+
+def test_deploy_routes_pinned_old_traffic_to_new_ready_revision(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if deploy trusts stale ready state instead of serving the new revision."""
+    result, events = _run_apply(deploy_fixture, "pinned-old-traffic")
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["revision"] == "hk-movie-rag-demo-00006-new"
+
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    deploy_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    traffic_indexes = [
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+    ]
+    assert len(traffic_indexes) == 1
+    traffic_call = calls[traffic_indexes[0]]
+    assert traffic_call == [
+        "run",
+        "services",
+        "update-traffic",
+        "hk-movie-rag-demo",
+        "--to-latest",
+        "--region=us-central1",
+        "--project=motionexpaiweb",
+        "--quiet",
+    ]
+    service_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
+    )
+    revision_call = next(
+        call
+        for call in calls
+        if call[:4]
+        == ["run", "revisions", "describe", "hk-movie-rag-demo-00006-new"]
+    )
+    assert "--region=us-central1" in revision_call
+    assert "--project=motionexpaiweb" in revision_call
+    assert deploy_index < traffic_indexes[0] < service_index
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error_fragment"),
+    [
+        ("service-latest-mismatch", "latest created revision"),
+        ("service-traffic-old", "traffic"),
+        ("service-traffic-split", "traffic"),
+        ("service-traffic-tagged", "traffic"),
+        ("revision-name-mismatch", "revision identity"),
+        ("revision-not-ready", "not Ready"),
+        ("revision-image-mismatch", "immutable image"),
+    ],
+)
+def test_deploy_fails_closed_on_ambiguous_or_unserved_latest_revision(
+    deploy_fixture: dict[str, object], scenario: str, error_fragment: str
+) -> None:
+    """Breaks if final service and revision evidence can disagree with the deployment."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert error_fragment in result.stderr
+    assert not result.stdout.strip()
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    assert any(
+        call[:4] == ["run", "services", "update-traffic", "hk-movie-rag-demo"]
+        for call in calls
     )
 
 

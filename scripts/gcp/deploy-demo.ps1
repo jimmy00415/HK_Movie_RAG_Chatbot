@@ -989,13 +989,51 @@ $null = Invoke-Gcloud -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
+$null = Invoke-Gcloud -Arguments @(
+    'run', 'services', 'update-traffic', $service,
+    '--to-latest',
+    "--region=$Region",
+    "--project=$ProjectId",
+    '--quiet'
+)
 $serviceDescription = Invoke-GcloudJson -Arguments @(
     'run', 'services', 'describe', $service,
     "--region=$Region",
     "--project=$ProjectId"
 )
-$serviceUrl = $serviceDescription.status.url
-$revision = $serviceDescription.status.latestReadyRevisionName
+$serviceStatus = Get-ObjectProperty -Object $serviceDescription -Name 'status'
+$serviceUrl = Get-ObjectProperty -Object $serviceStatus -Name 'url'
+$latestCreatedRevision = Get-ObjectProperty `
+    -Object $serviceStatus `
+    -Name 'latestCreatedRevisionName'
+$latestReadyRevision = Get-ObjectProperty `
+    -Object $serviceStatus `
+    -Name 'latestReadyRevisionName'
+if (
+    $latestCreatedRevision -isnot [string] -or
+    [string]::IsNullOrWhiteSpace($latestCreatedRevision) -or
+    $latestReadyRevision -isnot [string] -or
+    $latestCreatedRevision -cne $latestReadyRevision
+) {
+    throw 'Cloud Run latest created revision is not the exact latest ready revision'
+}
+$revision = $latestCreatedRevision
+$traffic = @(Get-ObjectProperty -Object $serviceStatus -Name 'traffic')
+if ($traffic.Count -ne 1) {
+    throw 'Cloud Run service traffic is not one exact 100-percent revision'
+}
+$trafficRevision = Get-ObjectProperty -Object $traffic[0] -Name 'revisionName'
+$trafficPercent = Get-ObjectProperty -Object $traffic[0] -Name 'percent'
+$trafficTag = Get-ObjectProperty -Object $traffic[0] -Name 'tag'
+if (
+    $trafficRevision -isnot [string] -or
+    $trafficRevision -cne $revision -or
+    $trafficPercent -isnot [long] -or
+    $trafficPercent -ne 100 -or
+    -not [string]::IsNullOrWhiteSpace([string]$trafficTag)
+) {
+    throw 'Cloud Run service traffic is not one exact untagged 100-percent latest revision'
+}
 $serviceMetadata = Get-ObjectProperty -Object $serviceDescription -Name 'metadata'
 $serviceAnnotations = Get-ObjectProperty -Object $serviceMetadata -Name 'annotations'
 $invokerIamDisabled = Get-ObjectProperty `
@@ -1006,6 +1044,35 @@ if ($invokerIamDisabled -cne 'true') {
 }
 if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSpace($revision)) {
     throw 'Cloud Run service did not become ready with a usable HTTPS URL'
+}
+$revisionDescription = Invoke-GcloudJson -Arguments @(
+    'run', 'revisions', 'describe', $revision,
+    "--region=$Region",
+    "--project=$ProjectId"
+)
+$revisionMetadata = Get-ObjectProperty -Object $revisionDescription -Name 'metadata'
+$describedRevision = Get-ObjectProperty -Object $revisionMetadata -Name 'name'
+if ($describedRevision -isnot [string] -or $describedRevision -cne $revision) {
+    throw 'Cloud Run served revision identity does not match the exact latest revision'
+}
+$revisionStatus = Get-ObjectProperty -Object $revisionDescription -Name 'status'
+$readyConditions = @(
+    @(Get-ObjectProperty -Object $revisionStatus -Name 'conditions') |
+        Where-Object { (Get-ObjectProperty -Object $_ -Name 'type') -ceq 'Ready' }
+)
+if (
+    $readyConditions.Count -ne 1 -or
+    (Get-ObjectProperty -Object $readyConditions[0] -Name 'status') -cne 'True'
+) {
+    throw 'Cloud Run served revision is not Ready'
+}
+$revisionSpec = Get-ObjectProperty -Object $revisionDescription -Name 'spec'
+$revisionContainers = @(Get-ObjectProperty -Object $revisionSpec -Name 'containers')
+if (
+    $revisionContainers.Count -ne 1 -or
+    (Get-ObjectProperty -Object $revisionContainers[0] -Name 'image') -cne $immutableImage
+) {
+    throw 'Cloud Run served revision does not use the exact immutable image'
 }
 
 [ordered]@{
