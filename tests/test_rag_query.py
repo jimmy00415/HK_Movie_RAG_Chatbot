@@ -1271,8 +1271,11 @@ def test_exact_title_cannot_authorize_a_title_owned_non_movie_object() -> None:
     [
         "《英雄》小說講什麼？",
         "《英雄》這本小說講什麼？",
+        "《英雄》改編成的小說講什麼？",
+        "《英雄》相關的遊戲怎麼樣？",
         "《英雄》遊戲怎麼樣？",
         "1980_YX_001小說講什麼？",
+        "1980_YX_001改編的小說講什麼？",
     ],
 )
 def test_delimited_title_or_movie_id_cannot_authorize_a_following_nonmovie_object(
@@ -1305,7 +1308,13 @@ def test_delimited_title_or_movie_id_cannot_authorize_a_following_nonmovie_objec
 
 
 @pytest.mark.parametrize(
-    "question", ["《死亡遊戲》好看嗎？", "死亡遊戲怎麼樣？"]
+    "question",
+    [
+        "《死亡遊戲》好看嗎？",
+        "死亡遊戲怎麼樣？",
+        "推薦電影《死亡遊戲》",
+        "推薦《死亡遊戲》",
+    ],
 )
 def test_full_release_title_containing_nonmovie_word_remains_an_exact_target(
     question: str,
@@ -1326,6 +1335,124 @@ def test_full_release_title_containing_nonmovie_word_remains_an_exact_target(
     assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
     assert repository.calls[0]["target_movie_ids"] == ("1978_SWYX_001",)
     assert result.movies[0].movie_id == "1978_SWYX_001"
+
+
+def test_collective_identity_residual_masks_every_movie_in_comparison() -> None:
+    passages = [
+        _passage(
+            "metadata:1978_SWYX_001",
+            "1978_SWYX_001",
+            chinese_title="死亡遊戲",
+            english_title="Game of Death",
+        ),
+        _passage(
+            "metadata:1978_ZQ_001",
+            "1978_ZQ_001",
+            chinese_title="醉拳",
+            english_title="Drunken Master",
+        ),
+    ]
+    evidence = tuple(_evidence_from_record(passage) for passage in passages)
+
+    assert _exact_target_movie_ids("比較《死亡遊戲》和《醉拳》", evidence) == (
+        "1978_SWYX_001",
+        "1978_ZQ_001",
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "movie_id", "chinese_title", "english_title"),
+    [
+        (
+            "recommend Lung Fung Restaurant",
+            "1990_LFR_001",
+            "龍鳳茶樓",
+            "Lung Fung Restaurant",
+        ),
+        (
+            "recommend Love recipe",
+            "1994_LR_001",
+            "愛情食譜",
+            "Love recipe",
+        ),
+        ("推薦《音樂殭屍》", "1992_YYJS_001", "音樂殭屍", "The Musical Vampire"),
+    ],
+)
+def test_recommendation_object_words_inside_full_release_titles_are_masked(
+    question: str,
+    movie_id: str,
+    chinese_title: str,
+    english_title: str,
+) -> None:
+    passage = _passage(
+        f"metadata:{movie_id}",
+        movie_id,
+        chinese_title=chinese_title,
+        english_title=english_title,
+    )
+    evidence = (_evidence_from_record(passage),)
+
+    assert _exact_target_movie_ids(question, evidence) == (movie_id,)
+    service, repository, _, _ = _service([passage], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls[0]["target_movie_ids"] == (movie_id,)
+    assert result.movies[0].movie_id == movie_id
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "recommend a restaurant",
+        "recommend a song",
+        "recommend a recipe",
+    ],
+)
+def test_recommendation_nonmovie_objects_without_title_targets_fail_closed(
+    question: str,
+) -> None:
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_music_movie_recommendation_remains_in_domain() -> None:
+    service, repository, embedder, _ = _service([], "must not be used", ())
+
+    result = service.answer("推薦音樂電影")
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert len(repository.recommendation_calls) == 1
+    assert len(embedder.calls) == 1
+
+
+def test_person_semantics_cannot_authorize_a_nonmovie_game_request() -> None:
+    question = "推薦周星馳的電影遊戲"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.person_resolutions[question] = ("周星馳", None)
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.person_resolution_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize("question", ["英雄联盟怎麼玩？", "英雄聯盟怎麼玩？"])
@@ -3841,8 +3968,11 @@ def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase(
     [
         "《英雄》小說講什麼？",
         "《英雄》這本小說講什麼？",
+        "《英雄》改編成的小說講什麼？",
+        "《英雄》相關的遊戲怎麼樣？",
         "《英雄》遊戲怎麼樣？",
         "1980_YX_001小說講什麼？",
+        "1980_YX_001改編的小說講什麼？",
     ],
 )
 def test_repository_rejects_candidate_owned_nonmovie_object(question: str) -> None:
@@ -3855,7 +3985,13 @@ def test_repository_rejects_candidate_owned_nonmovie_object(question: str) -> No
 
 
 @pytest.mark.parametrize(
-    "question", ["《死亡遊戲》好看嗎？", "死亡遊戲怎麼樣？"]
+    "question",
+    [
+        "《死亡遊戲》好看嗎？",
+        "死亡遊戲怎麼樣？",
+        "推薦電影《死亡遊戲》",
+        "推薦《死亡遊戲》",
+    ],
 )
 def test_repository_preserves_full_title_containing_nonmovie_word(
     question: str,
@@ -3870,6 +4006,20 @@ def test_repository_preserves_full_title_containing_nonmovie_word(
     assert repository.resolve_explicit_movie_ids(RELEASE_ID, question) == (
         "1978_SWYX_001",
     )
+
+
+def test_repository_collectively_masks_all_comparison_title_candidates() -> None:
+    connection = _SearchConnection(
+        explicit_target_rows=[
+            ("1978_SWYX_001", "死亡遊戲", "Game of Death", 3),
+            ("1978_ZQ_001", "醉拳", "Drunken Master", 12),
+        ]
+    )
+    repository = RagRepository(connection)
+
+    assert repository.resolve_explicit_movie_ids(
+        RELEASE_ID, "比較《死亡遊戲》和《醉拳》"
+    ) == ("1978_SWYX_001", "1978_ZQ_001")
 
 
 def test_repository_search_trusts_resolved_target_ids_without_wide_title_matching() -> None:

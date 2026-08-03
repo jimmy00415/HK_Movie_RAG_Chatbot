@@ -32,8 +32,10 @@ from .retrieval import (
     _question_constraints,
     explicit_movie_id_intent_position,
     explicit_title_intent_position,
+    has_explicit_nonmovie_object_term,
     normalize_query_text,
     plan_recommendation,
+    resolve_explicit_movie_identities,
 )
 
 _MAX_QUESTION_CHARACTERS = 1000
@@ -633,6 +635,12 @@ class QueryService:
         target_movie_ids = self.repository.resolve_explicit_movie_ids(
             self.release_id, normalized
         )
+        if not target_movie_ids and has_explicit_nonmovie_object_term(normalized):
+            return ChatAnswer(
+                answer_markdown=_DOMAIN_REJECTION,
+                citations=(),
+                movies=(),
+            )
         needs_target_clarification = False
         if not target_movie_ids:
             target_movie_ids, needs_target_clarification = _history_target_movie_ids(
@@ -1851,21 +1859,15 @@ def _present_metadata_fields(body: str) -> frozenset[str]:
 def _exact_target_movie_ids(
     question: str, evidence: Sequence[EvidencePassage]
 ) -> tuple[str, ...]:
-    targets: dict[str, int] = {}
-    for passage in evidence:
-        positions = [
-            position
-            for term, is_title in (
-                (passage.movie_id, False),
-                (_movie_text(passage.movie, "chinese_title"), True),
-                (_movie_text(passage.movie, "english_title"), True),
-            )
-            if term.strip()
-            and (position := _exact_term_position(question, term, is_title=is_title)) >= 0
-        ]
-        if positions:
-            targets[passage.movie_id] = min(targets.get(passage.movie_id, len(question)), *positions)
-    return tuple(movie_id for movie_id, _ in sorted(targets.items(), key=lambda item: item[1]))
+    candidates = tuple(
+        (
+            passage.movie_id,
+            _movie_text(passage.movie, "chinese_title"),
+            _movie_text(passage.movie, "english_title"),
+        )
+        for passage in evidence
+    )
+    return resolve_explicit_movie_identities(question, candidates)
 
 
 def _exact_term_position(question: str, term: str, *, is_title: bool) -> int:

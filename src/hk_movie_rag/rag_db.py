@@ -25,10 +25,9 @@ from .retrieval import (
     ResolvedPerson,
     credit_equivalence_key,
     credit_query_alias,
-    explicit_movie_id_intent_position,
-    explicit_title_intent_position,
     infer_person_role,
     normalize_query_text,
+    resolve_explicit_movie_identities,
     sql_title_normalization,
 )
 
@@ -1251,7 +1250,7 @@ class RagRepository:
                 ),
             )
             rows = cursor.fetchall()
-        matches: list[tuple[int, int, str]] = []
+        candidates: list[tuple[str, str, str]] = []
         for row in rows:
             if (
                 len(row) != 4
@@ -1264,23 +1263,10 @@ class RagRepository:
                 or row[3] < 1
             ):
                 raise RagDatabaseError("explicit target result is invalid")
-            positions = [
-                position
-                for position in (
-                    explicit_movie_id_intent_position(question, row[0]),
-                    explicit_title_intent_position(question, row[1]),
-                    explicit_title_intent_position(question, row[2]),
-                )
-                if position >= 0
-            ]
-            if positions:
-                matches.append(
-                    (min(positions), -max(len(row[1]), len(row[2])), row[0])
-                )
-        ordered_movie_ids = dict.fromkeys(
-            movie_id for _, _, movie_id in sorted(matches)
+            candidates.append((row[0], row[1], row[2]))
+        return resolve_explicit_movie_identities(
+            question, candidates, max_results=_MAX_TARGET_MOVIE_IDS
         )
-        return tuple(ordered_movie_ids)[:_MAX_TARGET_MOVIE_IDS]
 
     def search(
         self,

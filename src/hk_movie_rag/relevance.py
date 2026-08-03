@@ -106,21 +106,6 @@ _CREDIT_OR_METADATA_TERMS = (
 _UNAMBIGUOUS_OOD_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"(?:推薦|推荐|recommend|suggest).{0,32}(?:書|书|小說|小说|小説|book|novel)",
-        r"(?:推薦|推荐|recommend|suggest).{0,12}(?:歌|歌曲|song|music)",
-        r"(?:推薦|推荐|recommend|suggest).{0,16}(?:遊戲|游戏|video game|game)",
-        r"(?:推薦|推荐|recommend|suggest).{0,16}(?:餐廳|餐厅|restaurant)",
-        r"(?:這本|这本|一本|一部)\s*(?:小說|小说|小説|novel|book)",
-        (
-            r"(?:這部|这部|一款)\s*"
-            r"(?:遊戲|游戏|電子遊戲|电子游戏|電視劇|电视剧|劇集|剧集|"
-            r"video game|game|tv show|tv series)"
-        ),
-        (
-            r"(?:的|about\s+)(?:小說|小说|小説|遊戲|游戏|電視劇|电视剧|"
-            r"劇集|剧集|novel|book|video game|game|tv show|tv series)"
-            r"(?:的)?(?:劇情|剧情|plot|story)"
-        ),
         r"(?:今天|今日|明天|這週|这周).{0,8}(?:天氣|天气)",
         r"(?:天氣|天气).{0,8}(?:怎麼樣|怎么样|如何|預報|预报)",
         (
@@ -147,7 +132,6 @@ _UNAMBIGUOUS_OOD_PATTERNS = tuple(
         r"(?:制定|制訂|制订|make|create|build).{0,16}(?:健身|fitness|workout)",
         r"(?:健身|fitness|workout).{0,12}(?:計劃|计划|plan|routine|schedule)",
         r"(?:nba|足球|籃球|篮球|sports?\s+result|比賽結果|比赛结果)",
-        r"(?:give|make|write|推薦|推荐).{0,16}(?:食譜|食谱|recipe)",
         r"(?:菜|蛋|飯|饭|food).{0,8}(?:怎麼做|怎么做|how\s+to\s+(?:cook|make))",
         r"(?:怎麼做|怎么做|how\s+to\s+(?:cook|make)).{0,8}(?:菜|蛋|飯|饭|food)",
         r"(?:學好|学好|learn).{0,10}(?:粵語|粤语|cantonese|language)",
@@ -216,7 +200,7 @@ def has_static_movie_domain_signal(question: str) -> bool:
     if has_strong_out_of_domain_signal(normalized):
         return False
     explicit_non_movie_object = has_explicit_nonmovie_object_term(normalized)
-    if explicit_non_movie_object and not explicit_movie:
+    if explicit_non_movie_object:
         return False
     return bool(
         explicit_movie

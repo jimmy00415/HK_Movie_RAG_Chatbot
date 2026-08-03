@@ -600,6 +600,7 @@ def normalize_query_text(text: str) -> str:
 
 _TITLE_CONTEXT_TERMS = (
     *_MOVIE_WORDS,
+    *_RECOMMENDATION_WORDS,
     *_ACTOR_ROLE_WORDS,
     *_DIRECTOR_ROLE_WORDS,
     *_DEEP_ANALYSIS_WORDS,
@@ -742,6 +743,11 @@ _NONMOVIE_OBJECT_TERMS = (
     "剧集",
     "書",
     "书",
+    "歌曲",
+    "餐廳",
+    "餐厅",
+    "食譜",
+    "食谱",
     "video game",
     "tv series",
     "tv show",
@@ -749,24 +755,9 @@ _NONMOVIE_OBJECT_TERMS = (
     "series",
     "book",
     "game",
-)
-_NONMOVIE_SUFFIX_PADDING = " \t\r\n。！？!?，,、:：;；.()（）[]【】{}》」』"
-_NONMOVIE_CLASSIFIER_PREFIXES = (
-    "這本",
-    "这本",
-    "這部",
-    "这部",
-    "這款",
-    "这款",
-    "一本",
-    "一部",
-    "一款",
-    "another ",
-    "this ",
-    "that ",
-    "the ",
-    "an ",
-    "a ",
+    "restaurant",
+    "recipe",
+    "song",
 )
 
 
@@ -782,18 +773,13 @@ def has_explicit_nonmovie_object_term(question: str) -> bool:
 
 
 def explicit_movie_id_intent_position(question: str, movie_id: str) -> int:
-    """Resolve a bounded movie ID unless it owns a following non-movie object."""
+    """Resolve the first bounded occurrence of one governed movie ID."""
     normalized_question = normalize_title_text(normalize_query_text(question))
     normalized_movie_id = normalize_title_text(movie_id.strip())
     if not normalized_question or not normalized_movie_id:
         return -1
-    pattern = re.compile(
-        rf"(?<![a-z0-9_]){re.escape(normalized_movie_id)}(?![a-z0-9_])"
-    )
-    for match in pattern.finditer(normalized_question):
-        if not _followed_by_nonmovie_object(normalized_question, match.end()):
-            return match.start()
-    return -1
+    spans = _bounded_movie_id_spans(normalized_question, normalized_movie_id)
+    return spans[0][0] if spans else -1
 
 
 def explicit_title_intent_position(question: str, title: str) -> int:
@@ -808,22 +794,97 @@ def explicit_title_intent_position(question: str, title: str) -> int:
     normalized_title = normalize_title_text(title.strip())
     if not normalized_question.strip() or not normalized_title:
         return -1
+    spans = _explicit_title_spans(normalized_question, normalized_title)
+    return spans[0][0] if spans else -1
+
+
+def resolve_explicit_movie_identities(
+    question: str,
+    candidates: Sequence[tuple[str, str, str]],
+    *,
+    max_results: int = 8,
+) -> tuple[str, ...]:
+    """Resolve all explicit movie identities, then inspect only query residual.
+
+    Every accepted title and movie-ID span is masked before non-movie object
+    detection.  This preserves real titles such as ``死亡遊戲`` while rejecting
+    requests about a novel or game derived from another matched movie.
+    """
+    if (
+        not isinstance(question, str)
+        or not question.strip()
+        or not isinstance(max_results, int)
+        or isinstance(max_results, bool)
+        or max_results < 1
+    ):
+        return ()
+    normalized_question = normalize_title_text(normalize_query_text(question))
+    matches: list[tuple[int, int, str]] = []
+    identity_spans: list[tuple[int, int]] = []
+    for movie_id, chinese_title, english_title in candidates:
+        if not all(
+            isinstance(value, str)
+            for value in (movie_id, chinese_title, english_title)
+        ):
+            continue
+        spans = _bounded_movie_id_spans(
+            normalized_question, normalize_title_text(movie_id.strip())
+        )
+        for title in (chinese_title, english_title):
+            normalized_title = normalize_title_text(title.strip())
+            if normalized_title:
+                spans.extend(
+                    _explicit_title_spans(normalized_question, normalized_title)
+                )
+        if not spans:
+            continue
+        identity_spans.extend(spans)
+        matches.append(
+            (
+                min(start for start, _ in spans),
+                -max(len(chinese_title), len(english_title)),
+                movie_id,
+            )
+        )
+    if not matches:
+        return ()
+    residual = list(normalized_question)
+    for start, end in identity_spans:
+        residual[start:end] = " " * (end - start)
+    if _has_normalized_nonmovie_object_term("".join(residual)):
+        return ()
+    return tuple(
+        dict.fromkeys(movie_id for _, _, movie_id in sorted(matches))
+    )[:max_results]
+
+
+def _bounded_movie_id_spans(
+    normalized_question: str, normalized_movie_id: str
+) -> list[tuple[int, int]]:
+    if not normalized_movie_id:
+        return []
+    pattern = re.compile(
+        rf"(?<![a-z0-9_]){re.escape(normalized_movie_id)}(?![a-z0-9_])"
+    )
+    return [match.span() for match in pattern.finditer(normalized_question)]
+
+
+def _explicit_title_spans(
+    normalized_question: str, normalized_title: str
+) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     if normalized_question.strip(_TRIMMED_TITLE_PUNCTUATION) == normalized_title:
-        return max(0, normalized_question.find(normalized_title))
-    delimited_positions: list[int] = []
+        position = normalized_question.find(normalized_title)
+        if position >= 0:
+            spans.append((position, position + len(normalized_title)))
     for left, right in TITLE_DELIMITERS:
         delimited_title = f"{left}{normalized_title}{right}"
         start = 0
         while (position := normalized_question.find(delimited_title, start)) >= 0:
-            if not _followed_by_nonmovie_object(
-                normalized_question, position + len(delimited_title)
-            ):
-                delimited_positions.append(position)
+            spans.append((position, position + len(delimited_title)))
             start = position + 1
-    if delimited_positions:
-        return min(delimited_positions)
     if not _has_title_specific_context(normalized_question):
-        return -1
+        return sorted(set(spans))
     start = 0
     while (position := normalized_question.find(normalized_title, start)) >= 0:
         end = position + len(normalized_title)
@@ -839,14 +900,10 @@ def explicit_title_intent_position(question: str, title: str) -> int:
             or not _is_title_continuation_character(suffix[0])
             or any(suffix.startswith(term) for term in _TITLE_RIGHT_CONTEXT_PREFIXES)
         )
-        if (
-            left_safe
-            and right_safe
-            and not _followed_by_nonmovie_object(normalized_question, end)
-        ):
-            return position
+        if left_safe and right_safe:
+            spans.append((position, end))
         start = position + 1
-    return -1
+    return sorted(set(spans))
 
 
 def _has_title_specific_context(question: str) -> bool:
@@ -868,30 +925,11 @@ def _is_title_continuation_character(character: str) -> bool:
     )
 
 
-def _followed_by_nonmovie_object(text: str, end: int) -> bool:
-    suffix = text[end:].lstrip(_NONMOVIE_SUFFIX_PADDING)
-    if suffix.startswith("的"):
-        suffix = suffix[1:].lstrip(_NONMOVIE_SUFFIX_PADDING)
-    elif suffix.startswith("'s"):
-        suffix = suffix[2:].lstrip(_NONMOVIE_SUFFIX_PADDING)
-    for prefix in _NONMOVIE_CLASSIFIER_PREFIXES:
-        if suffix.startswith(prefix):
-            suffix = suffix[len(prefix) :].lstrip(_NONMOVIE_SUFFIX_PADDING)
-            break
-    for term in _NONMOVIE_OBJECT_TERMS:
-        normalized_term = term.casefold()
-        if not suffix.startswith(normalized_term):
-            continue
-        if normalized_term.isascii():
-            next_index = len(normalized_term)
-            if (
-                next_index < len(suffix)
-                and suffix[next_index].isascii()
-                and suffix[next_index].isalnum()
-            ):
-                continue
-        return True
-    return False
+def _has_normalized_nonmovie_object_term(normalized_question: str) -> bool:
+    return any(
+        _contains_alias(normalized_question, term.casefold())
+        for term in _NONMOVIE_OBJECT_TERMS
+    )
 
 
 def credit_query_alias(text: str) -> str:
