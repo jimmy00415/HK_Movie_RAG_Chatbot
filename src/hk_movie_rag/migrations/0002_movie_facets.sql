@@ -19,7 +19,7 @@ CREATE INDEX movie_facets_release_pilot ON movie_facets (release_id, pilot_movie
 
 CREATE FUNCTION reject_movie_facet_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW IS DISTINCT FROM OLD THEN
+    IF TG_OP = 'DELETE' OR NEW IS DISTINCT FROM OLD THEN
         RAISE EXCEPTION 'movie facet identity is immutable';
     END IF;
     RETURN NEW;
@@ -27,4 +27,5 @@ END;
 $$;
 
 CREATE TRIGGER movie_facets_immutable
-    BEFORE UPDATE ON movie_facets FOR EACH ROW EXECUTE FUNCTION reject_movie_facet_change();
+    BEFORE UPDATE OR DELETE ON movie_facets
+    FOR EACH ROW EXECUTE FUNCTION reject_movie_facet_change();

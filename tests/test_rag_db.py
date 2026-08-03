@@ -187,6 +187,7 @@ def test_facet_migration_has_a_release_movie_key_and_immutable_content() -> None
     assert "FOREIGN KEY (release_id, movie_id) REFERENCES movies" in migration
     assert "tier IN ('S', 'A', 'B')" in migration
     assert "CREATE TRIGGER movie_facets_immutable" in migration
+    assert "BEFORE UPDATE OR DELETE ON movie_facets" in migration
 
 
 def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
@@ -239,6 +240,41 @@ def test_reconcile_rejects_changed_facet_body_even_when_its_old_hash_is_reused(
 
     with pytest.raises(RagDatabaseError, match="facet content hash is invalid"):
         repository.reconcile_facets(EXPECTED_RELEASE, changed)
+
+
+def test_reconcile_binds_sql_null_for_non_pilot_and_canonical_json_for_pilot(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if Python None becomes JSONB null or pilot evidence loses canonical encoding."""
+    records = _facet_records()
+    missing_ids = {records[0]["movie_id"], records[-1]["movie_id"]}
+    connection.facet_rows = [
+        (
+            record["movie_id"],
+            record["content_sha256"],
+            record["tier"],
+            record["tier_reason"],
+            record["human_review"],
+            record["pilot_movie"],
+            record["pilot_evidence"],
+        )
+        for record in records
+        if record["movie_id"] not in missing_ids
+    ]
+
+    repository.reconcile_facets(EXPECTED_RELEASE, records)
+
+    inserts = [call for call in connection.calls if "INSERT INTO movie_facets" in call.sql]
+    assert len(inserts) == 2
+    by_movie_id = {call.params[1]: call for call in inserts}
+    pilot_evidence = records[0]["pilot_evidence"]
+    assert by_movie_id[records[0]["movie_id"]].params[-1] == json.dumps(
+        pilot_evidence,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    assert by_movie_id[records[-1]["movie_id"]].params[-1] is None
 
 
 def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
@@ -336,6 +372,181 @@ def test_ensure_schema_verifies_facet_columns_constraints_and_indexes(
     assert "pg_constraint" in readiness_query
     assert "movie_facets_release_tier" in readiness_query
     assert "movie_facets_release_pilot" in readiness_query
+    assert "database_trigger.tgtype" in readiness_query
+
+
+def test_ensure_schema_upgrades_a_pre_0002_database_without_missing_regclass_cast(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if catalog readiness casts an absent facet table before running 0002."""
+    connection.facets_exists = False
+    connection.facets_ready = False
+    connection.reject_missing_facet_regclass_cast = True
+
+    repository.ensure_schema()
+
+    assert connection.facets_exists is True
+    assert connection.facets_ready is True
+    assert len([call for call in connection.calls if "to_regclass" in call.sql]) == 2
+    assert any("CREATE TABLE movie_facets" in call.sql for call in connection.calls)
+    assert all("'public.movie_facets'::regclass" not in call.sql for call in connection.calls)
+
+
+def test_active_bundle_comparison_rejects_one_changed_non_facet_record(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if an active upgrade accepts matching counts with changed persisted content."""
+    movie = {"record_kind": "movie", "movie_id": "movie-1", "chinese_title": "原片名"}
+    passage = {
+        "record_kind": "passage",
+        "passage_id": "metadata:movie-1",
+        "movie_id": "movie-1",
+        "passage_kind": "metadata",
+        "page_number": 0,
+        "body": "original body",
+        "content_sha256": "b" * 64,
+    }
+    movie_payload = json.dumps(movie, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    connection.release_status = "active"
+    connection.active_bundle_rows = [
+        (
+            "movie",
+            "movie-1",
+            {
+                "movie_id": "movie-1",
+                "payload_sha256": hashlib.sha256(movie_payload.encode()).hexdigest(),
+                "payload": movie,
+            },
+        ),
+        (
+            "passage",
+            "metadata:movie-1",
+            {
+                "passage_id": "metadata:movie-1",
+                "movie_id": "movie-1",
+                "document_id": None,
+                "passage_kind": "metadata",
+                "page_number": 0,
+                "body": "tampered body",
+                "content_sha256": "b" * 64,
+            },
+        ),
+    ]
+
+    with pytest.raises(RagDatabaseError, match="active bundle content conflict"):
+        repository.assert_active_bundle_matches(EXPECTED_RELEASE, (movie, passage))
+
+    assert any("UNION ALL" in call.sql for call in connection.calls)
+
+
+def test_active_bundle_comparison_accepts_exact_movie_document_chunk_and_poster(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if the exact verified active bundle cannot pass the pre-facet upgrade gate."""
+    movie = {"record_kind": "movie", "movie_id": "movie-1", "chinese_title": "原片名"}
+    poster = {
+        "record_kind": "poster",
+        "asset_id": "poster:movie-1:v1",
+        "movie_id": "movie-1",
+        "asset_type": "poster",
+        "is_primary": True,
+        "quality_status": "missing",
+        "content_sha256": "",
+        "original_object_uri": "",
+        "derived_object_uri": "",
+    }
+    document = {
+        "record_kind": "document",
+        "document_id": "doc-1",
+        "movie_id": "movie-1",
+        "source_sha256": "c" * 64,
+        "source_filename": "source.pdf",
+        "rights_status": "restricted",
+        "quality_status": "verified",
+    }
+    passage = {
+        "record_kind": "passage",
+        "passage_id": "pdf:doc-1:p1",
+        "movie_id": "movie-1",
+        "document_id": "doc-1",
+        "passage_kind": "pdf",
+        "page_number": 1,
+        "body": "verified body",
+        "content_sha256": "d" * 64,
+    }
+    movie_payload = json.dumps(movie, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    connection.release_status = "active"
+    connection.active_bundle_rows = [
+        (
+            "document",
+            "doc-1",
+            {
+                "document_id": "doc-1",
+                "movie_id": "movie-1",
+                "content_sha256": "c" * 64,
+                "source_filename": "source.pdf",
+                "rights_status": "restricted",
+                "quality_status": "verified",
+                "payload": document,
+            },
+        ),
+        (
+            "movie",
+            "movie-1",
+            {
+                "movie_id": "movie-1",
+                "payload_sha256": hashlib.sha256(movie_payload.encode()).hexdigest(),
+                "payload": movie,
+            },
+        ),
+        (
+            "passage",
+            "pdf:doc-1:p1",
+            {
+                "passage_id": "pdf:doc-1:p1",
+                "movie_id": "movie-1",
+                "document_id": "doc-1",
+                "passage_kind": "pdf",
+                "page_number": 1,
+                "body": "verified body",
+                "content_sha256": "d" * 64,
+            },
+        ),
+        (
+            "poster",
+            "poster:movie-1:v1",
+            {
+                "asset_id": "poster:movie-1:v1",
+                "movie_id": "movie-1",
+                "asset_type": "poster",
+                "content_sha256": "",
+                "original_object_uri": "",
+                "derived_object_uri": "",
+                "derived_content_sha256": "",
+                "derived_byte_length": None,
+                "derived_mime_type": "",
+                "is_primary": True,
+                "payload": poster,
+            },
+        ),
+    ]
+
+    repository.assert_active_bundle_matches(
+        EXPECTED_RELEASE, (movie, poster, document, passage)
+    )
+
+
+def test_recommendation_search_fails_before_join_when_facet_health_is_not_exact(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a facet join silently narrows recommendations after one row disappears."""
+    connection.facet_stats_row = (4657, 50, 313, 4294, 24)
+    plan = RecommendationPlan(3, ("喜劇",), None, None, None, False, False, (), "喜劇")
+
+    with pytest.raises(RagDatabaseError, match="facets: expected 4658, got 4657"):
+        repository.search_recommendations(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    assert not any("WITH candidates AS" in call.sql for call in connection.calls)
 
 
 def test_settings_use_cloud_run_socket_and_do_not_echo_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -949,6 +1160,8 @@ class RecordingConnection:
     schema_exists: bool = True
     facets_exists: bool = True
     facets_ready: bool = True
+    reject_missing_facet_regclass_cast: bool = False
+    active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
     transactions: list[list[SqlCall]] = field(default_factory=list)
     _active_transaction: list[SqlCall] | None = None
 
@@ -985,10 +1198,22 @@ class RecordingCursor:
             raise RuntimeError("postgresql://rag_user:secret@localhost/rag")
         self.sql = sql
         self.params = params or ()
+        if (
+            self.connection.reject_missing_facet_regclass_cast
+            and not self.connection.facets_exists
+            and "'public.movie_facets'::regclass" in sql
+        ):
+            raise RuntimeError("relation public.movie_facets does not exist")
         call = SqlCall(sql, params or ())
         self.connection.calls.append(call)
         if self.connection._active_transaction is not None:
             self.connection._active_transaction.append(call)
+        if "CREATE TABLE movie_facets" in sql:
+            self.connection.facets_exists = True
+            self.connection.facets_ready = True
+        if "CREATE TABLE document_chunks" in sql:
+            self.connection.schema_exists = True
+            self.connection.schema_ready = True
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
@@ -1000,6 +1225,12 @@ class RecordingCursor:
             )
         if "FROM movie_facets" in self.sql and "COUNT(*) AS total" in self.sql:
             return self.connection.facet_stats_row
+        if "status = 'active'" in self.sql and "FOR SHARE" in self.sql:
+            return (
+                ("release",)
+                if self.connection.release_status == "active"
+                else None
+            )
         if "embedding_model" in self.sql and "COUNT(*)" in self.sql:
             return (
                 self.connection.release_status,
@@ -1033,6 +1264,8 @@ class RecordingCursor:
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "WITH persisted_records AS" in self.sql:
+            return self.connection.active_bundle_rows
         if "FROM movie_facets" in self.sql and "content_sha256" in self.sql:
             return self.connection.facet_rows
         if "FROM ranked" in self.sql:

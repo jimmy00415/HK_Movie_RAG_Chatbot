@@ -1,0 +1,118 @@
+"""Focused behavioral regressions for conversational recommendation planning."""
+
+from __future__ import annotations
+
+import pytest
+
+from hk_movie_rag.retrieval import ConversationExchange, plan_recommendation
+
+
+def test_english_movie_count_and_bare_from_year_are_bounded_constraints() -> None:
+    """Breaks if English count/year wording silently falls back to planner defaults."""
+    plan = plan_recommendation("recommend 3 action movies from 2010", ())
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("動作",)
+    assert (plan.year_from, plan.year_to) == (2010, None)
+
+
+@pytest.mark.parametrize(
+    ("genre", "canonical"),
+    [
+        ("愛情", "愛情"),
+        ("傳記", "傳記"),
+        ("動畫", "動畫"),
+        ("動作", "動作"),
+        ("犯罪", "犯罪"),
+        ("歌舞", "歌舞"),
+        ("功夫", "功夫"),
+        ("怪獸", "怪獸"),
+        ("黑色電影", "黑色電影"),
+        ("夥伴", "夥伴"),
+        ("紀錄片", "紀錄片"),
+        ("家庭", "家庭"),
+        ("間諜", "間諜"),
+        ("監獄", "監獄"),
+        ("驚慄", "驚慄"),
+        ("驚悚", "驚悚"),
+        ("劇情", "劇情"),
+        ("科幻", "科幻"),
+        ("恐怖", "恐怖"),
+        ("歷史", "歷史"),
+        ("冒險", "冒險"),
+        ("奇幻", "奇幻"),
+        ("青春", "青春"),
+        ("情色", "情色"),
+        ("武俠", "武俠"),
+        ("西部", "西部"),
+        ("喜劇", "喜劇"),
+        ("新聞", "新聞"),
+        ("懸疑", "懸疑"),
+        ("音樂", "音樂"),
+        ("運動", "運動"),
+        ("災難", "災難"),
+        ("戰爭", "戰爭"),
+    ],
+)
+def test_every_v12_release_genre_is_an_observable_structured_filter(
+    genre: str, canonical: str
+) -> None:
+    """Breaks if any canonical token in the governed v1.2 Release is omitted."""
+    plan = plan_recommendation(f"推薦一部{genre}電影", ())
+
+    assert plan is not None
+    assert plan.genres == (canonical,)
+
+
+@pytest.mark.parametrize(
+    ("alias", "canonical"),
+    [
+        ("功夫", "功夫"),
+        ("怪兽", "怪獸"),
+        ("黑色电影", "黑色電影"),
+        ("伙伴", "夥伴"),
+        ("间谍", "間諜"),
+        ("监狱", "監獄"),
+        ("惊栗", "驚慄"),
+        ("青春", "青春"),
+        ("情色", "情色"),
+        ("西部", "西部"),
+        ("新闻", "新聞"),
+        ("灾难", "災難"),
+        ("kung fu", "功夫"),
+        ("monster", "怪獸"),
+        ("film noir", "黑色電影"),
+        ("buddy", "夥伴"),
+        ("spy", "間諜"),
+        ("prison", "監獄"),
+        ("youth", "青春"),
+        ("erotic", "情色"),
+        ("western", "西部"),
+        ("news", "新聞"),
+        ("disaster", "災難"),
+    ],
+)
+def test_new_release_genres_accept_unambiguous_simplified_or_english_aliases(
+    alias: str, canonical: str
+) -> None:
+    """Breaks if common user wording cannot reach its governed Release token."""
+    plan = plan_recommendation(f"recommend {alias} movies", ())
+
+    assert plan is not None
+    assert plan.genres == (canonical,)
+
+
+def test_count_only_history_turn_updates_the_effective_continuation_count() -> None:
+    """Breaks if a chained count override is skipped while history is reconstructed."""
+    history = (
+        ConversationExchange("推薦3部喜劇", "第一輪。", ("a", "b", "c")),
+        ConversationExchange("再来2部", "第二輪。", ("d", "e")),
+    )
+
+    plan = plan_recommendation("还有别的吗", history)
+
+    assert plan is not None
+    assert plan.requested_count == 2
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("a", "b", "c", "d", "e")

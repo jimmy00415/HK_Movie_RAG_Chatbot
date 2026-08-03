@@ -33,6 +33,10 @@ class IngestionRepository(Protocol):
 
     def release_state(self, release_id: str) -> ReleaseState: ...
 
+    def assert_active_bundle_matches(
+        self, release_id: str, records: Iterable[Mapping[str, object]]
+    ) -> None: ...
+
     def upsert_bundle_records(
         self, release_id: str, records: Iterable[Mapping[str, object]]
     ) -> None: ...
@@ -149,13 +153,17 @@ def ingest_bundle(
         try:
             existing_state = repository.release_state(bundle.rag_release_id)
             _assert_release_matches_bundle(bundle, existing_state)
+            if (
+                existing_state.status != "active"
+                or existing_state.embeddings != expected_passages
+            ):
+                raise ValueError("active release state does not match bundle")
+            repository.assert_active_bundle_matches(
+                bundle.rag_release_id,
+                bundle.iter_records(),
+            )
         except (RagDatabaseError, ValueError) as exc:
             raise IngestionError("existing active release precondition failed") from exc
-        if (
-            existing_state.status != "active"
-            or existing_state.embeddings != expected_passages
-        ):
-            raise IngestionError("existing active release precondition failed")
     try:
         release_id = repository.begin_release(bundle)
         state = repository.release_state(release_id)

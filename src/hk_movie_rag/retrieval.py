@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 _DEFAULT_RECOMMENDATION_COUNT = 5
 _MAX_RECOMMENDATION_COUNT = 8
+# Canonical keys are the 33 distinct genre tokens in the governed v1.2 Release.
 _GENRE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("喜劇", ("喜劇", "喜剧", "comedy", "comedies")),
     ("劇情", ("劇情", "剧情", "drama")),
@@ -28,10 +29,20 @@ _GENRE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("歷史", ("歷史", "历史", "history", "historical")),
     ("傳記", ("傳記", "传记", "biography", "biographical")),
     ("武俠", ("武俠", "武侠", "wuxia")),
-    ("古裝", ("古裝", "古装", "costume")),
     ("運動", ("運動", "运动", "sport", "sports")),
     ("紀錄片", ("紀錄片", "纪录片", "documentary")),
-    ("短片", ("短片", "short film")),
+    ("功夫", ("功夫", "kung fu", "kung-fu")),
+    ("怪獸", ("怪獸", "怪兽", "monster", "monster movie", "monster movies")),
+    ("黑色電影", ("黑色電影", "黑色电影", "film noir", "film-noir", "noir")),
+    ("夥伴", ("夥伴", "伙伴", "buddy", "buddy movie", "buddy movies")),
+    ("間諜", ("間諜", "间谍", "spy", "espionage")),
+    ("監獄", ("監獄", "监狱", "prison")),
+    ("驚慄", ("驚慄", "惊栗")),
+    ("青春", ("青春", "youth")),
+    ("情色", ("情色", "erotic")),
+    ("西部", ("西部", "western")),
+    ("新聞", ("新聞", "新闻", "news")),
+    ("災難", ("災難", "灾难", "disaster")),
 )
 _RECOMMENDATION_WORDS = (
     "推薦",
@@ -100,6 +111,8 @@ _DEEP_ANALYSIS_WORDS = (
     "表達",
     "表达",
     "手法",
+    "動作設計",
+    "动作设计",
 )
 _DEEP_ANALYSIS_ENGLISH_ALIASES = (
     "theme",
@@ -130,9 +143,22 @@ _DEEP_ANALYSIS_ENGLISH_ALIASES = (
     "mise-en-scène",
     "mise-en-scene",
     "filmmaking style",
+    "action design",
+    "action choreography",
+    "fight choreography",
+    "stunt choreography",
 )
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
+)
+_ENGLISH_COUNT_PATTERNS = (
+    re.compile(
+        r"(?i)(?<![a-z0-9])(?:recommend|suggest|list)\s+(?:me\s+)?"
+        r"(?P<count>\d{1,3})(?!\d)"
+    ),
+    re.compile(
+        r"(?i)(?<![a-z0-9])(?P<count>\d{1,3})\s*(?:movies?|films?)(?![a-z0-9])"
+    ),
 )
 _TIER_PATTERN = re.compile(
     r"(?i)(?<![a-z0-9])(?P<tier>[sab])\s*(?:級|级|[- ]?tier)(?![a-z])"
@@ -140,6 +166,7 @@ _TIER_PATTERN = re.compile(
 _AFTER_YEAR_PATTERNS = (
     re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年?\s*(?:以後|以后|之後|之后|起)"),
     re.compile(r"(?i)(?:after|since)\s*(?P<year>(?:18|19|20)\d{2})"),
+    re.compile(r"(?i)(?<![a-z0-9])from\s+(?P<year>(?:18|19|20)\d{2})(?!\d)"),
     re.compile(r"(?i)(?P<year>(?:18|19|20)\d{2})\s*(?:and|or)\s*later"),
 )
 _BEFORE_YEAR_PATTERNS = (
@@ -240,7 +267,6 @@ class _QuestionConstraints:
     diversify_decades: bool
     continuation: bool
     recommendation_intent: bool
-    explicit_recommendation: bool
     deep_analysis_intent: bool
 
 
@@ -253,7 +279,7 @@ def plan_recommendation(
         return None
     bounded_history = tuple(history)[-4:]
     current = _question_constraints(normalized)
-    if current.deep_analysis_intent and not current.explicit_recommendation:
+    if current.deep_analysis_intent:
         return None
     previous = (
         _effective_recommendation_constraints(bounded_history)
@@ -300,9 +326,13 @@ def _effective_recommendation_constraints(
     effective: _QuestionConstraints | None = None
     for exchange in history:
         constraints = _question_constraints(exchange.question)
-        if constraints.deep_analysis_intent and not constraints.explicit_recommendation:
+        if constraints.deep_analysis_intent:
             continue
-        if not constraints.recommendation_intent:
+        if not constraints.recommendation_intent and not (
+            effective is not None
+            and constraints.continuation
+            and constraints.requested_count is not None
+        ):
             continue
         effective = _merged_recommendation_constraints(
             constraints, effective if constraints.continuation else None
@@ -341,7 +371,6 @@ def _merged_recommendation_constraints(
         or bool(previous and previous.diversify_decades),
         continuation=current.continuation,
         recommendation_intent=True,
-        explicit_recommendation=current.explicit_recommendation,
         deep_analysis_intent=current.deep_analysis_intent,
     )
 
@@ -349,6 +378,15 @@ def _merged_recommendation_constraints(
 def _question_constraints(question: str) -> _QuestionConstraints:
     folded = question.casefold()
     count_match = _COUNT_PATTERN.search(question)
+    if count_match is None:
+        count_match = next(
+            (
+                match
+                for pattern in _ENGLISH_COUNT_PATTERNS
+                if (match := pattern.search(question)) is not None
+            ),
+            None,
+        )
     requested_count = _count_value(count_match.group("count")) if count_match else None
     genres = tuple(
         canonical
@@ -367,7 +405,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     has_list_word = any(word in folded for word in _LIST_WORDS)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
     has_filter = bool(genres or tier or has_year_constraint or diversify_decades)
-    deep_analysis_intent = _has_deep_analysis_intent(folded)
+    deep_analysis_intent = has_deep_analysis_intent(question)
     recommendation_intent = (
         has_recommendation_word
         or (has_list_word and (has_movie_word or has_filter))
@@ -385,7 +423,6 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         diversify_decades=diversify_decades,
         continuation=continuation,
         recommendation_intent=recommendation_intent,
-        explicit_recommendation=has_recommendation_word,
         deep_analysis_intent=deep_analysis_intent,
     )
 
@@ -396,7 +433,9 @@ def _contains_alias(text: str, alias: str) -> bool:
     return alias in text
 
 
-def _has_deep_analysis_intent(folded_question: str) -> bool:
+def has_deep_analysis_intent(question: str) -> bool:
+    """Return whether the question asks for evidence beyond structured metadata."""
+    folded_question = question.casefold()
     return any(word in folded_question for word in _DEEP_ANALYSIS_WORDS) or any(
         re.search(
             rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])",

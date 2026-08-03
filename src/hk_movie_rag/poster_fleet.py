@@ -225,22 +225,27 @@ def _verify_row(
         remote = storage.open_object(bucket, canonical_key)
         if remote is None:
             return False, PosterFleetFailure(movie_id, "approved_object_missing")
-        digest = hashlib.sha256()
-        observed = 0
         with closing(remote.stream) as source:
+            if remote.mime_type != expected_mime:
+                return False, PosterFleetFailure(movie_id, "object_mime_mismatch")
+            if remote.size != expected_size or not 1 <= remote.size <= _MAX_POSTER_BYTES:
+                return False, PosterFleetFailure(movie_id, "object_size_mismatch")
+            digest = hashlib.sha256()
+            observed = 0
             while True:
-                chunk = source.read(_CHUNK_BYTES)
+                remaining = min(remote.size, _MAX_POSTER_BYTES) - observed
+                chunk = source.read(min(_CHUNK_BYTES, remaining + 1))
                 if not chunk:
                     break
                 if not isinstance(chunk, bytes):
                     return False, PosterFleetFailure(movie_id, "object_read_failed")
                 observed += len(chunk)
+                if observed > remote.size or observed > _MAX_POSTER_BYTES:
+                    return False, PosterFleetFailure(movie_id, "object_size_mismatch")
                 digest.update(chunk)
     except Exception:  # noqa: BLE001 - stream/provider failures must stay redacted
         return False, PosterFleetFailure(movie_id, "object_read_failed")
-    if remote.mime_type != expected_mime:
-        return False, PosterFleetFailure(movie_id, "object_mime_mismatch")
-    if remote.size != expected_size or observed != expected_size or observed != remote.size:
+    if observed != expected_size or observed != remote.size:
         return False, PosterFleetFailure(movie_id, "object_size_mismatch")
     if digest.hexdigest() != expected_hash:
         return False, PosterFleetFailure(movie_id, "content_sha256_mismatch")

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from hk_movie_rag import poster_fleet
 from hk_movie_rag.poster_fleet import PosterObject, verify_poster_fleet
 from hk_movie_rag.rag_db import RagRepository
 
@@ -66,6 +67,19 @@ class _TrackedStream(io.BytesIO):
         super().close()
 
 
+class _ReadTrackedStream(_TrackedStream):
+    def __init__(self, body: bytes, closed_names: list[str], name: str) -> None:
+        super().__init__(body, closed_names, name)
+        self.bytes_returned = 0
+        self.read_calls = 0
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_calls += 1
+        chunk = super().read(size)
+        self.bytes_returned += len(chunk)
+        return chunk
+
+
 @dataclass
 class _Storage:
     bodies: dict[str, bytes]
@@ -84,6 +98,15 @@ class _Storage:
             size=self.declared_sizes.get(object_name, len(body)),
             mime_type=self.content_types.get(object_name, "image/webp"),
         )
+
+
+@dataclass
+class _SingleObjectStorage:
+    value: PosterObject
+
+    def open_object(self, bucket: str, object_name: str) -> PosterObject:
+        del bucket, object_name
+        return self.value
 
 
 class _Context:
@@ -224,6 +247,54 @@ def test_fleet_fails_on_one_hash_size_or_mime_mismatch(
         "object_mime_mismatch",
     }
     assert key in storage.closed
+
+
+@pytest.mark.parametrize(
+    ("remote_size_delta", "remote_mime", "expected_reason"),
+    [
+        (1, "image/webp", "object_size_mismatch"),
+        (0, "image/jpeg", "object_mime_mismatch"),
+    ],
+)
+def test_fleet_rejects_remote_metadata_before_reading_object_bytes(
+    remote_size_delta: int,
+    remote_mime: str,
+    expected_reason: str,
+) -> None:
+    """Breaks if known-bad provider metadata still permits an object-body read."""
+    row, body = _approved_row(0)
+    closed: list[str] = []
+    stream = _ReadTrackedStream(body, closed, "poster")
+    storage = _SingleObjectStorage(
+        PosterObject(stream, len(body) + remote_size_delta, remote_mime)
+    )
+
+    verified, failure = poster_fleet._verify_row(storage, _BUCKET, row)
+
+    assert verified is False
+    assert failure is not None and failure.reason == expected_reason
+    assert stream.read_calls == 0
+    assert stream.bytes_returned == 0
+    assert stream.closed is True
+
+
+def test_fleet_aborts_stream_at_first_byte_beyond_declared_remote_size() -> None:
+    """Breaks if a corrupt oversized object is consumed after its size violation is known."""
+    row, expected_body = _approved_row(0)
+    corrupt_body = expected_body + (b"x" * (2 * 64 * 1024))
+    closed: list[str] = []
+    stream = _ReadTrackedStream(corrupt_body, closed, "poster")
+    storage = _SingleObjectStorage(
+        PosterObject(stream, len(expected_body), "image/webp")
+    )
+
+    verified, failure = poster_fleet._verify_row(storage, _BUCKET, row)
+
+    assert verified is False
+    assert failure is not None and failure.reason == "object_size_mismatch"
+    assert stream.bytes_returned == len(expected_body) + 1
+    assert stream.bytes_returned < len(corrupt_body)
+    assert stream.closed is True
 
 
 def test_fleet_requires_literal_population_before_any_storage_read() -> None:

@@ -503,6 +503,34 @@ function Get-ObjectProperty {
     return $property.Value
 }
 
+function Get-EnabledSecretVersion {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $versions = @(Invoke-GcloudJson -Arguments @(
+        'secrets', 'versions', 'list', $Name,
+        '--filter=state=ENABLED',
+        '--limit=2',
+        "--project=$ProjectId"
+    ))
+    if ($versions.Count -ne 1) {
+        throw 'demo access secret must have exactly one enabled numeric version'
+    }
+    $state = Get-ObjectProperty -Object $versions[0] -Name 'state'
+    $versionName = Get-ObjectProperty -Object $versions[0] -Name 'name'
+    $prefix = "projects/$projectNumber/secrets/$Name/versions/"
+    if (
+        $state -cne 'ENABLED' -or
+        $versionName -isnot [string] -or
+        -not $versionName.StartsWith($prefix, [System.StringComparison]::Ordinal)
+    ) {
+        throw 'demo access secret enabled version metadata is invalid'
+    }
+    $version = $versionName.Substring($prefix.Length)
+    if ($version -cnotmatch '^[1-9][0-9]*$') {
+        throw 'demo access secret enabled version is not numeric'
+    }
+    return $version
+}
+
 function ConvertTo-ControlledExecutionId {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -812,7 +840,8 @@ if (Compare-Object -ReferenceObject $expectedPosterObjects -DifferenceObject @(
     throw 'remote poster object identities differ from the canonical local allowlist'
 }
 
-$image = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:$gitSha"
+$imageRepository = "$Region-docker.pkg.dev/$ProjectId/$repository/demo"
+$image = "$imageRepository`:$gitSha"
 $temporaryBuildRoot = New-TemporaryBuildRoot
 try {
     $archivePath = Join-Path $temporaryBuildRoot 'committed-source.zip'
@@ -844,6 +873,7 @@ if ([string]::IsNullOrWhiteSpace($imageDigest)) {
 if ($imageDigest -notmatch '^sha256:[0-9a-f]{64}$') {
     throw 'Artifact Registry did not return an immutable image digest'
 }
+$immutableImage = "$imageRepository@$imageDigest"
 
 $instanceDescription = Invoke-GcloudJson -Arguments @(
     'sql', 'instances', 'describe', $instance, "--project=$ProjectId"
@@ -863,7 +893,7 @@ $jobEnvironment = @(
 $manifestUri = "gs://$bucket/$manifestObject"
 $null = Invoke-Gcloud -Arguments @(
     'run', 'jobs', 'deploy', $job,
-    '--image', $image,
+    '--image', $immutableImage,
     "--region=$Region",
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
@@ -897,7 +927,7 @@ $posterVerifyEnvironment = @(
 ) -join ','
 $null = Invoke-Gcloud -Arguments @(
     'run', 'jobs', 'deploy', $posterVerifyJob,
-    '--image', $image,
+    '--image', $immutableImage,
     "--region=$Region",
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
@@ -939,14 +969,15 @@ $serviceEnvironment = @(
     "DB_USER=$databaseUser",
     "INSTANCE_CONNECTION_NAME=$instanceConnection"
 ) -join ','
+$demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 $null = Invoke-Gcloud -Arguments @(
     'run', 'deploy', $service,
-    '--image', $image,
+    '--image', $immutableImage,
     "--region=$Region",
     "--service-account=$serviceAccount",
     '--set-cloudsql-instances', $instanceConnection,
     '--set-env-vars', $serviceEnvironment,
-    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:latest",
+    '--set-secrets', "DB_PASSWORD=$dbSecret`:latest,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
     '--no-invoker-iam-check',
     '--port=8080',
     '--cpu=1',
@@ -984,7 +1015,7 @@ if ($serviceUrl -notmatch '^https://.+\.run\.app$' -or [string]::IsNullOrWhiteSp
     release_id = $releaseId
     service_url = $serviceUrl
     revision = $revision
-    image = $image
+    image = $immutableImage
     image_digest = $imageDigest
     job_execution = $executionId
     poster_verify_execution = $posterVerifyExecutionId

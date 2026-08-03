@@ -19,6 +19,13 @@ from pathlib import Path
 from typing import Any
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_REFUSAL_LANGUAGE = re.compile(
+    r"(?:目前沒有足夠的檢索證據|目前只有結構化電影資料|"
+    r"不能提供沒有深度文檔支持的分析|抱歉|無法(?:回答|推薦|提供)|"
+    r"\b(?:i (?:am )?unable to|i cannot|i can't|cannot|unable to)\b)",
+    re.IGNORECASE,
+)
+_KNOWN_UNAVAILABLE_MOVIE_ID = "1970_MTXD_001"
 _EXPECTED_COUNTS = {
     "movies": 4658,
     "media_assets": 4658,
@@ -168,6 +175,28 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
     checks["metadata_answer"] = True
 
+    unavailable = _chat(
+        authenticated,
+        base_url,
+        "《滿天星斗》是哪一年上映，導演是誰？",
+        timeout,
+    )
+    _assert_citation(
+        unavailable,
+        f"metadata:{_KNOWN_UNAVAILABLE_MOVIE_ID}",
+        _KNOWN_UNAVAILABLE_MOVIE_ID,
+        "movie_metadata",
+    )
+    _assert_null_poster_card(unavailable, _KNOWN_UNAVAILABLE_MOVIE_ID)
+    checks["known_unavailable_poster_card"] = True
+    _assert_missing_poster(
+        authenticated,
+        base_url,
+        _KNOWN_UNAVAILABLE_MOVIE_ID,
+        timeout,
+    )
+    checks["known_unavailable_poster"] = True
+
     drunken = _chat(
         authenticated,
         base_url,
@@ -198,14 +227,9 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     comedy_cards = _movie_cards(comedy)
     if len(comedy_cards) != 3 or any("喜劇" not in card["genre"] for card in comedy_cards):
         raise SmokeFailure("comedy recommendation contract failed")
+    comedy_ordered_ids = [card["movie_id"] for card in comedy_cards]
     comedy_ids = {card["movie_id"] for card in comedy_cards}
     checks["comedy_exact_three"] = True
-    poster_states = [card["poster_url"] for card in comedy_cards]
-    if not any(value is None for value in poster_states) or not any(
-        isinstance(value, str) for value in poster_states
-    ):
-        raise SmokeFailure("recommendation poster/null contract failed")
-    checks["poster_and_null_cards"] = True
 
     followup = _chat(
         authenticated,
@@ -216,14 +240,14 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
             {
                 "question": "請推薦三部喜劇電影。",
                 "answer": str(comedy["answer_markdown"]),
-                "movie_ids": sorted(comedy_ids),
+                "movie_ids": comedy_ordered_ids,
             }
         ],
     )
     followup_cards = _movie_cards(followup)
     followup_ids = {card["movie_id"] for card in followup_cards}
     if (
-        not followup_cards
+        len(followup_cards) != 3
         or any("喜劇" not in card["genre"] for card in followup_cards)
         or comedy_ids.intersection(followup_ids)
     ):
@@ -233,12 +257,13 @@ def _execute(base_url: object, access_code: str, timeout: float, checks: dict[st
     s_tier = _chat(authenticated, base_url, "只推薦 S 級電影三部。", timeout)
     s_tier_cards = _movie_cards(s_tier)
     if (
-        not s_tier_cards
+        len(s_tier_cards) != 3
         or any(card["tier"] != "S" for card in s_tier_cards)
         or any(card["movie_id"] == "2016_SFB_001" for card in s_tier_cards)
     ):
         raise SmokeFailure("S-tier recommendation contract failed")
     checks["s_tier_only_excludes_b_tier"] = True
+    checks["returned_posters"] = True
 
     _assert_poster(authenticated, base_url, "1978_ZQ_001", timeout)
     checks["poster_drunken_master"] = True
@@ -340,7 +365,67 @@ def _chat(
     value = result.json()
     if not isinstance(value.get("answer_markdown"), str) or not value["answer_markdown"].strip():
         raise SmokeFailure("chat answer is empty")
+    if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
+        raise SmokeFailure("chat answer contains refusal language")
+    _assert_ordered_citation_card_equality(value)
+    _assert_returned_posters(opener, base_url, value, timeout)
     return value
+
+
+def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
+    citations = answer.get("citations")
+    movies = answer.get("movies")
+    if not isinstance(citations, list) or not isinstance(movies, list) or not citations or not movies:
+        raise SmokeFailure("ordered citation/card evidence is missing")
+    citation_movie_ids: list[str] = []
+    card_movie_ids: list[str] = []
+    for citation in citations:
+        if not isinstance(citation, dict) or not isinstance(citation.get("movie_id"), str):
+            raise SmokeFailure("ordered citation/card evidence is invalid")
+        citation_movie_ids.append(citation["movie_id"])
+    for movie in movies:
+        if not isinstance(movie, dict) or not isinstance(movie.get("movie_id"), str):
+            raise SmokeFailure("ordered citation/card evidence is invalid")
+        card_movie_ids.append(movie["movie_id"])
+    if list(dict.fromkeys(citation_movie_ids)) != card_movie_ids:
+        raise SmokeFailure("ordered citation/card equality failed")
+
+
+def _assert_returned_posters(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    answer: Mapping[str, Any],
+    timeout: float,
+) -> None:
+    movies = answer.get("movies")
+    if not isinstance(movies, list):  # guarded by ordered equality; retained fail-closed
+        raise SmokeFailure("returned movie cards are invalid")
+    for movie in movies:
+        if not isinstance(movie, dict):
+            raise SmokeFailure("returned movie card is invalid")
+        movie_id = movie.get("movie_id")
+        poster_url = movie.get("poster_url")
+        if not isinstance(movie_id, str) or not movie_id:
+            raise SmokeFailure("returned movie card is invalid")
+        if poster_url is None:
+            continue
+        expected_url = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
+        if poster_url != expected_url:
+            raise SmokeFailure("returned poster URL is invalid")
+        result = _request(opener, base_url, "GET", expected_url, timeout=timeout)
+        _assert_webp_response(result)
+
+
+def _assert_null_poster_card(answer: Mapping[str, Any], movie_id: str) -> None:
+    movies = answer.get("movies")
+    if (
+        not isinstance(movies, list)
+        or len(movies) != 1
+        or not isinstance(movies[0], dict)
+        or movies[0].get("movie_id") != movie_id
+        or movies[0].get("poster_url") is not None
+    ):
+        raise SmokeFailure("known unavailable poster card is invalid")
 
 
 def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -371,6 +456,15 @@ def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
             raise SmokeFailure("recommendation movie card is invalid")
         movie_ids.add(movie_id)
         cards.append(movie)
+    citations = answer.get("citations")
+    if not isinstance(citations, list):
+        raise SmokeFailure("recommendation citation/card evidence is missing")
+    citation_movie_ids = [
+        citation.get("movie_id") if isinstance(citation, dict) else None
+        for citation in citations
+    ]
+    if citation_movie_ids != [card["movie_id"] for card in cards]:
+        raise SmokeFailure("recommendation citation/card equality failed")
     return cards
 
 
@@ -417,6 +511,40 @@ def _assert_citation_prefix(answer: Mapping[str, Any], prefix: str, movie_id: st
         raise SmokeFailure("expected page-addressed PDF citation was not returned")
 
 
+def _assert_webp_response(result: HttpResult) -> None:
+    content_type = result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    cache_directives = {
+        directive.strip().lower()
+        for directive in result.headers.get("cache-control", "").split(",")
+        if directive.strip()
+    }
+    rights_status = result.headers.get("x-rag-rights-status", "")
+    if (
+        result.status != 200
+        or content_type != "image/webp"
+        or not 12 <= len(result.body) <= 16 * 1024 * 1024
+        or result.body[:4] != b"RIFF"
+        or result.body[8:12] != b"WEBP"
+        or cache_directives != {"private", "no-store"}
+        or re.fullmatch(r"[\x20-\x7e]{1,128}", rights_status) is None
+    ):
+        raise SmokeFailure("returned poster proxy contract failed")
+
+
+def _assert_missing_poster(
+    opener: urllib.request.OpenerDirector, base_url: str, movie_id: str, timeout: float
+) -> None:
+    result = _request(
+        opener,
+        base_url,
+        "GET",
+        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}",
+        timeout=timeout,
+    )
+    if result.status != 404:
+        raise SmokeFailure("known unavailable poster was not absent")
+
+
 def _assert_poster(
     opener: urllib.request.OpenerDirector, base_url: str, movie_id: str, timeout: float
 ) -> None:
@@ -430,22 +558,11 @@ def _assert_poster(
     expected = _EXPECTED_POSTERS.get(movie_id)
     if expected is None:
         raise SmokeFailure("poster expectation is missing")
-    content_type = result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    cache_directives = {
-        directive.strip().lower()
-        for directive in result.headers.get("cache-control", "").split(",")
-        if directive.strip()
-    }
+    _assert_webp_response(result)
     rights_status = result.headers.get("x-rag-rights-status", "")
     if (
-        result.status != 200
-        or content_type != expected["mime_type"]
-        or len(result.body) != expected["size"]
+        len(result.body) != expected["size"]
         or hashlib.sha256(result.body).hexdigest() != expected["sha256"]
-        or len(result.body) < 12
-        or result.body[:4] != b"RIFF"
-        or result.body[8:12] != b"WEBP"
-        or cache_directives != {"private", "no-store"}
         or rights_status != expected["rights_status"]
     ):
         raise SmokeFailure("poster proxy contract failed")
@@ -480,9 +597,11 @@ def _empty_checks() -> dict[str, bool]:
         "login": False,
         "logout": False,
         "metadata_answer": False,
-        "poster_and_null_cards": False,
+        "known_unavailable_poster": False,
+        "known_unavailable_poster_card": False,
         "poster_aces_go_places": False,
         "poster_drunken_master": False,
+        "returned_posters": False,
         "post_logout_chat_rejected": False,
         "post_logout_config_rejected": False,
         "public_health": False,

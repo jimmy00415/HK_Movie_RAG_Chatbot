@@ -78,6 +78,8 @@ class FakeRepository:
     started_runs: list[str] = field(default_factory=list)
     finished_runs: list[dict[str, object]] = field(default_factory=list)
     begin_calls: int = 0
+    persisted_non_facet_records: tuple[Mapping[str, object], ...] | None = None
+    active_bundle_checks: list[list[dict[str, object]]] = field(default_factory=list)
 
     def begin_release(self, bundle: FakeBundle) -> str:
         self.begin_calls += 1
@@ -92,6 +94,17 @@ class FakeRepository:
     def release_state(self, release_id: str) -> ReleaseState:
         assert release_id == "v1.2-demo"
         return ReleaseState(self.status, self.model, self.dimension, self.existing_embeddings)
+
+    def assert_active_bundle_matches(
+        self, release_id: str, records: Iterator[dict[str, object]]
+    ) -> None:
+        assert release_id == "v1.2-demo"
+        observed = [dict(record) for record in records if record.get("record_kind") != "facet"]
+        self.active_bundle_checks.append(observed)
+        if self.persisted_non_facet_records is not None and observed != [
+            dict(record) for record in self.persisted_non_facet_records
+        ]:
+            raise RagDatabaseError("active bundle content conflict")
 
     def upsert_bundle_records(
         self, release_id: str, records: Iterator[dict[str, object]]
@@ -342,6 +355,85 @@ def test_required_existing_active_release_fails_before_any_ingestion_mutation(
     assert repository.stored == []
     assert repository.finished_runs == []
     assert repository.status == status
+    assert client.document_calls == []
+
+
+def test_required_active_upgrade_rejects_changed_content_before_facet_reconcile() -> None:
+    """Breaks if matching counts/model/dimension can conceal one changed active record."""
+    persisted = (
+        {"record_kind": "movie", "movie_id": "movie-1", "chinese_title": "原片名"},
+        {
+            "record_kind": "passage",
+            "passage_id": "metadata:movie-1",
+            "movie_id": "movie-1",
+            "passage_kind": "metadata",
+            "page_number": 0,
+            "body": "original body",
+            "content_sha256": "a" * 64,
+        },
+    )
+    changed = (
+        persisted[0],
+        {**persisted[1], "body": "changed body"},
+        {"record_kind": "facet", "movie_id": "movie-1"},
+    )
+    repository = FakeRepository(
+        existing_embeddings=EXPECTED_PASSAGES,
+        status="active",
+        persisted_non_facet_records=persisted,
+    )
+    client = FakeEmbeddingClient()
+
+    with pytest.raises(IngestionError, match="existing active release"):
+        ingest_bundle(
+            FakeBundle(records=changed),
+            repository,
+            client,
+            require_existing_active=True,
+        )
+
+    assert repository.active_bundle_checks == [[dict(changed[0]), dict(changed[1])]]
+    assert repository.begin_calls == 0
+    assert repository.started_runs == []
+    assert repository.reconciled_facets == []
+    assert repository.stored == []
+    assert client.document_calls == []
+
+
+def test_required_active_upgrade_accepts_exact_bundle_without_rewriting_or_embedding() -> None:
+    """Breaks if a byte-equivalent active bundle cannot proceed to facet reconciliation only."""
+    persisted = (
+        {"record_kind": "movie", "movie_id": "movie-1", "chinese_title": "原片名"},
+        {
+            "record_kind": "passage",
+            "passage_id": "metadata:movie-1",
+            "movie_id": "movie-1",
+            "passage_kind": "metadata",
+            "page_number": 0,
+            "body": "original body",
+            "content_sha256": "a" * 64,
+        },
+    )
+    facet = {"record_kind": "facet", "movie_id": "movie-1"}
+    repository = FakeRepository(
+        existing_embeddings=EXPECTED_PASSAGES,
+        status="active",
+        persisted_non_facet_records=persisted,
+    )
+    client = FakeEmbeddingClient()
+
+    result = ingest_bundle(
+        FakeBundle(records=(*persisted, facet)),
+        repository,
+        client,
+        require_existing_active=True,
+    )
+
+    assert result.active is True
+    assert repository.active_bundle_checks == [[dict(record) for record in persisted]]
+    assert repository.reconciled_facets == [facet]
+    assert repository.upserted is False
+    assert repository.stored == []
     assert client.document_calls == []
 
 

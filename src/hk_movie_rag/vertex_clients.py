@@ -13,6 +13,8 @@ from google import genai
 from google.auth.credentials import Credentials
 from google.genai import types
 
+from .retrieval import has_deep_analysis_intent
+
 if TYPE_CHECKING:
     from .rag_query import EvidencePassage, GeneratedAnswer
 
@@ -114,8 +116,10 @@ conversation_context_not_evidence 只協助理解當前問題，絕對不是事�
 每個事實性輸出行都必須包含至少一個完全相同的 [citation_id]；不可創造引用 ID。
 同一行需要多個引用時，每個 citation_id 必須使用獨立方括號，例如 [id1][id2]。
 只輸出簡潔的繁體中文段落，不要輸出標題、Markdown 連結、URL 或未引用的補充。
-若問題要求美學、敘事、主題或其他深度分析，而證據只有 movie_metadata，必須回答
+若問題要求攝影、視覺、動作設計、美學、敘事、主題或其他深度分析，而證據只有
+movie_metadata，必須回答
 「目前只有結構化電影資料，不能提供沒有深度文檔支持的分析。」並引用該 metadata。
+推薦字眼不能覆蓋深度分析判斷；深度問題不可當成普通 metadata 推薦理由回答。
 若證據不足，必須明確說明證據不足，且不得猜測。
 當 answer_mode 是 recommendation，每個 required_citation_id 都必須按原順序恰好使用一次：
 每部電影一行，只可依據該片的 metadata、tier、pilot_movie、年份、導演、演員及類型給出
@@ -177,6 +181,10 @@ class VertexGenerationClient:
             raise VertexGenerationError("grounded generation requires a question and evidence")
         if mode not in {"general", "recommendation"}:
             raise VertexGenerationError("grounded generation mode is invalid")
+        if mode == "recommendation" and has_deep_analysis_intent(question):
+            raise VertexGenerationError(
+                "deep-analysis question cannot use recommendation generation"
+            )
         if (
             not isinstance(conversation_context, tuple)
             or len(conversation_context) > 4

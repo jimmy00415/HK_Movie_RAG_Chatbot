@@ -254,6 +254,30 @@ elif key[:2] == ("builds", "submit"):
     value = {}
 elif key[:4] == ("artifacts", "docker", "images", "describe"):
     value = {"image_summary": {"digest": "sha256:" + "a" * 64}}
+elif key[:3] == ("secrets", "versions", "list"):
+    if key[3] != "hk-rag-demo-key":
+        print("unexpected secret inventory", file=sys.stderr)
+        raise SystemExit(9)
+    version = {
+        "name": "projects/880586285913/secrets/hk-rag-demo-key/versions/3",
+        "state": "ENABLED",
+    }
+    if scenario == "secret-version-ambiguous":
+        value = [
+            version,
+            {
+                "name": "projects/880586285913/secrets/hk-rag-demo-key/versions/4",
+                "state": "ENABLED",
+            },
+        ]
+    elif scenario == "secret-version-disabled":
+        version["state"] = "DISABLED"
+        value = [version]
+    elif scenario == "secret-version-malformed":
+        version["name"] = "projects/880586285913/secrets/hk-rag-demo-key/versions/latest"
+        value = [version]
+    else:
+        value = [version]
 elif key[:3] == ("sql", "instances", "describe"):
     value = {"connectionName": f"{project}:us-central1:hk-movie-rag-pg"}
 elif key[:4] == ("run", "jobs", "executions", "list"):
@@ -720,6 +744,9 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         timeout=30,
     ).stdout.strip()
     expected_image = "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo:" + commit[:12]
+    immutable_image = (
+        "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + "a" * 64
+    )
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
     job_call = next(
@@ -737,7 +764,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     )
     connection = "motionexpaiweb:us-central1:hk-movie-rag-pg"
     expected_job_values = {
-        "--image": expected_image,
+        "--image": immutable_image,
         "--set-cloudsql-instances": connection,
         "--set-env-vars": (
             "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
@@ -752,7 +779,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         ),
     }
     expected_verifier_job_values = {
-        "--image": expected_image,
+        "--image": immutable_image,
         "--set-cloudsql-instances": connection,
         "--set-env-vars": (
             "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
@@ -766,7 +793,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         ),
     }
     expected_service_values = {
-        "--image": expected_image,
+        "--image": immutable_image,
         "--set-cloudsql-instances": connection,
         "--set-env-vars": (
             "GOOGLE_CLOUD_PROJECT=motionexpaiweb,VERTEX_LOCATION=global,"
@@ -777,7 +804,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             f"INSTANCE_CONNECTION_NAME={connection}"
         ),
         "--set-secrets": (
-            "DB_PASSWORD=hk-rag-db-password:latest,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:latest"
+            "DB_PASSWORD=hk-rag-db-password:latest,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"
         ),
     }
 
@@ -795,6 +822,43 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     assert "--project=motionexpaiweb" in job_call
     assert "--project=motionexpaiweb" in verifier_job_call
     assert "--project=motionexpaiweb" in service_call
+
+
+def test_deploy_resolves_one_enabled_numeric_demo_secret_version_without_payload_access(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """Breaks if deployment binds latest, reads the code, or skips enabled-version ambiguity."""
+    result, events = _run_apply(deploy_fixture, "fresh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
+    assert len(version_lists) == 1
+    assert version_lists[0][3] == "hk-rag-demo-key"
+    assert "--filter=state=ENABLED" in version_lists[0]
+    assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
+    service = next(call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"])
+    bindings = service[service.index("--set-secrets") + 1]
+    assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3" in bindings.split(",")
+    assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:latest" not in bindings
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "secret-version-ambiguous",
+        "secret-version-disabled",
+        "secret-version-malformed",
+    ],
+)
+def test_deploy_fails_closed_on_ambiguous_disabled_or_malformed_demo_secret_version(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Breaks if a non-unique enabled numeric code version can receive service traffic."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    assert not any(call[:2] == ["run", "deploy"] for call in calls)
+    assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
 
 
 @pytest.mark.parametrize("scenario", ["drift", "prefix-extra"])

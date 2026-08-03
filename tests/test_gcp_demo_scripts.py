@@ -810,6 +810,9 @@ def _webp_bytes(color: tuple[int, int, int]) -> bytes:
 
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
+    unavailable_movie_id = "1970_MTXD_001"
+    extra_recommendation: ClassVar[str | None] = None
+    requested_posters: ClassVar[list[str]] = []
     posters: ClassVar[dict[str, bytes]] = {
         "1978_ZQ_001": _webp_bytes((255, 0, 0)),
         "1982_ZJPD_001": _webp_bytes((0, 0, 255)),
@@ -867,6 +870,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             movie_id = self.path.rsplit("/", 1)[-1]
+            self.requested_posters.append(movie_id)
             poster = self.posters.get(movie_id)
             if poster is None:
                 self._json(404, {"detail": "not found"})
@@ -898,26 +902,28 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 return
             question = str(payload.get("question", ""))
             if "只推薦 S 級" in question:
-                self._recommendations(
-                    [
-                        ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
-                        ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
-                        ("S_WITHOUT_POSTER", "喜劇", "S", None),
-                    ]
-                )
+                movies = [
+                    ("1978_ZQ_001", "喜劇 / 動作", "S", "/api/posters/1978_ZQ_001"),
+                    ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
+                    ("S_WITHOUT_POSTER", "喜劇", "S", None),
+                ]
+                if self.extra_recommendation == "s_tier":
+                    movies.append(("S_EXTRA", "喜劇", "S", None))
+                self._recommendations(movies)
                 return
             if "再推薦" in question:
                 history = payload.get("history")
                 if not isinstance(history, list) or not history:
                     self._json(422, {"detail": "history required"})
                     return
-                self._recommendations(
-                    [
-                        ("FOLLOWUP_001", "喜劇", "A", None),
-                        ("FOLLOWUP_002", "動作 / 喜劇", "B", None),
-                        ("FOLLOWUP_003", "喜劇", "S", None),
-                    ]
-                )
+                movies = [
+                    ("FOLLOWUP_001", "喜劇", "A", None),
+                    ("FOLLOWUP_002", "動作 / 喜劇", "B", None),
+                    ("FOLLOWUP_003", "喜劇", "S", None),
+                ]
+                if self.extra_recommendation == "followup":
+                    movies.append(("FOLLOWUP_004", "喜劇", "A", None))
+                self._recommendations(movies)
                 return
             if "推薦三部喜劇" in question:
                 self._recommendations(
@@ -943,6 +949,11 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 movie_id = "1978_ZQ_001"
                 page = None
                 kind = "movie_metadata"
+            if "滿天星斗" in question:
+                citation_id = "metadata:1970_MTXD_001"
+                movie_id = "1970_MTXD_001"
+                page = None
+                kind = "movie_metadata"
             self._json(
                 200,
                 {
@@ -961,7 +972,11 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     "movies": [
                         {
                             "movie_id": movie_id,
-                            "poster_url": f"/api/posters/{movie_id}",
+                            "poster_url": (
+                                None
+                                if movie_id == self.unavailable_movie_id
+                                else f"/api/posters/{movie_id}"
+                            ),
                         }
                     ],
                 },
@@ -1028,6 +1043,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def _smoke_server() -> Iterator[str]:
+    _SmokeHandler.requested_posters = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SmokeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1067,6 +1083,178 @@ def test_live_smoke_request_casefolds_success_and_error_headers_without_changing
     assert result.headers["x-case-probe"] == "MiXeD Value, 123"
     assert result.headers["content-type"] == "application/octet-stream"
     assert all(name == name.casefold() for name in result.headers)
+
+
+@pytest.mark.parametrize(
+    "answer_markdown",
+    [
+        "目前沒有足夠的檢索證據回答這個問題。",
+        "抱歉，我無法推薦三部電影。",
+        "I am unable to recommend three films.",
+    ],
+)
+def test_live_smoke_rejects_refusal_language_in_successful_chat_payloads(
+    answer_markdown: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if an HTTP-200 refusal can satisfy the live answer gate."""
+    module_spec = importlib.util.spec_from_file_location("refusal_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload = {
+        "answer_markdown": answer_markdown,
+        "citations": [{"citation_id": "metadata:A", "movie_id": "A"}],
+        "movies": [{"movie_id": "A", "poster_url": None}],
+    }
+    monkeypatch.setattr(
+        module,
+        "_request",
+        lambda *_args, **_kwargs: module.HttpResult(
+            200,
+            {"content-type": "application/json"},
+            json.dumps(payload).encode("utf-8"),
+        ),
+    )
+
+    with pytest.raises(module.SmokeFailure, match="refusal"):
+        module._chat(urllib.request.build_opener(), "http://localhost", "question", 5)
+
+
+def test_live_smoke_requires_exact_ordered_citation_card_equality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if set equality disguises reversed or extra recommendation evidence."""
+    module_spec = importlib.util.spec_from_file_location("ordered_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload = {
+        "answer_markdown": "受控推薦。",
+        "citations": [
+            {"citation_id": "metadata:B", "movie_id": "B"},
+            {"citation_id": "metadata:A", "movie_id": "A"},
+        ],
+        "movies": [
+            {"movie_id": "A", "poster_url": None},
+            {"movie_id": "B", "poster_url": None},
+        ],
+    }
+    monkeypatch.setattr(
+        module,
+        "_request",
+        lambda *_args, **_kwargs: module.HttpResult(
+            200,
+            {"content-type": "application/json"},
+            json.dumps(payload).encode("utf-8"),
+        ),
+    )
+
+    with pytest.raises(module.SmokeFailure, match="ordered citation/card"):
+        module._chat(urllib.request.build_opener(), "http://localhost", "question", 5)
+
+
+def test_live_smoke_allows_repeated_page_citations_for_one_ordered_movie(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if repeated evidence pages are mistaken for extra movie cards."""
+    module_spec = importlib.util.spec_from_file_location("repeated_page_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload = {
+        "answer_markdown": "兩頁證據支持同一部電影。",
+        "citations": [
+            {"citation_id": "pdf:A:p1", "movie_id": "A"},
+            {"citation_id": "pdf:A:p2", "movie_id": "A"},
+        ],
+        "movies": [{"movie_id": "A", "poster_url": None}],
+    }
+    monkeypatch.setattr(
+        module,
+        "_request",
+        lambda *_args, **_kwargs: module.HttpResult(
+            200,
+            {"content-type": "application/json"},
+            json.dumps(payload).encode("utf-8"),
+        ),
+    )
+
+    assert module._chat(
+        urllib.request.build_opener(), "http://localhost", "question", 5
+    ) == payload
+
+
+def test_live_smoke_recommendations_require_raw_one_to_one_citation_card_order() -> None:
+    """Breaks if duplicate recommendation citations collapse into one accepted card."""
+    module_spec = importlib.util.spec_from_file_location("one_to_one_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    payload = {
+        "answer_markdown": "受控推薦。",
+        "citations": [
+            {"citation_id": "metadata:A:first", "movie_id": "A"},
+            {"citation_id": "metadata:A:duplicate", "movie_id": "A"},
+        ],
+        "movies": [
+            {
+                "movie_id": "A",
+                "genre": "喜劇",
+                "tier": "S",
+                "poster_url": None,
+            }
+        ],
+    }
+
+    with pytest.raises(module.SmokeFailure, match="recommendation citation/card"):
+        module._movie_cards(payload)
+
+
+@pytest.mark.parametrize("extra_recommendation", ["followup", "s_tier"])
+def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn(
+    extra_recommendation: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if follow-up or S-tier acceptance permits more than three cards."""
+    module_spec = importlib.util.spec_from_file_location(
+        f"exact_three_{extra_recommendation}_live_smoke", SMOKE
+    )
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    _SmokeHandler.extra_recommendation = extra_recommendation
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [str(SMOKE), "--base-url", base_url],
+            )
+            exit_code = module.main()
+    finally:
+        _SmokeHandler.extra_recommendation = None
+
+    report = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert report["passed"] is False
+    assert "contract failed" in report["error"]
 
 
 def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report(
@@ -1125,9 +1313,11 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "login": True,
         "logout": True,
         "metadata_answer": True,
-        "poster_and_null_cards": True,
+        "known_unavailable_poster": True,
+        "known_unavailable_poster_card": True,
         "poster_aces_go_places": True,
         "poster_drunken_master": True,
+        "returned_posters": True,
         "post_logout_chat_rejected": True,
         "post_logout_config_rejected": True,
         "public_health": True,
@@ -1135,3 +1325,6 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,
     }
+    assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 5
+    assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 4
+    assert _SmokeHandler.requested_posters.count(_SmokeHandler.unavailable_movie_id) == 1

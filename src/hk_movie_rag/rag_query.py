@@ -8,11 +8,14 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 from urllib.parse import quote
 
+from .rag_db import RagDatabaseError
 from .retrieval import (
     TITLE_DELIMITERS,
     ConversationExchange,
     RecommendationPlan,
     RecommendationSearch,
+    _question_constraints,
+    has_deep_analysis_intent,
     normalize_title_text,
     plan_recommendation,
 )
@@ -20,6 +23,42 @@ from .retrieval import (
 _MAX_QUESTION_CHARACTERS = 1000
 _MAX_PASSAGES = 8
 _MAX_HISTORY_CHARACTERS = 12_000
+_CHINESE_ORDINAL_PATTERN = re.compile(
+    r"第(?P<ordinal>[一二三四五六七八1-8])\s*(?:部|套|齣|出|個|个)"
+)
+_ENGLISH_ORDINAL_PATTERN = re.compile(
+    r"(?i)\b(?P<ordinal>first|second|third|fourth|fifth|sixth|seventh|eighth)"
+    r"(?:\s+(?:one|movie|film))?\b"
+)
+_ENGLISH_PRONOUN_PATTERN = re.compile(
+    r"(?i)\b(?:it|its|this one|that one|this movie|that movie|this film|that film)\b"
+)
+_ORDINAL_INDEX = {
+    "一": 0,
+    "1": 0,
+    "first": 0,
+    "二": 1,
+    "2": 1,
+    "second": 1,
+    "三": 2,
+    "3": 2,
+    "third": 2,
+    "四": 3,
+    "4": 3,
+    "fourth": 3,
+    "五": 4,
+    "5": 4,
+    "fifth": 4,
+    "六": 5,
+    "6": 5,
+    "sixth": 5,
+    "七": 6,
+    "7": 6,
+    "seventh": 6,
+    "八": 7,
+    "8": 7,
+    "eighth": 7,
+}
 # This is a positive whitelist, not an attempt to enumerate every possible analytical wording.
 # An exactly named movie without PDF evidence may ask only for these canonical metadata fields.
 _METADATA_INTENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -303,6 +342,8 @@ class QueryRepository(Protocol):
 
     def release_state(self, release_id: str) -> QueryReleaseState: ...
 
+    def assert_query_ready(self, release_id: str) -> None: ...
+
     def search(
         self,
         release_id: str,
@@ -312,6 +353,7 @@ class QueryRepository(Protocol):
         question: str | None = None,
         embedding_model: str | None = None,
         embedding_dimension: int | None = None,
+        target_movie_ids: tuple[str, ...] = (),
     ) -> list[dict[str, object]]: ...
 
     def search_recommendations(
@@ -377,10 +419,27 @@ class QueryService:
         normalized = _validated_question(question)
         bounded_history = _validated_history(history)
         conversation_context = tuple(exchange.question for exchange in bounded_history)
-        recommendation_plan = plan_recommendation(normalized, bounded_history)
+        target_movie_ids, needs_target_clarification = _history_target_movie_ids(
+            normalized, bounded_history
+        )
+        if needs_target_clarification:
+            return ChatAnswer(
+                answer_markdown="請指出你指的是上一輪的第幾部電影。",
+                citations=(),
+                movies=(),
+            )
+        recommendation_plan = (
+            None
+            if target_movie_ids
+            else plan_recommendation(normalized, bounded_history)
+        )
         embedding_model, embedding_dimension = _validated_query_contract(
             self.embedding_client
         )
+        try:
+            self.repository.assert_query_ready(self.release_id)
+        except RagDatabaseError as exc:
+            raise GroundingError("active release facet contract is incomplete") from exc
         release_state = self.repository.release_state(self.release_id)
         if (
             release_state.status != "active"
@@ -444,8 +503,13 @@ class QueryService:
             question=normalized,
             embedding_model=embedding_model,
             embedding_dimension=embedding_dimension,
+            target_movie_ids=target_movie_ids,
         )
         evidence = _ordered_unique_evidence(normalized, records)
+        if target_movie_ids and any(
+            passage.movie_id not in target_movie_ids for passage in evidence
+        ):
+            raise GroundingError("targeted search returned an unrelated movie")
         if not evidence:
             return ChatAnswer(
                 answer_markdown="目前沒有足夠的檢索證據回答這個問題。",
@@ -453,7 +517,11 @@ class QueryService:
                 movies=(),
             )
 
-        evidence, blocked_evidence = _metadata_target_policy(normalized, evidence)
+        evidence, blocked_evidence = _metadata_target_policy(
+            normalized,
+            evidence,
+            resolved_target_movie_ids=target_movie_ids,
+        )
         if blocked_evidence:
             citation_ids = tuple(passage.passage_id for passage in blocked_evidence)
             citations = _build_citations(citation_ids, blocked_evidence)
@@ -466,6 +534,19 @@ class QueryService:
                 citations=citations,
                 movies=_build_movie_cards(citations, blocked_evidence),
             )
+
+        deep_recommendation = _deep_recommendation_constraints(normalized)
+        if deep_recommendation is not None:
+            requested_count, requested_genres = deep_recommendation
+            evidence = _matching_deep_recommendation_evidence(
+                evidence, requested_genres, requested_count
+            )
+            if len(evidence) < requested_count:
+                return _insufficient_deep_recommendation(
+                    evidence,
+                    requested_count=requested_count,
+                    requested_genres=requested_genres,
+                )
 
         generated = self.generator.generate_grounded(
             normalized,
@@ -524,6 +605,62 @@ def _validated_history(
     if total_characters > _MAX_HISTORY_CHARACTERS:
         raise QueryValidationError("history exceeds the 12000 character limit")
     return bounded
+
+
+def _history_target_movie_ids(
+    question: str, history: Sequence[ConversationExchange]
+) -> tuple[tuple[str, ...], bool]:
+    """Resolve one strict latest-turn reference or request a non-factual clarification."""
+    if any(
+        left in question
+        and (left_position := question.find(left)) >= 0
+        and question.find(right, left_position + len(left)) > left_position + len(left)
+        for left, right in TITLE_DELIMITERS
+    ):
+        return (), False
+    latest_movie_ids = next(
+        (
+            exchange.movie_ids
+            for exchange in reversed(tuple(history))
+            if exchange.movie_ids
+        ),
+        (),
+    )
+    if not latest_movie_ids:
+        return (), False
+    ordinal_match = _CHINESE_ORDINAL_PATTERN.search(question)
+    if ordinal_match is None:
+        ordinal_match = _ENGLISH_ORDINAL_PATTERN.search(question)
+    if ordinal_match is not None:
+        ordinal = ordinal_match.group("ordinal").casefold()
+        index = _ORDINAL_INDEX[ordinal]
+        if index >= len(latest_movie_ids):
+            return (), True
+        return (latest_movie_ids[index],), False
+    if _has_singular_history_pronoun(question):
+        if len(latest_movie_ids) != 1:
+            return (), True
+        return (latest_movie_ids[0],), False
+    return (), False
+
+
+def _has_singular_history_pronoun(question: str) -> bool:
+    if any(phrase in question for phrase in ("這部", "这部", "該片", "该片")):
+        return True
+    if "它" in question and not any(
+        phrase in question for phrase in ("其它", "它們", "它们")
+    ):
+        return True
+    return _ENGLISH_PRONOUN_PATTERN.search(question) is not None
+
+
+def _without_history_reference(text: str) -> str:
+    residual = _CHINESE_ORDINAL_PATTERN.sub(" ", text)
+    residual = _ENGLISH_ORDINAL_PATTERN.sub(" ", residual)
+    residual = _ENGLISH_PRONOUN_PATTERN.sub(" ", residual)
+    for phrase in ("這部", "这部", "該片", "该片", "它"):
+        residual = residual.replace(phrase, " ")
+    return residual
 
 
 def _validated_query_contract(client: QueryEmbeddingClient) -> tuple[str, int]:
@@ -604,6 +741,72 @@ def _selected_recommendation_evidence(
         if len(selected) == plan.requested_count:
             break
     return tuple(selected)
+
+
+def _deep_recommendation_constraints(
+    question: str,
+) -> tuple[int, tuple[str, ...]] | None:
+    if not has_deep_analysis_intent(question):
+        return None
+    constraints = _question_constraints(question)
+    if not constraints.recommendation_intent:
+        return None
+    requested_count = constraints.requested_count or 5
+    return max(1, min(_MAX_PASSAGES, requested_count)), constraints.genres
+
+
+def _matching_deep_recommendation_evidence(
+    evidence: Sequence[EvidencePassage],
+    requested_genres: Sequence[str],
+    requested_count: int,
+) -> tuple[EvidencePassage, ...]:
+    matching: list[EvidencePassage] = []
+    seen_movies: set[str] = set()
+    requested = set(requested_genres)
+    for passage in evidence:
+        if passage.source_kind != "pdf_page" or passage.movie_id in seen_movies:
+            continue
+        stored_genres = {
+            token.strip()
+            for token in re.split(r"[、,，/;；]", _movie_text(passage.movie, "genre"))
+            if token.strip()
+        }
+        if requested and requested.isdisjoint(stored_genres):
+            continue
+        seen_movies.add(passage.movie_id)
+        matching.append(passage)
+        if len(matching) == requested_count:
+            break
+    return tuple(matching)
+
+
+def _insufficient_deep_recommendation(
+    evidence: Sequence[EvidencePassage],
+    *,
+    requested_count: int,
+    requested_genres: Sequence[str],
+) -> ChatAnswer:
+    if not evidence:
+        detail = "、".join(requested_genres) or "目前條件"
+        return ChatAnswer(
+            answer_markdown=(
+                f"目前沒有符合{detail}的深度文檔證據，不能以結構化資料或其他電影的"
+                "分析代替。"
+            ),
+            citations=(),
+            movies=(),
+        )
+    citation_ids = tuple(passage.passage_id for passage in evidence)
+    citations = _build_citations(citation_ids, evidence)
+    markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
+    return ChatAnswer(
+        answer_markdown=(
+            f"目前只有 {len(evidence)} 部電影具備符合條件的深度文檔證據，少於要求的 "
+            f"{requested_count} 部；不會用其他電影或結構化資料補足。{markers}"
+        ),
+        citations=citations,
+        movies=_build_movie_cards(citations, evidence),
+    )
 
 
 def _movie_decade(movie: Mapping[str, object]) -> int | None:
@@ -876,14 +1079,19 @@ def _contains_uri_or_path(text: str) -> bool:
 
 
 def _metadata_target_policy(
-    question: str, evidence: Sequence[EvidencePassage]
+    question: str,
+    evidence: Sequence[EvidencePassage],
+    *,
+    resolved_target_movie_ids: Sequence[str] = (),
 ) -> tuple[tuple[EvidencePassage, ...], tuple[EvidencePassage, ...]]:
     """Restrict named metadata-only targets to provable canonical-field lookups.
 
     The policy is intentionally fail closed: it positively recognizes a small metadata query
     grammar. Any other wording is refused when an exactly named target lacks its own PDF evidence.
     """
-    exact_targets = _exact_target_movie_ids(question, evidence)
+    exact_targets = tuple(resolved_target_movie_ids) or _exact_target_movie_ids(
+        question, evidence
+    )
     if not exact_targets:
         return tuple(evidence), ()
     metadata_only = {
@@ -927,7 +1135,7 @@ def _canonical_metadata_intents(
     exact_targets: Sequence[str],
     evidence: Sequence[EvidencePassage],
 ) -> frozenset[str] | None:
-    residual = question.casefold()
+    residual = _without_history_reference(question.casefold())
     aliases: set[str] = set()
     for passage in evidence:
         if passage.movie_id not in exact_targets:

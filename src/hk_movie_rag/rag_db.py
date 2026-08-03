@@ -32,6 +32,8 @@ _POSTER_SEMANTIC_LABELS = (
     "unavailable poster rows",
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MOVIE_ID = re.compile(r"[0-9]{4}_[A-Z0-9]+_[0-9]{3}")
+_MAX_TARGET_MOVIE_IDS = 8
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
@@ -186,8 +188,7 @@ class RagRepository:
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
-    def ensure_schema(self) -> None:
-        """Apply a fresh schema once and fail closed on an obsolete partial contract."""
+    def _schema_status(self) -> tuple[bool, bool, bool, bool]:
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -227,17 +228,17 @@ class RagRepository:
                     AND (
                         SELECT COUNT(*) = 1
                         FROM pg_constraint
-                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'p'
+                        WHERE conrelid = to_regclass('public.movie_facets') AND contype = 'p'
                     )
                     AND (
                         SELECT COUNT(*) = 1
                         FROM pg_constraint
-                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'f'
+                        WHERE conrelid = to_regclass('public.movie_facets') AND contype = 'f'
                     )
                     AND (
                         SELECT COUNT(*) = 5
                         FROM pg_constraint
-                        WHERE conrelid = 'public.movie_facets'::regclass AND contype = 'c'
+                        WHERE conrelid = to_regclass('public.movie_facets') AND contype = 'c'
                     )
                     AND (
                         SELECT COUNT(*) = 2
@@ -254,6 +255,11 @@ class RagRepository:
                           ON trigger_function.oid = database_trigger.tgfoid
                         WHERE database_trigger.tgname = 'movie_facets_immutable'
                           AND NOT database_trigger.tgisinternal
+                          AND database_trigger.tgrelid = to_regclass('public.movie_facets')
+                          AND (database_trigger.tgtype & 1) = 1
+                          AND (database_trigger.tgtype & 2) = 2
+                          AND (database_trigger.tgtype & 8) = 8
+                          AND (database_trigger.tgtype & 16) = 16
                           AND trigger_function.proname = 'reject_movie_facet_change'
                     ) AS facets_ready
                 """
@@ -261,15 +267,29 @@ class RagRepository:
             row = cursor.fetchone()
         if row is None or len(row) != 4:
             raise RagDatabaseError("database schema status is unavailable")
-        if not bool(row[0]):
+        return bool(row[0]), bool(row[1]), bool(row[2]), bool(row[3])
+
+    def ensure_schema(self) -> None:
+        """Apply a fresh schema once and fail closed on an obsolete partial contract."""
+        schema_exists, schema_ready, facets_exist, facets_ready = self._schema_status()
+        migrated = False
+        if not schema_exists:
             self.migrate()
             self._migrate_facets()
-        elif not bool(row[1]):
+            migrated = True
+        elif not schema_ready:
             raise RagDatabaseError("database schema contract is outdated")
-        elif not bool(row[2]):
+        elif not facets_exist:
             self._migrate_facets()
-        elif not bool(row[3]):
+            migrated = True
+        elif not facets_ready:
             raise RagDatabaseError("movie facet schema contract is outdated")
+        if migrated:
+            schema_exists, schema_ready, facets_exist, facets_ready = self._schema_status()
+            if not schema_exists or not schema_ready:
+                raise RagDatabaseError("database schema contract is outdated")
+            if not facets_exist or not facets_ready:
+                raise RagDatabaseError("movie facet schema contract is outdated")
 
     def begin_release(self, bundle: RagReleaseBundle) -> str:
         if bundle.embedding_dimension != 768:
@@ -359,6 +379,113 @@ class RagRepository:
         if row is None:
             raise RagDatabaseError("release state is unavailable")
         return self._state_from_row(row)
+
+    def assert_active_bundle_matches(
+        self, release_id: str, records: Iterable[Mapping[str, object]]
+    ) -> None:
+        """Compare every persisted non-facet record with the verified active bundle."""
+        expected = self._active_bundle_records(records)
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT release_id
+                FROM rag_releases
+                WHERE release_id = %s AND status = 'active'
+                FOR SHARE
+                """,
+                (release_id,),
+            )
+            if cursor.fetchone() is None:
+                raise RagDatabaseError("active release is unavailable")
+            cursor.execute(
+                """
+                WITH persisted_records AS (
+                    SELECT 'movie'::text AS record_kind,
+                           movie_id AS record_id,
+                           jsonb_build_object(
+                               'movie_id', movie_id,
+                               'payload_sha256', payload_sha256,
+                               'payload', payload
+                           ) AS record_body
+                    FROM movies
+                    WHERE release_id = %s
+                    UNION ALL
+                    SELECT 'poster'::text,
+                           asset_id,
+                           jsonb_build_object(
+                               'asset_id', asset_id,
+                               'movie_id', movie_id,
+                               'asset_type', asset_type,
+                               'content_sha256', content_sha256,
+                               'original_object_uri', original_object_uri,
+                               'derived_object_uri', derived_object_uri,
+                               'derived_content_sha256', derived_content_sha256,
+                               'derived_byte_length', derived_byte_length,
+                               'derived_mime_type', derived_mime_type,
+                               'is_primary', is_primary,
+                               'payload', payload
+                           )
+                    FROM media_assets
+                    WHERE release_id = %s
+                    UNION ALL
+                    SELECT 'document'::text,
+                           document_id,
+                           jsonb_build_object(
+                               'document_id', document_id,
+                               'movie_id', movie_id,
+                               'content_sha256', content_sha256,
+                               'source_filename', source_filename,
+                               'rights_status', rights_status,
+                               'quality_status', quality_status,
+                               'payload', payload
+                           )
+                    FROM movie_documents
+                    WHERE release_id = %s
+                    UNION ALL
+                    SELECT 'passage'::text,
+                           passage_id,
+                           jsonb_build_object(
+                               'passage_id', passage_id,
+                               'movie_id', movie_id,
+                               'document_id', document_id,
+                               'passage_kind', passage_kind,
+                               'page_number', page_number,
+                               'body', body,
+                               'content_sha256', content_sha256
+                           )
+                    FROM document_chunks
+                    WHERE release_id = %s
+                )
+                SELECT record_kind, record_id, record_body
+                FROM persisted_records
+                ORDER BY record_kind, record_id
+                """,
+                (release_id, release_id, release_id, release_id),
+            )
+            stored: dict[tuple[str, str], str] = {}
+            for row in cursor.fetchall():
+                if (
+                    len(row) != 3
+                    or not isinstance(row[0], str)
+                    or not isinstance(row[1], str)
+                    or not isinstance(row[2], Mapping)
+                ):
+                    raise RagDatabaseError("active bundle record is invalid")
+                key = (row[0], row[1])
+                if key in stored:
+                    raise RagDatabaseError("active bundle content conflict")
+                try:
+                    stored[key] = self._canonical_json(row[2])
+                except (TypeError, ValueError):
+                    raise RagDatabaseError("active bundle record is invalid") from None
+        if stored != expected:
+            raise RagDatabaseError("active bundle content conflict")
+
+    def assert_query_ready(self, release_id: str) -> None:
+        """Fail closed unless the active release has the exact governed facet census."""
+        with self._cursor() as cursor:
+            self._lock_active_release(cursor, release_id)
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
 
     def start_ingestion_run(self, release_id: str, run_id: str) -> None:
         if not run_id:
@@ -588,6 +715,7 @@ class RagRepository:
                     raise RagDatabaseError("facet content conflict")
             for movie_id in sorted(set(facets) - set(stored)):
                 facet = facets[movie_id]
+                pilot_evidence = facet["pilot_evidence"]
                 cursor.execute(
                     """
                     INSERT INTO movie_facets (
@@ -603,7 +731,11 @@ class RagRepository:
                         facet["tier_reason"],
                         facet["human_review"],
                         facet["pilot_movie"],
-                        json.dumps(facet["pilot_evidence"], ensure_ascii=False, sort_keys=True),
+                        (
+                            None
+                            if pilot_evidence is None
+                            else self._canonical_json(pilot_evidence)
+                        ),
                     ),
                 )
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
@@ -622,6 +754,7 @@ class RagRepository:
             raise RagDatabaseError("embedding must contain 768 values")
         self._validate_recommendation_plan(plan)
         with self._cursor() as cursor:
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
             cursor.execute(
                 """
                 WITH candidates AS (
@@ -756,7 +889,21 @@ class RagRepository:
         question: str | None = None,
         embedding_model: str | None = None,
         embedding_dimension: int | None = None,
+        target_movie_ids: tuple[str, ...] = (),
     ) -> list[dict[str, object]]:
+        if (
+            not isinstance(target_movie_ids, tuple)
+            or len(target_movie_ids) > _MAX_TARGET_MOVIE_IDS
+            or len(set(target_movie_ids)) != len(target_movie_ids)
+            or any(
+                not isinstance(movie_id, str)
+                or _MOVIE_ID.fullmatch(movie_id) is None
+                for movie_id in target_movie_ids
+            )
+        ):
+            raise RagDatabaseError("target movie IDs are invalid")
+        if target_movie_ids and question is None:
+            raise RagDatabaseError("target movie IDs require a search question")
         if len(embedding) != 768:
             raise RagDatabaseError("embedding must contain 768 values")
         if limit < 1:
@@ -777,6 +924,7 @@ class RagRepository:
                 limit,
                 embedding_model,
                 embedding_dimension,
+                target_movie_ids,
             )
         with self._cursor() as cursor:
             cursor.execute(
@@ -812,6 +960,7 @@ class RagRepository:
         limit: int,
         embedding_model: str,
         embedding_dimension: int,
+        target_movie_ids: tuple[str, ...],
     ) -> list[dict[str, object]]:
         """Rank exact ID/title movies before vector distance and return grounding records."""
         with self._cursor() as cursor:
@@ -827,6 +976,7 @@ class RagRepository:
             )
             if cursor.fetchone() is None:
                 raise RagDatabaseError("active release query embedding contract changed")
+            self._assert_facet_counts(self._facet_stats(cursor, release_id))
             normalized_question_sql, normalized_question_params = (
                 sql_title_normalization("%s::text")
             )
@@ -850,7 +1000,8 @@ class RagRepository:
                 WITH query_input AS (
                     SELECT %s::text AS question,
                            {normalized_question_sql} AS normalized_question,
-                           %s::vector AS query_embedding
+                           %s::vector AS query_embedding,
+                           %s::text[] AS target_movie_ids
                 ), scored AS (
                     SELECT chunk.passage_id, chunk.movie_id, chunk.passage_kind, chunk.body,
                            chunk.page_number, chunk.document_id, document.source_filename,
@@ -895,6 +1046,12 @@ class RagRepository:
                     CROSS JOIN LATERAL (
                         SELECT MIN(term.position) AS exact_position
                         FROM (VALUES
+                            (CASE
+                                WHEN chunk.movie_id = ANY(query_input.target_movie_ids)
+                                THEN array_position(
+                                    query_input.target_movie_ids, chunk.movie_id
+                                )
+                             END),
                             (NULLIF(strpos(lower(query_input.question),
                                            lower(movie.movie_id)), 0)),
                             (CASE
@@ -916,12 +1073,32 @@ class RagRepository:
                              END),
                             (CASE
                                 WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
-                                THEN NULLIF(strpos(lower(query_input.question),
-                                                   lower(movie.payload ->> 'english_title')), 0)
+                                THEN CASE
+                                    WHEN movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{{1,2}}$'
+                                    THEN CASE
+                                        WHEN lower(query_input.question) ~ concat(
+                                            '(^|[^a-z0-9])',
+                                            lower(movie.payload ->> 'english_title'),
+                                            '([^a-z0-9]|$)'
+                                        )
+                                        THEN NULLIF(strpos(
+                                            lower(query_input.question),
+                                            lower(movie.payload ->> 'english_title')
+                                        ), 0)
+                                    END
+                                    ELSE NULLIF(strpos(
+                                        lower(query_input.question),
+                                        lower(movie.payload ->> 'english_title')
+                                    ), 0)
+                                END
                              END)
                         ) AS term(position)
                     ) AS exact_match
                     WHERE chunk.release_id = %s AND chunk.embedding IS NOT NULL
+                      AND (
+                          cardinality(query_input.target_movie_ids) = 0
+                          OR chunk.movie_id = ANY(query_input.target_movie_ids)
+                      )
                 )
                 SELECT passage_id, movie_id, passage_kind, body, page_number, document_id,
                        source_filename, payload, poster_available, distance
@@ -939,6 +1116,7 @@ class RagRepository:
                     question,
                     *normalized_question_params,
                     self._vector(embedding),
+                    list(target_movie_ids),
                     embedding_model,
                     embedding_dimension,
                     *normalized_title_params,
@@ -1108,6 +1286,92 @@ class RagRepository:
             if observed != expected:
                 raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
 
+    @classmethod
+    def _active_bundle_records(
+        cls, records: Iterable[Mapping[str, object]]
+    ) -> dict[tuple[str, str], str]:
+        expected: dict[tuple[str, str], str] = {}
+        for record in records:
+            kind = record.get("record_kind")
+            if kind == "facet":
+                continue
+            payload_json = cls._canonical_json(record)
+            payload = json.loads(payload_json)
+            if kind == "movie":
+                record_id = cls._text(record, "movie_id")
+                body = {
+                    "movie_id": record_id,
+                    "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                    "payload": payload,
+                }
+            elif kind == "poster":
+                record_id = cls._text(record, "asset_id")
+                (
+                    movie_id,
+                    asset_type,
+                    content_sha256,
+                    original_object_uri,
+                    derived_object_uri,
+                    derived_content_sha256,
+                    derived_byte_length,
+                    derived_mime_type,
+                    is_primary,
+                ) = cls._poster_values(record)
+                body = {
+                    "asset_id": record_id,
+                    "movie_id": movie_id,
+                    "asset_type": asset_type,
+                    "content_sha256": content_sha256,
+                    "original_object_uri": original_object_uri,
+                    "derived_object_uri": derived_object_uri,
+                    "derived_content_sha256": derived_content_sha256,
+                    "derived_byte_length": derived_byte_length,
+                    "derived_mime_type": derived_mime_type,
+                    "is_primary": is_primary,
+                    "payload": payload,
+                }
+            elif kind == "document":
+                record_id = cls._text(record, "document_id")
+                body = {
+                    "document_id": record_id,
+                    "movie_id": cls._text(record, "movie_id"),
+                    "content_sha256": cls._text(record, "source_sha256"),
+                    "source_filename": cls._text(record, "source_filename"),
+                    "rights_status": cls._text(record, "rights_status"),
+                    "quality_status": cls._text(record, "quality_status"),
+                    "payload": payload,
+                }
+            elif kind == "passage":
+                record_id = cls._text(record, "passage_id")
+                body = {
+                    "passage_id": record_id,
+                    "movie_id": cls._text(record, "movie_id"),
+                    "document_id": str(record.get("document_id", "")) or None,
+                    "passage_kind": cls._text(record, "passage_kind"),
+                    "page_number": cls._integer(record, "page_number"),
+                    "body": cls._text(record, "body"),
+                    "content_sha256": cls._text(record, "content_sha256"),
+                }
+            else:
+                raise RagDatabaseError("unsupported bundle record kind")
+            key = (kind, record_id)
+            if key in expected:
+                raise RagDatabaseError("active bundle record identity is not unique")
+            expected[key] = cls._canonical_json(body)
+        if not expected:
+            raise RagDatabaseError("active bundle records are missing")
+        return expected
+
+    @staticmethod
+    def _canonical_json(value: object) -> str:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
     @staticmethod
     def _assert_bundle_poster_semantics(counts: tuple[int, int, int]) -> None:
         for label, expected, observed in zip(
@@ -1268,6 +1532,20 @@ class RagRepository:
         row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("release is not loading")
+
+    @staticmethod
+    def _lock_active_release(cursor: Any, release_id: str) -> None:
+        cursor.execute(
+            """
+            SELECT release_id
+            FROM rag_releases
+            WHERE release_id = %s AND status = 'active'
+            FOR SHARE
+            """,
+            (release_id,),
+        )
+        if cursor.fetchone() is None:
+            raise RagDatabaseError("active release is unavailable")
 
     @staticmethod
     def _lock_loading_embedding_contract(
