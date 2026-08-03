@@ -14,6 +14,8 @@ from .retrieval import (
     ConversationExchange,
     RecommendationPlan,
     RecommendationSearch,
+    _effective_recommendation_constraints,
+    _merged_recommendation_constraints,
     _question_constraints,
     normalize_title_text,
     plan_recommendation,
@@ -42,7 +44,8 @@ _CHINESE_HISTORY_BARE_PREFIX = re.compile(
 )
 _ENGLISH_HISTORY_DEMONSTRATIVE_PREFIX = re.compile(
     r"(?i)^(?:please\s+)?(?:what about|tell me about|can you tell me about|"
-    r"who directed|who stars in|what is|what was|how is|how was|is|was)?$"
+    r"could you tell me about|tell me who directed|who directed|who stars in|"
+    r"what is|what was|how is|how was|is|was)?$"
 )
 _ORDINAL_INDEX = {
     "一": 0,
@@ -80,6 +83,7 @@ _METADATA_INTENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "movie information",
             "film information",
             "tell me about",
+            "what about",
             "metadata",
             "information",
             "details",
@@ -245,6 +249,7 @@ _SAFE_METADATA_CHINESE = (
     "幾",
     "几",
     "有",
+    "叫",
     "呢",
     "嗎",
     "吗",
@@ -355,6 +360,10 @@ class QueryRepository(Protocol):
 
     def assert_query_ready(self, release_id: str) -> None: ...
 
+    def resolve_explicit_movie_ids(
+        self, release_id: str, question: str
+    ) -> tuple[str, ...]: ...
+
     def search(
         self,
         release_id: str,
@@ -437,9 +446,16 @@ class QueryService:
         normalized = _validated_question(question)
         bounded_history = _validated_history(history)
         conversation_context = tuple(exchange.question for exchange in bounded_history)
-        target_movie_ids, needs_target_clarification = _history_target_movie_ids(
-            normalized, bounded_history
-        )
+        target_movie_ids: tuple[str, ...] = ()
+        needs_target_clarification = False
+        if _has_history_reference_candidate(normalized, bounded_history):
+            target_movie_ids = self.repository.resolve_explicit_movie_ids(
+                self.release_id, normalized
+            )
+        if not target_movie_ids:
+            target_movie_ids, needs_target_clarification = _history_target_movie_ids(
+                normalized, bounded_history
+            )
         if needs_target_clarification:
             return ChatAnswer(
                 answer_markdown="請指出你指的是上一輪的第幾部電影。",
@@ -690,6 +706,20 @@ def _history_target_movie_ids(
     return (), False
 
 
+def _has_history_reference_candidate(
+    question: str, history: Sequence[ConversationExchange]
+) -> bool:
+    """Return whether a fresh explicit-title check must precede history binding."""
+    if not any(exchange.movie_ids for exchange in history):
+        return False
+    return (
+        _CHINESE_ORDINAL_PATTERN.search(question) is not None
+        or _ENGLISH_ORDINAL_PATTERN.search(question) is not None
+        or any(phrase in question for phrase in ("這部", "这部", "該片", "该片", "它"))
+        or _ENGLISH_PRONOUN_PATTERN.search(question) is not None
+    )
+
+
 def _has_singular_history_pronoun(question: str) -> bool:
     if _CHINESE_HISTORY_DEMONSTRATIVE_PATTERN.search(question) is not None:
         return True
@@ -799,9 +829,21 @@ def _deep_recommendation_plan(
     question: str, history: Sequence[ConversationExchange]
 ) -> RecommendationPlan | None:
     constraints = _question_constraints(question)
-    if not constraints.deep_analysis_intent or not constraints.recommendation_intent:
+    if not constraints.deep_analysis_intent:
         return None
     bounded_history = tuple(history)[-4:]
+    previous = (
+        _effective_recommendation_constraints(bounded_history)
+        if constraints.continuation
+        else None
+    )
+    if not constraints.recommendation_intent and not (
+        constraints.continuation and previous is not None
+    ):
+        return None
+    effective = _merged_recommendation_constraints(
+        constraints, previous if constraints.continuation else None
+    )
     excluded_movie_ids: tuple[str, ...] = ()
     if constraints.continuation:
         excluded_movie_ids = tuple(
@@ -811,17 +853,16 @@ def _deep_recommendation_plan(
                 for movie_id in exchange.movie_ids
             )
         )
-    requested_count = max(1, min(_MAX_PASSAGES, constraints.requested_count or 5))
     context_text = "\n".join(
         [*(exchange.question.strip() for exchange in bounded_history), question]
     )
     return RecommendationPlan(
-        requested_count=requested_count,
-        genres=constraints.genres,
-        tier=constraints.tier,
-        year_from=constraints.year_from,
-        year_to=constraints.year_to,
-        diversify_decades=constraints.diversify_decades,
+        requested_count=effective.requested_count or 5,
+        genres=effective.genres,
+        tier=effective.tier,
+        year_from=effective.year_from,
+        year_to=effective.year_to,
+        diversify_decades=effective.diversify_decades,
         continuation=constraints.continuation,
         excluded_movie_ids=excluded_movie_ids,
         context_text=context_text,

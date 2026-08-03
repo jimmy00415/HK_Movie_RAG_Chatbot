@@ -19,6 +19,7 @@ from hk_movie_rag.rag_query import (
     GroundingError,
     QueryService,
     QueryValidationError,
+    _evidence_from_record,
     _exact_target_movie_ids,
 )
 from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
@@ -100,6 +101,7 @@ class FakeRepository:
     state_calls: list[str] = field(default_factory=list)
     query_ready: bool = True
     readiness_calls: list[str] = field(default_factory=list)
+    explicit_target_calls: list[tuple[str, str]] = field(default_factory=list)
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.state_calls.append(release_id)
@@ -114,6 +116,13 @@ class FakeRepository:
         self.readiness_calls.append(release_id)
         if not self.query_ready:
             raise RagDatabaseError("facets: expected 4658, got 4657")
+
+    def resolve_explicit_movie_ids(
+        self, release_id: str, question: str
+    ) -> tuple[str, ...]:
+        self.explicit_target_calls.append((release_id, question))
+        evidence = tuple(_evidence_from_record(passage) for passage in self.passages)
+        return _exact_target_movie_ids(question, evidence)
 
     def search(
         self,
@@ -1326,6 +1335,38 @@ def test_singular_pronoun_selects_the_only_latest_movie_and_ignores_answer_prose
     assert [item.movie_id for item in result.movies] == ["target"]
 
 
+@pytest.mark.parametrize(
+    "question",
+    (
+        "Could you tell me about it?",
+        "Please tell me who directed it.",
+    ),
+)
+def test_common_title_free_bare_pronouns_fall_back_to_latest_movie(
+    question: str,
+) -> None:
+    target = _passage(
+        "metadata:target",
+        "target",
+        chinese_title="目標片",
+        english_title="Target Film",
+    )
+    service, repository, _, _ = _service(
+        [target],
+        "目標片有新鮮資料。[metadata:target]",
+        ("metadata:target",),
+    )
+    history = (
+        ConversationExchange("上一輪只選一部", "上一輪。", ("target",)),
+    )
+
+    result = service.answer(question, history)
+
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.calls[0]["target_movie_ids"] == ("target",)
+    assert [movie.movie_id for movie in result.movies] == ["target"]
+
+
 def test_no_card_exchange_does_not_erase_the_latest_successful_movie_referent() -> None:
     """Breaks if an intervening clarification with no cards clears the last usable referent."""
     target = _passage(
@@ -1383,7 +1424,9 @@ def test_delimited_explicit_title_suppresses_generic_pronoun_resolution(
 
     result = service.answer("《醉拳》这部电影的导演是谁？", history)
 
-    assert repository.calls[0]["target_movie_ids"] == ()
+    assert repository.calls[0]["target_movie_ids"] == (
+        ("drunken",) if history else ()
+    )
     assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
     assert [item.movie_id for item in result.movies] == ["drunken"]
 
@@ -1391,10 +1434,12 @@ def test_delimited_explicit_title_suppresses_generic_pronoun_resolution(
 @pytest.mark.parametrize(
     "question",
     (
+        "这部叫醉拳的电影，导演是谁？",
         "醉拳这部电影的导演是谁？",
         "醉拳，它的导演是谁？",
         "Who directed Drunken Master, this movie?",
         "Drunken Master, what is its director?",
+        "What about this movie, Drunken Master?",
     ),
 )
 def test_undelimited_explicit_title_wins_over_history_demonstrative(
@@ -1424,9 +1469,44 @@ def test_undelimited_explicit_title_wins_over_history_demonstrative(
 
     result = service.answer(question, history)
 
-    assert repository.calls[0]["target_movie_ids"] == ()
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.calls[0]["target_movie_ids"] == ("drunken",)
     assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
     assert [item.movie_id for item in result.movies] == ["drunken"]
+
+
+def test_current_explicit_title_resolves_before_history_fallback_for_rating() -> None:
+    infernal = _passage(
+        "metadata:infernal",
+        "infernal",
+        chinese_title="無間道",
+        english_title="Infernal Affairs",
+    )
+    infernal["body"] = f"{infernal['body']}\nrating: 8.0"
+    unrelated = _passage(
+        "metadata:unrelated",
+        "unrelated",
+        chinese_title="其他片",
+        english_title="Other Film",
+        distance=0.001,
+    )
+    service, repository, _, generator = _service(
+        [unrelated, infernal],
+        "《無間道》評分有新鮮資料。[metadata:infernal]",
+        ("metadata:infernal",),
+    )
+    history = (
+        ConversationExchange("上一輪選了別片", "上一輪。", ("unrelated",)),
+    )
+
+    result = service.answer("What is its rating, Infernal Affairs?", history)
+
+    assert repository.explicit_target_calls == [
+        (RELEASE_ID, "What is its rating, Infernal Affairs?")
+    ]
+    assert repository.calls[0]["target_movie_ids"] == ("infernal",)
+    assert [item.movie_id for item in generator.calls[0][1]] == ["infernal"]
+    assert [item.movie_id for item in result.movies] == ["infernal"]
 
 
 def test_ambiguous_multi_movie_pronoun_returns_uncited_clarification_without_remote_calls() -> None:
@@ -1775,6 +1855,56 @@ def test_deep_recommendation_preserves_all_structured_plan_constraints() -> None
             "推荐2部1980年代S级摄影出色的喜剧",
         )
     ]
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "再推荐2部摄影出色的电影",
+        "再来一些摄影出色的",
+    ),
+)
+def test_deep_recommendation_continuation_inherits_prior_structured_constraints(
+    question: str,
+) -> None:
+    eligible = [
+        _passage(
+            f"pdf:eligible-{index}:p1",
+            f"eligible-{index}",
+            chinese_title=f"八十年代深度片{index}",
+            english_title=f"Eighties Deep {index}",
+            genre="喜劇",
+            tier="S",
+            release_date=f"198{index}-01-01",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename=f"eligible-{index}.pdf",
+        )
+        for index in range(1, 3)
+    ]
+    service, repository, _, _ = _service(
+        eligible,
+        "一。[pdf:eligible-1:p1]\n二。[pdf:eligible-2:p1]",
+        ("pdf:eligible-1:p1", "pdf:eligible-2:p1"),
+    )
+    history = (
+        ConversationExchange(
+            "推荐2部1980年代S级喜剧电影",
+            "上一輪。",
+            ("old-1", "old-2"),
+        ),
+    )
+
+    service.answer(question, history)
+
+    plan = repository.deep_recommendation_calls[0]
+    assert plan.requested_count == 2
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert plan.year_from == 1980
+    assert plan.year_to == 1989
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("old-1", "old-2")
 
 
 @pytest.mark.parametrize(
@@ -2315,6 +2445,9 @@ class _SearchConnection:
     calls: list[_SqlCall] = field(default_factory=list)
     contract_matches: bool = True
     facet_stats: tuple[int, int, int, int, int] = (4658, 50, 313, 4295, 24)
+    explicit_target_rows: list[tuple[object, ...]] = field(
+        default_factory=lambda: [("1978_ZQ_001", 1)]
+    )
 
     @contextmanager
     def transaction(self) -> Iterator[_SearchConnection]:
@@ -2340,6 +2473,8 @@ class _SearchCursor:
         return (RELEASE_ID,) if self.connection.contract_matches else None
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "AS explicit_position" in self.sql:
+            return self.connection.explicit_target_rows
         return [
             (
                 "pdf:drunken:p1",
@@ -2416,6 +2551,24 @@ def test_repository_question_search_returns_grounding_records_and_exact_match_sq
     assert "asset.derived_mime_type = 'image/webp'" in call.sql
     assert call.params[-1] == 8
     assert "比較醉拳與其他電影" in call.params
+
+
+def test_repository_resolves_current_explicit_targets_before_history_fallback() -> None:
+    connection = _SearchConnection()
+    repository = RagRepository(connection)
+
+    result = repository.resolve_explicit_movie_ids(
+        RELEASE_ID, "What about this movie, Drunken Master?"
+    )
+
+    assert result == ("1978_ZQ_001",)
+    call = connection.calls[-1]
+    assert "AS explicit_position" in call.sql
+    assert "exact_match.exact_position IS NOT NULL" in call.sql
+    assert "movie.payload ->> 'chinese_title'" in call.sql
+    assert "movie.payload ->> 'english_title'" in call.sql
+    assert "regexp_instr" in call.sql
+    assert call.sql.count("%s") == len(call.params)
 
 
 def test_repository_question_search_filters_fresh_records_to_exact_target_ids() -> None:
@@ -2501,6 +2654,7 @@ def test_repository_short_ascii_title_uses_token_boundaries_or_delimiters(
     assert "movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{1,2}$'" in call.sql
     assert "'(^|[^a-z0-9])'" in call.sql
     assert "'([^a-z0-9]|$)'" in call.sql
+    assert "regexp_instr" in call.sql
     assert question in call.params
     token_pattern = re.compile(rf"(?i)(?<![a-z0-9]){re.escape(governed_title)}(?![a-z0-9])")
     assert (token_pattern.search(question) is not None) is expected_match

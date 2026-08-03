@@ -40,6 +40,85 @@ _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
 
 
+def _exact_position_lateral_sql(
+    *, include_target_movie_ids: bool
+) -> tuple[str, tuple[object, ...]]:
+    """Build the shared exact-ID/title ranking expression for active-release movies."""
+    normalized_title_sql, normalized_title_params = sql_title_normalization(
+        "COALESCE(movie.payload ->> 'chinese_title', '')"
+    )
+    delimiter_match_sql = ",\n".join(
+        """NULLIF(strpos(
+                                query_input.normalized_question,
+                                concat(%s, normalized_title.chinese_title, %s)
+                            ), 0)"""
+        for _ in TITLE_DELIMITERS
+    )
+    delimiter_params = tuple(
+        delimiter for pair in TITLE_DELIMITERS for delimiter in pair
+    )
+    target_movie_id_sql = (
+        """(CASE
+                WHEN movie.movie_id = ANY(query_input.target_movie_ids)
+                THEN array_position(query_input.target_movie_ids, movie.movie_id)
+             END),"""
+        if include_target_movie_ids
+        else ""
+    )
+    return (
+        f"""
+        CROSS JOIN LATERAL (
+            SELECT {normalized_title_sql} AS chinese_title
+        ) AS normalized_title
+        CROSS JOIN LATERAL (
+            SELECT MIN(term.position) AS exact_position
+            FROM (VALUES
+                {target_movie_id_sql}
+                (NULLIF(strpos(lower(query_input.question),
+                               lower(movie.movie_id)), 0)),
+                (CASE
+                    WHEN COALESCE(movie.payload ->> 'chinese_title', '') <> ''
+                    THEN CASE
+                        WHEN char_length(normalized_title.chinese_title) = 1
+                        THEN COALESCE(
+                            CASE WHEN btrim(
+                                query_input.normalized_question,
+                                E' \\t\\r\\n。！？!?，,'
+                            ) = normalized_title.chinese_title THEN 1 END,
+                            {delimiter_match_sql}
+                        )
+                        ELSE NULLIF(strpos(
+                            query_input.normalized_question,
+                            normalized_title.chinese_title
+                        ), 0)
+                    END
+                 END),
+                (CASE
+                    WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
+                    THEN CASE
+                        WHEN movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{{1,2}}$'
+                        THEN NULLIF(regexp_instr(
+                            lower(query_input.question),
+                            concat(
+                                '(^|[^a-z0-9])',
+                                '(', lower(movie.payload ->> 'english_title'), ')',
+                                '([^a-z0-9]|$)'
+                            ),
+                            1, 1, 0, 'i', 2
+                        ), 0)
+                        ELSE NULLIF(strpos(
+                            lower(query_input.question),
+                            lower(movie.payload ->> 'english_title')
+                        ), 0)
+                    END
+                 END)
+            ) AS term(position)
+        ) AS exact_match
+        """,
+        (*normalized_title_params, *delimiter_params),
+    )
+
+
 class RagDatabaseError(RuntimeError):
     """Raised when the repository cannot safely complete a database operation."""
 
@@ -957,6 +1036,65 @@ class RagRepository:
             rows = cursor.fetchall()
         return self._recommendation_search(rows, expected_passage_kind="metadata")
 
+    def resolve_explicit_movie_ids(
+        self, release_id: str, question: str
+    ) -> tuple[str, ...]:
+        """Resolve current-turn exact movie IDs before a pronoun binds to history."""
+        if not isinstance(question, str) or not question.strip():
+            raise RagDatabaseError("explicit target question must be non-empty")
+        normalized_question_sql, normalized_question_params = sql_title_normalization(
+            "%s::text"
+        )
+        exact_match_sql, exact_match_params = _exact_position_lateral_sql(
+            include_target_movie_ids=False
+        )
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"""
+                WITH query_input AS (
+                    SELECT %s::text AS question,
+                           {normalized_question_sql} AS normalized_question
+                ), scored AS (
+                    SELECT movie.movie_id, exact_match.exact_position AS explicit_position
+                    FROM movies AS movie
+                    JOIN rag_releases AS release
+                      ON release.release_id = movie.release_id
+                     AND release.status = 'active'
+                    CROSS JOIN query_input
+                    {exact_match_sql}
+                    WHERE movie.release_id = %s
+                      AND exact_match.exact_position IS NOT NULL
+                )
+                SELECT movie_id, explicit_position
+                FROM scored
+                ORDER BY explicit_position, movie_id
+                LIMIT %s
+                """,
+                (
+                    question,
+                    question,
+                    *normalized_question_params,
+                    *exact_match_params,
+                    release_id,
+                    _MAX_TARGET_MOVIE_IDS,
+                ),
+            )
+            rows = cursor.fetchall()
+        movie_ids: list[str] = []
+        for row in rows:
+            if (
+                len(row) != 2
+                or not isinstance(row[0], str)
+                or _MOVIE_ID.fullmatch(row[0]) is None
+                or not isinstance(row[1], int)
+                or isinstance(row[1], bool)
+                or row[1] < 1
+            ):
+                raise RagDatabaseError("explicit target result is invalid")
+            if row[0] not in movie_ids:
+                movie_ids.append(row[0])
+        return tuple(movie_ids)
+
     def search(
         self,
         release_id: str,
@@ -1054,23 +1192,11 @@ class RagRepository:
             if cursor.fetchone() is None:
                 raise RagDatabaseError("active release query embedding contract changed")
             self._assert_facet_counts(self._facet_stats(cursor, release_id))
-            normalized_question_sql, normalized_question_params = (
-                sql_title_normalization("%s::text")
+            normalized_question_sql, normalized_question_params = sql_title_normalization(
+                "%s::text"
             )
-            normalized_title_sql, normalized_title_params = sql_title_normalization(
-                "COALESCE(movie.payload ->> 'chinese_title', '')"
-            )
-            delimiter_match_sql = ",\n".join(
-                """NULLIF(strpos(
-                                            query_input.normalized_question,
-                                            concat(%s, normalized_title.chinese_title, %s)
-                                        ), 0)"""
-                for _ in TITLE_DELIMITERS
-            )
-            delimiter_params = tuple(
-                delimiter
-                for pair in TITLE_DELIMITERS
-                for delimiter in pair
+            exact_match_sql, exact_match_params = _exact_position_lateral_sql(
+                include_target_movie_ids=True
             )
             cursor.execute(
                 f"""
@@ -1117,60 +1243,7 @@ class RagRepository:
                       ON document.release_id = chunk.release_id
                      AND document.document_id = chunk.document_id
                     CROSS JOIN query_input
-                    CROSS JOIN LATERAL (
-                        SELECT {normalized_title_sql} AS chinese_title
-                    ) AS normalized_title
-                    CROSS JOIN LATERAL (
-                        SELECT MIN(term.position) AS exact_position
-                        FROM (VALUES
-                            (CASE
-                                WHEN chunk.movie_id = ANY(query_input.target_movie_ids)
-                                THEN array_position(
-                                    query_input.target_movie_ids, chunk.movie_id
-                                )
-                             END),
-                            (NULLIF(strpos(lower(query_input.question),
-                                           lower(movie.movie_id)), 0)),
-                            (CASE
-                                WHEN COALESCE(movie.payload ->> 'chinese_title', '') <> ''
-                                THEN CASE
-                                    WHEN char_length(normalized_title.chinese_title) = 1
-                                    THEN COALESCE(
-                                        CASE WHEN btrim(
-                                            query_input.normalized_question,
-                                            E' \t\r\n。！？!?，,'
-                                        ) = normalized_title.chinese_title THEN 1 END,
-                                        {delimiter_match_sql}
-                                    )
-                                    ELSE NULLIF(strpos(
-                                        query_input.normalized_question,
-                                        normalized_title.chinese_title
-                                    ), 0)
-                                END
-                             END),
-                            (CASE
-                                WHEN COALESCE(movie.payload ->> 'english_title', '') <> ''
-                                THEN CASE
-                                    WHEN movie.payload ->> 'english_title' ~ '^[A-Za-z0-9]{{1,2}}$'
-                                    THEN CASE
-                                        WHEN lower(query_input.question) ~ concat(
-                                            '(^|[^a-z0-9])',
-                                            lower(movie.payload ->> 'english_title'),
-                                            '([^a-z0-9]|$)'
-                                        )
-                                        THEN NULLIF(strpos(
-                                            lower(query_input.question),
-                                            lower(movie.payload ->> 'english_title')
-                                        ), 0)
-                                    END
-                                    ELSE NULLIF(strpos(
-                                        lower(query_input.question),
-                                        lower(movie.payload ->> 'english_title')
-                                    ), 0)
-                                END
-                             END)
-                        ) AS term(position)
-                    ) AS exact_match
+                    {exact_match_sql}
                     WHERE chunk.release_id = %s AND chunk.embedding IS NOT NULL
                       AND (
                           cardinality(query_input.target_movie_ids) = 0
@@ -1196,8 +1269,7 @@ class RagRepository:
                     list(target_movie_ids),
                     embedding_model,
                     embedding_dimension,
-                    *normalized_title_params,
-                    *delimiter_params,
+                    *exact_match_params,
                     release_id,
                     limit,
                 ),
