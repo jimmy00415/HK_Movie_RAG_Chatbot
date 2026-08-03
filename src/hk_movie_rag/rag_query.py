@@ -19,7 +19,6 @@ from .retrieval import (
     _effective_recommendation_constraints,
     _merged_recommendation_constraints,
     _question_constraints,
-    infer_person_role,
     normalize_query_text,
     normalize_title_text,
     plan_recommendation,
@@ -38,10 +37,58 @@ _ENGLISH_ORDINAL_PATTERN = re.compile(
 _ENGLISH_PRONOUN_PATTERN = re.compile(
     r"(?i)\b(?:it|its|this one|that one|this movie|that movie|this film|that film)\b"
 )
-_PERSON_POSSESSIVE_QUALIFIER = re.compile(
+_PERSON_NAME_TEXT = r"[\u3400-\u9fff·]{2,4}?"
+_PERSON_RECOMMENDATION_PREFIX = (
     r"(?:推薦|推介|建議|列出|換成)\s*(?:\d{1,3}\s*部\s*)?"
-    r"(?P<name>[\u3400-\u9fff·]{2,12})\s*的\s*"
-    r"(?:好|經典|優秀|出色)?\s*(?:電影|影片|港片)"
+)
+_PERSON_RELATIONSHIP_PATTERNS: tuple[tuple[re.Pattern[str], PersonRole | None], ...] = (
+    (
+        re.compile(
+            _PERSON_RECOMMENDATION_PREFIX
+            + rf"(?:演員|主演)\s*(?P<name>{_PERSON_NAME_TEXT})\s*的?\s*"
+            r"(?:電影|影片|港片|作品)"
+        ),
+        "actor",
+    ),
+    (
+        re.compile(
+            _PERSON_RECOMMENDATION_PREFIX
+            + rf"(?:導演)\s*(?P<name>{_PERSON_NAME_TEXT})\s*的?\s*"
+            r"(?:電影|影片|港片|作品)"
+        ),
+        "director",
+    ),
+    (
+        re.compile(
+            _PERSON_RECOMMENDATION_PREFIX
+            + rf"(?P<name>{_PERSON_NAME_TEXT})\s*(?:主演|演出)\s*的?\s*"
+            r"(?:電影|影片|港片|作品)"
+        ),
+        "actor",
+    ),
+    (
+        re.compile(
+            _PERSON_RECOMMENDATION_PREFIX
+            + rf"(?P<name>{_PERSON_NAME_TEXT})\s*(?:導演|執導)\s*的?\s*"
+            r"(?:電影|影片|港片|作品)"
+        ),
+        "director",
+    ),
+    (
+        re.compile(
+            _PERSON_RECOMMENDATION_PREFIX
+            + rf"(?P<name>{_PERSON_NAME_TEXT})\s*的\s*"
+            r"(?:好|經典|優秀|出色)?\s*(?:電影|影片|港片)"
+        ),
+        None,
+    ),
+    (
+        re.compile(
+            rf"(?:有|找)\s*(?P<name>{_PERSON_NAME_TEXT})\s*的\s*"
+            r"(?:電影|影片|港片|作品).{0,8}(?:推薦|推介)"
+        ),
+        None,
+    ),
 )
 _NON_PERSON_POSSESSIVE_QUALIFIERS = frozenset(
     {
@@ -57,6 +104,32 @@ _NON_PERSON_POSSESSIVE_QUALIFIERS = frozenset(
         "新加坡",
         "馬來西亞",
     }
+)
+_NON_PERSON_NAME_FRAGMENTS = (
+    "演員",
+    "主演",
+    "導演",
+    "陣容",
+    "作品",
+    "評分",
+    "評價",
+    "高分",
+    "奧斯卡",
+    "金像",
+    "金馬",
+    "年代",
+    "獲獎",
+    "口碑",
+    "票房",
+    "類型",
+    "風格",
+    "題材",
+)
+_COMMON_CHINESE_SURNAME_INITIALS = frozenset(
+    "陳林黃張李王吳劉蔡楊許鄭謝郭洪曾邱廖賴徐周葉蘇莊呂江何蕭羅高潘"
+    "簡朱鍾游彭詹胡施沈余盧梁趙顏柯翁魏孫戴范方宋鄧杜傅侯曹薛丁阮"
+    "馬董唐卓藍馮姚石紀歐連古汪湯姜白田康鄒熊秦嚴尹毛龔史陶黎賀顧"
+    "萬錢"
 )
 _CHINESE_HISTORY_DEMONSTRATIVE_PATTERN = re.compile(
     r"^\s*(?:(?:請問|请问|我想知道|想知道|那麼|那么|所以|那)\s*)?"
@@ -490,28 +563,25 @@ class QueryService:
         if not plan.continuation:
             return plan, None
 
-        previous: tuple[str, str] | None = None
-        for exchange in reversed(tuple(history)):
-            history_plan = plan_recommendation(exchange.question, ()) or plan
-            history_qualifier = _person_qualifier_label(
-                exchange.question, history_plan
+        chain = _latest_successful_recommendation_chain(history)
+        for history_question, history_plan in reversed(chain):
+            resolved = self.repository.resolve_recommendation_person(
+                self.release_id, history_question
             )
-            if history_qualifier is not None:
-                previous = (exchange.question, history_qualifier)
-                break
-        if previous is None:
-            return plan, None
-        resolved = self.repository.resolve_recommendation_person(
-            self.release_id, previous[0]
-        )
-        if resolved is None:
-            return plan, previous[1]
-        _validate_resolved_person(resolved)
-        return replace(
-            plan,
-            person_name=resolved.name,
-            person_role=resolved.role,
-        ), None
+            if resolved is not None:
+                _validate_resolved_person(resolved)
+                return replace(
+                    plan,
+                    person_name=resolved.name,
+                    person_role=resolved.role,
+                ), None
+            history_qualifier = _person_qualifier_label(
+                history_question, history_plan
+            )
+            if history_qualifier is None:
+                continue
+            return plan, history_qualifier
+        return plan, None
 
     def answer(
         self, question: str, history: Sequence[ConversationExchange] = ()
@@ -748,29 +818,40 @@ def _validate_resolved_person(person: ResolvedPerson) -> None:
 def _person_qualifier_label(
     question: str, plan: RecommendationPlan
 ) -> str | None:
-    role = infer_person_role(question)
-    if role is not None:
-        return _person_role_label(role)
     normalized = normalize_query_text(question)
-    match = _PERSON_POSSESSIVE_QUALIFIER.search(normalized)
-    if match is None:
-        return None
-    candidate = match.group("name").strip()
-    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS:
-        return None
-    if not 3 <= len(candidate) <= 4:
-        return None
+    for pattern, role in _PERSON_RELATIONSHIP_PATTERNS:
+        match = pattern.search(normalized)
+        if match is None:
+            continue
+        candidate = match.group("name").strip()
+        if _plausible_person_name(
+            candidate, plan, require_surname=role is None
+        ):
+            return _person_role_label(role)
+    return None
+
+
+def _plausible_person_name(
+    candidate: str,
+    plan: RecommendationPlan,
+    *,
+    require_surname: bool,
+) -> bool:
+    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
+        fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
+    ):
+        return False
+    if require_surname and candidate[0] not in _COMMON_CHINESE_SURNAME_INITIALS:
+        return False
     candidate_constraints = _question_constraints(candidate)
-    if (
+    return not (
         candidate in plan.genres
         or candidate_constraints.genres
         or candidate_constraints.tier is not None
         or candidate_constraints.has_year_constraint
         or candidate_constraints.diversify_decades
         or candidate_constraints.deep_analysis_intent
-    ):
-        return None
-    return "人物"
+    )
 
 
 def _person_role_label(role: PersonRole | None) -> str:
@@ -779,6 +860,24 @@ def _person_role_label(role: PersonRole | None) -> str:
     if role == "director":
         return "導演"
     return "人物"
+
+
+def _latest_successful_recommendation_chain(
+    history: Sequence[ConversationExchange],
+) -> tuple[tuple[str, RecommendationPlan], ...]:
+    chain: list[tuple[str, RecommendationPlan]] = []
+    prefix: list[ConversationExchange] = []
+    for exchange in history:
+        exchange_plan = _deep_recommendation_plan(
+            exchange.question, prefix
+        ) or plan_recommendation(exchange.question, prefix)
+        if exchange_plan is not None and exchange.movie_ids:
+            if not exchange_plan.continuation:
+                chain = [(exchange.question, exchange_plan)]
+            elif chain:
+                chain.append((exchange.question, exchange_plan))
+        prefix.append(exchange)
+    return tuple(chain)
 
 
 def _validated_history(

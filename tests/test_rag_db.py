@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
@@ -291,14 +292,123 @@ def test_person_resolution_normalizes_only_the_query_and_selects_one_exact_credi
     assert (resolved.name, resolved.role) == ("周星馳", "actor")
     call = connection.calls[-1]
     sql = " ".join(call.sql.split())
-    assert EXPECTED_RELEASE in call.params
-    assert "推薦演員周星馳的電影" in call.params
+    assert call.params == (EXPECTED_RELEASE, EXPECTED_RELEASE)
     assert "release.status = 'active'" in sql
     assert "movie.release_id = %s" in sql
     assert "regexp_split_to_array( COALESCE(movie.payload ->> 'director', '')" in sql
     assert "regexp_split_to_array( COALESCE(movie.payload ->> 'cast', '')" in sql
     assert "char_length(name) BETWEEN 2 AND 64" in sql
-    assert "LIMIT 1" in sql
+    assert "SELECT DISTINCT name, role" in sql
+    assert "role = %s" not in sql
+
+
+@pytest.mark.parametrize(
+    ("question", "canonical_name", "credit_role", "expected_role"),
+    (
+        ("推荐钟楚红的好电影", "鍾楚紅", "actor", None),
+        ("推荐杜琪峰导演的电影", "杜琪峯", "director", "director"),
+        ("推荐王家卫导演的电影", "王家衞", "director", "director"),
+        ("推荐尔冬升导演的电影", "爾冬陞", "director", "director"),
+        ("推荐廖启智的好电影", "廖啟智", "actor", None),
+        ("推荐黄沾的好电影", "黃霑", "actor", None),
+    ),
+)
+def test_person_resolution_matches_simplified_alias_to_release_canonical_credit(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+    canonical_name: str,
+    credit_role: str,
+    expected_role: str | None,
+) -> None:
+    """Breaks if OpenCC output is mistaken for the governed canonical credit spelling."""
+    connection.person_rows = [
+        ("不相關人物", credit_role),
+        (canonical_name, credit_role),
+        ("另一人物", credit_role),
+    ]
+
+    resolved = repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == (canonical_name, expected_role)
+    call = connection.calls[-1]
+    assert call.params.count(EXPECTED_RELEASE) == 2
+    assert canonical_name not in call.params
+
+
+def test_person_resolution_reuses_one_complete_immutable_release_credit_lexicon(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if every recommendation retransfers the active release credit lexicon."""
+    connection.person_rows = [("周星馳", "actor"), ("杜琪峯", "director")]
+
+    actor = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "推薦演員周星馳的電影"
+    )
+    director = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "推薦杜琪峰導演的電影"
+    )
+
+    assert actor is not None and (actor.name, actor.role) == ("周星馳", "actor")
+    assert director is not None and (director.name, director.role) == (
+        "杜琪峯",
+        "director",
+    )
+    credit_calls = [call for call in connection.calls if "credit_tokens AS" in call.sql]
+    assert len(credit_calls) == 1
+
+
+def test_person_resolution_initializes_the_release_credit_cache_once_concurrently(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if concurrent first requests race and repeat the full credit query."""
+    connection.person_rows = [("成龍", "actor"), ("周星馳", "actor")]
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = tuple(
+            executor.map(
+                lambda _: repository.resolve_recommendation_person(
+                    EXPECTED_RELEASE, "推薦成龍主演的電影"
+                ),
+                range(8),
+            )
+        )
+
+    assert all(
+        result is not None and (result.name, result.role) == ("成龍", "actor")
+        for result in results
+    )
+    credit_calls = [call for call in connection.calls if "credit_tokens AS" in call.sql]
+    assert len(credit_calls) == 1
+
+
+def test_person_resolution_precomputes_each_credit_alias_once_per_release(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if each query reruns OpenCC once per cached credit token."""
+    connection.person_rows = [("成龍", "actor"), ("周星馳", "actor")]
+    converted: list[str] = []
+
+    def recording_alias(text: str) -> str:
+        converted.append(text)
+        return text
+
+    monkeypatch.setattr("hk_movie_rag.rag_db.credit_query_alias", recording_alias)
+
+    repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "推薦成龍主演的電影"
+    )
+    repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "想看成龍主演的電影"
+    )
+
+    assert converted.count("成龍") == 1
+    assert converted.count("周星馳") == 1
+    assert converted.count("推薦成龍主演的電影") == 1
+    assert converted.count("想看成龍主演的電影") == 1
 
 
 @pytest.mark.parametrize(

@@ -1269,6 +1269,123 @@ def test_person_continuation_inherits_the_newest_resolvable_history_turn() -> No
     assert plan.excluded_movie_ids == ("old-movie",)
 
 
+def test_continuation_inherits_person_from_a_natural_successful_recommendation() -> None:
+    """Breaks if history inheritance depends on the narrow possessive qualifier regex."""
+    current = "還有別的嗎？"
+    previous = "有周星馳的電影推薦嗎？"
+    passage = _passage(
+        "metadata:next-natural",
+        "movie-next-natural",
+        chinese_title="下一部自然問法電影",
+        english_title="Another Natural Query Film",
+        cast="周星馳、吳孟達",
+    )
+    service, repository, _, _ = _service([passage], "must not be used", ())
+    repository.person_resolutions[previous] = ("周星馳", None)
+    history = (ConversationExchange(previous, "上一輪。", ("old-natural",)),)
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, previous),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", None)
+
+
+def test_continuation_resolves_each_successful_chain_turn_before_heuristic_fallback() -> None:
+    """Breaks if history inheritance is limited to the fail-closed grammar."""
+    current = "還有別的嗎？"
+    previous = "想看周星馳電影，推薦幾部"
+    passage = _passage(
+        "metadata:next-canonical-only",
+        "movie-next-canonical-only",
+        chinese_title="另一部周星馳電影",
+        english_title="Another Canonical Person Film",
+        cast="周星馳、吳孟達",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "下一部是《另一部周星馳電影》。[metadata:next-canonical-only]",
+        ("metadata:next-canonical-only",),
+    )
+    repository.person_resolutions[previous] = ("周星馳", None)
+    history = (ConversationExchange(previous, "上一輪。", ("old-canonical",)),)
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, previous),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", None)
+
+
+def test_non_recommendation_role_question_does_not_break_person_continuation() -> None:
+    """Breaks if an intervening metadata question becomes the recommendation history boundary."""
+    current = "還有別的嗎？"
+    recommendation = "推薦1部周星馳主演的電影"
+    metadata_question = "這部電影的導演是誰？"
+    passage = _passage(
+        "metadata:after-metadata",
+        "movie-after-metadata",
+        chinese_title="後續推薦",
+        english_title="Recommendation After Metadata",
+        cast="周星馳、吳孟達",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "下一部是《後續推薦》。[metadata:after-metadata]",
+        ("metadata:after-metadata",),
+    )
+    repository.person_resolutions[recommendation] = ("周星馳", "actor")
+    history = (
+        ConversationExchange(recommendation, "第一輪。", ("old-recommendation",)),
+        ConversationExchange(metadata_question, "導演資料。", ("old-recommendation",)),
+    )
+
+    result = service.answer(current, history)
+
+    assert [movie.movie_id for movie in result.movies] == ["movie-after-metadata"]
+    assert (RELEASE_ID, metadata_question) not in repository.person_resolution_calls
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", "actor")
+
+
+def test_later_successful_generic_recommendation_resets_an_older_person_chain() -> None:
+    """Breaks if continuation resurrects a person from before a standalone generic reset."""
+    current = "還有別的嗎？"
+    old_person_question = "推薦1部周星馳主演的電影"
+    generic_reset = "推薦1部喜劇電影"
+    passage = _passage(
+        "metadata:generic-reset",
+        "movie-generic-reset",
+        chinese_title="通用喜劇",
+        english_title="Generic Comedy",
+        genre="喜劇",
+        cast="其他演員",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "下一部是《通用喜劇》。[metadata:generic-reset]",
+        ("metadata:generic-reset",),
+    )
+    repository.person_resolutions[old_person_question] = ("周星馳", "actor")
+    history = (
+        ConversationExchange(old_person_question, "第一輪。", ("old-person",)),
+        ConversationExchange(generic_reset, "第二輪。", ("old-generic",)),
+    )
+
+    result = service.answer(current, history)
+
+    assert [movie.movie_id for movie in result.movies] == ["movie-generic-reset"]
+    assert (RELEASE_ID, old_person_question) not in repository.person_resolution_calls
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == (None, None)
+
+
 def test_current_actor_switch_wins_without_resolving_an_older_person() -> None:
     """Breaks if a continuation actor switch is overwritten by prior-person inheritance."""
     current = "換成1部成龍主演的電影"
@@ -1296,11 +1413,46 @@ def test_current_actor_switch_wins_without_resolving_an_older_person() -> None:
     assert (plan.person_name, plan.person_role) == ("成龍", "actor")
 
 
+def test_continuation_inherits_the_latest_person_switch_inside_the_active_chain() -> None:
+    """Breaks if history inheritance consults only the chain's standalone reset."""
+    current = "還有別的嗎？"
+    reset_question = "推薦1部周星馳主演的電影"
+    switch_question = "換成1部成龍主演的電影"
+    passage = _passage(
+        "metadata:after-jackie-switch",
+        "movie-after-jackie-switch",
+        chinese_title="另一部成龍電影",
+        english_title="Another Jackie Chan Film",
+        cast="成龍、元彪",
+    )
+    service, repository, _, _ = _service(
+        [passage],
+        "下一部是《另一部成龍電影》。[metadata:after-jackie-switch]",
+        ("metadata:after-jackie-switch",),
+    )
+    repository.person_resolutions[reset_question] = ("周星馳", "actor")
+    repository.person_resolutions[switch_question] = ("成龍", "actor")
+    history = (
+        ConversationExchange(reset_question, "第一輪。", ("old-stephen",)),
+        ConversationExchange(switch_question, "第二輪。", ("old-jackie",)),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, switch_question),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+
+
 @pytest.mark.parametrize(
     ("question", "expected_role"),
     (
-        ("推薦不存在演員的好電影", "演員"),
-        ("推薦假人物的好電影", "人物"),
+        ("推薦演員陳假的電影", "演員"),
+        ("推薦陳假的好電影", "人物"),
+        ("推薦陳大假的好電影", "人物"),
     ),
 )
 def test_unresolved_explicit_person_fails_closed_before_embedding_or_vector_fallback(
@@ -1320,6 +1472,32 @@ def test_unresolved_explicit_person_fails_closed_before_embedding_or_vector_fall
     assert repository.recommendation_calls == []
     assert repository.calls == []
     assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦演員陣容好的電影",
+        "推薦導演作品好的電影",
+        "推薦高評分的好電影",
+        "推薦奧斯卡的好電影",
+        "推薦九十年代的好電影",
+        "推薦有內涵的好電影",
+    ),
+)
+def test_non_person_recommendation_phrases_do_not_trigger_person_fail_closed(
+    question: str,
+) -> None:
+    """Breaks if a role word or topical possessive is treated as a named person."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "精確解析" not in result.answer_markdown
+    assert "沒有符合目前條件的結果" in result.answer_markdown
+    assert len(repository.recommendation_calls) == 1
+    assert len(embedder.calls) == 1
     assert generator.calls == []
 
 

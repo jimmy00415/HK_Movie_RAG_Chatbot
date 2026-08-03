@@ -251,6 +251,7 @@ TITLE_DELIMITERS: tuple[tuple[str, str], ...] = (
 )
 _TITLE_TRANSLATION_TABLE = str.maketrans(dict(TITLE_NORMALIZATION_REPLACEMENTS))
 _QUERY_CONVERTER = OpenCC("s2hk")
+_CREDIT_ALIAS_CONVERTER = OpenCC("hk2s")
 
 PersonRole = Literal["actor", "director"]
 
@@ -521,6 +522,11 @@ def normalize_title_text(text: str) -> str:
 def normalize_query_text(text: str) -> str:
     """Convert only user query text to governed Hong Kong traditional characters."""
     return _QUERY_CONVERTER.convert(text)
+
+
+def credit_query_alias(text: str) -> str:
+    """Derive a transient simplified lookup alias without mutating stored credits."""
+    return _CREDIT_ALIAS_CONVERTER.convert(text)
 
 
 def infer_person_role(text: str) -> PersonRole | None:

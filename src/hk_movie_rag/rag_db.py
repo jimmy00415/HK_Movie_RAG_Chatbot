@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from .retrieval import (
     RecommendationPlan,
     RecommendationSearch,
     ResolvedPerson,
+    credit_query_alias,
     infer_person_role,
     normalize_query_text,
     sql_title_normalization,
@@ -282,6 +284,10 @@ class RagRepository:
 
     def __init__(self, connection: Any) -> None:
         self.connection = connection
+        self._person_lexicons: dict[
+            str, tuple[tuple[str, PersonRole, str], ...]
+        ] = {}
+        self._person_lexicons_lock = threading.Lock()
 
     def migrate(self) -> None:
         migration = files("hk_movie_rag.migrations").joinpath("0001_rag_demo.sql")
@@ -860,68 +866,97 @@ class RagRepository:
             raise RagDatabaseError("person resolution question must be non-empty")
         normalized_question = normalize_query_text(question.strip())
         requested_role = infer_person_role(normalized_question)
-        with self._cursor() as cursor:
-            cursor.execute(
-                """
-                WITH credit_tokens AS (
-                    SELECT 'director'::text AS role, btrim(credit.name) AS name
-                    FROM movies AS movie
-                    JOIN rag_releases AS release
-                      ON release.release_id = movie.release_id
-                     AND release.status = 'active'
-                    CROSS JOIN LATERAL unnest(regexp_split_to_array(
-                        COALESCE(movie.payload ->> 'director', ''), '[、,，/;；]'
-                    )) AS credit(name)
-                    WHERE movie.release_id = %s
-                    UNION ALL
-                    SELECT 'actor'::text AS role, btrim(credit.name) AS name
-                    FROM movies AS movie
-                    JOIN rag_releases AS release
-                      ON release.release_id = movie.release_id
-                     AND release.status = 'active'
-                    CROSS JOIN LATERAL unnest(regexp_split_to_array(
-                        COALESCE(movie.payload ->> 'cast', ''), '[、,，/;；]'
-                    )) AS credit(name)
-                    WHERE movie.release_id = %s
-                ), matching_tokens AS (
-                    SELECT name, MIN(strpos(%s::text, name)) AS query_position
+        lexicon = self._release_credit_lexicon(release_id)
+        if not lexicon:
+            return None
+        simplified_question = credit_query_alias(normalized_question)
+        matches: dict[str, int] = {}
+        for canonical_name, role, simplified_alias in lexicon:
+            if requested_role is not None and role != requested_role:
+                continue
+            positions = (
+                question.find(canonical_name),
+                normalized_question.find(canonical_name),
+                simplified_question.find(simplified_alias),
+            )
+            position = min((value for value in positions if value >= 0), default=-1)
+            if position >= 0:
+                matches[canonical_name] = min(
+                    position, matches.get(canonical_name, position)
+                )
+        if not matches:
+            return None
+        canonical_name = min(
+            matches,
+            key=lambda name: (matches[name], -len(name), name),
+        )
+        return ResolvedPerson(
+            canonical_name,
+            cast(PersonRole | None, requested_role),
+        )
+
+    def _release_credit_lexicon(
+        self, release_id: str
+    ) -> tuple[tuple[str, PersonRole, str], ...]:
+        with self._person_lexicons_lock:
+            cached = self._person_lexicons.get(release_id)
+            if cached is not None:
+                return cached
+            with self._cursor() as cursor:
+                cursor.execute(
+                    """
+                    WITH credit_tokens AS (
+                        SELECT 'director'::text AS role, btrim(credit.name) AS name
+                        FROM movies AS movie
+                        JOIN rag_releases AS release
+                          ON release.release_id = movie.release_id
+                         AND release.status = 'active'
+                        CROSS JOIN LATERAL unnest(regexp_split_to_array(
+                            COALESCE(movie.payload ->> 'director', ''), '[、,，/;；]'
+                        )) AS credit(name)
+                        WHERE movie.release_id = %s
+                        UNION ALL
+                        SELECT 'actor'::text AS role, btrim(credit.name) AS name
+                        FROM movies AS movie
+                        JOIN rag_releases AS release
+                          ON release.release_id = movie.release_id
+                         AND release.status = 'active'
+                        CROSS JOIN LATERAL unnest(regexp_split_to_array(
+                            COALESCE(movie.payload ->> 'cast', ''), '[、,，/;；]'
+                        )) AS credit(name)
+                        WHERE movie.release_id = %s
+                    )
+                    SELECT DISTINCT name, role
                     FROM credit_tokens
                     WHERE name <> ''
                       AND char_length(name) BETWEEN 2 AND 64
-                      AND strpos(%s::text, name) > 0
-                      AND (%s::text IS NULL OR role = %s::text)
-                    GROUP BY name
+                    ORDER BY name, role
+                    """,
+                    (release_id, release_id),
                 )
-                SELECT name,
-                       CASE WHEN %s::text IS NULL THEN NULL ELSE %s::text END AS role
-                FROM matching_tokens
-                ORDER BY query_position, char_length(name) DESC, name
-                LIMIT 1
-                """,
-                (
-                    release_id,
-                    release_id,
-                    normalized_question,
-                    normalized_question,
-                    requested_role,
-                    requested_role,
-                    requested_role,
-                    requested_role,
-                ),
-            )
-            rows = cursor.fetchall()
-        if not rows:
-            return None
-        if len(rows) != 1 or len(rows[0]) != 2:
-            raise RagDatabaseError("person resolution result is invalid")
-        name, role = rows[0]
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or role not in {None, "actor", "director"}
-        ):
-            raise RagDatabaseError("person resolution result is invalid")
-        return ResolvedPerson(name.strip(), cast(PersonRole | None, role))
+                rows = cursor.fetchall()
+            lexicon: list[tuple[str, PersonRole, str]] = []
+            for row in rows:
+                if len(row) != 2:
+                    raise RagDatabaseError("person resolution result is invalid")
+                name, role = row
+                if (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or role not in {"actor", "director"}
+                ):
+                    raise RagDatabaseError("person resolution result is invalid")
+                canonical_name = name.strip()
+                lexicon.append(
+                    (
+                        canonical_name,
+                        cast(PersonRole, role),
+                        credit_query_alias(canonical_name),
+                    )
+                )
+            immutable_lexicon = tuple(lexicon)
+            self._person_lexicons[release_id] = immutable_lexicon
+            return immutable_lexicon
 
     def search_deep_recommendations(
         self,
