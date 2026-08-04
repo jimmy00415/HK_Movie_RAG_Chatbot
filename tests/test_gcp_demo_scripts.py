@@ -1111,6 +1111,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     metadata_wrong_director: ClassVar[bool] = False
     drunken_topic_drift: ClassVar[bool] = False
     aces_topic_drift: ClassVar[bool] = False
+    drunken_question_echo: ClassVar[bool] = False
+    aces_question_echo: ClassVar[bool] = False
     ood_evidence_leak: ClassVar[bool] = False
     irrelevant_answer: ClassVar[bool] = False
     wrong_citation: ClassVar[bool] = False
@@ -1462,22 +1464,27 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 page = 2
                 kind = "pdf_page"
                 source_filename = "S 級港⽚-最佳拍檔.pdf"
-                answer_text = (
-                    "受控答案"
-                    if self.aces_topic_drift
-                    else "《最佳拍檔》以都市動作與喜劇風格見長。"
-                )
+                if self.aces_topic_drift:
+                    answer_text = "《警察故事》是一部城市動作喜劇，風格鮮明。"
+                elif self.aces_question_echo:
+                    answer_text = "《最佳拍檔》的都市動作與喜劇風格有何特色？"
+                else:
+                    answer_text = (
+                        "《最佳拍檔》把中環與海底隧道變成飛車特技舞台，融入本土"
+                        "俚語與荒誕笑料，形成現代港片範式。"
+                    )
             elif "美學" in question:
                 citation_id = "pdf:drunken-master-deep-analysis-v1:p1"
                 movie_id = "1978_ZQ_001"
                 page = 1
                 kind = "pdf_page"
                 source_filename = "S 級港⽚-醉拳.pdf"
-                answer_text = (
-                    "受控答案"
-                    if self.drunken_topic_drift
-                    else "《醉拳》的動作美學結合了喜劇節奏。"
-                )
+                if self.drunken_topic_drift:
+                    answer_text = "《少林寺》以功夫鏡頭製造笑點，並配合鑼鼓。"
+                elif self.drunken_question_echo:
+                    answer_text = "《醉拳》的動作美學如何結合喜劇節奏？"
+                else:
+                    answer_text = "《醉拳》以功夫鏡頭、身體笑點及戲曲拍節形成諧趣。"
             else:
                 citation_id = "metadata:1978_ZQ_001"
                 movie_id = "1978_ZQ_001"
@@ -3069,6 +3076,8 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
         ("metadata_wrong_director", "known metadata answer contract failed"),
         ("drunken_topic_drift", "deep answer topic contract failed"),
         ("aces_topic_drift", "deep answer topic contract failed"),
+        ("drunken_question_echo", "deep answer topic contract failed"),
+        ("aces_question_echo", "deep answer topic contract failed"),
         ("ood_evidence_leak", "general relevance OOD contract failed"),
         ("irrelevant_answer", "structured recommendation answer contract failed"),
         ("wrong_citation", "grounded answer contract failed"),
