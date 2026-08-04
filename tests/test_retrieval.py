@@ -66,7 +66,14 @@ def test_unobservable_broad_analysis_is_classified_before_vector_search(
 
 
 @pytest.mark.parametrize(
-    ("question", "movie_ids", "passage_ids", "scope_terms"),
+    (
+        "question",
+        "movie_ids",
+        "passage_ids",
+        "scope_terms",
+        "summary_terms",
+        "excerpt_terms",
+    ),
     (
         (
             "香港動作喜劇有什麼代表特色？",
@@ -76,30 +83,40 @@ def test_unobservable_broad_analysis_is_classified_before_vector_search(
                 "pdf:aces-go-places-deep-analysis-v1:p1",
             ),
             ("兩份深度文檔", "動作喜劇", "不能外推"),
+            ("動作設計", "長鏡頭", "都市空間", "明快剪輯"),
+            (("長鏡頭", "笑點"), ("中環", "節奏明快")),
         ),
         (
             "七十年代功夫片常見什麼元素？",
             ("1978_ZQ_001",),
             ("pdf:drunken-master-deep-analysis-v1:p1",),
             ("醉拳", "單片觀察", "常見"),
+            ("長鏡頭", "功夫武打", "動作笑點"),
+            (("長鏡頭", "笑點"),),
         ),
         (
             "香港電影裡的師徒關係如何表現？",
             ("1978_ZQ_001",),
             ("pdf:drunken-master-deep-analysis-v1:p2",),
             ("醉拳", "師徒關係", "不能概括"),
+            ("受辱", "訓練", "成長", "師徒關係"),
+            (("受辱", "訓練", "師徒關係"),),
         ),
         (
             "港產片如何呈現都市空間？",
             ("1982_ZJPD_001",),
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
             ("最佳拍檔", "都市空間", "不能概括"),
+            ("中環商場", "海底隧道", "貨櫃場", "超現實"),
+            (("中環商場", "海底隧道", "貨櫃場", "超現實的遊樂場式鬥智舞台"),),
         ),
         (
             "想看節奏明快的香港動作片",
             ("1982_ZJPD_001",),
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
             ("最佳拍檔", "節奏明快", "metadata"),
+            ("剪輯節奏明快", "每四至五分鐘", "肢體衝突", "交通工具特技"),
+            (("節奏明快", "每四至五分鐘"),),
         ),
     ),
 )
@@ -108,6 +125,8 @@ def test_bounded_analysis_plans_pin_immutable_pdf_authority(
     movie_ids: tuple[str, ...],
     passage_ids: tuple[str, ...],
     scope_terms: tuple[str, ...],
+    summary_terms: tuple[str, ...],
+    excerpt_terms: tuple[tuple[str, ...], ...],
 ) -> None:
     plan = plan_bounded_analysis(question)
 
@@ -115,6 +134,8 @@ def test_bounded_analysis_plans_pin_immutable_pdf_authority(
     assert plan.movie_ids == movie_ids
     assert plan.passage_ids == passage_ids
     assert all(term in plan.scope_note for term in scope_terms)
+    assert all(term in plan.answer_summary for term in summary_terms)
+    assert plan.excerpt_terms == excerpt_terms
     assert not has_unsupported_broad_analysis_intent(question)
 
 

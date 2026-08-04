@@ -54,6 +54,9 @@ _UNSUPPORTED_BROAD_ANALYSIS = (
     "導演、演員等已治理欄位。"
 )
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
+_CJK_INTERCHAR_WHITESPACE = re.compile(
+    r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])"
+)
 _CHINESE_ORDINAL_PATTERN = re.compile(
     r"第(?P<ordinal>[一二三四五六七八1-8])\s*(?:部|套|齣|出|個|个)"
 )
@@ -905,7 +908,17 @@ class QueryService:
             citation_ids = tuple(
                 passage.passage_id for passage in bounded_evidence
             )
-            citations = _build_citations(citation_ids, bounded_evidence)
+            citations = _build_citations(
+                citation_ids,
+                bounded_evidence,
+                excerpt_terms_by_id=dict(
+                    zip(
+                        bounded_analysis_plan.passage_ids,
+                        bounded_analysis_plan.excerpt_terms,
+                        strict=True,
+                    )
+                ),
+            )
             return ChatAnswer(
                 answer_markdown=_bounded_analysis_markdown(
                     bounded_analysis_plan, bounded_evidence
@@ -1249,6 +1262,12 @@ def _selected_bounded_analysis_evidence(
         or len(plan.movie_ids) != len(plan.passage_ids)
         or len(set(plan.movie_ids)) != len(plan.movie_ids)
         or len(set(plan.passage_ids)) != len(plan.passage_ids)
+        or len(plan.excerpt_terms) != len(plan.passage_ids)
+        or any(
+            not terms
+            or any(not isinstance(term, str) or not term.strip() for term in terms)
+            for terms in plan.excerpt_terms
+        )
     ):
         raise GroundingError("bounded analysis plan is invalid")
     if any(passage.movie_id not in plan.movie_ids for passage in evidence):
@@ -1268,12 +1287,21 @@ def _selected_bounded_analysis_evidence(
 def _bounded_analysis_markdown(
     plan: BoundedAnalysisPlan, evidence: Sequence[EvidencePassage]
 ) -> str:
-    if len(evidence) != len(plan.passage_ids) or not plan.scope_note.strip():
+    if (
+        len(evidence) != len(plan.passage_ids)
+        or not plan.scope_note.strip()
+        or not plan.answer_summary.strip()
+        or _BRACKETED_TOKEN.search(plan.answer_summary) is not None
+        or _contains_uri_or_path(plan.answer_summary)
+    ):
         raise GroundingError("bounded analysis evidence is incomplete")
-    lines = [plan.scope_note]
-    for passage, passage_id in zip(evidence, plan.passage_ids, strict=True):
+    summary_citations = "".join(f"[{passage_id}]" for passage_id in plan.passage_ids)
+    lines = [plan.scope_note, f"{plan.answer_summary} {summary_citations}"]
+    for passage, passage_id, excerpt_terms in zip(
+        evidence, plan.passage_ids, plan.excerpt_terms, strict=True
+    ):
         title = _recommendation_evidence_title(passage)
-        excerpt = _excerpt(passage.body)
+        excerpt = _relevant_excerpt(passage.body, excerpt_terms)
         if (
             not excerpt
             or _BRACKETED_TOKEN.search(excerpt) is not None
@@ -2021,7 +2049,10 @@ def _normalized_grouped_citations(answer_markdown: str, known: set[str]) -> str:
 
 
 def _build_citations(
-    citation_ids: Sequence[str], evidence: Sequence[EvidencePassage]
+    citation_ids: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+    *,
+    excerpt_terms_by_id: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[Citation, ...]:
     evidence_by_id = {passage.passage_id: passage for passage in evidence}
     citations: list[Citation] = []
@@ -2038,7 +2069,14 @@ def _build_citations(
                 source_kind=passage.source_kind,
                 page_number=passage.page_number,
                 source_filename=passage.source_filename,
-                excerpt=_excerpt(passage.body),
+                excerpt=(
+                    _excerpt(passage.body)
+                    if excerpt_terms_by_id is None
+                    else _relevant_excerpt(
+                        passage.body,
+                        excerpt_terms_by_id.get(citation_id, ()),
+                    )
+                ),
             )
         )
     return tuple(citations)
@@ -2098,10 +2136,86 @@ def _movie_text(movie: Mapping[str, object], key: str) -> str:
 
 
 def _excerpt(body: str, limit: int = 360) -> str:
-    normalized = " ".join(body.split())
+    normalized = _normalized_excerpt_text(body)
     if len(normalized) <= limit:
         return normalized
     return f"{normalized[: limit - 1].rstrip()}…"
+
+
+def _normalized_excerpt_text(body: str) -> str:
+    return _CJK_INTERCHAR_WHITESPACE.sub("", " ".join(body.split()))
+
+
+def _relevant_excerpt(
+    body: str, required_terms: Sequence[str], limit: int = 360
+) -> str:
+    normalized = _normalized_excerpt_text(body)
+    terms = tuple(term.strip() for term in required_terms if term.strip())
+    if not normalized or not terms or not 0 < limit <= 360:
+        raise GroundingError("bounded analysis excerpt anchors are invalid")
+
+    search_text = normalized
+    matches: list[tuple[int, int, int]] = []
+    for term_index, term in enumerate(terms):
+        needle = term
+        start = 0
+        found = False
+        while (position := search_text.find(needle, start)) >= 0:
+            found = True
+            matches.append((position, position + len(needle), term_index))
+            start = position + max(1, len(needle))
+        if not found:
+            raise GroundingError("bounded analysis excerpt anchor is missing")
+
+    matches.sort()
+    counts = [0] * len(terms)
+    covered = 0
+    left = 0
+    best: tuple[int, int] | None = None
+    for right, (_, _, term_index) in enumerate(matches):
+        if counts[term_index] == 0:
+            covered += 1
+        counts[term_index] += 1
+        while covered == len(terms):
+            window = matches[left : right + 1]
+            core_start = window[0][0]
+            core_end = max(match[1] for match in window)
+            candidate = (core_end - core_start, core_start)
+            if best is None or candidate < (best[1] - best[0], best[0]):
+                best = (core_start, core_end)
+            left_term_index = matches[left][2]
+            counts[left_term_index] -= 1
+            if counts[left_term_index] == 0:
+                covered -= 1
+            left += 1
+
+    if best is None:
+        raise GroundingError("bounded analysis excerpt anchors are incomplete")
+    core_start, core_end = best
+    ellipsis_budget = int(core_start > 0) + int(core_end < len(normalized))
+    content_limit = limit - ellipsis_budget
+    if core_end - core_start > content_limit:
+        raise GroundingError("bounded analysis excerpt anchors are too far apart")
+
+    remaining = content_limit - (core_end - core_start)
+    left_context = min(core_start, remaining // 2)
+    excerpt_start = core_start - left_context
+    remaining -= left_context
+    right_context = min(len(normalized) - core_end, remaining)
+    excerpt_end = core_end + right_context
+    remaining -= right_context
+    if remaining and excerpt_start > 0:
+        extra_left = min(excerpt_start, remaining)
+        excerpt_start -= extra_left
+
+    excerpt = normalized[excerpt_start:excerpt_end].strip()
+    if excerpt_start > 0:
+        excerpt = f"…{excerpt}"
+    if excerpt_end < len(normalized):
+        excerpt = f"{excerpt}…"
+    if len(excerpt) > limit or any(term not in excerpt for term in terms):
+        raise GroundingError("bounded analysis excerpt failed its final contract")
+    return excerpt
 
 
 def _contains_uri_or_path(text: str) -> bool:

@@ -397,6 +397,8 @@ class BoundedAnalysisPlan:
     movie_ids: tuple[str, ...]
     passage_ids: tuple[str, ...]
     scope_note: str
+    answer_summary: str
+    excerpt_terms: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -479,6 +481,11 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
                 "基於目前 Release 內僅有的兩份深度文檔，以下只比較《醉拳》和"
                 "《最佳拍檔》的動作喜劇特色，不能外推為所有香港動作喜劇的共同特徵。"
             ),
+            answer_summary=(
+                "共同方向是以動作設計承載喜劇節奏；《醉拳》偏長鏡頭功夫武打與"
+                "動作笑點，《最佳拍檔》偏都市空間與明快剪輯。"
+            ),
+            excerpt_terms=(("長鏡頭", "笑點"), ("中環", "節奏明快")),
         )
     if signature == "七十年代功夫片常見什麼元素":
         return BoundedAnalysisPlan(
@@ -488,6 +495,11 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
                 "目前 Release 只有《醉拳》一部七十年代功夫片的深度文檔，因此"
                 "以下是單片觀察，不能證明七十年代功夫片的「常見」元素。"
             ),
+            answer_summary=(
+                "在《醉拳》這個單片樣本中，可見長鏡頭、功夫武打與身體動作笑點"
+                "的結合。"
+            ),
+            excerpt_terms=(("長鏡頭", "笑點"),),
         )
     if signature == "香港電影裡的師徒關係如何表現":
         return BoundedAnalysisPlan(
@@ -497,6 +509,11 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
                 "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，"
                 "不能概括全部香港電影。"
             ),
+            answer_summary=(
+                "在《醉拳》中，黃飛鴻受辱後拜蘇乞兒為師；嚴格訓練以身體行動"
+                "推動他的成長，也使師徒關係產生轉變。"
+            ),
+            excerpt_terms=(("受辱", "訓練", "師徒關係"),),
         )
     if signature == "港產片如何呈現都市空間":
         return BoundedAnalysisPlan(
@@ -505,6 +522,13 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             scope_note=(
                 "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，"
                 "不能概括全部港產片。"
+            ),
+            answer_summary=(
+                "《最佳拍檔》把中環商場、海底隧道與貨櫃場等真實城市空間組織成"
+                "超現實的遊樂場式鬥智舞台。"
+            ),
+            excerpt_terms=(
+                ("中環商場", "海底隧道", "貨櫃場", "超現實的遊樂場式鬥智舞台"),
             ),
         )
     if signature == "想看節奏明快的香港動作片":
@@ -515,6 +539,11 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
                 "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
                 "香港動作片；這不代表其他只有 metadata 的影片也已驗證。"
             ),
+            answer_summary=(
+                "《最佳拍檔》的剪輯節奏明快，並幾乎每四至五分鐘安排一次肢體衝突"
+                "或交通工具特技，因而是目前證據範圍內可靠的節奏型動作片推薦。"
+            ),
+            excerpt_terms=(("節奏明快", "每四至五分鐘"),),
         )
     return None
 

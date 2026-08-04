@@ -24,6 +24,7 @@ from hk_movie_rag.rag_query import (
     _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
+    _relevant_excerpt,
     _selected_deep_recommendation_evidence,
     _selected_recommendation_evidence,
 )
@@ -392,7 +393,7 @@ def test_broad_unobservable_analysis_returns_stable_capability_boundary(
 
 
 @pytest.mark.parametrize(
-    ("question", "expected_movie_ids", "expected_passage_ids"),
+    ("question", "expected_movie_ids", "expected_passage_ids", "summary_terms"),
     (
         (
             "香港動作喜劇有什麼代表特色？",
@@ -401,26 +402,31 @@ def test_broad_unobservable_analysis_returns_stable_capability_boundary(
                 "pdf:drunken-master-deep-analysis-v1:p1",
                 "pdf:aces-go-places-deep-analysis-v1:p1",
             ),
+            ("動作設計", "長鏡頭", "都市空間", "明快剪輯"),
         ),
         (
             "七十年代功夫片常見什麼元素？",
             ("1978_ZQ_001",),
             ("pdf:drunken-master-deep-analysis-v1:p1",),
+            ("長鏡頭", "功夫武打", "動作笑點"),
         ),
         (
             "香港電影裡的師徒關係如何表現？",
             ("1978_ZQ_001",),
             ("pdf:drunken-master-deep-analysis-v1:p2",),
+            ("受辱", "訓練", "成長", "師徒關係"),
         ),
         (
             "港產片如何呈現都市空間？",
             ("1982_ZJPD_001",),
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
+            ("中環商場", "海底隧道", "貨櫃場", "超現實"),
         ),
         (
             "想看節奏明快的香港動作片",
             ("1982_ZJPD_001",),
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
+            ("剪輯節奏明快", "每四至五分鐘", "肢體衝突", "交通工具特技"),
         ),
     ),
 )
@@ -428,6 +434,7 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
     question: str,
     expected_movie_ids: tuple[str, ...],
     expected_passage_ids: tuple[str, ...],
+    summary_terms: tuple[str, ...],
 ) -> None:
     passages = [
         _passage(
@@ -465,8 +472,14 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
         ),
     ]
     passages[0]["body"] = "醉拳以功夫武打、長鏡頭與動作笑點形成諧趣。"
-    passages[1]["body"] = "黃飛鴻拜蘇乞兒為師，訓練使師徒關係產生成長與轉變。"
-    passages[2]["body"] = "最佳拍檔以中環、隧道與貨櫃場承載節奏明快的動作場面。"
+    passages[1]["body"] = (
+        "視覺置景描述。" * 100
+        + "黃飛鴻受辱後拜蘇乞兒為師，訓\n練使師\n徒\n關\n係產生成長與轉變。"
+    )
+    passages[2]["body"] = (
+        "最佳拍檔把中環商場、海底隧道與貨櫃場組織為超現實的遊樂場式鬥智舞台；"
+        "影片剪輯節奏明快，幾乎每四至五分鐘安排一次肢體衝突或交通工具特技。"
+    )
     service, repository, embedder, generator = _service(passages, "unused", ())
 
     result = service.answer(question)
@@ -476,6 +489,12 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
     assert tuple(movie.movie_id for movie in result.movies) == expected_movie_ids
     assert all(citation.source_kind == "pdf_page" for citation in result.citations)
     assert all(f"[{citation_id}]" in result.answer_markdown for citation_id in expected_passage_ids)
+    assert all(term in result.answer_markdown for term in summary_terms)
+    summary_line = result.answer_markdown.splitlines()[1]
+    assert all(f"[{citation_id}]" in summary_line for citation_id in expected_passage_ids)
+    if question == "香港電影裡的師徒關係如何表現？":
+        assert "訓練" in result.citations[0].excerpt
+        assert "師徒關係" in result.citations[0].excerpt
     assert repository.calls[0]["target_movie_ids"] == expected_movie_ids
     assert repository.poster_batch_calls == [(RELEASE_ID, expected_movie_ids)]
     assert len(embedder.calls) == 1
@@ -522,10 +541,21 @@ def test_bounded_analysis_rejects_unknown_citation_tokens_inside_pdf_excerpt() -
         movie_ids=("1978_ZQ_001",),
         passage_ids=("pdf:drunken-master-deep-analysis-v1:p1",),
         scope_note="只限一份文档。",
+        answer_summary="受控摘要。",
+        excerpt_terms=(("受控正文",),),
     )
 
     with pytest.raises(GroundingError, match="bounded analysis excerpt"):
         _bounded_analysis_markdown(plan, evidence)
+
+
+def test_relevant_excerpt_preserves_offsets_for_unicode_expansion() -> None:
+    body = "ﬃ" * 200 + "目標" + "中" * 500
+
+    excerpt = _relevant_excerpt(body, ("目標",))
+
+    assert "目標" in excerpt
+    assert len(excerpt) <= 360
 
 
 def test_answer_fails_release_readiness_before_embedding_or_retrieval() -> None:
