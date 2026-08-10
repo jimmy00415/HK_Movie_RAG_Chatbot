@@ -2538,7 +2538,23 @@ def test_live_smoke_requires_semantic_limited_evidence_disclosure() -> None:
         module._assert_deep_answer_case(case, answer)
 
     answer["answer_markdown"] = (
+        "根據提供的分析，製作預算有限，但香港電影普遍都如此。[metadata:A]"
+    )
+    with pytest.raises(module.SmokeFailure, match="deep answer case contract"):
+        module._assert_deep_answer_case(case, answer)
+
+    answer["answer_markdown"] = (
         "僅基於這份有限的、所提供的分析，不能外推至所有香港電影。[metadata:A]"
+    )
+    module._assert_deep_answer_case(case, answer)
+
+    answer["answer_markdown"] = (
+        "只基於所提供的分析，這個結論限於這些電影。[metadata:A]"
+    )
+    module._assert_deep_answer_case(case, answer)
+
+    answer["answer_markdown"] = (
+        "所提供的分析證據有限，這個結論限於這些電影。[metadata:A]"
     )
     module._assert_deep_answer_case(case, answer)
 
