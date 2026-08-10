@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -9,10 +10,20 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
-from hk_movie_rag.kg_bundle import VerifiedGraphProjection
-from hk_movie_rag.kg_canonical import canonical_json_bytes, canonical_jsonl_bytes
+from hk_movie_rag.kg_bundle import (
+    VerifiedGraphProjection,
+    build_graph_projection,
+    verify_graph_projection,
+)
+from hk_movie_rag.kg_canonical import (
+    canonical_json_bytes,
+    canonical_jsonl_bytes,
+    sha256_hex,
+)
 from hk_movie_rag.kg_db import (
     GraphConflictError,
     GraphDatabaseError,
@@ -22,25 +33,22 @@ from hk_movie_rag.kg_db import (
     GraphRepository,
     GraphValidationError,
 )
-from hk_movie_rag.kg_policy import load_graph_normalization_policy
-from hk_movie_rag.kg_projection import derive_graph_projection
-from hk_movie_rag.kg_types import GraphProjectionRecords
+from hk_movie_rag.kg_projection import MOVIE_FIELDS
 from hk_movie_rag.rag_payload import build_rag_movie_record, rag_movie_payload_sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_MIGRATION = ROOT / "migrations" / "0004_knowledge_graph.sql"
 PACKAGED_MIGRATION = ROOT / "src" / "hk_movie_rag" / "migrations" / "0004_knowledge_graph.sql"
+NORMALIZATION_POLICY = ROOT / "src" / "hk_movie_rag" / "policies" / "kg_normalization_v1.json"
+RECOMMENDATION_POLICY = ROOT / "src" / "hk_movie_rag" / "policies" / "kg_recommendation_v1.json"
 SHA_A = "a" * 64
-SHA_B = "b" * 64
-SHA_C = "c" * 64
-SHA_D = "d" * 64
 
 
 @dataclass(frozen=True)
 class SqlCall:
     operation: str
     sql: str
-    params: object
+    params: tuple[object, ...]
 
 
 @dataclass
@@ -50,6 +58,7 @@ class ScriptedConnection:
     projection_row: tuple[object, ...] | None = None
     run_statuses: dict[tuple[str, str], tuple[str, str | None]] = field(default_factory=dict)
     failure_operation: str | None = None
+    finish_candidates: list[tuple[object, ...]] | None = None
     graph_schema_exists: bool = True
     graph_schema_ready: bool = True
     calls: list[SqlCall] = field(default_factory=list)
@@ -105,6 +114,13 @@ class ScriptedCursor:
                 self.rowcount = 0
             else:
                 self.connection.run_statuses[key] = wanted
+        elif self.operation == "insert_metadata_conflict_run":
+            release_id, run_id, projection_id = self.params
+            key = (str(release_id), str(run_id))
+            self.connection.run_statuses[key] = (
+                str(projection_id),
+                "failed:PROJECTION_METADATA_CONFLICT",
+            )
         elif self.operation == "activate_projection":
             assert self.connection.projection_row is not None
             actual_counts, projection_id, release_id, digest = self.params
@@ -112,11 +128,40 @@ class ScriptedCursor:
             assert (row[0], row[1], row[10]) == (projection_id, release_id, digest)
             self.connection.projection_row = (*row[:12], json.loads(str(actual_counts)), "active")
         elif self.operation == "finish_run":
-            total, release_id, run_id = self.params
+            if len(self.params) == 3:
+                total, release_id, run_id = self.params
+                projection_id = self.connection.run_statuses[(str(release_id), str(run_id))][0]
+                legacy_finish = True
+            else:
+                total, release_id, run_id, projection_id = self.params
+                legacy_finish = False
             del total
             key = (str(release_id), str(run_id))
-            projection_id, _ = self.connection.run_statuses[key]
-            self.connection.run_statuses[key] = (projection_id, "complete")
+            current = self.connection.run_statuses.get(key)
+            projection_row = self.connection.projection_row
+            expected_counts = None
+            if projection_row is not None:
+                expected_counts = (
+                    json.loads(projection_row[11])
+                    if isinstance(projection_row[11], str)
+                    else projection_row[11]
+                )
+            if (
+                self.connection.failure_operation == "finish_run"
+                or current != (str(projection_id), "running")
+                or (
+                    not legacy_finish
+                    and (
+                        projection_row is None
+                        or (projection_row[0], projection_row[1], projection_row[13])
+                        != (str(projection_id), str(release_id), "active")
+                        or projection_row[12] != expected_counts
+                    )
+                )
+            ):
+                self.rowcount = 0
+            else:
+                self.connection.run_statuses[key] = (str(projection_id), "complete")
         elif self.operation == "fail_projection":
             projection_id, release_id = self.params
             projection_row = self.connection.projection_row
@@ -161,9 +206,25 @@ class ScriptedCursor:
             )
         if self.operation in {"lock_projection", "select_projection_after_begin"}:
             return self.connection.projection_row
+        if self.operation == "check_running_first_load":
+            release_id, projection_id, run_id = map(str, self.params)
+            return next(
+                (
+                    (candidate_run_id,)
+                    for (candidate_release_id, candidate_run_id), (
+                        candidate_projection_id,
+                        status,
+                    ) in self.connection.run_statuses.items()
+                    if candidate_release_id == release_id
+                    and candidate_projection_id == projection_id
+                    and candidate_run_id != run_id
+                    and status == "running"
+                ),
+                None,
+            )
         if self.operation == "select_run_after_begin":
-            release_id, run_id = self.params
-            value = self.connection.run_statuses.get((str(release_id), str(run_id)))
+            run_release_value, run_id_value = self.params
+            value = self.connection.run_statuses.get((str(run_release_value), str(run_id_value)))
             return value
         if self.operation.startswith("compare_") or self.operation.startswith("validate_"):
             return (1,) if self.connection.failure_operation == self.operation else None
@@ -171,11 +232,11 @@ class ScriptedCursor:
             row = self.connection.projection_row
             if row is None:
                 return None
-            projection_id, digest, release_id = self.params
+            ready_projection_id, digest, ready_release_id = self.params
             if (row[0], row[10], row[1], row[13]) != (
-                projection_id,
+                ready_projection_id,
                 digest,
-                release_id,
+                ready_release_id,
                 "active",
             ) or self.connection.parent_status != "active":
                 return None
@@ -185,6 +246,21 @@ class ScriptedCursor:
     def fetchall(self) -> list[tuple[object, ...]]:
         if self.operation == "lock_movies":
             return list(self.connection.movie_rows)
+        if self.operation == "lock_run_for_finish":
+            if self.connection.finish_candidates is not None:
+                return list(self.connection.finish_candidates)
+            (run_id,) = map(str, self.params)
+            row = self.connection.projection_row
+            if row is None:
+                return []
+            return [
+                (release_id, projection_id, row[13], row[11], row[12])
+                for (release_id, candidate_run_id), (
+                    projection_id,
+                    status,
+                ) in self.connection.run_statuses.items()
+                if candidate_run_id == run_id and status == "running"
+            ]
         return []
 
 
@@ -223,84 +299,69 @@ def _movie() -> dict[str, str]:
     }
 
 
-def _expected_counts(records: GraphProjectionRecords) -> dict[str, object]:
-    entities = records.entities
-    aliases = records.aliases
-    edges = records.edges
-    entity_types = {item.entity_id: item.entity_type for item in entities}
-    return {
-        "aliases": {
-            "genre": sum(entity_types[item.entity_id] == "genre" for item in aliases),
-            "movie": sum(entity_types[item.entity_id] == "movie" for item in aliases),
-            "person": sum(entity_types[item.entity_id] == "person" for item in aliases),
-            "total": len(aliases),
+def _build_verified_projection(
+    tmp_path: Path, *, rag_release_id: str = "v1.2-demo"
+) -> VerifiedGraphProjection:
+    source_root = tmp_path / "source"
+    release_dir = source_root / "data" / "release" / "v1.2"
+    release_dir.mkdir(parents=True)
+    movies_path = release_dir / "movies.parquet"
+    table = pa.Table.from_pylist(
+        [_movie()], schema=pa.schema([(name, pa.string()) for name in MOVIE_FIELDS])
+    )
+    pq.write_table(table, movies_path)
+    movies_bytes = movies_path.read_bytes()
+    release_manifest = {
+        "artifacts": [
+            {
+                "relative_path": "data/release/v1.2/movies.parquet",
+                "row_count": 1,
+                "schema_path": "schemas/movie.schema.json",
+                "sha256": hashlib.sha256(movies_bytes).hexdigest(),
+                "size_bytes": len(movies_bytes),
+            }
+        ],
+        "expected_counts": {
+            "audit_rows": 0,
+            "pilot_movies": 0,
+            "quarantine_movies": 0,
+            "release_movies": 1,
+            "tier_counts": {},
         },
-        "edges": {
-            "ACTED_IN": sum(item.predicate == "ACTED_IN" for item in edges),
-            "DIRECTED_BY": sum(item.predicate == "DIRECTED_BY" for item in edges),
-            "HAS_GENRE": sum(item.predicate == "HAS_GENRE" for item in edges),
-            "WRITTEN_BY": sum(item.predicate == "WRITTEN_BY" for item in edges),
-            "total": len(edges),
+        "poster_state_counts": {
+            "content_conflict": 0,
+            "machine_passed": 0,
+            "missing": 0,
+            "placeholder": 0,
         },
-        "entities": {
-            "genre": sum(item.entity_type == "genre" for item in entities),
-            "movie": sum(item.entity_type == "movie" for item in entities),
-            "person": sum(item.entity_type == "person" for item in entities),
-            "total": len(entities),
-        },
+        "release_version": "v1.2",
+        "source_generated_at": "2000-01-01T00:00:00+00:00",
+        "source_manifest_sha256": SHA_A,
     }
+    release_manifest_path = release_dir / "release_manifest.json"
+    release_manifest_path.write_bytes(canonical_json_bytes(release_manifest) + b"\n")
+    rag_config = tmp_path / "rag_demo.yaml"
+    rag_config.write_text(
+        'schema_version: "1.1"\n'
+        f"rag_release_id: {rag_release_id}\n"
+        "parent_release_manifest_sha256: "
+        f"{hashlib.sha256(release_manifest_path.read_bytes()).hexdigest()}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = build_graph_projection(
+        source_root,
+        rag_config,
+        NORMALIZATION_POLICY,
+        RECOMMENDATION_POLICY,
+        tmp_path / "bundle",
+    )
+    return verify_graph_projection(result.manifest_path)
 
 
 @pytest.fixture
 def projection(tmp_path: Path) -> VerifiedGraphProjection:
-    policy_path = ROOT / "src" / "hk_movie_rag" / "policies" / "kg_normalization_v1.json"
-    records = derive_graph_projection(
-        [_movie()],
-        projection_id="v1.2-kg1",
-        rag_release_id="v1.2-demo",
-        policy=load_graph_normalization_policy(policy_path),
-    )
-    entities_path = tmp_path / "kg_entities.jsonl"
-    aliases_path = tmp_path / "kg_aliases.jsonl"
-    edges_path = tmp_path / "kg_edges.jsonl"
-    entities_path.write_bytes(canonical_jsonl_bytes(records.entities))
-    aliases_path.write_bytes(canonical_jsonl_bytes(records.aliases))
-    edges_path.write_bytes(canonical_jsonl_bytes(records.edges))
-    movie_payload = build_rag_movie_record(_movie())
-    manifest: dict[str, object] = {
-        "artifacts": [],
-        "expected_counts": _expected_counts(records),
-        "movies_artifact_sha256": SHA_A,
-        "normalization_policy_sha256": SHA_B,
-        "projection_digest": SHA_D,
-        "projection_id": "v1.2-kg1",
-        "rag_config_sha256": SHA_C,
-        "rag_movie_set_sha256": __import__(
-            "hk_movie_rag.kg_canonical", fromlist=["rag_movie_set_sha256"]
-        ).rag_movie_set_sha256([("tiny-001", rag_movie_payload_sha256(movie_payload))]),
-        "rag_release_id": "v1.2-demo",
-        "recommendation_policy_sha256": SHA_C,
-        "release_manifest_file_sha256": SHA_A,
-        "schema_version": "1.0",
-        "upstream_source_manifest_sha256": SHA_B,
-    }
-    manifest_bytes = canonical_json_bytes(manifest) + b"\n"
-    manifest_path = tmp_path / "kg_projection_manifest.json"
-    manifest_path.write_bytes(manifest_bytes)
-    return VerifiedGraphProjection(
-        manifest_path=manifest_path,
-        manifest=manifest,
-        entities_path=entities_path,
-        aliases_path=aliases_path,
-        edges_path=edges_path,
-        projection_id="v1.2-kg1",
-        rag_release_id="v1.2-demo",
-        projection_digest=SHA_D,
-        entity_count=len(records.entities),
-        alias_count=len(records.aliases),
-        edge_count=len(records.edges),
-        manifest_bytes=manifest_bytes,
-    )
+    return _build_verified_projection(tmp_path)
 
 
 @pytest.fixture
@@ -308,6 +369,48 @@ def authority_path(tmp_path: Path, projection: VerifiedGraphProjection) -> Path:
     path = tmp_path / "packaged-authority.json"
     path.write_bytes(projection.manifest_bytes)
     return path
+
+
+def _rebind_manifest(
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+    manifest: Mapping[str, object],
+) -> VerifiedGraphProjection:
+    rebound = copy.deepcopy(dict(manifest))
+    digest_input = {key: value for key, value in rebound.items() if key != "projection_digest"}
+    projection_digest = sha256_hex("hk-movie-kg/projection/v1", canonical_json_bytes(digest_input))
+    rebound["projection_digest"] = projection_digest
+    manifest_bytes = canonical_json_bytes(rebound) + b"\n"
+    projection.manifest_path.write_bytes(manifest_bytes)
+    authority_path.write_bytes(manifest_bytes)
+    return replace(
+        projection,
+        manifest=rebound,
+        projection_digest=projection_digest,
+        manifest_bytes=manifest_bytes,
+    )
+
+
+def _rebind_artifact(
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+    artifact_name: str,
+) -> VerifiedGraphProjection:
+    manifest = copy.deepcopy(dict(projection.manifest))
+    artifacts = manifest["artifacts"]
+    assert isinstance(artifacts, list)
+    artifact_path = projection.manifest_path.parent / artifact_name
+    artifact_bytes = artifact_path.read_bytes()
+    for item in artifacts:
+        assert isinstance(item, dict)
+        if item.get("path") == artifact_name:
+            item["sha256"] = hashlib.sha256(artifact_bytes).hexdigest()
+            item["size_bytes"] = len(artifact_bytes)
+            item["row_count"] = len(artifact_bytes.splitlines())
+            break
+    else:
+        raise AssertionError(f"missing artifact binding: {artifact_name}")
+    return _rebind_manifest(projection, authority_path, manifest)
 
 
 @pytest.fixture
@@ -339,9 +442,9 @@ def test_root_and_packaged_graph_migration_are_identical_and_ordered() -> None:
         "CREATE TABLE kg_aliases",
         "CREATE TABLE kg_edges",
         "ADD CONSTRAINT ingestion_runs_projection_release_fk",
-        "CREATE FUNCTION reject_immutable_graph_record_change",
-        "CREATE FUNCTION enforce_kg_projection_lifecycle",
-        "CREATE FUNCTION reject_failed_kg_projection_retry",
+        "CREATE FUNCTION public.reject_immutable_graph_record_change",
+        "CREATE FUNCTION public.enforce_kg_projection_lifecycle",
+        "CREATE FUNCTION public.reject_failed_kg_projection_retry",
     ]
     assert [sql.index(value) for value in ordered] == sorted(sql.index(value) for value in ordered)
     assert "run_kind IN ('rag_release', 'kg_projection')" in sql
@@ -352,9 +455,9 @@ def test_root_and_packaged_graph_migration_are_identical_and_ordered() -> None:
     assert "jsonb_array_length(source_occurrences) = occurrence_count" in sql
     assert sql.count("CREATE INDEX kg_aliases_") == 2
     assert sql.count("CREATE INDEX kg_edges_") == 2
-    assert "BEFORE INSERT OR UPDATE OR DELETE ON kg_entities" in sql
-    assert "BEFORE INSERT OR UPDATE OR DELETE ON kg_aliases" in sql
-    assert "BEFORE INSERT OR UPDATE OR DELETE ON kg_edges" in sql
+    assert "BEFORE INSERT OR UPDATE OR DELETE ON public.kg_entities" in sql
+    assert "BEFORE INSERT OR UPDATE OR DELETE ON public.kg_aliases" in sql
+    assert "BEFORE INSERT OR UPDATE OR DELETE ON public.kg_edges" in sql
 
 
 def test_child_insert_triggers_allow_only_loading_projection_rows(
@@ -362,7 +465,7 @@ def test_child_insert_triggers_allow_only_loading_projection_rows(
 ) -> None:
     sql = ROOT_MIGRATION.read_text(encoding="utf-8")
     assert "IF TG_OP = 'INSERT'" in sql
-    assert "FROM kg_projections" in sql
+    assert "FROM public.kg_projections" in sql
     assert "status = 'loading'" in sql
     assert "graph records may be inserted only while the projection is loading" in sql
     repository.ensure_schema()
@@ -370,6 +473,35 @@ def test_child_insert_triggers_allow_only_loading_projection_rows(
     assert "(database_trigger.tgtype & 4) = 4" in status_sql
     assert "(database_trigger.tgtype & 8) = 8" in status_sql
     assert "(database_trigger.tgtype & 16) = 16" in status_sql
+
+
+@pytest.mark.parametrize("terminal_status", ["active", "failed"])
+def test_projection_insert_trigger_rejects_direct_terminal_state_definitions(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    terminal_status: str,
+) -> None:
+    migration = ROOT_MIGRATION.read_text(encoding="utf-8")
+    lifecycle_start = migration.index("CREATE FUNCTION public.enforce_kg_projection_lifecycle")
+    lifecycle_end = migration.index("$$;", lifecycle_start)
+    lifecycle = migration[lifecycle_start:lifecycle_end]
+    assert terminal_status in {"active", "failed"}
+    assert "IF TG_OP = 'INSERT'" in lifecycle
+    assert "NEW.status IS DISTINCT FROM 'loading'" in lifecycle
+    assert "NEW.actual_counts IS NOT NULL" in lifecycle
+    assert "NEW.activated_at IS NOT NULL" in lifecycle
+    assert "initial graph projections must be loading" in lifecycle
+    assert "BEFORE INSERT OR UPDATE OR DELETE ON public.kg_projections" in migration
+    assert "failed graph projection IDs cannot be retried" in migration
+
+    repository.ensure_schema()
+    status_sql = connection.calls[0].sql
+    assert "kg_projections_lifecycle" in status_sql
+    assert "(database_trigger.tgtype & 4) = 4" in status_sql
+    assert "(database_trigger.tgtype & 8) = 8" in status_sql
+    assert "(database_trigger.tgtype & 16) = 16" in status_sql
+    assert "trigger_namespace.nspname = 'public'" in status_sql
+    assert "trigger_function.prosrc" in status_sql
 
 
 def test_ensure_schema_migrates_an_absent_schema_then_rechecks_it(
@@ -430,6 +562,160 @@ def test_schema_status_binds_exact_columns_constraints_indexes_and_triggers(
     assert "trigger_function.proname" in sql
 
 
+def test_schema_status_binds_full_postgresql_16_graph_contract(
+    repository: GraphRepository, connection: ScriptedConnection
+) -> None:
+    migration = ROOT_MIGRATION.read_text(encoding="utf-8")
+    repository.ensure_schema()
+    sql = connection.calls[0].sql
+    assert "PostgreSQL 16" in sql
+    for attribute in (
+        "ordinal_position",
+        "data_type",
+        "udt_name",
+        "is_nullable",
+        "column_default",
+    ):
+        assert attribute in sql
+    assert "expected_graph_columns" in sql
+    assert sql.count("EXCEPT") >= 8
+    assert "expected_graph_constraints" in sql
+    assert "pg_get_constraintdef" in sql
+    assert "obj_description" not in sql
+    assert "kg-graph-pg16-v1:" not in migration
+    assert "confupdtype" in sql
+    assert "confdeltype" in sql
+    assert "expected_graph_indexes" in sql
+    assert "index_namespace.nspname" in sql
+    assert "access_method.amname" in sql
+    assert "expected_graph_triggers" in sql
+    assert "trigger_namespace.nspname" in sql
+    assert "function_namespace.nspname" in sql
+    assert "trigger_function.prosrc" in sql
+    for table in ("kg_projections", "kg_entities", "kg_aliases", "kg_edges"):
+        assert table in sql
+
+
+def test_schema_status_hardcodes_every_named_constraint_definition_and_action(
+    repository: GraphRepository, connection: ScriptedConnection
+) -> None:
+    migration = ROOT_MIGRATION.read_text(encoding="utf-8")
+    constraint_names = re.findall(r"\bCONSTRAINT ([a-z0-9_]+)", migration)
+    assert len(constraint_names) == len(set(constraint_names)) == 52
+
+    repository.ensure_schema()
+    sql = connection.calls[0].sql
+    for constraint_name in constraint_names:
+        assert f"'{constraint_name}'" in sql
+    for catalog_binding in (
+        "database_constraint.conkey",
+        "database_constraint.confkey",
+        "database_constraint.confrelid",
+        "database_constraint.confmatchtype",
+        "database_constraint.confupdtype",
+        "database_constraint.confdeltype",
+        "database_constraint.convalidated",
+        "database_constraint.condeferrable",
+        "database_constraint.condeferred",
+        "database_constraint.conislocal",
+        "database_constraint.coninhcount",
+        "database_constraint.connoinherit",
+        "database_constraint.conparentid",
+        "database_constraint.contypid",
+        "database_constraint.confdelsetcols",
+        "database_constraint.conexclop",
+        "pg_get_expr(database_constraint.conbin",
+    ):
+        assert catalog_binding in sql
+
+
+def test_schema_status_binds_trigger_when_clause_and_function_execution_flags(
+    repository: GraphRepository, connection: ScriptedConnection
+) -> None:
+    repository.ensure_schema()
+    sql = connection.calls[0].sql
+    for catalog_binding in (
+        "database_trigger.tgqual",
+        "database_trigger.tgtype::integer",
+        "database_trigger.tgattr",
+        "database_trigger.tgparentid",
+        "database_trigger.tgconstraint",
+        "database_trigger.tgnargs",
+        "database_trigger.tgargs",
+        "database_trigger.tgoldtable",
+        "database_trigger.tgnewtable",
+        "trigger_function.proconfig",
+        "trigger_function.prosecdef",
+        "trigger_function.provolatile",
+        "trigger_function.proparallel",
+        "trigger_function.proisstrict",
+        "trigger_function.proleakproof",
+        "trigger_function.prokind",
+        "trigger_function.proretset",
+        "trigger_function.pronargs",
+        "trigger_function.pronargdefaults",
+    ):
+        assert catalog_binding in sql
+
+
+def test_schema_status_binds_full_postgresql_16_index_definitions(
+    repository: GraphRepository, connection: ScriptedConnection
+) -> None:
+    repository.ensure_schema()
+    sql = connection.calls[0].sql
+    for catalog_binding in (
+        "pg_get_indexdef",
+        "database_index.indcollation",
+        "database_index.indclass",
+        "database_index.indoption",
+        "database_index.indnkeyatts",
+        "database_index.indnatts",
+        "database_index.indnullsnotdistinct",
+        "database_index.indcheckxmin",
+        "collation_namespace.nspname",
+        "operator_namespace.nspname",
+        "operator_class.opcname",
+        "index_class.reloptions",
+        "index_class.relkind",
+        "index_class.relpersistence",
+    ):
+        assert catalog_binding in sql
+    for index_definition in (
+        "CREATE INDEX kg_aliases_normalized_exact_lookup ON public.kg_aliases USING btree",
+        "CREATE INDEX kg_aliases_simplified_query_lookup ON public.kg_aliases USING btree",
+        "CREATE INDEX kg_edges_forward_lookup ON public.kg_edges USING btree",
+        "CREATE INDEX kg_edges_reverse_lookup ON public.kg_edges USING btree",
+    ):
+        assert index_definition in sql
+    assert "index_class.reltablespace" not in sql
+    assert "expected_constraint_indexes" in sql
+    assert "actual_constraint_indexes" in sql
+    assert "actual_constraint_index_support" in sql
+
+
+def test_schema_status_rejects_extra_graph_indexes_and_user_triggers(
+    repository: GraphRepository, connection: ScriptedConnection
+) -> None:
+    repository.ensure_schema()
+    sql = connection.calls[0].sql
+    index_catalog = sql[
+        sql.index("actual_index_catalog AS (") : sql.index("actual_constraint_indexes AS (")
+    ]
+    assert "index_class.relname IN" not in index_catalog
+    graph_indexes = sql[
+        sql.index("actual_graph_indexes AS (") : sql.index("expected_graph_triggers(")
+    ]
+    assert "catalog.index_name NOT IN" in graph_indexes
+    graph_triggers = sql[
+        sql.index("actual_graph_triggers AS (") : sql.index(
+            "SELECT\n                    to_regclass"
+        )
+    ]
+    assert "NOT database_trigger.tgisinternal" in graph_triggers
+    assert "table_class.relname IN" in graph_triggers
+    assert "database_trigger.tgname IN" not in graph_triggers
+
+
 def test_schema_status_constraint_counts_are_derived_from_the_migration(
     repository: GraphRepository, connection: ScriptedConnection
 ) -> None:
@@ -463,6 +749,84 @@ def test_schema_status_constraint_counts_are_derived_from_the_migration(
         if unique:
             assert f"COUNT(*) FILTER (WHERE contype = 'u') = {unique}" in section
         assert f"COUNT(*) FILTER (WHERE contype = 'c') = {checks}" in section
+
+
+def test_activation_reverifies_changed_artifact_bytes_through_public_path(
+    repository: GraphRepository,
+    projection: VerifiedGraphProjection,
+) -> None:
+    repository.begin_projection(projection, "run-changed-bytes")
+    entities = [
+        json.loads(line)
+        for line in projection.entities_path.read_text(encoding="utf-8").splitlines()
+    ]
+    entities[0]["canonical_label"] = f"{entities[0]['canonical_label']} drift"
+    projection.entities_path.write_bytes(canonical_jsonl_bytes(entities))
+    with pytest.raises(GraphValidationError, match="verification|authority|artifact"):
+        repository.load_and_activate_projection(projection, "run-changed-bytes")
+
+
+def test_activation_rejects_reordered_artifact_even_when_manifest_is_rebound(
+    repository: GraphRepository,
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+) -> None:
+    repository.begin_projection(projection, "run-reordered")
+    entities = [
+        json.loads(line)
+        for line in projection.entities_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entities) > 1
+    projection.entities_path.write_bytes(canonical_jsonl_bytes(list(reversed(entities))))
+    rebound = _rebind_artifact(projection, authority_path, "kg_entities.jsonl")
+    with pytest.raises(GraphValidationError, match="verification|order"):
+        repository.load_and_activate_projection(rebound, "run-reordered")
+
+
+def test_activation_rejects_extra_artifact_field_even_when_manifest_is_rebound(
+    repository: GraphRepository,
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+) -> None:
+    repository.begin_projection(projection, "run-extra-field")
+    entities = [
+        json.loads(line)
+        for line in projection.entities_path.read_text(encoding="utf-8").splitlines()
+    ]
+    entities[0]["unpersisted_authority"] = "drift"
+    projection.entities_path.write_bytes(canonical_jsonl_bytes(entities))
+    rebound = _rebind_artifact(projection, authority_path, "kg_entities.jsonl")
+    with pytest.raises(GraphValidationError, match="verification|schema|field"):
+        repository.load_and_activate_projection(rebound, "run-extra-field")
+
+
+def test_activation_rejects_supplied_artifact_path_drift(
+    repository: GraphRepository,
+    projection: VerifiedGraphProjection,
+    tmp_path: Path,
+) -> None:
+    alternate = tmp_path / "alternate-entities.jsonl"
+    alternate.write_bytes(projection.entities_path.read_bytes())
+    drifted = replace(projection, entities_path=alternate)
+    with pytest.raises(GraphValidationError, match="binding|containment|verification"):
+        repository.begin_projection(drifted, "run-path-drift")
+
+
+@pytest.mark.parametrize(
+    "policy_field",
+    ["normalization_policy_sha256", "recommendation_policy_sha256"],
+)
+def test_public_begin_rejects_each_packaged_policy_digest_mismatch(
+    repository: GraphRepository,
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+    policy_field: str,
+) -> None:
+    manifest = copy.deepcopy(dict(projection.manifest))
+    manifest[policy_field] = "0" * 64
+    rebound = _rebind_manifest(projection, authority_path, manifest)
+    with pytest.raises(GraphValidationError, match="policy|verification|authority"):
+        repository.begin_projection(rebound, f"run-{policy_field}")
 
 
 def test_activation_orders_timeout_advisory_and_exact_locks(
@@ -632,6 +996,22 @@ def test_active_identical_replay_checks_all_rows_without_mutating_projection(
     assert connection.run_statuses[("v1.2-demo", "run-replay")][1] == "complete"
 
 
+def test_loading_projection_allows_only_one_distinct_running_first_attempt(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    repository.begin_projection(projection, "run-first-load")
+    with pytest.raises(GraphConflictError, match="first-load.*running|already running"):
+        repository.begin_projection(projection, "run-second-load")
+    assert ("v1.2-demo", "run-second-load") not in connection.run_statuses
+
+    repository.load_and_activate_projection(projection, "run-first-load")
+    replay = repository.begin_projection(projection, "run-second-load")
+    assert replay.status == "active"
+    assert connection.run_statuses[("v1.2-demo", "run-second-load")][1] == "running"
+
+
 def test_active_projection_missing_a_stored_row_conflicts_before_any_insert(
     repository: GraphRepository,
     connection: ScriptedConnection,
@@ -648,7 +1028,7 @@ def test_active_projection_missing_a_stored_row_conflicts_before_any_insert(
     assert connection.projection_row[13] == "active"
 
 
-def test_active_projection_conflict_is_rejected_without_mutation(
+def test_active_projection_conflict_preserves_content_and_commits_failed_audit_run(
     repository: GraphRepository,
     connection: ScriptedConnection,
     projection: VerifiedGraphProjection,
@@ -660,7 +1040,49 @@ def test_active_projection_conflict_is_rejected_without_mutation(
     with pytest.raises(GraphConflictError, match="stored projection metadata"):
         repository.begin_projection(projection, "run-conflict")
     assert connection.projection_row == (*before[:8], SHA_A, *before[9:])
-    assert ("v1.2-demo", "run-conflict") not in connection.run_statuses
+    assert connection.run_statuses[("v1.2-demo", "run-conflict")] == (
+        "v1.2-kg1",
+        "failed:PROJECTION_METADATA_CONFLICT",
+    )
+    assert connection.rollbacks == 0
+    conflict_call = next(
+        call for call in connection.calls if call.operation == "insert_metadata_conflict_run"
+    )
+    assert "PROJECTION_METADATA_CONFLICT" in conflict_call.sql
+
+
+def test_cross_release_active_projection_id_conflict_uses_stored_fk_binding_for_audit(
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+    authority_path: Path,
+    tmp_path: Path,
+) -> None:
+    original_repository = GraphRepository(connection, authority_path=authority_path)
+    _begin_and_load(original_repository, projection, "run-original")
+    before = copy.deepcopy(connection.projection_row)
+    assert before is not None
+
+    conflicting = _build_verified_projection(
+        tmp_path / "cross-release", rag_release_id="v1.2-other"
+    )
+    conflicting_authority = tmp_path / "cross-release-authority.json"
+    conflicting_authority.write_bytes(conflicting.manifest_bytes)
+    conflicting_repository = GraphRepository(connection, authority_path=conflicting_authority)
+    with pytest.raises(GraphConflictError, match="parent release|stored projection metadata"):
+        conflicting_repository.begin_projection(conflicting, "run-cross-release-conflict")
+
+    assert connection.projection_row == before
+    assert connection.run_statuses[("v1.2-demo", "run-cross-release-conflict")] == (
+        "v1.2-kg1",
+        "failed:PROJECTION_METADATA_CONFLICT",
+    )
+    assert ("v1.2-other", "run-cross-release-conflict") not in connection.run_statuses
+    select_call = next(
+        call
+        for call in connection.calls
+        if call.operation == "select_projection_after_begin" and call.params == ("v1.2-kg1",)
+    )
+    assert re.search(r"WHERE projection_id = %s\s+FOR UPDATE", select_call.sql)
 
 
 @pytest.mark.parametrize("parent_status", [None, "loading", "failed"])
@@ -724,7 +1146,7 @@ def test_source_movie_endpoint_mismatch_is_rejected_before_activation(
         repository.load_and_activate_projection(projection, "run-source-endpoint")
 
 
-def test_counter_mismatch_rejects_activation(
+def test_counter_mismatch_is_rejected_by_fresh_public_verification(
     connection: ScriptedConnection,
     authority_path: Path,
     projection: VerifiedGraphProjection,
@@ -734,14 +1156,10 @@ def test_counter_mismatch_rejects_activation(
     assert isinstance(counts["entities"], dict)
     counts["entities"]["total"] += 1
     manifest = {**projection.manifest, "expected_counts": counts}
-    manifest_bytes = canonical_json_bytes(manifest) + b"\n"
-    projection.manifest_path.write_bytes(manifest_bytes)
-    authority_path.write_bytes(manifest_bytes)
-    drifted = replace(projection, manifest=manifest, manifest_bytes=manifest_bytes)
+    drifted = _rebind_manifest(projection, authority_path, manifest)
     repository = GraphRepository(connection, authority_path=authority_path)
-    repository.begin_projection(drifted, "run-count")
-    with pytest.raises(GraphValidationError, match="expected counts"):
-        repository.load_and_activate_projection(drifted, "run-count")
+    with pytest.raises(GraphValidationError, match="verification"):
+        repository.begin_projection(drifted, "run-count")
 
 
 def test_readiness_requires_exact_id_digest_parent_status_and_counts(
@@ -750,23 +1168,26 @@ def test_readiness_requires_exact_id_digest_parent_status_and_counts(
     projection: VerifiedGraphProjection,
 ) -> None:
     expected = _begin_and_load(repository, projection)
-    assert repository.assert_projection_ready("v1.2-kg1", SHA_D, "v1.2-demo") == expected
+    assert (
+        repository.assert_projection_ready("v1.2-kg1", projection.projection_digest, "v1.2-demo")
+        == expected
+    )
     for args in [
-        ("v1.2-kg2", SHA_D, "v1.2-demo"),
+        ("v1.2-kg2", projection.projection_digest, "v1.2-demo"),
         ("v1.2-kg1", SHA_A, "v1.2-demo"),
-        ("v1.2-kg1", SHA_D, "v1.2-other"),
+        ("v1.2-kg1", projection.projection_digest, "v1.2-other"),
     ]:
         with pytest.raises(GraphNotReadyError):
             repository.assert_projection_ready(*args)
     connection.parent_status = "failed"
     with pytest.raises(GraphNotReadyError):
-        repository.assert_projection_ready("v1.2-kg1", SHA_D, "v1.2-demo")
+        repository.assert_projection_ready("v1.2-kg1", projection.projection_digest, "v1.2-demo")
     connection.parent_status = "active"
     assert connection.projection_row is not None
     row = connection.projection_row
     connection.projection_row = (*row[:12], {"entities": {"total": 0}}, row[13])
     with pytest.raises(GraphNotReadyError, match="counts"):
-        repository.assert_projection_ready("v1.2-kg1", SHA_D, "v1.2-demo")
+        repository.assert_projection_ready("v1.2-kg1", projection.projection_digest, "v1.2-demo")
 
 
 def test_failure_marking_accepts_only_bounded_redacted_error_codes(
@@ -803,23 +1224,161 @@ def test_finish_projection_run_persists_only_aggregate_graph_count(
     connection: ScriptedConnection,
     projection: VerifiedGraphProjection,
 ) -> None:
+    _begin_and_load(repository, projection, "run-initial")
     repository.begin_projection(projection, "run-finish")
     repository.finish_projection_run(
         "run-finish",
         GraphProjectionStats(
             entity_count=4,
             alias_count=5,
-            edge_count=6,
+            edge_count=3,
             predicate_counts={
                 "ACTED_IN": 1,
-                "DIRECTED_BY": 2,
-                "HAS_GENRE": 3,
+                "DIRECTED_BY": 1,
+                "HAS_GENRE": 1,
                 "WRITTEN_BY": 0,
             },
         ),
     )
-    call = next(item for item in connection.calls if item.operation == "finish_run")
-    assert call.params == (15, "v1.2-demo", "run-finish")
+    call = next(
+        item
+        for item in connection.calls
+        if item.operation == "finish_run" and item.params[2] == "run-finish"
+    )
+    assert call.params == (12, "v1.2-demo", "run-finish", "v1.2-kg1")
+    assert "projection.actual_counts = projection.expected_counts" in call.sql
+    assert "projection.status = 'active'" in call.sql
+    assert "run.projection_id = %s" in call.sql
+    assert not hasattr(repository, "_run_bindings")
+
+
+def test_finish_projection_run_rejects_caller_stats_that_differ_from_locked_counts(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    _begin_and_load(repository, projection, "run-initial")
+    repository.begin_projection(projection, "run-false-stats")
+    with pytest.raises(GraphConflictError, match="statistics|counts"):
+        repository.finish_projection_run(
+            "run-false-stats",
+            GraphProjectionStats(
+                entity_count=4,
+                alias_count=5,
+                edge_count=6,
+                predicate_counts={
+                    "ACTED_IN": 1,
+                    "DIRECTED_BY": 2,
+                    "HAS_GENRE": 3,
+                    "WRITTEN_BY": 0,
+                },
+            ),
+        )
+    assert connection.run_statuses[("v1.2-demo", "run-false-stats")][1] == "running"
+    assert not any(
+        call.operation == "finish_run" and call.params[2] == "run-false-stats"
+        for call in connection.calls
+    )
+
+
+def test_finish_projection_run_rejects_loading_projection_and_rolls_back(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    repository.begin_projection(projection, "run-loading-finish")
+    before_rollbacks = connection.rollbacks
+    with pytest.raises(GraphConflictError, match="active|completed"):
+        repository.finish_projection_run(
+            "run-loading-finish",
+            GraphProjectionStats(
+                entity_count=4,
+                alias_count=5,
+                edge_count=3,
+                predicate_counts={
+                    "ACTED_IN": 1,
+                    "DIRECTED_BY": 1,
+                    "HAS_GENRE": 1,
+                    "WRITTEN_BY": 0,
+                },
+            ),
+        )
+    assert connection.rollbacks == before_rollbacks + 1
+    assert connection.run_statuses[("v1.2-demo", "run-loading-finish")][1] == "running"
+
+
+def test_finish_projection_run_rejects_duplicate_run_id_across_releases(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    state = _begin_and_load(repository, projection, "run-initial")
+    repository.begin_projection(projection, "shared-run")
+    connection.run_statuses[("another-release", "shared-run")] = (
+        "another-projection",
+        "running",
+    )
+    connection.finish_candidates = [
+        (
+            "v1.2-demo",
+            "v1.2-kg1",
+            "active",
+            dict(state.expected_counts),
+            dict(state.actual_counts or {}),
+        ),
+        (
+            "another-release",
+            "another-projection",
+            "active",
+            dict(state.expected_counts),
+            dict(state.actual_counts or {}),
+        ),
+    ]
+    with pytest.raises(GraphConflictError, match="unique|ambiguous|completed"):
+        repository.finish_projection_run(
+            "shared-run",
+            GraphProjectionStats(
+                entity_count=4,
+                alias_count=5,
+                edge_count=3,
+                predicate_counts={
+                    "ACTED_IN": 1,
+                    "DIRECTED_BY": 1,
+                    "HAS_GENRE": 1,
+                    "WRITTEN_BY": 0,
+                },
+            ),
+        )
+    assert not any(
+        call.operation == "finish_run" and call.params[2] == "shared-run"
+        for call in connection.calls
+    )
+
+
+def test_finish_projection_run_rejects_ambiguous_update_rowcount(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    _begin_and_load(repository, projection, "run-initial")
+    repository.begin_projection(projection, "run-rowcount")
+    connection.failure_operation = "finish_run"
+    with pytest.raises(GraphConflictError, match="cannot be completed"):
+        repository.finish_projection_run(
+            "run-rowcount",
+            GraphProjectionStats(
+                entity_count=4,
+                alias_count=5,
+                edge_count=3,
+                predicate_counts={
+                    "ACTED_IN": 1,
+                    "DIRECTED_BY": 1,
+                    "HAS_GENRE": 1,
+                    "WRITTEN_BY": 0,
+                },
+            ),
+        )
+    assert connection.run_statuses[("v1.2-demo", "run-rowcount")][1] == "running"
 
 
 def test_direct_and_pool_paths_each_own_one_transactional_checkout(
@@ -830,13 +1389,13 @@ def test_direct_and_pool_paths_each_own_one_transactional_checkout(
     direct = GraphRepository(connection, authority_path=authority_path)
     _begin_and_load(direct, projection)
     before_transactions = connection.transactions
-    direct.assert_projection_ready("v1.2-kg1", SHA_D, "v1.2-demo")
+    direct.assert_projection_ready("v1.2-kg1", projection.projection_digest, "v1.2-demo")
     assert connection.transactions == before_transactions + 1
 
     pooled_connection = copy.deepcopy(connection)
     pool = ScriptedPool(pooled_connection)
     pooled = GraphRepository.from_pool(pool, authority_path=authority_path)
-    pooled.assert_projection_ready("v1.2-kg1", SHA_D, "v1.2-demo")
+    pooled.assert_projection_ready("v1.2-kg1", projection.projection_digest, "v1.2-demo")
     assert pool.checkout_count == 1
     assert pool.timeouts == [10.0]
 

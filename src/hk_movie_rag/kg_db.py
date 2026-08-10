@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -15,11 +16,14 @@ from typing import Any, cast
 
 from psycopg_pool import ConnectionPool
 
-from .kg_bundle import VerifiedGraphProjection
+from .kg_bundle import GraphBundleError, VerifiedGraphProjection, verify_graph_projection
 from .kg_canonical import canonical_json_bytes, rag_movie_set_sha256
-from .kg_policy import load_graph_normalization_policy_bytes
+from .kg_policy import (
+    load_graph_normalization_policy_bytes,
+    load_graph_recommendation_policy_bytes,
+)
 from .kg_projection import MOVIE_FIELDS, derive_graph_projection
-from .kg_types import GraphProjectionRecords
+from .kg_types import GraphNormalizationPolicy, GraphProjectionRecords
 from .rag_db import DB_POOL_CHECKOUT_TIMEOUT_SECONDS
 from .rag_payload import canonical_rag_movie_payload_bytes, rag_movie_payload_sha256
 
@@ -142,6 +146,20 @@ class GraphProjectionStats:
         object.__setattr__(self, "predicate_counts", MappingProxyType(counts))
 
 
+@dataclass(frozen=True, slots=True)
+class _ActivationSnapshot:
+    manifest: Mapping[str, object]
+    downloaded: tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        list[dict[str, object]],
+    ]
+    normalization_policy: GraphNormalizationPolicy
+    artifact_bytes: Mapping[str, bytes]
+    normalization_policy_bytes: bytes
+    recommendation_policy_bytes: bytes
+
+
 class GraphRepository:
     """Projection-scoped graph loader with immutable replay and exact readiness gates."""
 
@@ -161,7 +179,6 @@ class GraphRepository:
             if authority_path is not None
             else files("hk_movie_rag.authorities").joinpath("kg_projection_v1_2_kg1.json")
         )
-        self._run_bindings: dict[str, tuple[str, str]] = {}
 
     @classmethod
     def from_pool(
@@ -187,6 +204,1032 @@ class GraphRepository:
             cursor.execute(
                 """
                 /* kg:schema_status */
+                /* Exact catalog rendering and fingerprints below are pinned to PostgreSQL 16. */
+                WITH expected_graph_columns(
+                    table_name, column_name, ordinal_position, data_type,
+                    udt_name, is_nullable, column_default
+                ) AS (
+                    VALUES
+                    ('ingestion_runs', 'run_kind', 9, 'text', 'text', 'NO', '''rag_release''::text'),
+                    ('ingestion_runs', 'projection_id', 10, 'text', 'text', 'YES', ''),
+                    ('kg_projections', 'projection_id', 1, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'rag_release_id', 2, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'schema_version', 3, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'release_manifest_file_sha256', 4, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'upstream_source_manifest_sha256', 5, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'movies_artifact_sha256', 6, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'rag_config_sha256', 7, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'rag_movie_set_sha256', 8, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'normalization_policy_sha256', 9, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'recommendation_policy_sha256', 10, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'projection_digest', 11, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'expected_counts', 12, 'jsonb', 'jsonb', 'NO', ''),
+                    ('kg_projections', 'actual_counts', 13, 'jsonb', 'jsonb', 'YES', ''),
+                    ('kg_projections', 'status', 14, 'text', 'text', 'NO', ''),
+                    ('kg_projections', 'created_at', 15, 'timestamp with time zone', 'timestamptz', 'NO', 'now()'),
+                    ('kg_projections', 'activated_at', 16, 'timestamp with time zone', 'timestamptz', 'YES', ''),
+                    ('kg_entities', 'projection_id', 1, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'rag_release_id', 2, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'entity_id', 3, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'entity_type', 4, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'canonical_label', 5, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'canonical_key', 6, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'identity_status', 7, 'text', 'text', 'NO', ''),
+                    ('kg_entities', 'movie_payload_sha256', 8, 'text', 'text', 'YES', ''),
+                    ('kg_entities', 'evidence_set_sha256', 9, 'text', 'text', 'YES', ''),
+                    ('kg_entities', 'payload', 10, 'jsonb', 'jsonb', 'NO', ''),
+                    ('kg_aliases', 'projection_id', 1, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'alias_id', 2, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'entity_id', 3, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'source_label', 4, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'normalized_exact_key', 5, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'simplified_query_key', 6, 'text', 'text', 'NO', ''),
+                    ('kg_aliases', 'source_fields', 7, 'ARRAY', '_text', 'NO', ''),
+                    ('kg_aliases', 'occurrence_count', 8, 'integer', 'int4', 'NO', ''),
+                    ('kg_aliases', 'source_occurrences', 9, 'jsonb', 'jsonb', 'NO', ''),
+                    ('kg_aliases', 'evidence_set_sha256', 10, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'projection_id', 1, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'edge_id', 2, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'rag_release_id', 3, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'subject_entity_id', 4, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'predicate', 5, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'object_entity_id', 6, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'source_movie_id', 7, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'source_field', 8, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'source_value_sha256', 9, 'text', 'text', 'NO', ''),
+                    ('kg_edges', 'source_token_positions', 10, 'ARRAY', '_int4', 'NO', ''),
+                    ('kg_edges', 'occurrence_count', 11, 'integer', 'int4', 'NO', ''),
+                    ('kg_edges', 'edge_payload_sha256', 12, 'text', 'text', 'NO', '')
+                ),
+                actual_graph_columns AS (
+                    SELECT table_name::text, column_name::text, ordinal_position,
+                           data_type::text, udt_name::text, is_nullable::text,
+                           COALESCE(column_default, '')::text AS column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND (
+                          table_name IN ('kg_projections', 'kg_entities', 'kg_aliases', 'kg_edges')
+                          OR (table_name = 'ingestion_runs'
+                              AND column_name IN ('run_kind', 'projection_id'))
+                      )
+                ),
+                /*
+                 * PostgreSQL 16 canonical constraint contract.  PK/UNIQUE/FK
+                 * definitions are represented structurally so search_path cannot
+                 * alter their rendering.  CHECK expressions are the committed
+                 * PG16 pg_get_expr(..., pretty_bool => true) form after removing
+                 * redundant text/jsonb casts and whitespace-only differences.
+                 */
+                expected_graph_constraint_definitions(
+                    table_schema, table_name, constraint_name, constraint_type,
+                    local_columns, reference_schema, reference_table,
+                    reference_columns, match_type, update_action, delete_action,
+                    check_expression, is_validated, is_deferrable,
+                    is_initially_deferred
+                ) AS (
+                    VALUES
+                    ('public', 'ingestion_runs', 'ingestion_runs_run_kind_check', 'c',
+                     ARRAY[]::text[], NULL::text, NULL::text, ARRAY[]::text[],
+                     NULL::text, NULL::text, NULL::text,
+                     'run_kind = ANY (ARRAY[''rag_release'', ''kg_projection''])',
+                     true, false, false),
+                    ('public', 'ingestion_runs',
+                     'ingestion_runs_graph_projection_required', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'run_kind <> ''kg_projection'' OR projection_id IS NOT NULL',
+                     true, false, false),
+                    ('public', 'ingestion_runs', 'ingestion_runs_projection_release_fk', 'f',
+                     ARRAY['projection_id', 'release_id'], 'public', 'kg_projections',
+                     ARRAY['projection_id', 'rag_release_id'], 's', 'a', 'r', NULL,
+                     true, false, false),
+                    ('public', 'kg_projections', 'kg_projections_pkey', 'p',
+                     ARRAY['projection_id'], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_projections', 'kg_projections_rag_release_id_fkey', 'f',
+                     ARRAY['rag_release_id'], 'public', 'rag_releases',
+                     ARRAY['release_id'], 's', 'a', 'r', NULL, true, false, false),
+                    ('public', 'kg_projections', 'kg_projections_projection_digest_key', 'u',
+                     ARRAY['projection_digest'], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_projection_id_rag_release_id_key', 'u',
+                     ARRAY['projection_id', 'rag_release_id'], NULL, NULL,
+                     ARRAY[]::text[], NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_release_manifest_file_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'release_manifest_file_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_upstream_source_manifest_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'upstream_source_manifest_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_movies_artifact_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'movies_artifact_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_rag_config_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'rag_config_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_rag_movie_set_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'rag_movie_set_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_normalization_policy_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'normalization_policy_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_recommendation_policy_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'recommendation_policy_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections',
+                     'kg_projections_projection_digest_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'projection_digest ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_projections', 'kg_projections_status_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'status = ANY (ARRAY[''loading'', ''active'', ''failed''])',
+                     true, false, false),
+                    ('public', 'kg_projections', 'kg_projections_lifecycle_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     '(status = ''active'' AND actual_counts IS NOT NULL AND '
+                     'activated_at IS NOT NULL) OR (status = ANY '
+                     '(ARRAY[''loading'', ''failed'']) AND activated_at IS NULL)',
+                     true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_pkey', 'p',
+                     ARRAY['projection_id', 'entity_id'], NULL, NULL,
+                     ARRAY[]::text[], NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_projection_release_fkey', 'f',
+                     ARRAY['projection_id', 'rag_release_id'], 'public',
+                     'kg_projections', ARRAY['projection_id', 'rag_release_id'],
+                     's', 'a', 'r', NULL, true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_entity_type_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'entity_type = ANY (ARRAY[''movie'', ''person'', ''genre''])',
+                     true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_canonical_label_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'canonical_label <> ''''',
+                     true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_canonical_key_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'canonical_key <> ''''',
+                     true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_identity_status_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'identity_status = ANY (ARRAY[''authoritative'', ''name_only''])',
+                     true, false, false),
+                    ('public', 'kg_entities',
+                     'kg_entities_movie_payload_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'movie_payload_sha256 IS NULL OR '
+                     'movie_payload_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_entities',
+                     'kg_entities_evidence_set_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'evidence_set_sha256 IS NULL OR '
+                     'evidence_set_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_entities', 'kg_entities_semantics_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     '(entity_type = ''movie'' AND entity_id ~~ ''movie:%'' '
+                     'AND identity_status = ''authoritative'' '
+                     'AND movie_payload_sha256 IS NOT NULL '
+                     'AND evidence_set_sha256 IS NULL '
+                     'AND jsonb_typeof(payload) = ''object'' '
+                     'AND payload ? ''movie_id'') '
+                     'OR (entity_type = ''person'' '
+                     'AND entity_id ~~ ''person-name:%'' '
+                     'AND identity_status = ''name_only'' '
+                     'AND movie_payload_sha256 IS NULL '
+                     'AND evidence_set_sha256 IS NOT NULL AND payload = ''{}'') '
+                     'OR (entity_type = ''genre'' AND entity_id ~~ ''genre:%'' '
+                     'AND identity_status = ''authoritative'' '
+                     'AND movie_payload_sha256 IS NULL '
+                     'AND evidence_set_sha256 IS NOT NULL AND payload = ''{}'')',
+                     true, false, false),
+                    ('public', 'kg_aliases', 'kg_aliases_pkey', 'p',
+                     ARRAY['projection_id', 'alias_id'], NULL, NULL,
+                     ARRAY[]::text[], NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_aliases', 'kg_aliases_projection_entity_fkey', 'f',
+                     ARRAY['projection_id', 'entity_id'], 'public', 'kg_entities',
+                     ARRAY['projection_id', 'entity_id'], 's', 'a', 'r', NULL,
+                     true, false, false),
+                    ('public', 'kg_aliases', 'kg_aliases_alias_id_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'alias_id ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_aliases', 'kg_aliases_source_label_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'source_label <> ''''',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_normalized_exact_key_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'normalized_exact_key <> ''''',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_simplified_query_key_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'simplified_query_key <> ''''',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_occurrence_count_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'occurrence_count > 0',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_evidence_set_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'evidence_set_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_aliases', 'kg_aliases_source_fields_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'cardinality(source_fields) > 0',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_source_occurrences_type_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'jsonb_typeof(source_occurrences) = ''array''',
+                     true, false, false),
+                    ('public', 'kg_aliases',
+                     'kg_aliases_source_occurrences_count_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'jsonb_array_length(source_occurrences) = occurrence_count',
+                     true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_pkey', 'p',
+                     ARRAY['projection_id', 'edge_id'], NULL, NULL,
+                     ARRAY[]::text[], NULL, NULL, NULL, NULL, true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_projection_release_fkey', 'f',
+                     ARRAY['projection_id', 'rag_release_id'], 'public',
+                     'kg_projections', ARRAY['projection_id', 'rag_release_id'],
+                     's', 'a', 'r', NULL, true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_subject_entity_fkey', 'f',
+                     ARRAY['projection_id', 'subject_entity_id'], 'public',
+                     'kg_entities', ARRAY['projection_id', 'entity_id'],
+                     's', 'a', 'r', NULL, true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_object_entity_fkey', 'f',
+                     ARRAY['projection_id', 'object_entity_id'], 'public',
+                     'kg_entities', ARRAY['projection_id', 'entity_id'],
+                     's', 'a', 'r', NULL, true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_source_movie_fkey', 'f',
+                     ARRAY['rag_release_id', 'source_movie_id'], 'public', 'movies',
+                     ARRAY['release_id', 'movie_id'], 's', 'a', 'r', NULL,
+                     true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_edge_id_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'edge_id ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_predicate_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'predicate = ANY (ARRAY[''DIRECTED_BY'', ''WRITTEN_BY'', '
+                     '''ACTED_IN'', ''HAS_GENRE''])',
+                     true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_source_field_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'source_field = ANY (ARRAY[''director'', ''screenwriter'', '
+                     '''cast'', ''genre''])',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_source_value_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'source_value_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_occurrence_count_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL, 'occurrence_count > 0',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_edge_payload_sha256_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'edge_payload_sha256 ~ ''^[0-9a-f]{64}$''',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_source_token_positions_nonempty_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'cardinality(source_token_positions) > 0',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_source_token_positions_count_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     'cardinality(source_token_positions) = occurrence_count',
+                     true, false, false),
+                    ('public', 'kg_edges',
+                     'kg_edges_source_movie_endpoint_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     '''movie:'' || source_movie_id = '
+                     'ANY (ARRAY[subject_entity_id, object_entity_id])',
+                     true, false, false),
+                    ('public', 'kg_edges', 'kg_edges_semantics_check', 'c',
+                     ARRAY[]::text[], NULL, NULL, ARRAY[]::text[],
+                     NULL, NULL, NULL,
+                     '(predicate = ''DIRECTED_BY'' AND source_field = ''director'' '
+                     'AND subject_entity_id ~~ ''movie:%'' '
+                     'AND object_entity_id ~~ ''person-name:%'') '
+                     'OR (predicate = ''WRITTEN_BY'' '
+                     'AND source_field = ''screenwriter'' '
+                     'AND subject_entity_id ~~ ''movie:%'' '
+                     'AND object_entity_id ~~ ''person-name:%'') '
+                     'OR (predicate = ''ACTED_IN'' AND source_field = ''cast'' '
+                     'AND subject_entity_id ~~ ''person-name:%'' '
+                     'AND object_entity_id ~~ ''movie:%'') '
+                     'OR (predicate = ''HAS_GENRE'' AND source_field = ''genre'' '
+                     'AND subject_entity_id ~~ ''movie:%'' '
+                     'AND object_entity_id ~~ ''genre:%'')',
+                     true, false, false)
+                ),
+                expected_graph_constraints AS (
+                    SELECT definition.*,
+                           true AS is_local,
+                           0 AS inheritance_count,
+                           definition.constraint_type <> 'c' AS no_inherit,
+                           true AS parent_oid_zero,
+                           true AS type_oid_zero,
+                           true AS delete_set_columns_absent,
+                           true AS exclusion_operators_absent
+                    FROM expected_graph_constraint_definitions AS definition
+                ),
+                actual_graph_constraints AS (
+                    SELECT table_namespace.nspname::text AS table_schema,
+                           table_class.relname::text AS table_name,
+                           database_constraint.conname::text AS constraint_name,
+                           database_constraint.contype::text AS constraint_type,
+                           CASE WHEN database_constraint.contype IN ('p', 'u', 'f')
+                               THEN ARRAY(
+                                   SELECT local_attribute.attname::text
+                                   FROM unnest(database_constraint.conkey)
+                                       WITH ORDINALITY AS local_key(
+                                           attribute_number, ordinality
+                                       )
+                                   JOIN pg_attribute AS local_attribute
+                                     ON local_attribute.attrelid =
+                                        database_constraint.conrelid
+                                    AND local_attribute.attnum =
+                                        local_key.attribute_number
+                                   ORDER BY local_key.ordinality
+                               )
+                               ELSE ARRAY[]::text[]
+                           END AS local_columns,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN reference_namespace.nspname::text
+                               ELSE NULL::text
+                           END AS reference_schema,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN reference_class.relname::text
+                               ELSE NULL::text
+                           END AS reference_table,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN ARRAY(
+                                   SELECT reference_attribute.attname::text
+                                   FROM unnest(database_constraint.confkey)
+                                       WITH ORDINALITY AS reference_key(
+                                           attribute_number, ordinality
+                                       )
+                                   JOIN pg_attribute AS reference_attribute
+                                     ON reference_attribute.attrelid =
+                                        database_constraint.confrelid
+                                    AND reference_attribute.attnum =
+                                        reference_key.attribute_number
+                                   ORDER BY reference_key.ordinality
+                               )
+                               ELSE ARRAY[]::text[]
+                           END AS reference_columns,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN database_constraint.confmatchtype::text
+                               ELSE NULL::text
+                           END AS match_type,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN database_constraint.confupdtype::text
+                               ELSE NULL::text
+                           END AS update_action,
+                           CASE WHEN database_constraint.contype = 'f'
+                               THEN database_constraint.confdeltype::text
+                               ELSE NULL::text
+                           END AS delete_action,
+                           CASE WHEN database_constraint.contype = 'c'
+                               THEN regexp_replace(
+                                   regexp_replace(
+                                       pg_get_expr(database_constraint.conbin,
+                                           database_constraint.conrelid,
+                                           true
+                                       ),
+                                       '::(text|jsonb)', '', 'g'
+                                   ),
+                                   '\\s+', ' ', 'g'
+                               )::text
+                               ELSE NULL::text
+                           END AS check_expression,
+                           database_constraint.convalidated AS is_validated,
+                           database_constraint.condeferrable AS is_deferrable,
+                           database_constraint.condeferred AS is_initially_deferred,
+                           database_constraint.conislocal AS is_local,
+                           database_constraint.coninhcount::integer
+                               AS inheritance_count,
+                           database_constraint.connoinherit AS no_inherit,
+                           database_constraint.conparentid = 0 AS parent_oid_zero,
+                           database_constraint.contypid = 0 AS type_oid_zero,
+                           database_constraint.confdelsetcols IS NULL
+                               AS delete_set_columns_absent,
+                           database_constraint.conexclop IS NULL
+                               AS exclusion_operators_absent
+                    FROM pg_constraint AS database_constraint
+                    JOIN pg_class AS table_class
+                      ON table_class.oid = database_constraint.conrelid
+                    JOIN pg_namespace AS table_namespace
+                      ON table_namespace.oid = table_class.relnamespace
+                    LEFT JOIN pg_class AS reference_class
+                      ON reference_class.oid = database_constraint.confrelid
+                    LEFT JOIN pg_namespace AS reference_namespace
+                      ON reference_namespace.oid = reference_class.relnamespace
+                    WHERE table_namespace.nspname = 'public'
+                      AND database_constraint.contype IN ('c', 'f', 'p', 'u')
+                      AND (
+                          table_class.relname IN (
+                              'kg_projections', 'kg_entities', 'kg_aliases', 'kg_edges'
+                          )
+                          OR (
+                              table_class.relname = 'ingestion_runs'
+                              AND database_constraint.conname IN (
+                                  'ingestion_runs_run_kind_check',
+                                  'ingestion_runs_graph_projection_required',
+                                  'ingestion_runs_projection_release_fk'
+                              )
+                          )
+                      )
+                ),
+                expected_graph_indexes(
+                    table_schema, table_name, index_schema, index_name,
+                    index_relation_kind, index_persistence, access_method,
+                    column_names, collation_schemas, collation_names,
+                    operator_schemas, operator_classes, sort_options,
+                    sort_orders, nulls_orders, is_unique, nulls_not_distinct,
+                    is_primary, is_exclusion, is_immediate, is_clustered,
+                    is_valid, check_xmin, is_ready, is_live,
+                    is_replica_identity, has_predicate, has_expressions,
+                    index_definition, key_attribute_count,
+                    total_attribute_count, relation_options
+                ) AS (
+                    VALUES
+                    ('public', 'kg_aliases', 'public', 'kg_aliases_normalized_exact_lookup',
+                     'i', 'p', 'btree',
+                     ARRAY['projection_id', 'normalized_exact_key', 'entity_id'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['default', 'default', 'default'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['text_ops', 'text_ops', 'text_ops'], ARRAY[0, 0, 0],
+                     ARRAY['ASC', 'ASC', 'ASC'], ARRAY['LAST', 'LAST', 'LAST'],
+                     false, false, false, false, true, false, true, false,
+                     true, true, false, false, false,
+                     'CREATE INDEX kg_aliases_normalized_exact_lookup ON public.kg_aliases USING btree (projection_id, normalized_exact_key, entity_id)',
+                     3, 3, ARRAY[]::text[]),
+                    ('public', 'kg_aliases', 'public', 'kg_aliases_simplified_query_lookup',
+                     'i', 'p', 'btree',
+                     ARRAY['projection_id', 'simplified_query_key', 'entity_id'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['default', 'default', 'default'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['text_ops', 'text_ops', 'text_ops'], ARRAY[0, 0, 0],
+                     ARRAY['ASC', 'ASC', 'ASC'], ARRAY['LAST', 'LAST', 'LAST'],
+                     false, false, false, false, true, false, true, false,
+                     true, true, false, false, false,
+                     'CREATE INDEX kg_aliases_simplified_query_lookup ON public.kg_aliases USING btree (projection_id, simplified_query_key, entity_id)',
+                     3, 3, ARRAY[]::text[]),
+                    ('public', 'kg_edges', 'public', 'kg_edges_forward_lookup',
+                     'i', 'p', 'btree',
+                     ARRAY['projection_id', 'subject_entity_id', 'predicate',
+                           'object_entity_id', 'edge_id'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['default', 'default', 'default', 'default', 'default'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['text_ops', 'text_ops', 'text_ops', 'text_ops', 'text_ops'],
+                     ARRAY[0, 0, 0, 0, 0],
+                     ARRAY['ASC', 'ASC', 'ASC', 'ASC', 'ASC'],
+                     ARRAY['LAST', 'LAST', 'LAST', 'LAST', 'LAST'],
+                     false, false, false, false, true, false, true, false,
+                     true, true, false, false, false,
+                     'CREATE INDEX kg_edges_forward_lookup ON public.kg_edges USING btree (projection_id, subject_entity_id, predicate, object_entity_id, edge_id)',
+                     5, 5, ARRAY[]::text[]),
+                    ('public', 'kg_edges', 'public', 'kg_edges_reverse_lookup',
+                     'i', 'p', 'btree',
+                     ARRAY['projection_id', 'object_entity_id', 'predicate',
+                           'subject_entity_id', 'edge_id'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['default', 'default', 'default', 'default', 'default'],
+                     ARRAY['pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog', 'pg_catalog'],
+                     ARRAY['text_ops', 'text_ops', 'text_ops', 'text_ops', 'text_ops'],
+                     ARRAY[0, 0, 0, 0, 0],
+                     ARRAY['ASC', 'ASC', 'ASC', 'ASC', 'ASC'],
+                     ARRAY['LAST', 'LAST', 'LAST', 'LAST', 'LAST'],
+                     false, false, false, false, true, false, true, false,
+                     true, true, false, false, false,
+                     'CREATE INDEX kg_edges_reverse_lookup ON public.kg_edges USING btree (projection_id, object_entity_id, predicate, subject_entity_id, edge_id)',
+                     5, 5, ARRAY[]::text[])
+                ),
+                expected_constraint_index_bindings(
+                    table_name, index_name, column_names, is_primary,
+                    index_definition
+                ) AS (
+                    VALUES
+                    ('kg_projections', 'kg_projections_pkey',
+                     ARRAY['projection_id'], true,
+                     'CREATE UNIQUE INDEX kg_projections_pkey ON public.kg_projections USING btree (projection_id)'),
+                    ('kg_projections', 'kg_projections_projection_digest_key',
+                     ARRAY['projection_digest'], false,
+                     'CREATE UNIQUE INDEX kg_projections_projection_digest_key ON public.kg_projections USING btree (projection_digest)'),
+                    ('kg_projections',
+                     'kg_projections_projection_id_rag_release_id_key',
+                     ARRAY['projection_id', 'rag_release_id'], false,
+                     'CREATE UNIQUE INDEX kg_projections_projection_id_rag_release_id_key ON public.kg_projections USING btree (projection_id, rag_release_id)'),
+                    ('kg_entities', 'kg_entities_pkey',
+                     ARRAY['projection_id', 'entity_id'], true,
+                     'CREATE UNIQUE INDEX kg_entities_pkey ON public.kg_entities USING btree (projection_id, entity_id)'),
+                    ('kg_aliases', 'kg_aliases_pkey',
+                     ARRAY['projection_id', 'alias_id'], true,
+                     'CREATE UNIQUE INDEX kg_aliases_pkey ON public.kg_aliases USING btree (projection_id, alias_id)'),
+                    ('kg_edges', 'kg_edges_pkey',
+                     ARRAY['projection_id', 'edge_id'], true,
+                     'CREATE UNIQUE INDEX kg_edges_pkey ON public.kg_edges USING btree (projection_id, edge_id)')
+                ),
+                expected_constraint_indexes AS (
+                    SELECT 'public'::text AS table_schema,
+                           binding.table_name::text AS table_name,
+                           'public'::text AS index_schema,
+                           binding.index_name::text AS index_name,
+                           'i'::text AS index_relation_kind,
+                           'p'::text AS index_persistence,
+                           'btree'::text AS access_method,
+                           binding.column_names,
+                           array_fill(
+                               'pg_catalog'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS collation_schemas,
+                           array_fill(
+                               'default'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS collation_names,
+                           array_fill(
+                               'pg_catalog'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS operator_schemas,
+                           array_fill(
+                               'text_ops'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS operator_classes,
+                           array_fill(
+                               0, ARRAY[cardinality(binding.column_names)]
+                           ) AS sort_options,
+                           array_fill(
+                               'ASC'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS sort_orders,
+                           array_fill(
+                               'LAST'::text,
+                               ARRAY[cardinality(binding.column_names)]
+                           ) AS nulls_orders,
+                           true AS is_unique,
+                           false AS nulls_not_distinct,
+                           binding.is_primary,
+                           false AS is_exclusion,
+                           true AS is_immediate,
+                           false AS is_clustered,
+                           true AS is_valid,
+                           false AS check_xmin,
+                           true AS is_ready,
+                           true AS is_live,
+                           false AS is_replica_identity,
+                           false AS has_predicate,
+                           false AS has_expressions,
+                           binding.index_definition::text AS index_definition,
+                           cardinality(binding.column_names) AS key_attribute_count,
+                           cardinality(binding.column_names) AS total_attribute_count,
+                           ARRAY[]::text[] AS relation_options
+                    FROM expected_constraint_index_bindings AS binding
+                ),
+                expected_constraint_index_support AS (
+                    SELECT 'public'::text AS table_schema,
+                           binding.table_name::text AS table_name,
+                           binding.index_name::text AS constraint_name,
+                           'public'::text AS index_schema,
+                           binding.index_name::text AS index_name
+                    FROM expected_constraint_index_bindings AS binding
+                ),
+                actual_index_catalog AS (
+                    SELECT table_namespace.nspname::text AS table_schema,
+                           table_class.relname::text AS table_name,
+                           index_namespace.nspname::text AS index_schema,
+                           index_class.relname::text AS index_name,
+                           index_class.relkind::text AS index_relation_kind,
+                           index_class.relpersistence::text AS index_persistence,
+                           access_method.amname::text AS access_method,
+                           ARRAY(
+                               SELECT attribute.attname::text
+                               FROM unnest(database_index.indkey)
+                                   WITH ORDINALITY AS index_key(
+                                       attribute_number, ordinality
+                                   )
+                               JOIN pg_attribute AS attribute
+                                 ON attribute.attrelid = table_class.oid
+                                AND attribute.attnum = index_key.attribute_number
+                               ORDER BY index_key.ordinality
+                           ) AS column_names,
+                           ARRAY(
+                               SELECT collation_namespace.nspname::text
+                               FROM unnest(database_index.indcollation)
+                                   WITH ORDINALITY AS index_collation(collation_oid, ordinality)
+                               JOIN pg_collation AS database_collation
+                                 ON database_collation.oid = index_collation.collation_oid
+                               JOIN pg_namespace AS collation_namespace
+                                 ON collation_namespace.oid = database_collation.collnamespace
+                               ORDER BY index_collation.ordinality
+                           ) AS collation_schemas,
+                           ARRAY(
+                               SELECT database_collation.collname::text
+                               FROM unnest(database_index.indcollation)
+                                   WITH ORDINALITY AS index_collation(collation_oid, ordinality)
+                               JOIN pg_collation AS database_collation
+                                 ON database_collation.oid = index_collation.collation_oid
+                               ORDER BY index_collation.ordinality
+                           ) AS collation_names,
+                           ARRAY(
+                               SELECT operator_namespace.nspname::text
+                               FROM unnest(database_index.indclass)
+                                   WITH ORDINALITY AS index_operator(class_oid, ordinality)
+                               JOIN pg_opclass AS operator_class
+                                 ON operator_class.oid = index_operator.class_oid
+                               JOIN pg_namespace AS operator_namespace
+                                 ON operator_namespace.oid = operator_class.opcnamespace
+                               ORDER BY index_operator.ordinality
+                           ) AS operator_schemas,
+                           ARRAY(
+                               SELECT operator_class.opcname::text
+                               FROM unnest(database_index.indclass)
+                                   WITH ORDINALITY AS index_operator(class_oid, ordinality)
+                               JOIN pg_opclass AS operator_class
+                                 ON operator_class.oid = index_operator.class_oid
+                               ORDER BY index_operator.ordinality
+                           ) AS operator_classes,
+                           ARRAY(
+                               SELECT option_value::integer
+                               FROM unnest(database_index.indoption)
+                                   WITH ORDINALITY AS index_option(option_value, ordinality)
+                               ORDER BY index_option.ordinality
+                           ) AS sort_options,
+                           ARRAY(
+                               SELECT CASE
+                                   WHEN (option_value::integer & 1) = 1
+                                   THEN 'DESC'::text ELSE 'ASC'::text
+                               END
+                               FROM unnest(database_index.indoption)
+                                   WITH ORDINALITY AS index_option(
+                                       option_value, ordinality
+                                   )
+                               ORDER BY index_option.ordinality
+                           ) AS sort_orders,
+                           ARRAY(
+                               SELECT CASE
+                                   WHEN (option_value::integer & 2) = 2
+                                   THEN 'FIRST'::text ELSE 'LAST'::text
+                               END
+                               FROM unnest(database_index.indoption)
+                                   WITH ORDINALITY AS index_option(
+                                       option_value, ordinality
+                                   )
+                               ORDER BY index_option.ordinality
+                           ) AS nulls_orders,
+                           database_index.indisunique AS is_unique,
+                           database_index.indnullsnotdistinct AS nulls_not_distinct,
+                           database_index.indisprimary AS is_primary,
+                           database_index.indisexclusion AS is_exclusion,
+                           database_index.indimmediate AS is_immediate,
+                           database_index.indisclustered AS is_clustered,
+                           database_index.indisvalid AS is_valid,
+                           database_index.indcheckxmin AS check_xmin,
+                           database_index.indisready AS is_ready,
+                           database_index.indislive AS is_live,
+                           database_index.indisreplident AS is_replica_identity,
+                           database_index.indpred IS NOT NULL AS has_predicate,
+                           database_index.indexprs IS NOT NULL AS has_expressions,
+                           pg_get_indexdef(database_index.indexrelid, 0, false)::text
+                               AS index_definition,
+                           database_index.indnkeyatts::integer AS key_attribute_count,
+                           database_index.indnatts::integer AS total_attribute_count,
+                           COALESCE(index_class.reloptions, ARRAY[]::text[])
+                               AS relation_options
+                    FROM pg_index AS database_index
+                    JOIN pg_class AS table_class ON table_class.oid = database_index.indrelid
+                    JOIN pg_namespace AS table_namespace
+                      ON table_namespace.oid = table_class.relnamespace
+                    JOIN pg_class AS index_class ON index_class.oid = database_index.indexrelid
+                    JOIN pg_namespace AS index_namespace
+                      ON index_namespace.oid = index_class.relnamespace
+                    JOIN pg_am AS access_method ON access_method.oid = index_class.relam
+                    WHERE table_namespace.nspname = 'public'
+                      AND index_namespace.nspname = 'public'
+                      AND table_class.relname IN (
+                          'kg_projections', 'kg_entities', 'kg_aliases', 'kg_edges'
+                      )
+                ),
+                actual_constraint_indexes AS (
+                    SELECT catalog.*
+                    FROM actual_index_catalog AS catalog
+                    WHERE catalog.index_name IN (
+                        'kg_projections_pkey',
+                        'kg_projections_projection_digest_key',
+                        'kg_projections_projection_id_rag_release_id_key',
+                        'kg_entities_pkey', 'kg_aliases_pkey', 'kg_edges_pkey'
+                    )
+                ),
+                actual_constraint_index_support AS (
+                    SELECT table_namespace.nspname::text AS table_schema,
+                           table_class.relname::text AS table_name,
+                           database_constraint.conname::text AS constraint_name,
+                           index_namespace.nspname::text AS index_schema,
+                           index_class.relname::text AS index_name
+                    FROM pg_constraint AS database_constraint
+                    JOIN pg_class AS table_class
+                      ON table_class.oid = database_constraint.conrelid
+                    JOIN pg_namespace AS table_namespace
+                      ON table_namespace.oid = table_class.relnamespace
+                    JOIN pg_class AS index_class
+                      ON index_class.oid = database_constraint.conindid
+                    JOIN pg_namespace AS index_namespace
+                      ON index_namespace.oid = index_class.relnamespace
+                    WHERE table_namespace.nspname = 'public'
+                      AND database_constraint.contype IN ('p', 'u')
+                      AND table_class.relname IN (
+                          'kg_projections', 'kg_entities', 'kg_aliases', 'kg_edges'
+                      )
+                ),
+                actual_graph_indexes AS (
+                    SELECT catalog.*
+                    FROM actual_index_catalog AS catalog
+                    WHERE catalog.index_name NOT IN (
+                        'kg_projections_pkey',
+                        'kg_projections_projection_digest_key',
+                        'kg_projections_projection_id_rag_release_id_key',
+                        'kg_entities_pkey', 'kg_aliases_pkey', 'kg_edges_pkey'
+                    )
+                ),
+                expected_graph_triggers(
+                    table_schema, table_name, trigger_name, trigger_type,
+                    enabled_mode, is_internal, parent_oid_zero,
+                    constraint_relation_oid_zero, constraint_index_oid_zero,
+                    constraint_oid_zero, trigger_deferrable,
+                    trigger_initially_deferred, trigger_attributes_empty,
+                    row_level, before_event, insert_event, update_event, delete_event,
+                    function_schema, function_name, function_language,
+                    function_result_schema, function_result, function_arguments,
+                    function_body_hash,
+                    when_clause_absent, trigger_argument_count, trigger_argument_bytes,
+                    old_transition_table, new_transition_table,
+                    function_config_absent,
+                    security_definer, volatility, parallel_safety, strict,
+                    leakproof, function_kind, returns_set, function_argument_count,
+                    function_argument_default_count, variadic_type_oid_zero,
+                    support_function_oid_zero
+                ) AS (
+                    VALUES
+                    ('public', 'kg_entities', 'kg_entities_immutable', 31, 'O',
+                     false, true, true, true, true, false, false, true,
+                     true, true, true, true, true, 'public',
+                     'reject_immutable_graph_record_change', 'plpgsql',
+                     'pg_catalog', 'trigger', '',
+                     md5(btrim($kg_child_body$
+DECLARE
+    projection_status text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        SELECT status INTO projection_status
+        FROM public.kg_projections
+        WHERE projection_id = NEW.projection_id
+        FOR SHARE;
+        IF projection_status IS DISTINCT FROM 'loading' THEN
+            RAISE EXCEPTION 'graph records may be inserted only while the projection is loading';
+        END IF;
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'graph projection records are immutable';
+END;
+$kg_child_body$)), true, 0, '', NULL, NULL, true,
+                     false, 'v', 'u', false, false, 'f', false, 0, 0, true, true),
+                    ('public', 'kg_aliases', 'kg_aliases_immutable', 31, 'O',
+                     false, true, true, true, true, false, false, true,
+                     true, true, true, true, true, 'public',
+                     'reject_immutable_graph_record_change', 'plpgsql',
+                     'pg_catalog', 'trigger', '',
+                     md5(btrim($kg_child_body$
+DECLARE
+    projection_status text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        SELECT status INTO projection_status
+        FROM public.kg_projections
+        WHERE projection_id = NEW.projection_id
+        FOR SHARE;
+        IF projection_status IS DISTINCT FROM 'loading' THEN
+            RAISE EXCEPTION 'graph records may be inserted only while the projection is loading';
+        END IF;
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'graph projection records are immutable';
+END;
+$kg_child_body$)), true, 0, '', NULL, NULL, true,
+                     false, 'v', 'u', false, false, 'f', false, 0, 0, true, true),
+                    ('public', 'kg_edges', 'kg_edges_immutable', 31, 'O',
+                     false, true, true, true, true, false, false, true,
+                     true, true, true, true, true, 'public',
+                     'reject_immutable_graph_record_change', 'plpgsql',
+                     'pg_catalog', 'trigger', '',
+                     md5(btrim($kg_child_body$
+DECLARE
+    projection_status text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        SELECT status INTO projection_status
+        FROM public.kg_projections
+        WHERE projection_id = NEW.projection_id
+        FOR SHARE;
+        IF projection_status IS DISTINCT FROM 'loading' THEN
+            RAISE EXCEPTION 'graph records may be inserted only while the projection is loading';
+        END IF;
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'graph projection records are immutable';
+END;
+$kg_child_body$)), true, 0, '', NULL, NULL, true,
+                     false, 'v', 'u', false, false, 'f', false, 0, 0, true, true),
+                    ('public', 'kg_projections', 'kg_projections_lifecycle', 31, 'O',
+                     false, true, true, true, true, false, false, true,
+                     true, true, true, true, true, 'public',
+                     'enforce_kg_projection_lifecycle', 'plpgsql',
+                     'pg_catalog', 'trigger', '',
+                     md5(btrim($kg_projection_body$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IS DISTINCT FROM 'loading'
+            OR NEW.actual_counts IS NOT NULL
+            OR NEW.activated_at IS NOT NULL THEN
+            RAISE EXCEPTION 'initial graph projections must be loading without counts or activation time';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'graph projections cannot be deleted';
+    END IF;
+    IF OLD.status IN ('active', 'failed') THEN
+        RAISE EXCEPTION 'terminal graph projections are immutable';
+    END IF;
+    IF (NEW.projection_id, NEW.rag_release_id, NEW.schema_version,
+        NEW.release_manifest_file_sha256, NEW.upstream_source_manifest_sha256,
+        NEW.movies_artifact_sha256, NEW.rag_config_sha256, NEW.rag_movie_set_sha256,
+        NEW.normalization_policy_sha256, NEW.recommendation_policy_sha256,
+        NEW.projection_digest, NEW.expected_counts, NEW.created_at)
+        IS DISTINCT FROM
+       (OLD.projection_id, OLD.rag_release_id, OLD.schema_version,
+        OLD.release_manifest_file_sha256, OLD.upstream_source_manifest_sha256,
+        OLD.movies_artifact_sha256, OLD.rag_config_sha256, OLD.rag_movie_set_sha256,
+        OLD.normalization_policy_sha256, OLD.recommendation_policy_sha256,
+        OLD.projection_digest, OLD.expected_counts, OLD.created_at) THEN
+        RAISE EXCEPTION 'graph projection identity and authority are immutable';
+    END IF;
+    IF NEW.status = 'loading' AND NEW.activated_at IS DISTINCT FROM OLD.activated_at THEN
+        RAISE EXCEPTION 'loading projections cannot set activation time';
+    END IF;
+    IF NEW.status = 'active' AND (NEW.actual_counts IS NULL OR NEW.activated_at IS NULL) THEN
+        RAISE EXCEPTION 'active graph projections require verified counts and activation time';
+    END IF;
+    IF NEW.status = 'failed' AND NEW.activated_at IS NOT NULL THEN
+        RAISE EXCEPTION 'failed graph projections cannot have an activation time';
+    END IF;
+    RETURN NEW;
+END;
+$kg_projection_body$)), true, 0, '', NULL, NULL, true,
+                     false, 'v', 'u', false, false, 'f', false, 0, 0, true, true),
+                    ('public', 'kg_projections',
+                     'kg_projections_failed_id_no_retry', 7, 'O',
+                     false, true, true, true, true, false, false, true,
+                     true, true, true, false, false, 'public',
+                     'reject_failed_kg_projection_retry', 'plpgsql',
+                     'pg_catalog', 'trigger', '',
+                     md5(btrim($kg_retry_body$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM public.kg_projections
+        WHERE projection_id = NEW.projection_id AND status = 'failed'
+    ) THEN
+        RAISE EXCEPTION 'failed graph projection IDs cannot be retried';
+    END IF;
+    RETURN NEW;
+END;
+$kg_retry_body$)), true, 0, '', NULL, NULL, true,
+                     false, 'v', 'u', false, false, 'f', false, 0, 0, true, true)
+                ),
+                actual_graph_triggers AS (
+                    SELECT trigger_namespace.nspname::text AS table_schema,
+                           table_class.relname::text AS table_name,
+                           database_trigger.tgname::text AS trigger_name,
+                           database_trigger.tgtype::integer AS trigger_type,
+                           database_trigger.tgenabled::text AS enabled_mode,
+                           database_trigger.tgisinternal AS is_internal,
+                           database_trigger.tgparentid = 0 AS parent_oid_zero,
+                           database_trigger.tgconstrrelid = 0
+                               AS constraint_relation_oid_zero,
+                           database_trigger.tgconstrindid = 0
+                               AS constraint_index_oid_zero,
+                           database_trigger.tgconstraint = 0 AS constraint_oid_zero,
+                           database_trigger.tgdeferrable AS trigger_deferrable,
+                           database_trigger.tginitdeferred
+                               AS trigger_initially_deferred,
+                           database_trigger.tgattr = ''::int2vector
+                               AS trigger_attributes_empty,
+                           (database_trigger.tgtype & 1) = 1 AS row_level,
+                           (database_trigger.tgtype & 2) = 2 AS before_event,
+                           (database_trigger.tgtype & 4) = 4 AS insert_event,
+                           (database_trigger.tgtype & 16) = 16 AS update_event,
+                           (database_trigger.tgtype & 8) = 8 AS delete_event,
+                           function_namespace.nspname::text AS function_schema,
+                           trigger_function.proname::text AS function_name,
+                           function_language.lanname::text AS function_language,
+                           result_namespace.nspname::text AS function_result_schema,
+                           pg_get_function_result(trigger_function.oid)::text AS function_result,
+                           pg_get_function_identity_arguments(trigger_function.oid)::text
+                               AS function_arguments,
+                           md5(btrim(trigger_function.prosrc)) AS function_body_hash,
+                           database_trigger.tgqual IS NULL AS when_clause_absent,
+                           database_trigger.tgnargs::integer AS trigger_argument_count,
+                           encode(database_trigger.tgargs, 'hex')::text AS trigger_argument_bytes,
+                           database_trigger.tgoldtable::text AS old_transition_table,
+                           database_trigger.tgnewtable::text AS new_transition_table,
+                           trigger_function.proconfig IS NULL AS function_config_absent,
+                           trigger_function.prosecdef AS security_definer,
+                           trigger_function.provolatile::text AS volatility,
+                           trigger_function.proparallel::text AS parallel_safety,
+                           trigger_function.proisstrict AS strict,
+                           trigger_function.proleakproof AS leakproof,
+                           trigger_function.prokind::text AS function_kind,
+                           trigger_function.proretset AS returns_set,
+                           trigger_function.pronargs::integer AS function_argument_count,
+                           trigger_function.pronargdefaults::integer
+                               AS function_argument_default_count,
+                           trigger_function.provariadic = 0 AS variadic_type_oid_zero,
+                           trigger_function.prosupport = 0 AS support_function_oid_zero
+                    FROM pg_trigger AS database_trigger
+                    JOIN pg_class AS table_class ON table_class.oid = database_trigger.tgrelid
+                    JOIN pg_namespace AS trigger_namespace
+                      ON trigger_namespace.oid = table_class.relnamespace
+                    JOIN pg_proc AS trigger_function
+                      ON trigger_function.oid = database_trigger.tgfoid
+                    JOIN pg_namespace AS function_namespace
+                      ON function_namespace.oid = trigger_function.pronamespace
+                    JOIN pg_language AS function_language
+                      ON function_language.oid = trigger_function.prolang
+                    JOIN pg_type AS result_type
+                      ON result_type.oid = trigger_function.prorettype
+                    JOIN pg_namespace AS result_namespace
+                      ON result_namespace.oid = result_type.typnamespace
+                    WHERE NOT database_trigger.tgisinternal
+                      AND trigger_namespace.nspname = 'public'
+                      AND table_class.relname IN (
+                          'kg_projections', 'kg_entities', 'kg_aliases', 'kg_edges'
+                      )
+                )
                 SELECT
                     to_regclass('public.kg_projections') IS NOT NULL
                     OR to_regclass('public.kg_entities') IS NOT NULL
@@ -201,6 +1244,72 @@ class GraphRepository:
                     AND to_regclass('public.kg_entities') IS NOT NULL
                     AND to_regclass('public.kg_aliases') IS NOT NULL
                     AND to_regclass('public.kg_edges') IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_graph_columns
+                             EXCEPT ALL
+                             SELECT * FROM expected_graph_columns)
+                            UNION ALL
+                            (SELECT * FROM expected_graph_columns
+                             EXCEPT ALL
+                             SELECT * FROM actual_graph_columns)
+                        ) AS graph_column_drift
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_graph_constraints
+                             EXCEPT ALL
+                             SELECT * FROM expected_graph_constraints)
+                            UNION ALL
+                            (SELECT * FROM expected_graph_constraints
+                             EXCEPT ALL
+                             SELECT * FROM actual_graph_constraints)
+                        ) AS graph_constraint_drift
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_constraint_indexes
+                             EXCEPT ALL
+                             SELECT * FROM expected_constraint_indexes)
+                            UNION ALL
+                            (SELECT * FROM expected_constraint_indexes
+                             EXCEPT ALL
+                             SELECT * FROM actual_constraint_indexes)
+                        ) AS constraint_index_drift
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_constraint_index_support
+                             EXCEPT ALL
+                             SELECT * FROM expected_constraint_index_support)
+                            UNION ALL
+                            (SELECT * FROM expected_constraint_index_support
+                             EXCEPT ALL
+                             SELECT * FROM actual_constraint_index_support)
+                        ) AS constraint_index_support_drift
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_graph_indexes
+                             EXCEPT ALL
+                             SELECT * FROM expected_graph_indexes)
+                            UNION ALL
+                            (SELECT * FROM expected_graph_indexes
+                             EXCEPT ALL
+                             SELECT * FROM actual_graph_indexes)
+                        ) AS graph_index_drift
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM (
+                            (SELECT * FROM actual_graph_triggers
+                             EXCEPT ALL
+                             SELECT * FROM expected_graph_triggers)
+                            UNION ALL
+                            (SELECT * FROM expected_graph_triggers
+                             EXCEPT ALL
+                             SELECT * FROM actual_graph_triggers)
+                        ) AS graph_trigger_drift
+                    )
                     AND (
                         SELECT COUNT(*) = 2
                            AND COUNT(*) FILTER (
@@ -439,7 +1548,7 @@ class GraphRepository:
                           AND database_trigger.tgenabled = 'O'
                           AND (database_trigger.tgtype & 1) = 1
                           AND (database_trigger.tgtype & 2) = 2
-                          AND (database_trigger.tgtype & 4) = 0
+                          AND (database_trigger.tgtype & 4) = 4
                           AND (database_trigger.tgtype & 8) = 8
                           AND (database_trigger.tgtype & 16) = 16
                           AND trigger_function.proname = 'enforce_kg_projection_lifecycle'
@@ -476,6 +1585,7 @@ class GraphRepository:
         manifest = self._assert_projection_authority(projection)
         _require_identifier("run_id", run_id)
         values = _projection_insert_values(projection, manifest)
+        metadata_conflict = False
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -498,51 +1608,94 @@ class GraphRepository:
                 /* kg:select_projection_after_begin */
                 SELECT {", ".join(_PROJECTION_FIELDS)}
                 FROM kg_projections
-                WHERE projection_id = %s AND rag_release_id = %s
+                WHERE projection_id = %s
                 FOR UPDATE
                 """,
-                (projection.projection_id, projection.rag_release_id),
+                (projection.projection_id,),
             )
             row = cursor.fetchone()
             if row is None:
-                raise GraphConflictError("projection ID is bound to a different parent release")
+                raise GraphConflictError("projection loading state is missing after insert")
             state = _state_from_row(row)
             if state.status == "failed":
                 raise GraphConflictError("failed projection ID cannot be retried")
             if not _projection_metadata_matches(row, values):
-                raise GraphConflictError("stored projection metadata conflicts with verified input")
-            cursor.execute(
-                """
-                /* kg:insert_run */
-                INSERT INTO ingestion_runs (
-                    release_id, run_id, status, run_kind, projection_id
-                ) VALUES (%s, %s, 'running', 'kg_projection', %s)
-                ON CONFLICT (release_id, run_id) DO NOTHING
-                """,
-                (projection.rag_release_id, run_id, projection.projection_id),
-            )
-            cursor.execute(
-                """
-                /* kg:select_run_after_begin */
-                SELECT projection_id, status
-                FROM ingestion_runs
-                WHERE release_id = %s AND run_id = %s AND run_kind = 'kg_projection'
-                FOR UPDATE
-                """,
-                (projection.rag_release_id, run_id),
-            )
-            run_row = cursor.fetchone()
-            if run_row != (projection.projection_id, "running"):
-                raise GraphConflictError("graph ingestion run identity is not reusable")
-        self._run_bindings[run_id] = (projection.rag_release_id, projection.projection_id)
+                if state.status != "active":
+                    raise GraphConflictError(
+                        "stored projection metadata conflicts with verified input"
+                    )
+                cursor.execute(
+                    """
+                    /* kg:insert_metadata_conflict_run */
+                    INSERT INTO ingestion_runs (
+                        release_id, run_id, status, run_kind, projection_id,
+                        error_summary, completed_at
+                    ) VALUES (
+                        %s, %s, 'failed', 'kg_projection', %s,
+                        'PROJECTION_METADATA_CONFLICT', now()
+                    )
+                    """,
+                    (state.rag_release_id, run_id, state.projection_id),
+                )
+                if cursor.rowcount != 1:
+                    raise GraphConflictError("graph metadata conflict audit run cannot be recorded")
+                metadata_conflict = True
+            else:
+                if state.status == "loading":
+                    cursor.execute(
+                        """
+                        /* kg:check_running_first_load */
+                        SELECT run_id
+                        FROM ingestion_runs
+                        WHERE release_id = %s AND projection_id = %s
+                          AND run_kind = 'kg_projection' AND status = 'running'
+                          AND run_id <> %s
+                        ORDER BY run_id
+                        FOR UPDATE
+                        LIMIT 1
+                        """,
+                        (projection.rag_release_id, projection.projection_id, run_id),
+                    )
+                    if cursor.fetchone() is not None:
+                        raise GraphConflictError(
+                            "a graph projection first-load run is already running"
+                        )
+                cursor.execute(
+                    """
+                    /* kg:insert_run */
+                    INSERT INTO ingestion_runs (
+                        release_id, run_id, status, run_kind, projection_id
+                    ) VALUES (%s, %s, 'running', 'kg_projection', %s)
+                    ON CONFLICT (release_id, run_id) DO NOTHING
+                    """,
+                    (projection.rag_release_id, run_id, projection.projection_id),
+                )
+                cursor.execute(
+                    """
+                    /* kg:select_run_after_begin */
+                    SELECT projection_id, status
+                    FROM ingestion_runs
+                    WHERE release_id = %s AND run_id = %s AND run_kind = 'kg_projection'
+                    FOR UPDATE
+                    """,
+                    (projection.rag_release_id, run_id),
+                )
+                run_row = cursor.fetchone()
+                if run_row != (projection.projection_id, "running"):
+                    raise GraphConflictError("graph ingestion run identity is not reusable")
+        if metadata_conflict:
+            if state.rag_release_id != projection.rag_release_id:
+                raise GraphConflictError("projection ID is bound to a different parent release")
+            raise GraphConflictError("stored projection metadata conflicts with verified input")
         return state
 
     def load_and_activate_projection(
         self, projection: VerifiedGraphProjection, run_id: str
     ) -> GraphProjectionState:
-        manifest = self._assert_projection_authority(projection)
         _require_identifier("run_id", run_id)
-        downloaded = _load_projection_records(projection)
+        snapshot = self._activation_snapshot(projection)
+        manifest = snapshot.manifest
+        downloaded = snapshot.downloaded
         actual_counts, stats = _projection_counts(downloaded)
         expected_counts = _counts_mapping(manifest.get("expected_counts"), "expected counts")
         if actual_counts != expected_counts:
@@ -607,7 +1760,12 @@ class GraphRepository:
                 (projection.rag_release_id,),
             )
             movie_rows = cursor.fetchall()
-            derived = self._derive_locked_projection(projection, manifest, movie_rows)
+            derived = self._derive_locked_projection(
+                projection,
+                manifest,
+                movie_rows,
+                snapshot.normalization_policy,
+            )
             self._stage_and_compare(cursor, projection, downloaded, derived)
             self._insert_or_verify_permanent(
                 cursor,
@@ -639,11 +1797,12 @@ class GraphRepository:
                 raise GraphConflictError("active projection replay counts conflict")
             self._finish_run(
                 cursor,
+                projection.projection_id,
                 projection.rag_release_id,
                 run_id,
                 stats,
+                actual_counts,
             )
-        self._run_bindings[run_id] = (projection.rag_release_id, projection.projection_id)
         return GraphProjectionState(
             projection_id=projection.projection_id,
             rag_release_id=projection.rag_release_id,
@@ -655,12 +1814,40 @@ class GraphRepository:
 
     def finish_projection_run(self, run_id: str, stats: GraphProjectionStats) -> None:
         _require_identifier("run_id", run_id)
-        binding = self._run_bindings.get(run_id)
-        if binding is None:
-            raise GraphValidationError("graph ingestion run binding is unavailable")
-        release_id, _projection_id = binding
         with self._cursor() as cursor:
-            self._finish_run(cursor, release_id, run_id, stats)
+            cursor.execute(
+                """
+                /* kg:lock_run_for_finish */
+                SELECT run.release_id, run.projection_id, projection.status,
+                       projection.expected_counts, projection.actual_counts
+                FROM ingestion_runs AS run
+                JOIN kg_projections AS projection
+                  ON projection.projection_id = run.projection_id
+                 AND projection.rag_release_id = run.release_id
+                WHERE run.run_id = %s AND run.run_kind = 'kg_projection'
+                  AND run.status = 'running'
+                ORDER BY run.release_id, run.projection_id
+                FOR UPDATE OF run, projection
+                """,
+                (run_id,),
+            )
+            rows = cursor.fetchall()
+            if len(rows) != 1 or len(rows[0]) != 5:
+                raise GraphConflictError("graph ingestion run is not uniquely bound for completion")
+            release_id, projection_id, status, expected_value, actual_value = rows[0]
+            if not isinstance(release_id, str) or not isinstance(projection_id, str):
+                raise GraphConflictError("graph ingestion run binding is invalid")
+            if status != "active" or actual_value is None:
+                raise GraphConflictError(
+                    "graph ingestion run requires an active verified projection"
+                )
+            expected = _counts_mapping(expected_value, "stored expected counts")
+            actual = _counts_mapping(actual_value, "stored actual counts")
+            if actual != expected:
+                raise GraphConflictError(
+                    "graph ingestion run requires an active verified projection"
+                )
+            self._finish_run(cursor, projection_id, release_id, run_id, stats, actual)
 
     def fail_projection_ingestion(
         self,
@@ -736,38 +1923,92 @@ class GraphRepository:
     def _assert_projection_authority(
         self, projection: VerifiedGraphProjection
     ) -> Mapping[str, object]:
+        return self._fresh_verified_projection(projection).manifest
+
+    def _fresh_verified_projection(
+        self, projection: VerifiedGraphProjection
+    ) -> VerifiedGraphProjection:
         try:
-            authority_bytes = self._authority_path.read_bytes()
-            manifest_bytes = projection.manifest_path.read_bytes()
+            fresh = verify_graph_projection(
+                projection.manifest_path,
+                expected_authority_path=self._authority_path,
+            )
+        except (GraphBundleError, OSError, TypeError, ValueError) as exc:
+            raise GraphValidationError("fresh graph projection verification failed") from exc
+        try:
+            path_bindings_match = (
+                fresh.manifest_path == projection.manifest_path.resolve(strict=True)
+                and fresh.entities_path == projection.entities_path.resolve(strict=True)
+                and fresh.aliases_path == projection.aliases_path.resolve(strict=True)
+                and fresh.edges_path == projection.edges_path.resolve(strict=True)
+            )
         except OSError as exc:
-            raise GraphValidationError("graph projection authority is unavailable") from exc
-        if (
-            authority_bytes != projection.manifest_bytes
-            or manifest_bytes != projection.manifest_bytes
+            raise GraphValidationError("verified graph projection path is unavailable") from exc
+        if not path_bindings_match:
+            raise GraphValidationError("verified projection path binding changed")
+        if fresh.manifest_bytes != projection.manifest_bytes or dict(fresh.manifest) != dict(
+            projection.manifest
         ):
-            raise GraphValidationError("graph projection does not match packaged authority")
-        try:
-            manifest = _strict_json_object(projection.manifest_bytes, "projection manifest")
-        except (TypeError, ValueError) as exc:
-            raise GraphValidationError("graph projection manifest is invalid") from exc
-        if manifest != dict(projection.manifest):
             raise GraphValidationError("verified projection manifest binding changed")
-        for name, value in (
-            ("projection_id", projection.projection_id),
-            ("rag_release_id", projection.rag_release_id),
+        if (
+            fresh.projection_id,
+            fresh.rag_release_id,
+            fresh.projection_digest,
+            fresh.entity_count,
+            fresh.alias_count,
+            fresh.edge_count,
+        ) != (
+            projection.projection_id,
+            projection.rag_release_id,
+            projection.projection_digest,
+            projection.entity_count,
+            projection.alias_count,
+            projection.edge_count,
         ):
-            if manifest.get(name) != value:
-                raise GraphValidationError(f"verified projection {name} binding changed")
-        if manifest.get("projection_digest") != projection.projection_digest:
-            raise GraphValidationError("verified projection digest binding changed")
+            raise GraphValidationError("verified projection identity or count binding changed")
         _require_sha256("projection_digest", projection.projection_digest)
-        return manifest
+        return fresh
+
+    def _activation_snapshot(self, projection: VerifiedGraphProjection) -> _ActivationSnapshot:
+        fresh = self._fresh_verified_projection(projection)
+        manifest = fresh.manifest
+        downloaded, artifact_bytes = _load_projection_records(fresh, manifest)
+        try:
+            policy_root = files("hk_movie_rag.policies")
+            normalization_bytes = policy_root.joinpath("kg_normalization_v1.json").read_bytes()
+            recommendation_bytes = policy_root.joinpath("kg_recommendation_v1.json").read_bytes()
+        except OSError as exc:
+            raise GraphValidationError("packaged graph policy is unavailable") from exc
+        for name, content in (
+            ("normalization_policy_sha256", normalization_bytes),
+            ("recommendation_policy_sha256", recommendation_bytes),
+        ):
+            expected = manifest.get(name)
+            if not isinstance(expected, str):
+                raise GraphValidationError(f"projection manifest field is invalid: {name}")
+            _require_sha256(name, expected)
+            if hashlib.sha256(content).hexdigest() != expected:
+                raise GraphValidationError("packaged graph policy digest mismatch")
+        try:
+            normalization_policy = load_graph_normalization_policy_bytes(normalization_bytes)
+            load_graph_recommendation_policy_bytes(recommendation_bytes)
+        except (TypeError, ValueError) as exc:
+            raise GraphValidationError("packaged graph policy snapshot is invalid") from exc
+        return _ActivationSnapshot(
+            manifest=manifest,
+            downloaded=downloaded,
+            normalization_policy=normalization_policy,
+            artifact_bytes=MappingProxyType(artifact_bytes),
+            normalization_policy_bytes=normalization_bytes,
+            recommendation_policy_bytes=recommendation_bytes,
+        )
 
     def _derive_locked_projection(
         self,
         projection: VerifiedGraphProjection,
         manifest: Mapping[str, object],
         movie_rows: Sequence[Sequence[object]],
+        policy: GraphNormalizationPolicy,
     ) -> GraphProjectionRecords:
         rows: list[dict[str, object]] = []
         payload_digests: list[tuple[str, str]] = []
@@ -797,10 +2038,6 @@ class GraphRepository:
         if rag_movie_set_sha256(payload_digests) != manifest.get("rag_movie_set_sha256"):
             raise GraphValidationError("parent RAG movie-set digest does not match projection")
         try:
-            policy_bytes = (
-                files("hk_movie_rag.policies").joinpath("kg_normalization_v1.json").read_bytes()
-            )
-            policy = load_graph_normalization_policy_bytes(policy_bytes)
             return derive_graph_projection(
                 rows,
                 projection_id=projection.projection_id,
@@ -1022,20 +2259,38 @@ class GraphRepository:
     @staticmethod
     def _finish_run(
         cursor: Any,
+        projection_id: str,
         release_id: str,
         run_id: str,
         stats: GraphProjectionStats,
+        actual_counts: Mapping[str, object],
     ) -> None:
-        total = stats.entity_count + stats.alias_count + stats.edge_count
+        authoritative_stats = _stats_from_counts(actual_counts)
+        if stats != authoritative_stats:
+            raise GraphConflictError(
+                "graph ingestion run statistics differ from locked projection counts"
+            )
+        total = (
+            authoritative_stats.entity_count
+            + authoritative_stats.alias_count
+            + authoritative_stats.edge_count
+        )
         cursor.execute(
             """
             /* kg:finish_run */
-            UPDATE ingestion_runs
+            UPDATE ingestion_runs AS run
             SET status = 'complete', embedded_count = %s, completed_at = now()
-            WHERE release_id = %s AND run_id = %s
-              AND run_kind = 'kg_projection' AND status = 'running'
+            FROM kg_projections AS projection
+            WHERE run.release_id = %s AND run.run_id = %s
+              AND run.projection_id = %s
+              AND run.run_kind = 'kg_projection' AND run.status = 'running'
+              AND projection.projection_id = run.projection_id
+              AND projection.rag_release_id = run.release_id
+              AND projection.status = 'active'
+              AND projection.actual_counts IS NOT NULL
+              AND projection.actual_counts = projection.expected_counts
             """,
-            (total, release_id, run_id),
+            (total, release_id, run_id, projection_id),
         )
         if cursor.rowcount != 1:
             raise GraphConflictError("graph ingestion run cannot be completed")
@@ -1113,29 +2368,74 @@ def _state_from_row(row: Sequence[object]) -> GraphProjectionState:
 
 def _load_projection_records(
     projection: VerifiedGraphProjection,
-) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
-    root = projection.manifest_path.resolve().parent
+    manifest: Mapping[str, object],
+) -> tuple[
+    tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]],
+    dict[str, bytes],
+]:
+    try:
+        root = projection.manifest_path.resolve(strict=True).parent
+    except OSError as exc:
+        raise GraphValidationError("verified graph manifest is unavailable") from exc
+    artifact_items = manifest.get("artifacts")
+    if not isinstance(artifact_items, list) or len(artifact_items) != 3:
+        raise GraphValidationError("projection manifest artifact set is invalid")
+    artifact_bindings: dict[str, Mapping[str, object]] = {}
+    for item in artifact_items:
+        if not isinstance(item, Mapping):
+            raise GraphValidationError("projection manifest artifact entry is invalid")
+        name = item.get("path")
+        if not isinstance(name, str) or name in artifact_bindings:
+            raise GraphValidationError("projection manifest artifact path is invalid")
+        artifact_bindings[name] = item
+    if tuple(artifact_bindings) != (
+        "kg_aliases.jsonl",
+        "kg_edges.jsonl",
+        "kg_entities.jsonl",
+    ):
+        raise GraphValidationError("projection manifest artifact order is invalid")
     paths = (
         (projection.entities_path, "kg_entities.jsonl"),
         (projection.aliases_path, "kg_aliases.jsonl"),
         (projection.edges_path, "kg_edges.jsonl"),
     )
     results: list[list[dict[str, object]]] = []
+    snapshots: dict[str, bytes] = {}
     for path, name in paths:
         try:
             resolved = path.resolve(strict=True)
+            content = resolved.read_bytes()
         except OSError as exc:
             raise GraphValidationError("verified graph artifact is unavailable") from exc
         if resolved.parent != root or resolved.name != name:
             raise GraphValidationError("verified graph artifact containment changed")
-        results.append(_strict_jsonl_objects(resolved.read_bytes(), name))
+        binding = artifact_bindings[name]
+        size_bytes = binding.get("size_bytes")
+        row_count = binding.get("row_count")
+        expected_sha256 = binding.get("sha256")
+        if (
+            type(size_bytes) is not int
+            or size_bytes < 1
+            or type(row_count) is not int
+            or row_count < 1
+            or not isinstance(expected_sha256, str)
+        ):
+            raise GraphValidationError("projection manifest artifact binding is invalid")
+        _require_sha256(f"{name} sha256", expected_sha256)
+        if len(content) != size_bytes or hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise GraphValidationError("verified graph artifact bytes changed")
+        records = _strict_jsonl_objects(content, name)
+        if len(records) != row_count:
+            raise GraphValidationError("verified graph artifact row count changed")
+        results.append(records)
+        snapshots[name] = content
     if tuple(map(len, results)) != (
         projection.entity_count,
         projection.alias_count,
         projection.edge_count,
     ):
         raise GraphValidationError("verified graph artifact counts changed")
-    return results[0], results[1], results[2]
+    return (results[0], results[1], results[2]), snapshots
 
 
 def _strict_jsonl_objects(content: bytes, label: str) -> list[dict[str, object]]:
@@ -1202,8 +2502,8 @@ def _stage_records(
 
 
 def _record_values(columns: Sequence[str], record: Mapping[str, object]) -> tuple[object, ...]:
-    if set(columns) - set(record):
-        raise GraphValidationError("graph record is missing a persisted field")
+    if set(columns) != set(record):
+        raise GraphValidationError("graph record fields do not match the persisted contract")
     result: list[object] = []
     for name in columns:
         value = record[name]
@@ -1247,6 +2547,34 @@ def _projection_counts(
         predicate_counts={name: edge_counts[name] for name in _PREDICATES},
     )
     return counts, stats
+
+
+def _stats_from_counts(counts: Mapping[str, object]) -> GraphProjectionStats:
+    if set(counts) != {"aliases", "edges", "entities"}:
+        raise GraphValidationError("stored projection count sections are invalid")
+
+    def section(name: str, keys: set[str]) -> dict[str, int]:
+        value = counts.get(name)
+        if not isinstance(value, Mapping) or set(value) != keys:
+            raise GraphValidationError(f"stored projection {name} counts are invalid")
+        result: dict[str, int] = {}
+        for key, item in value.items():
+            if type(item) is not int or item < 0:
+                raise GraphValidationError(f"stored projection {name} counts are invalid")
+            result[str(key)] = item
+        if result["total"] != sum(item for key, item in result.items() if key != "total"):
+            raise GraphValidationError(f"stored projection {name} total is invalid")
+        return result
+
+    entity_counts = section("entities", {"genre", "movie", "person", "total"})
+    alias_counts = section("aliases", {"genre", "movie", "person", "total"})
+    edge_counts = section("edges", {*_PREDICATES, "total"})
+    return GraphProjectionStats(
+        entity_count=entity_counts["total"],
+        alias_count=alias_counts["total"],
+        edge_count=edge_counts["total"],
+        predicate_counts={name: edge_counts[name] for name in _PREDICATES},
+    )
 
 
 def _counts_mapping(value: object, label: str) -> dict[str, object]:

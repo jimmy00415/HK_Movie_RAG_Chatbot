@@ -1,35 +1,54 @@
 ALTER TABLE ingestion_runs
-    ADD COLUMN run_kind text NOT NULL DEFAULT 'rag_release'
-        CHECK (run_kind IN ('rag_release', 'kg_projection')),
+    ADD COLUMN run_kind text NOT NULL DEFAULT 'rag_release',
     ADD COLUMN projection_id text,
+    ADD CONSTRAINT ingestion_runs_run_kind_check
+        CHECK (run_kind IN ('rag_release', 'kg_projection')),
     ADD CONSTRAINT ingestion_runs_graph_projection_required CHECK (
         run_kind <> 'kg_projection' OR projection_id IS NOT NULL
     );
 
 CREATE TABLE kg_projections (
-    projection_id text PRIMARY KEY,
-    rag_release_id text NOT NULL REFERENCES rag_releases(release_id) ON DELETE RESTRICT,
+    projection_id text NOT NULL,
+    rag_release_id text NOT NULL,
     schema_version text NOT NULL,
-    release_manifest_file_sha256 text NOT NULL
-        CHECK (release_manifest_file_sha256 ~ '^[0-9a-f]{64}$'),
-    upstream_source_manifest_sha256 text NOT NULL
-        CHECK (upstream_source_manifest_sha256 ~ '^[0-9a-f]{64}$'),
-    movies_artifact_sha256 text NOT NULL
-        CHECK (movies_artifact_sha256 ~ '^[0-9a-f]{64}$'),
-    rag_config_sha256 text NOT NULL CHECK (rag_config_sha256 ~ '^[0-9a-f]{64}$'),
-    rag_movie_set_sha256 text NOT NULL CHECK (rag_movie_set_sha256 ~ '^[0-9a-f]{64}$'),
-    normalization_policy_sha256 text NOT NULL
-        CHECK (normalization_policy_sha256 ~ '^[0-9a-f]{64}$'),
-    recommendation_policy_sha256 text NOT NULL
-        CHECK (recommendation_policy_sha256 ~ '^[0-9a-f]{64}$'),
-    projection_digest text NOT NULL UNIQUE CHECK (projection_digest ~ '^[0-9a-f]{64}$'),
+    release_manifest_file_sha256 text NOT NULL,
+    upstream_source_manifest_sha256 text NOT NULL,
+    movies_artifact_sha256 text NOT NULL,
+    rag_config_sha256 text NOT NULL,
+    rag_movie_set_sha256 text NOT NULL,
+    normalization_policy_sha256 text NOT NULL,
+    recommendation_policy_sha256 text NOT NULL,
+    projection_digest text NOT NULL,
     expected_counts jsonb NOT NULL,
     actual_counts jsonb,
-    status text NOT NULL CHECK (status IN ('loading', 'active', 'failed')),
+    status text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     activated_at timestamptz,
-    UNIQUE (projection_id, rag_release_id),
-    CHECK (
+    CONSTRAINT kg_projections_pkey PRIMARY KEY (projection_id),
+    CONSTRAINT kg_projections_rag_release_id_fkey
+        FOREIGN KEY (rag_release_id) REFERENCES rag_releases(release_id) ON DELETE RESTRICT,
+    CONSTRAINT kg_projections_projection_digest_key UNIQUE (projection_digest),
+    CONSTRAINT kg_projections_projection_id_rag_release_id_key
+        UNIQUE (projection_id, rag_release_id),
+    CONSTRAINT kg_projections_release_manifest_file_sha256_check
+        CHECK (release_manifest_file_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_upstream_source_manifest_sha256_check
+        CHECK (upstream_source_manifest_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_movies_artifact_sha256_check
+        CHECK (movies_artifact_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_rag_config_sha256_check
+        CHECK (rag_config_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_rag_movie_set_sha256_check
+        CHECK (rag_movie_set_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_normalization_policy_sha256_check
+        CHECK (normalization_policy_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_recommendation_policy_sha256_check
+        CHECK (recommendation_policy_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_projection_digest_check
+        CHECK (projection_digest ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_projections_status_check
+        CHECK (status IN ('loading', 'active', 'failed')),
+    CONSTRAINT kg_projections_lifecycle_check CHECK (
         (status = 'active' AND actual_counts IS NOT NULL AND activated_at IS NOT NULL)
         OR (status IN ('loading', 'failed') AND activated_at IS NULL)
     )
@@ -39,21 +58,30 @@ CREATE TABLE kg_entities (
     projection_id text NOT NULL,
     rag_release_id text NOT NULL,
     entity_id text NOT NULL,
-    entity_type text NOT NULL CHECK (entity_type IN ('movie', 'person', 'genre')),
-    canonical_label text NOT NULL CHECK (canonical_label <> ''),
-    canonical_key text NOT NULL CHECK (canonical_key <> ''),
-    identity_status text NOT NULL CHECK (identity_status IN ('authoritative', 'name_only')),
-    movie_payload_sha256 text CHECK (
+    entity_type text NOT NULL,
+    canonical_label text NOT NULL,
+    canonical_key text NOT NULL,
+    identity_status text NOT NULL,
+    movie_payload_sha256 text,
+    evidence_set_sha256 text,
+    payload jsonb NOT NULL,
+    CONSTRAINT kg_entities_pkey PRIMARY KEY (projection_id, entity_id),
+    CONSTRAINT kg_entities_projection_release_fkey
+        FOREIGN KEY (projection_id, rag_release_id)
+        REFERENCES kg_projections(projection_id, rag_release_id) ON DELETE RESTRICT,
+    CONSTRAINT kg_entities_entity_type_check
+        CHECK (entity_type IN ('movie', 'person', 'genre')),
+    CONSTRAINT kg_entities_canonical_label_check CHECK (canonical_label <> ''),
+    CONSTRAINT kg_entities_canonical_key_check CHECK (canonical_key <> ''),
+    CONSTRAINT kg_entities_identity_status_check
+        CHECK (identity_status IN ('authoritative', 'name_only')),
+    CONSTRAINT kg_entities_movie_payload_sha256_check CHECK (
         movie_payload_sha256 IS NULL OR movie_payload_sha256 ~ '^[0-9a-f]{64}$'
     ),
-    evidence_set_sha256 text CHECK (
+    CONSTRAINT kg_entities_evidence_set_sha256_check CHECK (
         evidence_set_sha256 IS NULL OR evidence_set_sha256 ~ '^[0-9a-f]{64}$'
     ),
-    payload jsonb NOT NULL,
-    PRIMARY KEY (projection_id, entity_id),
-    FOREIGN KEY (projection_id, rag_release_id)
-        REFERENCES kg_projections(projection_id, rag_release_id) ON DELETE RESTRICT,
-    CHECK (
+    CONSTRAINT kg_entities_semantics_check CHECK (
         (entity_type = 'movie'
             AND entity_id LIKE 'movie:%'
             AND identity_status = 'authoritative'
@@ -78,51 +106,76 @@ CREATE TABLE kg_entities (
 
 CREATE TABLE kg_aliases (
     projection_id text NOT NULL,
-    alias_id text NOT NULL CHECK (alias_id ~ '^[0-9a-f]{64}$'),
+    alias_id text NOT NULL,
     entity_id text NOT NULL,
-    source_label text NOT NULL CHECK (source_label <> ''),
-    normalized_exact_key text NOT NULL CHECK (normalized_exact_key <> ''),
-    simplified_query_key text NOT NULL CHECK (simplified_query_key <> ''),
+    source_label text NOT NULL,
+    normalized_exact_key text NOT NULL,
+    simplified_query_key text NOT NULL,
     source_fields text[] NOT NULL,
-    occurrence_count integer NOT NULL CHECK (occurrence_count > 0),
+    occurrence_count integer NOT NULL,
     source_occurrences jsonb NOT NULL,
-    evidence_set_sha256 text NOT NULL CHECK (evidence_set_sha256 ~ '^[0-9a-f]{64}$'),
-    PRIMARY KEY (projection_id, alias_id),
-    FOREIGN KEY (projection_id, entity_id)
+    evidence_set_sha256 text NOT NULL,
+    CONSTRAINT kg_aliases_pkey PRIMARY KEY (projection_id, alias_id),
+    CONSTRAINT kg_aliases_projection_entity_fkey
+        FOREIGN KEY (projection_id, entity_id)
         REFERENCES kg_entities(projection_id, entity_id) ON DELETE RESTRICT,
-    CHECK (cardinality(source_fields) > 0),
-    CHECK (jsonb_typeof(source_occurrences) = 'array'),
-    CHECK (jsonb_array_length(source_occurrences) = occurrence_count)
+    CONSTRAINT kg_aliases_alias_id_check CHECK (alias_id ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_aliases_source_label_check CHECK (source_label <> ''),
+    CONSTRAINT kg_aliases_normalized_exact_key_check CHECK (normalized_exact_key <> ''),
+    CONSTRAINT kg_aliases_simplified_query_key_check CHECK (simplified_query_key <> ''),
+    CONSTRAINT kg_aliases_occurrence_count_check CHECK (occurrence_count > 0),
+    CONSTRAINT kg_aliases_evidence_set_sha256_check
+        CHECK (evidence_set_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_aliases_source_fields_check CHECK (cardinality(source_fields) > 0),
+    CONSTRAINT kg_aliases_source_occurrences_type_check
+        CHECK (jsonb_typeof(source_occurrences) = 'array'),
+    CONSTRAINT kg_aliases_source_occurrences_count_check
+        CHECK (jsonb_array_length(source_occurrences) = occurrence_count)
 );
 
 CREATE TABLE kg_edges (
     projection_id text NOT NULL,
-    edge_id text NOT NULL CHECK (edge_id ~ '^[0-9a-f]{64}$'),
+    edge_id text NOT NULL,
     rag_release_id text NOT NULL,
     subject_entity_id text NOT NULL,
-    predicate text NOT NULL
-        CHECK (predicate IN ('DIRECTED_BY', 'WRITTEN_BY', 'ACTED_IN', 'HAS_GENRE')),
+    predicate text NOT NULL,
     object_entity_id text NOT NULL,
     source_movie_id text NOT NULL,
-    source_field text NOT NULL
-        CHECK (source_field IN ('director', 'screenwriter', 'cast', 'genre')),
-    source_value_sha256 text NOT NULL CHECK (source_value_sha256 ~ '^[0-9a-f]{64}$'),
+    source_field text NOT NULL,
+    source_value_sha256 text NOT NULL,
     source_token_positions integer[] NOT NULL,
-    occurrence_count integer NOT NULL CHECK (occurrence_count > 0),
-    edge_payload_sha256 text NOT NULL CHECK (edge_payload_sha256 ~ '^[0-9a-f]{64}$'),
-    PRIMARY KEY (projection_id, edge_id),
-    FOREIGN KEY (projection_id, rag_release_id)
+    occurrence_count integer NOT NULL,
+    edge_payload_sha256 text NOT NULL,
+    CONSTRAINT kg_edges_pkey PRIMARY KEY (projection_id, edge_id),
+    CONSTRAINT kg_edges_projection_release_fkey
+        FOREIGN KEY (projection_id, rag_release_id)
         REFERENCES kg_projections(projection_id, rag_release_id) ON DELETE RESTRICT,
-    FOREIGN KEY (projection_id, subject_entity_id)
+    CONSTRAINT kg_edges_subject_entity_fkey
+        FOREIGN KEY (projection_id, subject_entity_id)
         REFERENCES kg_entities(projection_id, entity_id) ON DELETE RESTRICT,
-    FOREIGN KEY (projection_id, object_entity_id)
+    CONSTRAINT kg_edges_object_entity_fkey
+        FOREIGN KEY (projection_id, object_entity_id)
         REFERENCES kg_entities(projection_id, entity_id) ON DELETE RESTRICT,
-    FOREIGN KEY (rag_release_id, source_movie_id)
+    CONSTRAINT kg_edges_source_movie_fkey
+        FOREIGN KEY (rag_release_id, source_movie_id)
         REFERENCES movies(release_id, movie_id) ON DELETE RESTRICT,
-    CHECK (cardinality(source_token_positions) > 0),
-    CHECK (cardinality(source_token_positions) = occurrence_count),
-    CHECK ('movie:' || source_movie_id IN (subject_entity_id, object_entity_id)),
-    CHECK (
+    CONSTRAINT kg_edges_edge_id_check CHECK (edge_id ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_edges_predicate_check
+        CHECK (predicate IN ('DIRECTED_BY', 'WRITTEN_BY', 'ACTED_IN', 'HAS_GENRE')),
+    CONSTRAINT kg_edges_source_field_check
+        CHECK (source_field IN ('director', 'screenwriter', 'cast', 'genre')),
+    CONSTRAINT kg_edges_source_value_sha256_check
+        CHECK (source_value_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_edges_occurrence_count_check CHECK (occurrence_count > 0),
+    CONSTRAINT kg_edges_edge_payload_sha256_check
+        CHECK (edge_payload_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT kg_edges_source_token_positions_nonempty_check
+        CHECK (cardinality(source_token_positions) > 0),
+    CONSTRAINT kg_edges_source_token_positions_count_check
+        CHECK (cardinality(source_token_positions) = occurrence_count),
+    CONSTRAINT kg_edges_source_movie_endpoint_check
+        CHECK ('movie:' || source_movie_id IN (subject_entity_id, object_entity_id)),
+    CONSTRAINT kg_edges_semantics_check CHECK (
         (predicate = 'DIRECTED_BY' AND source_field = 'director'
             AND subject_entity_id LIKE 'movie:%'
             AND object_entity_id LIKE 'person-name:%')
@@ -155,13 +208,14 @@ CREATE INDEX kg_edges_forward_lookup
 CREATE INDEX kg_edges_reverse_lookup
     ON kg_edges (projection_id, object_entity_id, predicate, subject_entity_id, edge_id);
 
-CREATE FUNCTION reject_immutable_graph_record_change() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.reject_immutable_graph_record_change()
+RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     projection_status text;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         SELECT status INTO projection_status
-        FROM kg_projections
+        FROM public.kg_projections
         WHERE projection_id = NEW.projection_id
         FOR SHARE;
         IF projection_status IS DISTINCT FROM 'loading' THEN
@@ -173,8 +227,17 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION enforce_kg_projection_lifecycle() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.enforce_kg_projection_lifecycle()
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IS DISTINCT FROM 'loading'
+            OR NEW.actual_counts IS NOT NULL
+            OR NEW.activated_at IS NOT NULL THEN
+            RAISE EXCEPTION 'initial graph projections must be loading without counts or activation time';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'graph projections cannot be deleted';
     END IF;
@@ -207,10 +270,11 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION reject_failed_kg_projection_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION public.reject_failed_kg_projection_retry()
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF EXISTS (
-        SELECT 1 FROM kg_projections
+        SELECT 1 FROM public.kg_projections
         WHERE projection_id = NEW.projection_id AND status = 'failed'
     ) THEN
         RAISE EXCEPTION 'failed graph projection IDs cannot be retried';
@@ -220,21 +284,21 @@ END;
 $$;
 
 CREATE TRIGGER kg_entities_immutable
-    BEFORE INSERT OR UPDATE OR DELETE ON kg_entities
-    FOR EACH ROW EXECUTE FUNCTION reject_immutable_graph_record_change();
+    BEFORE INSERT OR UPDATE OR DELETE ON public.kg_entities
+    FOR EACH ROW EXECUTE FUNCTION public.reject_immutable_graph_record_change();
 
 CREATE TRIGGER kg_aliases_immutable
-    BEFORE INSERT OR UPDATE OR DELETE ON kg_aliases
-    FOR EACH ROW EXECUTE FUNCTION reject_immutable_graph_record_change();
+    BEFORE INSERT OR UPDATE OR DELETE ON public.kg_aliases
+    FOR EACH ROW EXECUTE FUNCTION public.reject_immutable_graph_record_change();
 
 CREATE TRIGGER kg_edges_immutable
-    BEFORE INSERT OR UPDATE OR DELETE ON kg_edges
-    FOR EACH ROW EXECUTE FUNCTION reject_immutable_graph_record_change();
+    BEFORE INSERT OR UPDATE OR DELETE ON public.kg_edges
+    FOR EACH ROW EXECUTE FUNCTION public.reject_immutable_graph_record_change();
 
 CREATE TRIGGER kg_projections_lifecycle
-    BEFORE UPDATE OR DELETE ON kg_projections
-    FOR EACH ROW EXECUTE FUNCTION enforce_kg_projection_lifecycle();
+    BEFORE INSERT OR UPDATE OR DELETE ON public.kg_projections
+    FOR EACH ROW EXECUTE FUNCTION public.enforce_kg_projection_lifecycle();
 
 CREATE TRIGGER kg_projections_failed_id_no_retry
-    BEFORE INSERT ON kg_projections
-    FOR EACH ROW EXECUTE FUNCTION reject_failed_kg_projection_retry();
+    BEFORE INSERT ON public.kg_projections
+    FOR EACH ROW EXECUTE FUNCTION public.reject_failed_kg_projection_retry();
