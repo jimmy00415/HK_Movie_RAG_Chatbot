@@ -1472,7 +1472,7 @@ def test_exact_target_qualitative_ranks_one_span_per_passage_and_two_lines() -> 
         page["body"] = f"無關的畫面描述。{selected}"
         pages.append(page)
         expected_lines.append(f"{selected}[{passage_id}]")
-    expected_lines[0] = f"《摘錄電影》：{expected_lines[0]}"
+    expected_lines[0] = f"《摘錄電影》提供的分析指出：{expected_lines[0]}"
     service, _, _, _ = _service(
         [metadata, *pages],
         "",
@@ -1538,13 +1538,45 @@ def test_exact_target_qualitative_handles_real_pdf_line_breaks_and_rhythm() -> N
     )
 
     lines = answer.splitlines()
-    assert lines[0].startswith("《醉拳》：")
+    assert lines[0].startswith("《醉拳》提供的分析指出：")
     assert "zoom。in" not in answer
     assert "out。的鏡頭" not in answer
     assert any(term in answer for term in ("武術", "功夫", "武打", "鏡頭"))
     assert any(term in answer for term in ("笑點", "詼諧", "諧趣"))
     assert "鑼鼓" in answer
     assert citation_ids == (page_one.passage_id, page_two.passage_id)
+
+
+def test_exact_target_qualitative_ranks_symbolism_synonyms_and_discloses_analysis() -> None:
+    passage = EvidencePassage(
+        passage_id="pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p2",
+        movie_id="1987_FGBR_001",
+        source_kind="pdf_page",
+        body=(
+            "敘事美學採用三段式結構，先建立家庭的日常窘境。"
+            "片中編劇以二姐送梳給招弟，二姐卻想拿回來重用，來隱喻當年"
+            "香港和中國的政治狀況。"
+        ),
+        page_number=2,
+        source_filename="S級港片-富貴逼人.pdf",
+        movie={
+            "movie_id": "1987_FGBR_001",
+            "chinese_title": "富貴逼人",
+            "english_title": "It's a Mad, Mad, Mad World",
+        },
+        poster_available=True,
+    )
+
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《富貴逼人》中梳子的象徵意義是什麼？",
+        (passage.passage_id,),
+        (passage,),
+    )
+
+    assert answer.startswith("《富貴逼人》提供的分析指出：")
+    assert "送梳" in answer
+    assert "隱喻" in answer
+    assert citation_ids == (passage.passage_id,)
 
 
 @pytest.mark.parametrize(

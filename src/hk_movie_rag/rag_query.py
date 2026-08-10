@@ -2751,6 +2751,10 @@ _QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
             "戏曲",
         ),
     ),
+    (
+        ("象徵", "象征", "寓意"),
+        ("象徵", "象征", "隱喻", "隐喻", "寓意"),
+    ),
 )
 
 
@@ -2859,7 +2863,7 @@ def _extractive_qualitative_answer(
         return _QUALITATIVE_INSUFFICIENCY, ()
     first_passage = evidence_by_id[selected_ids[0]]
     title = _movie_text(first_passage.movie, "chinese_title") or first_passage.movie_id
-    selected_lines[0] = f"《{title}》：{selected_lines[0]}"
+    selected_lines[0] = f"《{title}》提供的分析指出：{selected_lines[0]}"
     return "\n".join(selected_lines), tuple(selected_ids)
 
 
