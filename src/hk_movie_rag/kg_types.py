@@ -18,6 +18,7 @@ GraphRecommendationComponent: TypeAlias = Literal[
 ]
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_SOURCE_LABEL_MAX_CODEPOINTS = 256
 _SOURCE_MOVIE_ID_RE = re.compile(r"[A-Za-z0-9._~-]+\Z")
 _MOVIE_ID_RE = re.compile(r"movie:[A-Za-z0-9._~-]+\Z")
 _PERSON_ID_RE = re.compile(r"person-name:[0-9a-f]{64}\Z")
@@ -33,6 +34,24 @@ def _require_text(name: str, value: str) -> None:
 def _require_sha256(name: str, value: str | None) -> None:
     if value is None or _SHA256_RE.fullmatch(value) is None:
         raise ValueError(f"{name} must be a lowercase SHA-256 digest")
+
+
+def _require_int(name: str, value: object, *, minimum: int) -> None:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an integer")
+    if value < minimum:
+        qualifier = "non-negative" if minimum == 0 else "positive"
+        raise ValueError(f"{name} must be a {qualifier} integer")
+
+
+def _canonical_query_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("query-key value must be a string")
+    value.encode("utf-8", errors="strict")
+    label = unicodedata.normalize("NFC", value).strip()
+    if len(label) > _SOURCE_LABEL_MAX_CODEPOINTS:
+        raise ValueError("source label exceeds 256 Unicode codepoints")
+    return " ".join(label.split()).casefold()
 
 
 def _entity_kind(entity_id: str) -> GraphEntityType | None:
@@ -72,12 +91,11 @@ class GraphOccurrenceRecord:
             "genre",
         }:
             raise ValueError("source_field is not governed")
-        if isinstance(self.source_position, bool) or self.source_position < 0:
-            raise ValueError("source_position must be a non-negative integer")
+        _require_int("source_position", self.source_position, minimum=0)
         if self.source_field in {"chinese_title", "english_title"} and self.source_position != 0:
             raise ValueError("title occurrences must use source position 0")
         _require_text("source_label", self.source_label)
-        if len(self.source_label) > 256:
+        if len(self.source_label) > _SOURCE_LABEL_MAX_CODEPOINTS:
             raise ValueError("source_label exceeds 256 Unicode codepoints")
         if self.source_label != unicodedata.normalize("NFC", self.source_label).strip():
             raise ValueError("source_label must be NFC-normalized and trimmed")
@@ -138,7 +156,20 @@ class GraphEntityRecord:
                 _require_sha256("evidence_set_sha256", self.evidence_set_sha256)
         if not isinstance(self.payload, Mapping):
             raise TypeError("payload must be an object")
-        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+        payload = dict(self.payload)
+        if self.entity_type == "movie":
+            if set(payload) != {"movie_id"}:
+                raise ValueError("movie payload must contain exactly movie_id")
+            movie_id = payload["movie_id"]
+            if not isinstance(movie_id, str):
+                raise TypeError("movie payload movie_id must be a string")
+            if _SOURCE_MOVIE_ID_RE.fullmatch(movie_id) is None:
+                raise ValueError("movie payload movie_id does not match the governed grammar")
+            if self.entity_id != f"movie:{movie_id}":
+                raise ValueError("movie payload movie_id must match entity_id")
+        elif payload:
+            raise ValueError("person and genre payloads must be empty")
+        object.__setattr__(self, "payload", MappingProxyType(payload))
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,10 +196,17 @@ class GraphAliasRecord:
             ("simplified_query_key", self.simplified_query_key),
         ):
             _require_text(name, value)
-            if len(value) > 256:
+            if len(value) > _SOURCE_LABEL_MAX_CODEPOINTS:
                 raise ValueError(f"{name} exceeds 256 Unicode codepoints")
+        if self.normalized_exact_key != _canonical_query_key(self.source_label):
+            raise ValueError(
+                "normalized_exact_key must be the canonical query key for source_label"
+            )
+        if self.simplified_query_key != _canonical_query_key(self.simplified_query_key):
+            raise ValueError("simplified_query_key must already be in canonical query-key form")
         fields = tuple(self.source_fields)
         occurrences = tuple(self.source_occurrences)
+        _require_int("occurrence_count", self.occurrence_count, minimum=1)
         if not fields or fields != tuple(
             sorted(set(fields), key=lambda value: value.encode("utf-8"))
         ):
@@ -229,11 +267,10 @@ class GraphEdgeRecord:
             raise ValueError("source movie must be the edge movie endpoint")
         _require_sha256("source_value_sha256", self.source_value_sha256)
         positions = tuple(self.source_token_positions)
-        if (
-            not positions
-            or any(isinstance(item, bool) or item < 0 for item in positions)
-            or positions != tuple(sorted(set(positions)))
-        ):
+        for position in positions:
+            _require_int("source_token_positions item", position, minimum=0)
+        _require_int("occurrence_count", self.occurrence_count, minimum=1)
+        if not positions or positions != tuple(sorted(set(positions))):
             raise ValueError("source_token_positions must be non-empty, sorted, and unique")
         if self.occurrence_count != len(positions):
             raise ValueError("occurrence_count must equal source_token_positions length")

@@ -24,7 +24,13 @@
           "entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"},
           "identity_status": {"const": "authoritative"},
           "movie_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "evidence_set_sha256": {"type": "null"}
+          "evidence_set_sha256": {"type": "null"},
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["movie_id"],
+            "properties": {"movie_id": {"type": "string", "pattern": "^[A-Za-z0-9._~-]+$"}}
+          }
         }
       }
     },
@@ -35,7 +41,8 @@
           "entity_id": {"pattern": "^person-name:[0-9a-f]{64}$"},
           "identity_status": {"const": "name_only"},
           "movie_payload_sha256": {"type": "null"},
-          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "payload": {"type": "object", "additionalProperties": false, "properties": {}}
         }
       }
     },
@@ -46,7 +53,8 @@
           "entity_id": {"pattern": "^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$"},
           "identity_status": {"const": "authoritative"},
           "movie_payload_sha256": {"type": "null"},
-          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "payload": {"type": "object", "additionalProperties": false, "properties": {}}
         }
       }
     }

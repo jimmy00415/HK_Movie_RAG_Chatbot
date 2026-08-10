@@ -247,6 +247,216 @@ def test_frozen_record_types_validate_nullability_direction_and_occurrences() ->
         )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {},
+        {"movie_id": "1978_ZQ_001", "unexpected": True},
+        {"movie_id": 1978},
+        {"movie_id": "1979_OTHER_001"},
+    ),
+)
+def test_movie_entity_rejects_open_or_unbound_payloads(payload: dict[str, object]) -> None:
+    from hk_movie_rag.kg_types import GraphEntityRecord
+
+    with pytest.raises((TypeError, ValueError), match="payload|movie_id"):
+        GraphEntityRecord(
+            projection_id="v1.2-kg1",
+            entity_id="movie:1978_ZQ_001",
+            entity_type="movie",
+            canonical_label="醉拳",
+            canonical_key="醉拳",
+            identity_status="authoritative",
+            movie_payload_sha256=HEX_A,
+            evidence_set_sha256=None,
+            payload=payload,
+        )
+
+
+def test_movie_entity_rejects_omitted_payload() -> None:
+    from hk_movie_rag.kg_types import GraphEntityRecord
+
+    with pytest.raises(ValueError, match="payload"):
+        GraphEntityRecord(
+            projection_id="v1.2-kg1",
+            entity_id="movie:1978_ZQ_001",
+            entity_type="movie",
+            canonical_label="醉拳",
+            canonical_key="醉拳",
+            identity_status="authoritative",
+            movie_payload_sha256=HEX_A,
+            evidence_set_sha256=None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "entity_id", "identity_status"),
+    (
+        ("person", "person-name:" + HEX_A, "name_only"),
+        ("genre", "genre:%E5%8B%95%E4%BD%9C", "authoritative"),
+    ),
+)
+def test_non_movie_entities_reject_nonempty_payloads(
+    entity_type: object, entity_id: str, identity_status: object
+) -> None:
+    from hk_movie_rag.kg_types import GraphEntityRecord
+
+    with pytest.raises(ValueError, match="payload"):
+        GraphEntityRecord(
+            projection_id="v1.2-kg1",
+            entity_id=entity_id,
+            entity_type=entity_type,  # type: ignore[arg-type]
+            canonical_label="label",
+            canonical_key="label",
+            identity_status=identity_status,  # type: ignore[arg-type]
+            movie_payload_sha256=None,
+            evidence_set_sha256=HEX_B,
+            payload={"unexpected": True},
+        )
+
+
+@pytest.mark.parametrize("bad_position", (0.0, False))
+def test_occurrence_rejects_non_integer_source_positions(bad_position: object) -> None:
+    from hk_movie_rag.kg_types import GraphOccurrenceRecord
+
+    with pytest.raises(ValueError, match="integer"):
+        GraphOccurrenceRecord(
+            source_movie_id="1978_ZQ_001",
+            source_field="director",
+            source_position=bad_position,  # type: ignore[arg-type]
+            source_label="袁和平",
+            source_value_sha256=HEX_A,
+        )
+
+
+@pytest.mark.parametrize("bad_count", (1.0, True))
+def test_alias_rejects_non_integer_occurrence_counts(bad_count: object) -> None:
+    from hk_movie_rag.kg_types import GraphAliasRecord
+
+    occurrence = _occurrence()
+    with pytest.raises(ValueError, match="integer"):
+        GraphAliasRecord(
+            projection_id="v1.2-kg1",
+            alias_id=HEX_A,
+            entity_id="person-name:" + HEX_B,
+            source_label="袁和平",
+            normalized_exact_key="袁和平",
+            simplified_query_key="袁和平",
+            source_fields=("director",),
+            occurrence_count=bad_count,  # type: ignore[arg-type]
+            source_occurrences=(occurrence,),  # type: ignore[arg-type]
+            evidence_set_sha256=HEX_B,
+        )
+
+
+@pytest.mark.parametrize(
+    ("source_label", "bad_exact_key"),
+    (
+        ("Á", "a\u0301"),
+        ("Foo Bar", "FOO BAR"),
+        ("Foo Bar", "foo\tbar"),
+        ("Foo Bar", "foo  bar"),
+        ("Foo Bar", "different"),
+    ),
+)
+def test_alias_rejects_noncanonical_or_mismatched_exact_keys(
+    source_label: str, bad_exact_key: str
+) -> None:
+    from hk_movie_rag.kg_types import GraphAliasRecord, GraphOccurrenceRecord
+
+    occurrence = GraphOccurrenceRecord(
+        source_movie_id="1978_ZQ_001",
+        source_field="director",
+        source_position=0,
+        source_label=source_label,
+        source_value_sha256=HEX_A,
+    )
+    with pytest.raises(ValueError, match="normalized_exact_key"):
+        GraphAliasRecord(
+            projection_id="v1.2-kg1",
+            alias_id=HEX_A,
+            entity_id="person-name:" + HEX_B,
+            source_label=source_label,
+            normalized_exact_key=bad_exact_key,
+            simplified_query_key="canonical",
+            source_fields=("director",),
+            occurrence_count=1,
+            source_occurrences=(occurrence,),
+            evidence_set_sha256=HEX_B,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_simplified_key",
+    ("a\u0301", "UPPERCASE", "foo\tbar", "foo  bar"),
+)
+def test_alias_rejects_noncanonical_simplified_query_keys(bad_simplified_key: str) -> None:
+    from hk_movie_rag.kg_types import GraphAliasRecord, GraphOccurrenceRecord
+
+    occurrence = GraphOccurrenceRecord(
+        source_movie_id="1978_ZQ_001",
+        source_field="director",
+        source_position=0,
+        source_label="Foo   Bar",
+        source_value_sha256=HEX_A,
+    )
+    with pytest.raises(ValueError, match="simplified_query_key"):
+        GraphAliasRecord(
+            projection_id="v1.2-kg1",
+            alias_id=HEX_A,
+            entity_id="person-name:" + HEX_B,
+            source_label="Foo   Bar",
+            normalized_exact_key="foo bar",
+            simplified_query_key=bad_simplified_key,
+            source_fields=("director",),
+            occurrence_count=1,
+            source_occurrences=(occurrence,),
+            evidence_set_sha256=HEX_B,
+        )
+
+
+@pytest.mark.parametrize("bad_position", (0.0, False))
+def test_edge_rejects_non_integer_source_positions(bad_position: object) -> None:
+    from hk_movie_rag.kg_types import GraphEdgeRecord
+
+    with pytest.raises(ValueError, match="integer"):
+        GraphEdgeRecord(
+            projection_id="v1.2-kg1",
+            edge_id=HEX_A,
+            rag_release_id="v1.2-demo",
+            subject_entity_id="movie:1978_ZQ_001",
+            predicate="DIRECTED_BY",
+            object_entity_id="person-name:" + HEX_B,
+            source_movie_id="1978_ZQ_001",
+            source_field="director",
+            source_value_sha256=HEX_A,
+            source_token_positions=(bad_position,),  # type: ignore[arg-type]
+            occurrence_count=1,
+            edge_payload_sha256=HEX_B,
+        )
+
+
+@pytest.mark.parametrize("bad_count", (1.0, True))
+def test_edge_rejects_non_integer_occurrence_counts(bad_count: object) -> None:
+    from hk_movie_rag.kg_types import GraphEdgeRecord
+
+    with pytest.raises(ValueError, match="integer"):
+        GraphEdgeRecord(
+            projection_id="v1.2-kg1",
+            edge_id=HEX_A,
+            rag_release_id="v1.2-demo",
+            subject_entity_id="movie:1978_ZQ_001",
+            predicate="DIRECTED_BY",
+            object_entity_id="person-name:" + HEX_B,
+            source_movie_id="1978_ZQ_001",
+            source_field="director",
+            source_value_sha256=HEX_A,
+            source_token_positions=(0,),
+            occurrence_count=bad_count,  # type: ignore[arg-type]
+            edge_payload_sha256=HEX_B,
+        )
+
+
 def test_projection_records_require_and_preserve_deterministic_sort_orders() -> None:
     from hk_movie_rag.kg_canonical import alias_sort_key, edge_sort_key, entity_sort_key
     from hk_movie_rag.kg_types import GraphProjectionRecords
@@ -411,6 +621,52 @@ def test_alias_schema_requires_title_occurrence_position_zero() -> None:
     }
     with pytest.raises(ValidationError):
         Draft202012Validator(alias_schema).validate(invalid_alias)
+
+
+def test_entity_schema_closes_conditional_payload_shapes() -> None:
+    import json
+
+    entity_schema = json.loads((ROOT / "schemas/kg_entity.schema.json").read_bytes())
+    validator = Draft202012Validator(entity_schema)
+    movie = {
+        "projection_id": "v1.2-kg1",
+        "entity_id": "movie:1978_ZQ_001",
+        "entity_type": "movie",
+        "canonical_label": "醉拳",
+        "canonical_key": "醉拳",
+        "identity_status": "authoritative",
+        "movie_payload_sha256": HEX_A,
+        "evidence_set_sha256": None,
+        "payload": {"movie_id": "1978_ZQ_001"},
+    }
+    invalid_movies = (
+        {key: value for key, value in movie.items() if key != "payload"},
+        {**movie, "payload": {}},
+        {**movie, "payload": {"movie_id": 1978}},
+        {**movie, "payload": {"movie_id": "1978_ZQ_001", "unexpected": True}},
+    )
+    for invalid in invalid_movies:
+        with pytest.raises(ValidationError):
+            validator.validate(invalid)
+
+    for entity_type, entity_id, identity_status in (
+        ("person", "person-name:" + HEX_A, "name_only"),
+        ("genre", "genre:%E5%8B%95%E4%BD%9C", "authoritative"),
+    ):
+        with pytest.raises(ValidationError):
+            validator.validate(
+                {
+                    "projection_id": "v1.2-kg1",
+                    "entity_id": entity_id,
+                    "entity_type": entity_type,
+                    "canonical_label": "label",
+                    "canonical_key": "label",
+                    "identity_status": identity_status,
+                    "movie_payload_sha256": None,
+                    "evidence_set_sha256": HEX_B,
+                    "payload": {"unexpected": True},
+                }
+            )
 
 
 def test_projection_manifest_schema_is_packaged_and_closed() -> None:

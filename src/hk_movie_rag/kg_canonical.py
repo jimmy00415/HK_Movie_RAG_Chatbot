@@ -10,7 +10,12 @@ from dataclasses import fields, is_dataclass
 from typing import cast
 from urllib.parse import quote
 
-from hk_movie_rag.kg_types import GraphOccurrenceRecord, GraphPredicate, GraphSourceField
+from hk_movie_rag.kg_types import (
+    GraphOccurrenceRecord,
+    GraphPredicate,
+    GraphSourceField,
+    _canonical_query_key,
+)
 
 _SEPARATOR_RE = re.compile(r"[、,，/;；]")
 _SOURCE_FIELD_MAX_CODEPOINTS = 4096
@@ -73,7 +78,7 @@ def normalize_source_label(value: str) -> str:
 
 
 def normalize_query_key(value: str) -> str:
-    return " ".join(normalize_source_label(value).split()).casefold()
+    return _canonical_query_key(value)
 
 
 def split_source_value(value: str) -> tuple[tuple[int, str], ...]:
