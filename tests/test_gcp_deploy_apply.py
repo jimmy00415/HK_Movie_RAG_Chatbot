@@ -1953,6 +1953,14 @@ def test_r2_candidate_acceptance_orders_tagged_smoke_cas_and_cleanup() -> None:
     assert "access_code =" not in source
 
 
+def test_r2_candidate_tag_respects_cloud_run_combined_name_limit() -> None:
+    """Cloud Run rejects service plus traffic-tag names longer than 46 chars."""
+    source = DEPLOY.read_text(encoding="utf-8")
+
+    assert '$candidateTag = "a-$($gitSha.Substring(0, 8))-$candidateNonce"' in source
+    assert "$service.Length + $candidateTag.Length -gt 46" in source
+
+
 def test_r2_ingestion_accepts_resume_final_state_then_proves_active_noop() -> None:
     """Breaks if deployment requires clean deltas or omits the 4,670-row active rerun."""
     source = DEPLOY.read_text(encoding="utf-8")

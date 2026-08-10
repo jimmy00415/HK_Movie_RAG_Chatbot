@@ -2488,12 +2488,15 @@ else {
     $candidateNonce = [System.Convert]::ToHexString(
         $candidateNonceBytes
     ).ToLowerInvariant()
-    $candidateTag = "accept-$gitSha-$candidateNonce"
+    # Cloud Run requires the service name and traffic tag to total at most 46
+    # characters. Keep the immutable commit prefix plus a full 64-bit nonce.
+    $candidateTag = "a-$($gitSha.Substring(0, 8))-$candidateNonce"
     $candidateRevisionSuffix = "00000-r2-$gitSha-$candidateNonce"
 }
 $expectedCandidateRevision = "$service-$candidateRevisionSuffix"
 if (
     $candidateTag.Length -gt 63 -or
+    $service.Length + $candidateTag.Length -gt 46 -or
     $candidateTag -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])$' -or
     $expectedCandidateRevision.Length -gt 63 -or
     $expectedCandidateRevision -cnotmatch (
