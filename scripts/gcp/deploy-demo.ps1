@@ -2659,6 +2659,7 @@ $null = Invoke-Gcloud -Arguments @(
     'storage', 'rsync', $derivedRoot, "gs://$bucket/$posterPrefix",
     '--recursive',
     '--checksums-only',
+    '--no-clobber',
     '--if-generation-match=0',
     '--content-type=image/webp',
     '--cache-control=private,no-store',

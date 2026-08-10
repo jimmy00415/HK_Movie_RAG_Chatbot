@@ -891,6 +891,9 @@ elif key[:3] == ("storage", "objects", "describe"):
 elif key[:2] == ("storage", "cp"):
     value = {}
 elif key[:2] == ("storage", "rsync"):
+    if "--no-clobber" not in args:
+        print("existing poster metadata would be mutated", file=sys.stderr)
+        raise SystemExit(1)
     value = {}
 elif key[:2] == ("storage", "ls"):
     for index in range(4545):
@@ -2179,6 +2182,7 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     assert all("/rag/v1.2-demo-r2/" in call[3] for call in cp_calls)
     rsync = next(call for call in gcloud_calls if call[:2] == ["storage", "rsync"])
     assert "--checksums-only" in rsync
+    assert "--no-clobber" in rsync
     assert "--if-generation-match=0" in rsync
     assert not any(call[:3] == ["storage", "objects", "update"] for call in gcloud_calls)
     assert not any("delete" in call for call in gcloud_calls)
