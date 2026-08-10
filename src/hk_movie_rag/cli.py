@@ -43,6 +43,7 @@ from .gcs_archive import (
     report_to_json as archive_report_to_json,
 )
 from .inventory import build_inventory, write_inventory
+from .poster_authority import load_poster_serving_authority
 from .poster_fleet import (
     POSTER_FLEET_RELEASE_ID,
     GcsPosterFleetStorage,
@@ -113,7 +114,7 @@ def main() -> None:
     rag_stats_parser = subparsers.add_parser("rag-db-stats")
     rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
     poster_fleet_parser = subparsers.add_parser("verify-poster-fleet")
-    poster_fleet_parser.add_argument("--release-id", default=POSTER_FLEET_RELEASE_ID)
+    poster_fleet_parser.add_argument("--manifest", required=True, type=Path)
     poster_fleet_parser.add_argument("--bucket", required=True)
     poster_fleet_parser.add_argument("--workers", type=int, default=16)
     staging_parser = subparsers.add_parser("validate-staging")
@@ -322,21 +323,27 @@ def main() -> None:
         )
         return
     if args.command == "verify-poster-fleet":
-        if args.release_id != POSTER_FLEET_RELEASE_ID:
-            _emit_poster_fleet_cli_failure("cli_arguments_invalid")
-            raise SystemExit(2)
+        release_id = POSTER_FLEET_RELEASE_ID
         try:
+            bundle = verify_rag_bundle(args.manifest)
+            release_id = bundle.rag_release_id
+            poster_authority = load_poster_serving_authority(
+                bundle.rag_release_id,
+                bundle.contract.poster_authority_sha256,
+                contract=bundle.contract,
+            )
             with _repository_from_env() as repository:
                 fleet = verify_poster_fleet(
                     repository,
                     GcsPosterFleetStorage(),
-                    args.release_id,
+                    bundle,
                     args.bucket,
                     workers=args.workers,
+                    authority=poster_authority,
                 )
         except Exception:  # noqa: BLE001 - the CLI must redact every provider/DB failure
             fleet = PosterFleetReport(
-                POSTER_FLEET_RELEASE_ID,
+                release_id,
                 0,
                 0,
                 0,
