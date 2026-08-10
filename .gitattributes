@@ -7,3 +7,5 @@ src/hk_movie_rag/authorities/*.json text eol=lf
 config/kg/*.json text eol=lf
 schemas/kg_*.schema.json text eol=lf
 src/hk_movie_rag/schemas/kg_*.schema.json text eol=lf
+artifacts/kg/**/*.json text eol=lf
+artifacts/kg/**/*.jsonl text eol=lf

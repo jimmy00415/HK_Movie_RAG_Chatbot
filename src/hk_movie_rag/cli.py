@@ -43,6 +43,12 @@ from .gcs_archive import (
     report_to_json as archive_report_to_json,
 )
 from .inventory import build_inventory, write_inventory
+from .kg_bundle import (
+    GraphBundleError,
+    bind_graph_projection_authority,
+    build_graph_projection,
+    verify_graph_projection,
+)
 from .poster_fleet import (
     POSTER_FLEET_RELEASE_ID,
     GcsPosterFleetStorage,
@@ -101,6 +107,18 @@ def main() -> None:
     rag_build_parser.add_argument("--output", required=True, type=Path)
     rag_verify_parser = subparsers.add_parser("verify-rag-bundle")
     rag_verify_parser.add_argument("path", type=Path)
+    kg_build_parser = subparsers.add_parser("build-kg-projection")
+    kg_build_parser.add_argument("--source-root", required=True, type=Path)
+    kg_build_parser.add_argument("--rag-config", required=True, type=Path)
+    kg_build_parser.add_argument("--normalization-policy", required=True, type=Path)
+    kg_build_parser.add_argument("--recommendation-policy", required=True, type=Path)
+    kg_build_parser.add_argument("--output", required=True, type=Path)
+    kg_verify_parser = subparsers.add_parser("verify-kg-projection")
+    kg_verify_parser.add_argument("path", type=Path)
+    kg_bind_parser = subparsers.add_parser("bind-kg-projection-authority")
+    kg_bind_parser.add_argument("manifest", type=Path)
+    kg_bind_parser.add_argument("authority", type=Path)
+    kg_bind_parser.add_argument("--check", action="store_true")
     rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
     rag_ingest_parser.add_argument("manifest")
     rag_ingest_parser.add_argument("--require-existing-active", action="store_true")
@@ -222,6 +240,70 @@ def main() -> None:
                         rag_verify_result.derived_inventory_sha256
                     ),
                     "valid": True,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "build-kg-projection":
+        try:
+            built_projection = build_graph_projection(
+                args.source_root,
+                args.rag_config,
+                args.normalization_policy,
+                args.recommendation_policy,
+                args.output,
+            )
+        except (GraphBundleError, OSError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "alias_count": built_projection.alias_count,
+                    "edge_count": built_projection.edge_count,
+                    "entity_count": built_projection.entity_count,
+                    "manifest": str(built_projection.manifest_path),
+                    "projection_digest": built_projection.projection_digest,
+                    "projection_id": built_projection.projection_id,
+                    "rag_release_id": built_projection.rag_release_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "verify-kg-projection":
+        try:
+            verified_projection = verify_graph_projection(args.path)
+        except (GraphBundleError, OSError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "alias_count": verified_projection.alias_count,
+                    "edge_count": verified_projection.edge_count,
+                    "entity_count": verified_projection.entity_count,
+                    "projection_digest": verified_projection.projection_digest,
+                    "projection_id": verified_projection.projection_id,
+                    "rag_release_id": verified_projection.rag_release_id,
+                    "valid": True,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "bind-kg-projection-authority":
+        try:
+            bind_graph_projection_authority(args.manifest, args.authority, check=args.check)
+        except (GraphBundleError, OSError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "authority": str(args.authority),
+                    "checked": args.check,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
