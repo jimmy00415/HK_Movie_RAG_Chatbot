@@ -1,28 +1,29 @@
 ALTER TABLE rag_releases
     ADD COLUMN IF NOT EXISTS manifest_sha256 text,
-    ADD COLUMN IF NOT EXISTS document_embedding_profile text;
+    ADD COLUMN IF NOT EXISTS document_embedding_profile text,
+    ADD COLUMN IF NOT EXISTS contract_json jsonb;
+
+ALTER TABLE rag_releases
+    DROP CONSTRAINT IF EXISTS rag_releases_manifest_identity_format;
 
 DO $migration$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conrelid = to_regclass('public.rag_releases')
-          AND conname = 'rag_releases_manifest_identity_format'
-          AND contype = 'c'
-    ) THEN
-        ALTER TABLE rag_releases
-            ADD CONSTRAINT rag_releases_manifest_identity_format CHECK (
-                (
-                    manifest_sha256 IS NULL
-                    AND document_embedding_profile IS NULL
-                )
-                OR (
-                    manifest_sha256 ~ '^[0-9a-f]{64}$'
-                    AND document_embedding_profile <> ''
-                )
-            );
-    END IF;
+    ALTER TABLE rag_releases
+        ADD CONSTRAINT rag_releases_manifest_identity_format CHECK (
+            (
+                manifest_sha256 IS NULL
+                AND document_embedding_profile IS NULL
+                AND contract_json IS NULL
+            )
+            OR (
+                manifest_sha256 IS NOT NULL
+                AND (manifest_sha256 ~ '^[0-9a-f]{64}$') IS TRUE
+                AND document_embedding_profile IS NOT NULL
+                AND document_embedding_profile <> ''
+                AND contract_json IS NOT NULL
+                AND jsonb_typeof(contract_json) = 'object'
+            )
+        );
 END
 $migration$;
 
@@ -33,7 +34,9 @@ BEGIN
         IF NEW.manifest_sha256 IS NULL
            OR NEW.manifest_sha256 !~ '^[0-9a-f]{64}$'
            OR NEW.document_embedding_profile IS NULL
-           OR NEW.document_embedding_profile = '' THEN
+           OR NEW.document_embedding_profile = ''
+           OR NEW.contract_json IS NULL
+           OR jsonb_typeof(NEW.contract_json) <> 'object' THEN
             RAISE EXCEPTION 'new release requires verified manifest identity';
         END IF;
         RETURN NEW;
@@ -52,18 +55,22 @@ BEGIN
     END IF;
 
     IF OLD.manifest_sha256 IS NULL
-       AND OLD.document_embedding_profile IS NULL THEN
+       AND OLD.document_embedding_profile IS NULL
+       AND OLD.contract_json IS NULL THEN
         IF NEW.manifest_sha256 IS NULL
            OR NEW.manifest_sha256 !~ '^[0-9a-f]{64}$'
            OR NEW.document_embedding_profile IS NULL
-           OR NEW.document_embedding_profile = '' THEN
+           OR NEW.document_embedding_profile = ''
+           OR NEW.contract_json IS NULL
+           OR jsonb_typeof(NEW.contract_json) <> 'object' THEN
             RAISE EXCEPTION 'legacy release identity claim must be complete';
         END IF;
         RETURN NEW;
     END IF;
 
     IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256
-       OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile THEN
+       OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile
+       OR NEW.contract_json IS DISTINCT FROM OLD.contract_json THEN
         RAISE EXCEPTION 'release manifest identity is immutable';
     END IF;
     RETURN NEW;

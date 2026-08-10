@@ -138,3 +138,74 @@ def test_ingest_cli_requires_final_state_acceptance_with_reuse_before_bundle_acc
     assert exc_info.value.code == 2
     assert "reuse acceptance counts must be provided together" in capsys.readouterr().err
     assert source_called is False
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--require-embedded", "1"], "ingestion acceptance counts must be provided together"),
+        (["--require-skipped", "1"], "ingestion acceptance counts must be provided together"),
+        (
+            ["--require-embedded", "-1", "--require-skipped", "0"],
+            "ingestion acceptance counts must be non-negative",
+        ),
+        (
+            ["--require-source-eligible-total", "1", "--require-non-reusable-embedded-total", "0"],
+            "reuse acceptance counts require a source release",
+        ),
+        (
+            [
+                "--reuse-from-release-id",
+                "v1.2-demo",
+                "--require-source-eligible-total",
+                "-1",
+                "--require-non-reusable-embedded-total",
+                "0",
+            ],
+            "reuse acceptance counts must be non-negative",
+        ),
+        (
+            [
+                "--reuse-from-release-id",
+                "   ",
+                "--require-source-eligible-total",
+                "0",
+                "--require-non-reusable-embedded-total",
+                "0",
+            ],
+            "reuse source release ID must be non-empty",
+        ),
+    ],
+)
+def test_ingest_cli_rejects_every_invalid_gate_shape_before_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    message: str,
+) -> None:
+    """Breaks if malformed old/new acceptance gates open bundle, DB, or Vertex first."""
+    source_called = False
+
+    def forbidden_source(*_args: object, **_kwargs: object) -> object:
+        nonlocal source_called
+        source_called = True
+        raise AssertionError("bundle source must not be opened")
+
+    monkeypatch.setattr(cli, "verified_bundle_source", forbidden_source)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "ingest-rag-bundle",
+            "unused-manifest.json",
+            *arguments,
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 2
+    assert message in capsys.readouterr().err
+    assert source_called is False

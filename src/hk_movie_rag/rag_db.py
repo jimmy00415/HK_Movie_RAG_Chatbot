@@ -10,7 +10,7 @@ import re
 import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from importlib.resources import files
 from typing import Any, cast
 
@@ -19,7 +19,7 @@ from pgvector import Vector
 from psycopg_pool import ConnectionPool
 
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
-from .rag_bundle import RagReleaseContract
+from .rag_bundle import RagReleaseContract, RagReleaseCounts
 from .retrieval import (
     ExplicitMovieResolution,
     PersonRole,
@@ -316,6 +316,7 @@ class _StoredReleaseContract:
     access_mode: str
     manifest_sha256: str | None
     document_embedding_profile: str | None
+    persisted_contract: RagReleaseContract | None
     embeddings: int = 0
 
     @property
@@ -462,27 +463,66 @@ class RagRepository:
                               '%derived_byte_length <= 16777216%'
                     ) AS poster_ceiling_ready,
                     (
-                        SELECT COUNT(*) = 2
+                        SELECT COUNT(*) = 3
+                               AND bool_and(
+                                   (column_name IN (
+                                       'manifest_sha256',
+                                       'document_embedding_profile'
+                                   ) AND data_type = 'text')
+                                   OR (column_name = 'contract_json' AND data_type = 'jsonb')
+                               )
                         FROM information_schema.columns
                         WHERE table_schema = 'public' AND table_name = 'rag_releases'
                           AND column_name IN (
-                              'manifest_sha256', 'document_embedding_profile'
+                              'manifest_sha256', 'document_embedding_profile',
+                              'contract_json'
                           )
                     ) AS release_identity_exists,
                     (
-                        SELECT COUNT(*) = 2
+                        SELECT COUNT(*) = 3
+                               AND bool_and(
+                                   (column_name IN (
+                                       'manifest_sha256',
+                                       'document_embedding_profile'
+                                   ) AND data_type = 'text')
+                                   OR (column_name = 'contract_json' AND data_type = 'jsonb')
+                               )
                         FROM information_schema.columns
                         WHERE table_schema = 'public' AND table_name = 'rag_releases'
                           AND column_name IN (
-                              'manifest_sha256', 'document_embedding_profile'
+                              'manifest_sha256', 'document_embedding_profile',
+                              'contract_json'
                           )
                     )
                     AND EXISTS (
                         SELECT 1
-                        FROM pg_constraint
-                        WHERE conrelid = to_regclass('public.rag_releases')
-                          AND conname = 'rag_releases_manifest_identity_format'
-                          AND contype = 'c' AND convalidated
+                        FROM pg_constraint AS identity_constraint
+                        WHERE identity_constraint.conrelid =
+                              to_regclass('public.rag_releases')
+                          AND identity_constraint.conname =
+                              'rag_releases_manifest_identity_format'
+                          AND identity_constraint.contype = 'c'
+                          AND identity_constraint.convalidated
+                          AND position(
+                              'manifest_sha256 IS NOT NULL'
+                              IN pg_get_constraintdef(identity_constraint.oid)
+                          ) > 0
+                          AND position(
+                              'document_embedding_profile IS NOT NULL'
+                              IN pg_get_constraintdef(identity_constraint.oid)
+                          ) > 0
+                          AND position(
+                              'contract_json IS NOT NULL'
+                              IN pg_get_constraintdef(identity_constraint.oid)
+                          ) > 0
+                          AND position(
+                              'IS TRUE'
+                              IN pg_get_constraintdef(identity_constraint.oid)
+                          ) > 0
+                          AND position(
+                              'jsonb_typeof(contract_json)'
+                              IN pg_get_constraintdef(identity_constraint.oid)
+                          ) > 0
                     )
                     AND EXISTS (
                         SELECT 1
@@ -493,8 +533,19 @@ class RagRepository:
                               'rag_releases_manifest_identity_immutable'
                           AND NOT database_trigger.tgisinternal
                           AND database_trigger.tgrelid = to_regclass('public.rag_releases')
+                          AND database_trigger.tgtype = 23
+                          AND database_trigger.tgenabled = 'O'
                           AND trigger_function.proname =
                               'enforce_release_manifest_identity'
+                          AND trigger_function.pronamespace = to_regnamespace('public')
+                          AND position(
+                              'NEW.contract_json IS DISTINCT FROM OLD.contract_json'
+                              IN pg_get_functiondef(trigger_function.oid)
+                          ) > 0
+                          AND position(
+                              'NEW.expected_documents IS DISTINCT FROM OLD.expected_documents'
+                              IN pg_get_functiondef(trigger_function.oid)
+                          ) > 0
                     ) AS release_identity_ready
                 """
             )
@@ -570,8 +621,11 @@ class RagRepository:
                     release_id, status, expected_movies, expected_assets,
                     expected_metadata_passages, expected_documents, expected_pdf_passages,
                     embedding_model, embedding_dimension, generation_model, access_mode,
-                    manifest_sha256, document_embedding_profile
-                ) VALUES (%s, 'loading', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    manifest_sha256, document_embedding_profile, contract_json
+                ) VALUES (
+                    %s, 'loading', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s::jsonb
+                )
                 ON CONFLICT (release_id) DO NOTHING
                 """,
                 (
@@ -583,6 +637,7 @@ class RagRepository:
                     contract.access_mode,
                     contract.manifest_sha256,
                     contract.document_embedding_profile,
+                    self._contract_json(contract),
                 ),
             )
             cursor.execute(
@@ -594,6 +649,7 @@ class RagRepository:
                        release.embedding_model, release.embedding_dimension,
                        release.generation_model, release.access_mode,
                        release.manifest_sha256, release.document_embedding_profile,
+                       release.contract_json,
                        (SELECT COUNT(*) FROM document_chunks AS chunk
                         WHERE chunk.release_id = release.release_id
                           AND chunk.embedding IS NOT NULL) AS embeddings
@@ -639,7 +695,16 @@ class RagRepository:
         contract: RagReleaseContract | None = None,
     ) -> None:
         """Lock and compare an active bundle, atomically claiming a legacy identity."""
-        expected = self._active_bundle_records(records)
+        record_rows = tuple(records)
+        expected = self._active_bundle_records(record_rows)
+        expected_facets: dict[str, dict[str, object]] | None = None
+        if contract is not None:
+            self._validate_release_contract(contract)
+            expected_facets = self._facet_records(record_rows)
+            self._assert_facet_counts(
+                self._facet_stats_from_records(expected_facets.values()),
+                self._facet_expectations(contract),
+            )
         with self._cursor() as cursor:
             cursor.execute(
                 """
@@ -650,6 +715,7 @@ class RagRepository:
                        release.embedding_model, release.embedding_dimension,
                        release.generation_model, release.access_mode,
                        release.manifest_sha256, release.document_embedding_profile,
+                       release.contract_json,
                        (SELECT COUNT(*) FROM document_chunks AS chunk
                         WHERE chunk.release_id = release.release_id
                           AND chunk.embedding IS NOT NULL) AS embeddings
@@ -664,7 +730,6 @@ class RagRepository:
                 raise RagDatabaseError("active release is unavailable")
             stored_contract = self._stored_contract_from_row(release_id, release_row)
             if contract is not None:
-                self._validate_release_contract(contract)
                 self._assert_stored_contract_matches(
                     contract,
                     stored_contract,
@@ -753,22 +818,29 @@ class RagRepository:
                     raise RagDatabaseError("active bundle record is invalid") from None
             if stored != expected:
                 raise RagDatabaseError("active bundle content conflict")
+            if expected_facets is not None:
+                self._assert_active_facets_match(cursor, release_id, expected_facets)
             if (
                 contract is not None
                 and stored_contract.manifest_sha256 is None
                 and stored_contract.document_embedding_profile is None
+                and stored_contract.persisted_contract is None
             ):
                 cursor.execute(
                     """
                     UPDATE rag_releases
-                    SET manifest_sha256 = %s, document_embedding_profile = %s
+                    SET manifest_sha256 = %s,
+                        document_embedding_profile = %s,
+                        contract_json = %s::jsonb
                     WHERE release_id = %s
                       AND manifest_sha256 IS NULL
                       AND document_embedding_profile IS NULL
+                      AND contract_json IS NULL
                     """,
                     (
                         contract.manifest_sha256,
                         contract.document_embedding_profile,
+                        self._contract_json(contract),
                         release_id,
                     ),
                 )
@@ -795,8 +867,14 @@ class RagRepository:
                     f"embeddings: expected {contract.expected_embeddings}, "
                     f"got {release.embeddings}"
                 )
-            self._assert_facet_counts(facets)
-            self._assert_bundle_poster_semantics(posters)
+            selected = contract.persisted_contract
+            if selected is None:
+                raise RagDatabaseError("active release contract is unavailable")
+            self._assert_facet_counts(facets, self._facet_expectations(selected))
+            self._assert_bundle_poster_semantics(
+                posters,
+                self._poster_expectations(selected),
+            )
 
     def start_ingestion_run(self, release_id: str, run_id: str) -> None:
         if not run_id:
@@ -1107,7 +1185,19 @@ class RagRepository:
                 )
             )
             poster_semantics = self._poster_semantic_counts(cursor, release_id)
-            self._assert_bundle_poster_semantics(poster_semantics)
+            selected = contract.persisted_contract
+            if selected is None:
+                raise RagDatabaseError(
+                    "release is not loading or embedding contract changed"
+                )
+            self._assert_facet_counts(
+                self._facet_stats(cursor, release_id),
+                self._facet_expectations(selected),
+            )
+            self._assert_bundle_poster_semantics(
+                poster_semantics,
+                self._poster_expectations(selected),
+            )
             if actual.embeddings != contract.expected_embeddings:
                 raise RagDatabaseError(
                     f"embeddings: expected {contract.expected_embeddings}, "
@@ -1127,19 +1217,28 @@ class RagRepository:
     ) -> None:
         """Persist the complete immutable facet set once, then verify it on every resume."""
         facets = self._facet_records(records)
-        self._assert_facet_counts(self._facet_stats_from_records(facets.values()))
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                SELECT release_id
+                SELECT status, contract_json
                 FROM rag_releases
                 WHERE release_id = %s AND status IN ('loading', 'active')
                 FOR UPDATE
                 """,
                 (release_id,),
             )
-            if cursor.fetchone() is None:
+            release_row = cursor.fetchone()
+            if release_row is None or len(release_row) != 2:
                 raise RagDatabaseError("release is not loading or active")
+            status, contract_payload = release_row
+            selected = self._contract_from_payload(contract_payload)
+            if selected.rag_release_id != release_id:
+                raise RagDatabaseError("release contract is immutable")
+            expected_facets = self._facet_expectations(selected)
+            self._assert_facet_counts(
+                self._facet_stats_from_records(facets.values()),
+                expected_facets,
+            )
             cursor.execute(
                 """
                 SELECT movie_id, content_sha256, tier, tier_reason, human_review,
@@ -1180,7 +1279,10 @@ class RagRepository:
                     or stored_body != facet_body
                 ):
                     raise RagDatabaseError("facet content conflict")
-            for movie_id in sorted(set(facets) - set(stored)):
+            missing = set(facets) - set(stored)
+            if status == "active" and missing:
+                raise RagDatabaseError("facet coverage conflict")
+            for movie_id in sorted(missing):
                 facet = facets[movie_id]
                 pilot_evidence = facet["pilot_evidence"]
                 cursor.execute(
@@ -1205,7 +1307,10 @@ class RagRepository:
                         ),
                     ),
                 )
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            self._assert_facet_counts(
+                self._facet_stats(cursor, release_id),
+                expected_facets,
+            )
 
     def facet_stats(self, release_id: str) -> FacetStats:
         with self._cursor() as cursor:
@@ -2040,30 +2145,133 @@ class RagRepository:
             (*_REQUIRED_PARENT_COUNTS, expected_counts[3], expected_counts[4]),
             expected_counts,
         )
-        cls._assert_facet_counts(
-            FacetStats(
-                contract.counts.facet_count,
-                contract.counts.tier_s_count,
-                contract.counts.tier_a_count,
-                contract.counts.tier_b_count,
-                contract.counts.pilot_count,
-            )
+        count_values = tuple(
+            getattr(contract.counts, field.name) for field in fields(RagReleaseCounts)
         )
-        cls._assert_bundle_poster_semantics(
-            (
-                contract.counts.primary_poster_rows,
-                contract.counts.approved_poster_objects,
-                contract.counts.unavailable_poster_rows,
-            )
-        )
+        if any(
+            not isinstance(value, int) or isinstance(value, bool) or value < 0
+            for value in count_values
+        ):
+            raise RagDatabaseError("verified release counts are invalid")
         if (
-            _SHA256.fullmatch(contract.manifest_sha256) is None
+            contract.counts.facet_count != contract.counts.movies
+            or contract.counts.tier_s_count
+            + contract.counts.tier_a_count
+            + contract.counts.tier_b_count
+            != contract.counts.facet_count
+            or contract.counts.pilot_count > contract.counts.facet_count
+            or contract.counts.primary_poster_rows != contract.counts.poster_rows
+            or contract.counts.approved_poster_objects
+            + contract.counts.unavailable_poster_rows
+            != contract.counts.primary_poster_rows
+        ):
+            raise RagDatabaseError("verified release count relationships are invalid")
+        if (
+            not contract.schema_version
+            or _SHA256.fullmatch(contract.parent_release_manifest_sha256) is None
+            or _SHA256.fullmatch(contract.manifest_sha256) is None
+            or _SHA256.fullmatch(contract.bundle_sha256) is None
+            or _SHA256.fullmatch(contract.derived_inventory_sha256) is None
             or not contract.document_embedding_profile
             or not contract.embedding_model
             or not contract.generation_model
+            or not contract.text_extraction_profile
             or not contract.access_mode
+            or (
+                contract.relevance_policy_sha256 is not None
+                and _SHA256.fullmatch(contract.relevance_policy_sha256) is None
+            )
+            or (
+                contract.poster_authority_sha256 is not None
+                and _SHA256.fullmatch(contract.poster_authority_sha256) is None
+            )
         ):
             raise RagDatabaseError("verified release contract is invalid")
+
+    @classmethod
+    def _contract_from_payload(cls, value: object) -> RagReleaseContract:
+        if not isinstance(value, Mapping):
+            raise RagDatabaseError("stored release contract is invalid")
+        payload = dict(value)
+        expected_fields = {field.name for field in fields(RagReleaseContract)}
+        if set(payload) != expected_fields:
+            raise RagDatabaseError("stored release contract is invalid")
+        counts_value = payload.get("counts")
+        if not isinstance(counts_value, Mapping):
+            raise RagDatabaseError("stored release contract is invalid")
+        counts_payload = dict(counts_value)
+        count_fields = {field.name for field in fields(RagReleaseCounts)}
+        if set(counts_payload) != count_fields:
+            raise RagDatabaseError("stored release contract is invalid")
+
+        def count(name: str) -> int:
+            observed = counts_payload[name]
+            if (
+                not isinstance(observed, int)
+                or isinstance(observed, bool)
+                or observed < 0
+            ):
+                raise RagDatabaseError("stored release contract is invalid")
+            return observed
+
+        def text(name: str) -> str:
+            observed = payload[name]
+            if not isinstance(observed, str) or not observed:
+                raise RagDatabaseError("stored release contract is invalid")
+            return observed
+
+        def optional_sha(name: str) -> str | None:
+            observed = payload[name]
+            if observed is None:
+                return None
+            if not isinstance(observed, str) or _SHA256.fullmatch(observed) is None:
+                raise RagDatabaseError("stored release contract is invalid")
+            return observed
+
+        counts = RagReleaseCounts(
+            movies=count("movies"),
+            facet_count=count("facet_count"),
+            tier_s_count=count("tier_s_count"),
+            tier_a_count=count("tier_a_count"),
+            tier_b_count=count("tier_b_count"),
+            pilot_count=count("pilot_count"),
+            poster_rows=count("poster_rows"),
+            primary_poster_rows=count("primary_poster_rows"),
+            approved_poster_objects=count("approved_poster_objects"),
+            unavailable_poster_rows=count("unavailable_poster_rows"),
+            derived_poster_bytes=count("derived_poster_bytes"),
+            metadata_passages=count("metadata_passages"),
+            documents=count("documents"),
+            pdf_passages=count("pdf_passages"),
+        )
+        embedding_dimension = payload["embedding_dimension"]
+        if not isinstance(embedding_dimension, int) or isinstance(
+            embedding_dimension, bool
+        ):
+            raise RagDatabaseError("stored release contract is invalid")
+        contract = RagReleaseContract(
+            schema_version=text("schema_version"),
+            rag_release_id=text("rag_release_id"),
+            parent_release_manifest_sha256=text("parent_release_manifest_sha256"),
+            manifest_sha256=text("manifest_sha256"),
+            bundle_sha256=text("bundle_sha256"),
+            derived_inventory_sha256=text("derived_inventory_sha256"),
+            counts=counts,
+            embedding_model=text("embedding_model"),
+            embedding_dimension=embedding_dimension,
+            generation_model=text("generation_model"),
+            text_extraction_profile=text("text_extraction_profile"),
+            document_embedding_profile=text("document_embedding_profile"),
+            relevance_policy_sha256=optional_sha("relevance_policy_sha256"),
+            poster_authority_sha256=optional_sha("poster_authority_sha256"),
+            access_mode=text("access_mode"),
+        )
+        cls._validate_release_contract(contract)
+        return contract
+
+    @classmethod
+    def _contract_json(cls, contract: RagReleaseContract) -> str:
+        return cls._canonical_json(asdict(contract))
 
     @staticmethod
     def _expected_counts(
@@ -2088,12 +2296,12 @@ class RagRepository:
     def _stored_contract_from_row(
         cls, release_id: str, row: Sequence[object]
     ) -> _StoredReleaseContract:
-        if len(row) != 13:
+        if len(row) != 14:
             raise RagDatabaseError("stored release contract is invalid")
         status = row[0]
         expected_counts = tuple(row[1:6])
         model, dimension, generation_model, access_mode = row[6:10]
-        manifest_sha256, profile, embeddings = row[10:13]
+        manifest_sha256, profile, contract_payload, embeddings = row[10:14]
         if status not in {"loading", "active", "failed"}:
             raise RagDatabaseError("stored release contract is invalid")
         if any(
@@ -2114,6 +2322,13 @@ class RagRepository:
             or (profile is not None and not isinstance(profile, str))
         ):
             raise RagDatabaseError("stored release contract is invalid")
+        identities = (manifest_sha256, profile, contract_payload)
+        if identities == (None, None, None):
+            persisted_contract = None
+        elif None in identities:
+            raise RagDatabaseError("stored release contract is invalid")
+        else:
+            persisted_contract = cls._contract_from_payload(contract_payload)
         return _StoredReleaseContract(
             release_id=release_id,
             status=cast(str, status),
@@ -2124,6 +2339,7 @@ class RagRepository:
             access_mode=access_mode,
             manifest_sha256=manifest_sha256,
             document_embedding_profile=profile,
+            persisted_contract=persisted_contract,
             embeddings=cast(int, embeddings),
         )
 
@@ -2153,14 +2369,20 @@ class RagRepository:
         )
         if observed != expected:
             raise RagDatabaseError("release contract is immutable")
-        identities = (stored.manifest_sha256, stored.document_embedding_profile)
-        if identities == (None, None):
+        identities = (
+            stored.manifest_sha256,
+            stored.document_embedding_profile,
+            stored.persisted_contract,
+        )
+        if identities == (None, None, None):
             if allow_legacy_identity:
                 return
             raise RagDatabaseError("legacy release requires verified bundle claim")
-        if None in identities or identities != (
-            contract.manifest_sha256,
-            contract.document_embedding_profile,
+        if (
+            None in identities
+            or stored.manifest_sha256 != contract.manifest_sha256
+            or stored.document_embedding_profile != contract.document_embedding_profile
+            or stored.persisted_contract != contract
         ):
             raise RagDatabaseError("release contract is immutable")
 
@@ -2246,6 +2468,60 @@ class RagRepository:
             raise RagDatabaseError("active bundle records are missing")
         return expected
 
+    @classmethod
+    def _assert_active_facets_match(
+        cls,
+        cursor: Any,
+        release_id: str,
+        expected: Mapping[str, Mapping[str, object]],
+    ) -> None:
+        cursor.execute(
+            """
+            SELECT movie_id, content_sha256, tier, tier_reason, human_review,
+                   pilot_movie, pilot_evidence
+            FROM movie_facets
+            WHERE release_id = %s
+            ORDER BY movie_id
+            FOR SHARE
+            """,
+            (release_id,),
+        )
+        stored: dict[str, tuple[str, dict[str, object]]] = {}
+        for row in cursor.fetchall():
+            if (
+                len(row) != 7
+                or not isinstance(row[0], str)
+                or not isinstance(row[1], str)
+                or row[0] in stored
+            ):
+                raise RagDatabaseError("stored facet record is invalid")
+            stored[row[0]] = (
+                row[1],
+                {
+                    "movie_id": row[0],
+                    "tier": row[2],
+                    "tier_reason": row[3],
+                    "human_review": row[4],
+                    "pilot_movie": row[5],
+                    "pilot_evidence": row[6],
+                },
+            )
+        if set(stored) != set(expected):
+            raise RagDatabaseError("facet coverage conflict")
+        for movie_id, (content_sha256, stored_body) in stored.items():
+            expected_facet = expected[movie_id]
+            expected_body = cls._facet_body(expected_facet)
+            try:
+                stored_hash = cls._facet_content_sha256(stored_body)
+            except (TypeError, ValueError):
+                raise RagDatabaseError("facet content conflict") from None
+            if (
+                expected_facet["content_sha256"] != content_sha256
+                or stored_hash != content_sha256
+                or stored_body != expected_body
+            ):
+                raise RagDatabaseError("facet content conflict")
+
     @staticmethod
     def _canonical_json(value: object) -> str:
         return json.dumps(
@@ -2257,9 +2533,20 @@ class RagRepository:
         )
 
     @staticmethod
-    def _assert_bundle_poster_semantics(counts: tuple[int, int, int]) -> None:
+    def _poster_expectations(contract: RagReleaseContract) -> tuple[int, int, int]:
+        return (
+            contract.counts.primary_poster_rows,
+            contract.counts.approved_poster_objects,
+            contract.counts.unavailable_poster_rows,
+        )
+
+    @staticmethod
+    def _assert_bundle_poster_semantics(
+        counts: tuple[int, int, int],
+        expected_counts: tuple[int, int, int] = _REQUIRED_POSTER_SEMANTICS,
+    ) -> None:
         for label, expected, observed in zip(
-            _POSTER_SEMANTIC_LABELS, _REQUIRED_POSTER_SEMANTICS, counts, strict=True
+            _POSTER_SEMANTIC_LABELS, expected_counts, counts, strict=True
         ):
             if observed != expected:
                 raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
@@ -2342,9 +2629,27 @@ class RagRepository:
         )
 
     @staticmethod
-    def _assert_facet_counts(stats: FacetStats) -> None:
+    def _facet_expectations(contract: RagReleaseContract) -> FacetStats:
+        return FacetStats(
+            contract.counts.facet_count,
+            contract.counts.tier_s_count,
+            contract.counts.tier_a_count,
+            contract.counts.tier_b_count,
+            contract.counts.pilot_count,
+        )
+
+    @staticmethod
+    def _assert_facet_counts(
+        stats: FacetStats,
+        expected_stats: FacetStats | None = None,
+    ) -> None:
+        if expected_stats is None:
+            expected_stats = FacetStats(*_REQUIRED_FACET_COUNTS)
         for label, expected, observed in zip(
-            _FACET_COUNT_LABELS, _REQUIRED_FACET_COUNTS, stats.__dict__.values(), strict=True
+            _FACET_COUNT_LABELS,
+            expected_stats.__dict__.values(),
+            stats.__dict__.values(),
+            strict=True,
         ):
             if observed != expected:
                 raise RagDatabaseError(f"{label}: expected {expected}, got {observed}")
@@ -2575,6 +2880,7 @@ class RagRepository:
                    release.embedding_model, release.embedding_dimension,
                    release.generation_model, release.access_mode,
                    release.manifest_sha256, release.document_embedding_profile,
+                   release.contract_json,
                    (SELECT COUNT(*) FROM document_chunks AS chunk
                     WHERE chunk.release_id = release.release_id
                       AND chunk.embedding IS NOT NULL) AS embeddings
@@ -2587,7 +2893,10 @@ class RagRepository:
         row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("active release is unavailable")
-        contract = cls._stored_contract_from_row(release_id, row)
+        try:
+            contract = cls._stored_contract_from_row(release_id, row)
+        except RagDatabaseError:
+            raise RagDatabaseError("active release contract is unavailable") from None
         cls._assert_counts(
             (*_REQUIRED_PARENT_COUNTS, *contract.expected_counts[3:]),
             contract.expected_counts,
@@ -2595,11 +2904,10 @@ class RagRepository:
         if (
             contract.status != "active"
             or contract.embedding_dimension != 768
-            or contract.manifest_sha256 is None
-            or _SHA256.fullmatch(contract.manifest_sha256) is None
-            or not contract.document_embedding_profile
+            or contract.persisted_contract is None
         ):
             raise RagDatabaseError("active release contract is unavailable")
+        cls._assert_stored_contract_matches(contract.persisted_contract, contract)
         return contract
 
     @classmethod
@@ -2621,6 +2929,7 @@ class RagRepository:
                    release.embedding_model, release.embedding_dimension,
                    release.generation_model, release.access_mode,
                    release.manifest_sha256, release.document_embedding_profile,
+                   release.contract_json,
                    (SELECT COUNT(*) FROM document_chunks AS chunk
                     WHERE chunk.release_id = release.release_id
                       AND chunk.embedding IS NOT NULL) AS embeddings
@@ -2634,17 +2943,19 @@ class RagRepository:
         row = cursor.fetchone()
         if row is None:
             raise RagDatabaseError("release is not loading or embedding contract changed")
-        contract = cls._stored_contract_from_row(release_id, row)
+        try:
+            contract = cls._stored_contract_from_row(release_id, row)
+        except RagDatabaseError:
+            raise RagDatabaseError(
+                "release is not loading or embedding contract changed"
+            ) from None
         cls._assert_counts(
             (*_REQUIRED_PARENT_COUNTS, *contract.expected_counts[3:]),
             contract.expected_counts,
         )
-        if (
-            contract.manifest_sha256 is None
-            or _SHA256.fullmatch(contract.manifest_sha256) is None
-            or not contract.document_embedding_profile
-        ):
+        if contract.persisted_contract is None:
             raise RagDatabaseError("release is not loading or embedding contract changed")
+        cls._assert_stored_contract_matches(contract.persisted_contract, contract)
         return contract
 
     @classmethod

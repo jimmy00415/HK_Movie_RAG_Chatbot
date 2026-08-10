@@ -53,6 +53,7 @@ class FakeBundle:
             parent_release_manifest_sha256="b" * 64,
             manifest_sha256=self.manifest_sha256,
             bundle_sha256="c" * 64,
+            derived_inventory_sha256="d" * 64,
             counts=RagReleaseCounts(
                 movies=self.movie_count,
                 facet_count=4658,
@@ -112,6 +113,7 @@ class FakeRepository:
     upserted_records: list[dict[str, object]] = field(default_factory=list)
     stored: list[str] = field(default_factory=list)
     reconciled_facets: list[dict[str, object]] = field(default_factory=list)
+    reconcile_calls: int = 0
     started_runs: list[str] = field(default_factory=list)
     finished_runs: list[dict[str, object]] = field(default_factory=list)
     begin_calls: int = 0
@@ -157,6 +159,7 @@ class FakeRepository:
     ) -> None:
         assert contract is not None
         assert release_id == contract.rag_release_id
+        self.current_contract = contract
         observed = [dict(record) for record in records if record.get("record_kind") != "facet"]
         self.active_bundle_checks.append(observed)
         if self.persisted_non_facet_records is not None and observed != [
@@ -174,6 +177,7 @@ class FakeRepository:
     def reconcile_facets(
         self, release_id: str, records: Iterator[dict[str, object]]
     ) -> None:
+        self.reconcile_calls += 1
         assert self.current_contract is None or release_id == self.current_contract.rag_release_id
         self.reconciled_facets = list(records)
         if self.status == "loading" and self.reconciled_facets and not any(
@@ -411,8 +415,12 @@ def test_active_release_rerun_is_idempotent_and_does_not_upsert_or_embed() -> No
     assert result.skipped == EXPECTED_PASSAGES
     assert result.active is True
     assert repository.upserted is False
+    assert repository.reconcile_calls == 0
+    assert repository.begin_calls == 0
+    assert repository.started_runs == []
+    assert repository.finished_runs == []
+    assert result.run_id == ""
     assert embedding_client.document_calls == []
-    assert repository.finished_runs[0]["status"] == "complete"
 
 
 def _r2_bundle() -> FakeBundle:
@@ -627,7 +635,7 @@ def test_required_active_upgrade_rejects_changed_content_before_facet_reconcile(
 
 
 def test_required_active_upgrade_accepts_exact_bundle_without_rewriting_or_embedding() -> None:
-    """Breaks if a byte-equivalent active bundle cannot proceed to facet reconciliation only."""
+    """Breaks if a byte-equivalent active bundle performs any insertion reconciliation."""
     persisted = (
         {"record_kind": "movie", "movie_id": "movie-1", "chinese_title": "原片名"},
         {
@@ -657,14 +665,16 @@ def test_required_active_upgrade_accepts_exact_bundle_without_rewriting_or_embed
 
     assert result.active is True
     assert repository.active_bundle_checks == [[dict(record) for record in persisted]]
-    assert repository.reconciled_facets == [facet]
+    assert repository.reconciled_facets == []
+    assert repository.reconcile_calls == 0
+    assert repository.begin_calls == 0
     assert repository.upserted is False
     assert repository.stored == []
     assert client.document_calls == []
 
 
-def test_active_release_rerun_reconciles_facets_without_reembedding() -> None:
-    """Breaks if the facet migration leaves an already-active demo permanently incomplete."""
+def test_active_release_rerun_with_facets_is_read_only_without_reembedding() -> None:
+    """Breaks if an active facet-bearing rerun enters the insertion reconciliation path."""
     facets = tuple(
         {
             "record_kind": "facet",
@@ -679,7 +689,8 @@ def test_active_release_rerun_reconciles_facets_without_reembedding() -> None:
     result = ingest_bundle(FakeBundle(records=facets), repository, FakeEmbeddingClient())
 
     assert result.active is True
-    assert len(repository.reconciled_facets) == 4658
+    assert repository.reconciled_facets == []
+    assert repository.reconcile_calls == 0
     assert repository.upserted is False
 
 

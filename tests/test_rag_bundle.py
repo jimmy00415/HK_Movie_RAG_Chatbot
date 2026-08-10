@@ -574,6 +574,7 @@ def test_schema_1_2_builds_positive_dynamic_document_contract(
     assert verified.contract.expected_embeddings == 4
     assert verified.contract.manifest_sha256 == _sha256(result.manifest_path)
     assert verified.contract.bundle_sha256 == result.bundle_sha256
+    assert verified.contract.derived_inventory_sha256 == result.derived_inventory_sha256
     assert verified.contract.text_extraction_profile == "cjk-layout-v1"
     assert verified.contract.document_embedding_profile == "vertex-title-text-v1"
     assert verified.contract.relevance_policy_sha256 == "a" * 64

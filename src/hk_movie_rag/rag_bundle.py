@@ -151,6 +151,7 @@ class RagReleaseContract:
     parent_release_manifest_sha256: str
     manifest_sha256: str
     bundle_sha256: str
+    derived_inventory_sha256: str
     counts: RagReleaseCounts
     embedding_model: str
     embedding_dimension: int
@@ -1184,6 +1185,7 @@ def _release_contract(
     counts = _mapping(manifest, "counts")
     models = _mapping(manifest, "models")
     bundle = _mapping(manifest, "bundle")
+    poster_derivation = _mapping(manifest, "poster_derivation")
     schema_version = _required_text(manifest, "schema_version")
     release_counts = RagReleaseCounts(
         movies=_required_int(counts, "movies"),
@@ -1210,6 +1212,9 @@ def _release_contract(
         ),
         manifest_sha256=manifest_sha256,
         bundle_sha256=_required_text(bundle, "sha256"),
+        derived_inventory_sha256=_required_text(
+            poster_derivation, "derived_inventory_sha256"
+        ),
         counts=release_counts,
         embedding_model=_required_text(models, "embedding_model"),
         embedding_dimension=_required_int(models, "embedding_dimension"),

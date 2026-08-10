@@ -245,10 +245,17 @@ def main() -> None:
         )
         return
     if args.command == "ingest-rag-bundle":
+        required = (args.require_embedded, args.require_skipped)
+        if (required[0] is None) != (required[1] is None):
+            parser.error("ingestion acceptance counts must be provided together")
+        if any(value is not None and value < 0 for value in required):
+            parser.error("ingestion acceptance counts must be non-negative")
         reuse_acceptance = (
             args.require_source_eligible_total,
             args.require_non_reusable_embedded_total,
         )
+        if args.reuse_from_release_id is not None and not args.reuse_from_release_id.strip():
+            parser.error("reuse source release ID must be non-empty")
         if args.reuse_from_release_id is not None and any(
             value is None for value in reuse_acceptance
         ):
@@ -290,9 +297,6 @@ def main() -> None:
             VertexEmbeddingError,
         ) as exc:
             parser.error(str(exc))
-        required = (args.require_embedded, args.require_skipped)
-        if (required[0] is None) != (required[1] is None):
-            parser.error("ingestion acceptance counts must be provided together")
         if required[0] is not None and (
             ingestion.embedded != required[0] or ingestion.skipped != required[1]
         ):

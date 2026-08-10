@@ -224,8 +224,12 @@ def ingest_bundle(
             raise IngestionError(message) from exc
         active_bundle_checked = True
     try:
-        release_id = repository.begin_release(contract)
-        state = repository.release_state(release_id)
+        release_id = contract.rag_release_id
+        if active_bundle_checked:
+            state = repository.release_state(release_id)
+        else:
+            release_id = repository.begin_release(contract)
+            state = repository.release_state(release_id)
         _assert_release_matches_contract(contract, state)
     except (RagDatabaseError, ValueError) as exc:
         raise IngestionError(str(exc)) from exc
@@ -240,6 +244,38 @@ def ingest_bundle(
             )
         except RagDatabaseError as exc:
             raise IngestionError(str(exc)) from exc
+        active_bundle_checked = True
+
+    if state.status == "active":
+        try:
+            _assert_active_stats(bundle, repository.release_stats(release_id))
+            source_eligible_total = 0
+            non_reusable_embedded_total = expected_passages
+            if reuse_from_release_id is not None:
+                reuse_stats = repository.embedding_reuse_stats(
+                    release_id,
+                    reuse_from_release_id,
+                )
+                source_eligible_total = reuse_stats.source_eligible_total
+                non_reusable_embedded_total = reuse_stats.non_reusable_embedded_total
+                _assert_reuse_stats(
+                    reuse_stats,
+                    require_source_eligible_total,
+                    require_non_reusable_embedded_total,
+                )
+        except (RagDatabaseError, ValueError) as exc:
+            raise IngestionError(str(exc)) from exc
+        return IngestionSummary(
+            release_id=release_id,
+            run_id="",
+            preexisting=state.embeddings,
+            copied_this_run=0,
+            embedded_this_run=0,
+            skipped_this_run=state.embeddings,
+            source_eligible_total=source_eligible_total,
+            non_reusable_embedded_total=non_reusable_embedded_total,
+            active=True,
+        )
 
     run_id = uuid.uuid4().hex
     try:
@@ -258,13 +294,15 @@ def ingest_bundle(
                 release_id,
                 (record for record in bundle.iter_records() if record.get("record_kind") != "facet"),
             )
-        repository.reconcile_facets(
-            release_id,
-            (record for record in bundle.iter_records() if record.get("record_kind") == "facet"),
-        )
-        if state.status == "active":
-            _assert_active_stats(bundle, repository.release_stats(release_id))
-        elif state.status == "loading":
+            repository.reconcile_facets(
+                release_id,
+                (
+                    record
+                    for record in bundle.iter_records()
+                    if record.get("record_kind") == "facet"
+                ),
+            )
+        if state.status == "loading":
             if reuse_from_release_id is not None:
                 reuse_result = repository.reuse_embeddings(
                     release_id,
@@ -319,19 +357,7 @@ def ingest_bundle(
             )
         else:
             raise IngestionError("failed release cannot be ingested")
-        if reuse_from_release_id is not None and state.status == "active":
-            reuse_stats = repository.embedding_reuse_stats(
-                release_id,
-                reuse_from_release_id,
-            )
-            source_eligible_total = reuse_stats.source_eligible_total
-            non_reusable_embedded_total = reuse_stats.non_reusable_embedded_total
-            _assert_reuse_stats(
-                reuse_stats,
-                require_source_eligible_total,
-                require_non_reusable_embedded_total,
-            )
-        elif reuse_from_release_id is None:
+        if reuse_from_release_id is None:
             non_reusable_embedded_total = expected_passages
         skipped_this_run = preexisting + copied_this_run
         repository.finish_ingestion_run(

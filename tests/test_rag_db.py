@@ -9,10 +9,10 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib.resources import files
 from pathlib import Path
 
@@ -81,6 +81,23 @@ def _facet_records() -> tuple[dict[str, object], ...]:
             }
         )
     return tuple(records)
+
+
+def _stored_facet_rows(
+    records: Iterable[Mapping[str, object]],
+) -> list[tuple[object, ...]]:
+    return [
+        (
+            record["movie_id"],
+            record["content_sha256"],
+            record["tier"],
+            record["tier_reason"],
+            record["human_review"],
+            record["pilot_movie"],
+            record["pilot_evidence"],
+        )
+        for record in records
+    ]
 
 
 @pytest.fixture
@@ -234,11 +251,16 @@ def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> Non
     assert migration == packaged
     assert "manifest_sha256 text" in migration
     assert "document_embedding_profile text" in migration
-    assert "manifest_sha256 ~ '^[0-9a-f]{64}$'" in migration
+    assert "contract_json jsonb" in migration
+    assert "manifest_sha256 IS NOT NULL" in migration
+    assert "(manifest_sha256 ~ '^[0-9a-f]{64}$') IS TRUE" in migration
+    assert "document_embedding_profile IS NOT NULL" in migration
     assert "document_embedding_profile <> ''" in migration
+    assert "contract_json IS NOT NULL" in migration
     assert "TG_OP = 'INSERT'" in migration
     assert "OLD.manifest_sha256 IS NULL" in migration
     assert "OLD.document_embedding_profile IS NULL" in migration
+    assert "OLD.contract_json IS NULL" in migration
     assert "NEW.expected_documents IS DISTINCT FROM OLD.expected_documents" in migration
     assert "NEW.embedding_model IS DISTINCT FROM OLD.embedding_model" in migration
     assert "NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256" in migration
@@ -246,6 +268,7 @@ def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> Non
         "NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile"
         in migration
     )
+    assert "NEW.contract_json IS DISTINCT FROM OLD.contract_json" in migration
     assert "BEFORE INSERT OR UPDATE ON rag_releases" in migration
 
 
@@ -286,6 +309,60 @@ def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
     }
     with pytest.raises(RagDatabaseError, match="facet content conflict"):
         repository.reconcile_facets(EXPECTED_RELEASE, conflicting)
+
+
+def test_active_release_facet_reconciliation_rejects_missing_row_without_insert(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a direct active reconciliation can insert a missing immutable facet."""
+    records = _facet_records()
+    connection.release_status = "active"
+    connection.facet_rows = _stored_facet_rows(records[:-1])
+
+    with pytest.raises(RagDatabaseError, match="facet coverage conflict"):
+        repository.reconcile_facets(EXPECTED_RELEASE, records)
+
+    assert not any("INSERT INTO movie_facets" in call.sql for call in connection.calls)
+
+
+def test_loading_facet_reconciliation_uses_selected_contract_tier_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if loading reconciliation substitutes module tier constants."""
+    records = list(_facet_records())
+    changed = dict(records[49])
+    changed["tier"] = "A"
+    body = {
+        key: changed[key]
+        for key in (
+            "movie_id",
+            "tier",
+            "tier_reason",
+            "human_review",
+            "pilot_movie",
+            "pilot_evidence",
+        )
+    }
+    changed["content_sha256"] = hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    records[49] = changed
+    selected = replace(
+        _bundle().contract,
+        counts=replace(
+            _bundle().contract.counts,
+            tier_s_count=49,
+            tier_a_count=314,
+        ),
+    )
+    connection.release_contract_json = asdict(selected)
+    connection.facet_stats_row = (4658, 49, 314, 4295, 24)
+
+    repository.reconcile_facets(EXPECTED_RELEASE, records)
+
+    assert any("INSERT INTO movie_facets" in call.sql for call in connection.calls)
 
 
 def test_reconcile_rejects_changed_facet_body_even_when_its_old_hash_is_reused(
@@ -1346,6 +1423,24 @@ def test_ensure_schema_applies_missing_release_identity_forward_migration(
     assert connection.release_identity_ready is True
 
 
+def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trigger_shape(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a same-named but weakened constraint or trigger is accepted as ready."""
+    repository.ensure_schema()
+
+    status_sql = connection.calls[0].sql
+    assert "pg_get_constraintdef" in status_sql
+    assert "manifest_sha256 IS NOT NULL" in status_sql
+    assert "contract_json IS NOT NULL" in status_sql
+    assert "pg_get_functiondef" in status_sql
+    assert "NEW.contract_json IS DISTINCT FROM OLD.contract_json" in status_sql
+    assert "database_trigger.tgtype = 23" in status_sql
+    assert "database_trigger.tgenabled = 'O'" in status_sql
+    assert "trigger_function.pronamespace = to_regnamespace('public')" in status_sql
+
+
 def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
@@ -1364,19 +1459,17 @@ def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
     assert connection.calls == []
 
 
-def test_begin_release_rejects_bundle_poster_semantics_other_than_v12_contract(
+def test_begin_release_rejects_internally_inconsistent_poster_semantics(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
-    """Breaks if a verified bundle can discard the 4,545/113 poster split at DB entry."""
+    """Breaks if approved and unavailable rows can exceed the selected primary census."""
     wrong_split = replace(
         _bundle(),
         approved_poster_object_count=4658,
-        unavailable_poster_row_count=0,
+        unavailable_poster_row_count=113,
     )
 
-    with pytest.raises(
-        RagDatabaseError, match="approved poster objects: expected 4545, got 4658"
-    ):
+    with pytest.raises(RagDatabaseError, match="count relationships"):
         repository.begin_release(wrong_split.contract)
     assert connection.calls == []
 
@@ -1525,11 +1618,12 @@ def test_begin_release_inserts_dynamic_document_counts_and_verified_identity(
     connection.release_id = target.rag_release_id
     connection.release_manifest_sha256 = target.manifest_sha256
     connection.release_embedding_profile = target.document_embedding_profile
+    connection.release_contract_json = asdict(target.contract)
 
     assert repository.begin_release(target.contract) == target.rag_release_id
 
     insert = next(call for call in connection.calls if "INSERT INTO rag_releases" in call.sql)
-    assert insert.params == (
+    assert insert.params[:-1] == (
         target.rag_release_id,
         4658,
         4658,
@@ -1543,6 +1637,9 @@ def test_begin_release_inserts_dynamic_document_counts_and_verified_identity(
         target.manifest_sha256,
         target.document_embedding_profile,
     )
+    persisted_contract = json.loads(str(insert.params[-1]))
+    assert persisted_contract == asdict(target.contract)
+    assert persisted_contract["derived_inventory_sha256"] == "d" * 64
 
 
 def test_begin_release_allows_identical_interrupted_loading_contract(
@@ -1551,6 +1648,7 @@ def test_begin_release_allows_identical_interrupted_loading_contract(
     """Breaks if a retry cannot resume the exact locked loading release."""
     connection.expected_counts = (4658, 4658, 4658, 3, 12)
     contract = replace(_bundle(), document_count=3, pdf_passage_count=12).contract
+    connection.release_contract_json = asdict(contract)
 
     assert repository.begin_release(contract) == EXPECTED_RELEASE
     assert not any("UPDATE rag_releases" in call.sql for call in connection.calls)
@@ -1576,12 +1674,39 @@ def test_begin_release_rejects_release_id_contract_drift(
         repository.begin_release(changed)
 
 
+@pytest.mark.parametrize(
+    ("field_name", "replacement"),
+    [
+        ("schema_version", "1.3"),
+        ("parent_release_manifest_sha256", "f" * 64),
+        ("bundle_sha256", "f" * 64),
+        ("derived_inventory_sha256", "f" * 64),
+        ("generation_model", "other-generation-model"),
+        ("text_extraction_profile", "other-extraction-profile"),
+        ("relevance_policy_sha256", "f" * 64),
+        ("poster_authority_sha256", "f" * 64),
+        ("access_mode", "other-access-mode"),
+    ],
+)
+def test_begin_release_rejects_drift_in_every_complete_contract_identity_family(
+    repository: RagRepository,
+    field_name: str,
+    replacement: object,
+) -> None:
+    """Breaks if contract_json stores fields that resume comparison silently ignores."""
+    changed = replace(_bundle().contract, **{field_name: replacement})
+
+    with pytest.raises(RagDatabaseError, match="release contract is immutable"):
+        repository.begin_release(changed)
+
+
 def test_active_bundle_check_claims_both_null_legacy_identities_once_under_lock(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if an exact verified legacy row cannot be claimed atomically once."""
     connection.release_manifest_sha256 = None
     connection.release_embedding_profile = None
+    connection.release_contract_json = None
     connection.release_status = "active"
     connection.expected_counts = (4658, 4658, 4658, 2, 6)
     record = {"record_kind": "movie", "movie_id": "1978_ZQ_001", "chinese_title": "醉拳"}
@@ -1599,18 +1724,114 @@ def test_active_bundle_check_claims_both_null_legacy_identities_once_under_lock(
             },
         )
     ]
+    facets = _facet_records()
+    connection.facet_rows = _stored_facet_rows(facets)
 
     repository.assert_active_bundle_matches(
         EXPECTED_RELEASE,
-        (record,),
+        (record, *facets),
         contract=_bundle().contract,
     )
 
     update = next(call for call in connection.calls if "SET manifest_sha256" in call.sql)
-    assert update.params == (
-        "a" * 64,
-        "vertex-title-text-v1",
+    assert update.params[:2] == ("a" * 64, "vertex-title-text-v1")
+    assert json.loads(str(update.params[2])) == asdict(_bundle().contract)
+    assert update.params[3] == EXPECTED_RELEASE
+
+
+@pytest.mark.parametrize("tamper", ["missing", "mismatch"])
+def test_legacy_active_claim_requires_the_exact_complete_facet_set_without_mutation(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    tamper: str,
+) -> None:
+    """Breaks if a missing or changed active facet can be hidden by the identity claim."""
+    movie = {
+        "record_kind": "movie",
+        "movie_id": "movie-0000",
+        "chinese_title": "原片名",
+    }
+    payload_json = json.dumps(
+        movie, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    facets = _facet_records()
+    stored_facets = _stored_facet_rows(facets)
+    if tamper == "missing":
+        stored_facets.pop()
+    else:
+        changed = list(stored_facets[0])
+        changed[2] = "B"
+        stored_facets[0] = tuple(changed)
+    connection.release_status = "active"
+    connection.release_manifest_sha256 = None
+    connection.release_embedding_profile = None
+    connection.release_contract_json = None
+    connection.active_bundle_rows = [
+        (
+            "movie",
+            "movie-0000",
+            {
+                "movie_id": "movie-0000",
+                "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                "payload": movie,
+            },
+        )
+    ]
+    connection.facet_rows = stored_facets
+
+    with pytest.raises(RagDatabaseError, match="facet (coverage|content) conflict"):
+        repository.assert_active_bundle_matches(
+            EXPECTED_RELEASE,
+            (movie, *facets),
+            contract=_bundle().contract,
+        )
+
+    assert not any("SET manifest_sha256" in call.sql for call in connection.calls)
+
+
+def test_legacy_active_claim_persists_the_complete_contract_in_the_same_transaction(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a claimed manifest can later be paired with a different bundle contract."""
+    movie = {
+        "record_kind": "movie",
+        "movie_id": "movie-0000",
+        "chinese_title": "原片名",
+    }
+    payload_json = json.dumps(
+        movie, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    facets = _facet_records()
+    connection.release_status = "active"
+    connection.release_manifest_sha256 = None
+    connection.release_embedding_profile = None
+    connection.release_contract_json = None
+    connection.active_bundle_rows = [
+        (
+            "movie",
+            "movie-0000",
+            {
+                "movie_id": "movie-0000",
+                "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                "payload": movie,
+            },
+        )
+    ]
+    connection.facet_rows = _stored_facet_rows(facets)
+
+    repository.assert_active_bundle_matches(
         EXPECTED_RELEASE,
+        (movie, *facets),
+        contract=_bundle().contract,
+    )
+
+    transaction = connection.transactions[-1]
+    claim = next(call for call in transaction if "SET manifest_sha256" in call.sql)
+    assert "contract_json" in claim.sql
+    assert "schema_version" in json.dumps(claim.params[2], sort_keys=True)
+    assert transaction.index(claim) > next(
+        index for index, call in enumerate(transaction) if "FROM movie_facets" in call.sql
     )
 
 
@@ -1872,6 +2093,29 @@ def test_assert_query_ready_rejects_selected_release_parent_count_contract_drift
         repository.assert_query_ready(EXPECTED_RELEASE)
 
 
+def test_assert_query_ready_uses_selected_contract_facet_and_poster_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if readiness substitutes module facet/poster constants for the selected row."""
+    _configure_query_ready(connection)
+    selected = replace(
+        _bundle().contract,
+        counts=replace(
+            _bundle().contract.counts,
+            tier_s_count=51,
+            tier_a_count=312,
+            approved_poster_objects=4544,
+            unavailable_poster_rows=114,
+        ),
+    )
+    connection.release_contract_json = asdict(selected)
+    connection.facet_stats_row = (4658, 51, 312, 4295, 24)
+    connection.poster_semantic_counts = (4658, 4544, 114)
+
+    repository.assert_query_ready(EXPECTED_RELEASE)
+
+
 def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transaction(
     repository: RagRepository,
     connection: RecordingConnection,
@@ -1952,6 +2196,12 @@ def test_activation_uses_selected_release_dynamic_document_counts(
     """Breaks if activation substitutes the historical 2/6/4,664 document contract."""
     connection.expected_counts = (4658, 4658, 4658, 3, 12)
     connection.actual_counts = (4658, 4658, 4658, 3, 12, 4670)
+    connection.release_contract_json = asdict(
+        replace(
+            _bundle().contract,
+            counts=replace(_bundle().contract.counts, documents=3, pdf_passages=12),
+        )
+    )
 
     repository.activate_release(
         EXPECTED_RELEASE,
@@ -1960,6 +2210,33 @@ def test_activation_uses_selected_release_dynamic_document_counts(
     )
 
     assert any("SET status = 'active'" in call.sql for call in connection.calls)
+
+
+def test_activation_uses_selected_contract_facet_and_poster_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if activation accepts only module facet/poster constants."""
+    selected = replace(
+        _bundle().contract,
+        counts=replace(
+            _bundle().contract.counts,
+            tier_s_count=51,
+            tier_a_count=312,
+            approved_poster_objects=4544,
+            unavailable_poster_rows=114,
+        ),
+    )
+    connection.release_contract_json = asdict(selected)
+    connection.actual_counts = (4658, 4658, 4658, 2, 6, 4664)
+    connection.facet_stats_row = (4658, 51, 312, 4295, 24)
+    connection.poster_semantic_counts = (4658, 4544, 114)
+
+    repository.activate_release(
+        EXPECTED_RELEASE,
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+    )
 
 
 def test_activate_release_requires_one_embedding_per_passage(repository: RagRepository) -> None:
@@ -2289,6 +2566,7 @@ class _Bundle:
             parent_release_manifest_sha256="c" * 64,
             manifest_sha256=self.manifest_sha256,
             bundle_sha256=self.bundle_sha256,
+            derived_inventory_sha256="d" * 64,
             counts=RagReleaseCounts(
                 movies=self.movie_count,
                 facet_count=4658,
@@ -2353,6 +2631,9 @@ class RecordingConnection:
     release_access_mode: str = "restricted_demo"
     release_manifest_sha256: str | None = "a" * 64
     release_embedding_profile: str | None = "vertex-title-text-v1"
+    release_contract_json: Mapping[str, object] | None = field(
+        default_factory=lambda: asdict(_bundle().contract)
+    )
     release_embeddings: int = 0
     schema_ready: bool = True
     schema_exists: bool = True
@@ -2471,6 +2752,7 @@ class RecordingCursor:
                     self.connection.release_access_mode,
                     self.connection.release_manifest_sha256,
                     self.connection.release_embedding_profile,
+                    self.connection.release_contract_json,
                     self.connection.release_embeddings,
                 )
                 if self.connection.release_status == "active"
@@ -2497,6 +2779,7 @@ class RecordingCursor:
                     self.connection.release_access_mode,
                     self.connection.release_manifest_sha256,
                     self.connection.release_embedding_profile,
+                    self.connection.release_contract_json,
                     self.connection.release_embeddings,
                 )
             return (
@@ -2510,7 +2793,10 @@ class RecordingCursor:
         if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
             if "status IN ('loading', 'active')" in self.sql:
                 return (
-                    ("release",)
+                    (
+                        self.connection.release_status,
+                        self.connection.release_contract_json,
+                    )
                     if self.connection.release_status in {"loading", "active"}
                     else None
                 )
