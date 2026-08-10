@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator
 from .hashing import sha256_file
 from .pdf_extract import PdfExtractError, PdfPage, extract_pdf_pages
 from .poster_policy import MAX_POSTER_BYTES
-from .rag_payload import build_rag_movie_record
+from .rag_payload import build_rag_movie_record, canonical_rag_movie_payload_bytes
 from .release_manifest import ManifestError, verify_release_manifest
 
 _MOVIE_FIELDS = (
@@ -201,7 +201,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     _require_facet_derivation(records)
     output_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = output_dir / "rag_bundle.jsonl"
-    bundle_bytes = b"".join(_canonical_json(record) + b"\n" for record in records)
+    bundle_bytes = b"".join(_bundle_record_bytes(record) + b"\n" for record in records)
     bundle_path.write_bytes(bundle_bytes)
     counts = _record_counts(records)
     if (
@@ -922,6 +922,12 @@ def _canonical_json(value: Mapping[str, object]) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
     )
+
+
+def _bundle_record_bytes(record: Mapping[str, object]) -> bytes:
+    if record.get("record_kind") == "movie":
+        return canonical_rag_movie_payload_bytes(record)
+    return _canonical_json(record)
 
 
 def _load_json(text: str, label: str) -> dict[str, object]:

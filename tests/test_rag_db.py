@@ -26,7 +26,6 @@ from hk_movie_rag.rag_db import (
     RagRepository,
     connect_db,
 )
-from hk_movie_rag.rag_payload import rag_movie_payload_sha256
 from hk_movie_rag.retrieval import RecommendationPlan
 
 EXPECTED_RELEASE = "v1.2-demo"
@@ -961,7 +960,7 @@ def test_active_bundle_comparison_rejects_one_changed_non_facet_record(
             "movie-1",
             {
                 "movie_id": "movie-1",
-                "payload_sha256": rag_movie_payload_sha256(movie),
+                "payload_sha256": "77dab4b3bc46277317ec14d053aedd943065f5e90157c83c43bbfc38913bbe73",
                 "payload": movie,
             },
         ),
@@ -1041,7 +1040,7 @@ def test_active_bundle_comparison_accepts_exact_movie_document_chunk_and_poster(
             "movie-1",
             {
                 "movie_id": "movie-1",
-                "payload_sha256": rag_movie_payload_sha256(movie),
+                "payload_sha256": "77dab4b3bc46277317ec14d053aedd943065f5e90157c83c43bbfc38913bbe73",
                 "payload": movie,
             },
         ),

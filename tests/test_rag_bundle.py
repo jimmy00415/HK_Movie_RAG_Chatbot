@@ -222,6 +222,18 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     )
 
 
+def test_bundle_record_bytes_routes_only_movies_to_the_strict_payload_contract() -> None:
+    """Breaks if emitted movie bytes bypass the strict public serializer."""
+    with pytest.raises(ValueError):
+        rag_bundle._bundle_record_bytes(
+            {"record_kind": "movie", "movie_id": "1978_ZQ_001", "score": float("nan")}
+        )
+
+    assert rag_bundle._bundle_record_bytes(
+        {"record_kind": "poster", "asset_id": "poster:1978_ZQ_001:v1", "score": float("nan")}
+    ) == b'{"asset_id":"poster:1978_ZQ_001:v1","record_kind":"poster","score":NaN}'
+
+
 def test_bundle_includes_one_authoritative_facet_per_movie(
     rag_source: RagSource, tmp_path: Path
 ) -> None:
