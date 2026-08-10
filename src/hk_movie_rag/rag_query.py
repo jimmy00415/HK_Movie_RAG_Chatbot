@@ -1006,7 +1006,7 @@ class QueryService:
             if not qualitative_ids:
                 raise GroundingError("qualitative answer requires PDF evidence")
             _validate_qualitative_canonical_boundary(
-                qualitative_answer, target_authority.canonical_fields
+                qualitative_answer, _CANONICAL_METADATA_FIELDS
             )
             qualitative_citations = _build_citations(
                 qualitative_ids, target_authority.qualitative
@@ -1032,8 +1032,12 @@ class QueryService:
             required_citation_ids=(),
         )
         answer_markdown, citation_ids = _validated_generated_answer(generated, evidence)
-        if target_authority is not None and not citation_ids:
-            raise GroundingError("qualitative answer requires PDF evidence")
+        if target_authority is not None:
+            if not citation_ids:
+                raise GroundingError("qualitative answer requires PDF evidence")
+            _validate_qualitative_canonical_boundary(
+                answer_markdown, _CANONICAL_METADATA_FIELDS
+            )
         citations = _build_citations(citation_ids, evidence)
         return ChatAnswer(
             answer_markdown=answer_markdown,
@@ -2349,7 +2353,7 @@ def _exact_target_authority(
             )
         return _ExactTargetAuthority(requested_fields, metadata, (), None)
 
-    if _mentioned_canonical_fields(question):
+    if _mentioned_canonical_fields(question, exact_targets, evidence):
         if {passage.movie_id for passage in metadata} != target_ids:
             raise GroundingError("exact metadata target has no metadata passage")
         return _ExactTargetAuthority(frozenset(), metadata, (), None, blocked=True)
@@ -2431,7 +2435,7 @@ def _safe_authority_conjunction_parts(
 
     boundaries = [0]
     for match in re.finditer(
-        r"(?i)和|及|與|与|(?<![a-z0-9_])and(?![a-z0-9_])", clause
+        r"(?i)以及|和|跟|及|與|与|(?<![a-z0-9_])and(?![a-z0-9_])", clause
     ):
         if any(start <= match.start() < end for start, end in protected_spans):
             continue
@@ -2446,18 +2450,35 @@ def _safe_authority_conjunction_parts(
     )
 
 
-def _mentioned_canonical_fields(question: str) -> frozenset[str]:
-    folded = question.casefold()
+def _mentioned_canonical_fields(
+    question: str,
+    exact_targets: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+) -> frozenset[str]:
+    residual = _without_history_reference(question.casefold())
+    aliases: set[str] = set()
+    for passage in evidence:
+        if passage.movie_id not in exact_targets:
+            continue
+        aliases.update(
+            {
+                passage.movie_id,
+                _movie_text(passage.movie, "chinese_title"),
+                _movie_text(passage.movie, "english_title"),
+            }
+        )
+    for alias in sorted((item for item in aliases if item), key=len, reverse=True):
+        residual, _ = _remove_intent_phrase(residual, alias.casefold())
     return frozenset(
         field
         for field, aliases in _METADATA_INTENT_ALIASES
         if any(
             (
-                alias.casefold() in folded
+                alias.casefold() in residual
                 if not alias.isascii()
                 else re.search(
                     rf"(?<![a-z0-9_]){re.escape(alias.casefold())}(?![a-z0-9_])",
-                    folded,
+                    residual,
                 )
                 is not None
             )
