@@ -741,6 +741,28 @@ def test_schema_1_2_verifier_binds_document_records_to_manifest(
         verify_rag_bundle(result.manifest_path)
 
 
+def test_schema_1_2_verifier_rejects_boolean_document_page_count(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if JSON true can impersonate integer page_count=1 during binding checks."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    records = list(verify_rag_bundle(result.manifest_path).iter_records())
+    document = next(record for record in records if record["record_kind"] == "document")
+    document["page_count"] = True
+    _rewrite_bundle_identity(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(
+        RagBundleError, match="bundle document bindings do not match manifest"
+    ):
+        verify_rag_bundle(result.manifest_path)
+
+
 def test_verifier_hashes_the_exact_manifest_bytes_it_parses(
     rag_source: RagSource,
     tmp_path: Path,

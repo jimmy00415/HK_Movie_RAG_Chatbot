@@ -1158,7 +1158,21 @@ def _require_document_bindings(
             continue
         if set(record) != expected_record_fields:
             raise RagBundleError("bundle document bindings do not match manifest")
-        observed.append({field: record[field] for field in fields})
+        binding = {field: record[field] for field in fields}
+        if any(
+            not isinstance(binding[field], str) or not binding[field]
+            for field in _DOCUMENT_BINDING_FIELDS
+        ):
+            raise RagBundleError("bundle document bindings do not match manifest")
+        if schema_version == _REUSABLE_SCHEMA_VERSION:
+            page_count = binding["page_count"]
+            if (
+                not isinstance(page_count, int)
+                or isinstance(page_count, bool)
+                or page_count <= 0
+            ):
+                raise RagBundleError("bundle document bindings do not match manifest")
+        observed.append(binding)
     key = lambda item: (str(item["movie_id"]), str(item["document_id"]))
     if sorted(observed, key=key) != sorted(declared, key=key):
         raise RagBundleError("bundle document bindings do not match manifest")
