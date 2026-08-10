@@ -48,6 +48,108 @@ RELEASE_IDENTITY_MIGRATION_PATH = (
     / "migrations"
     / "0004_release_manifest_identity.sql"
 )
+EXPECTED_IDENTITY_CHECK_DEFINITION = (
+    "CHECK (rag_release_manifest_identity_v2_is_valid(manifest_sha256, "
+    "document_embedding_profile, contract_json))"
+)
+EXPECTED_IDENTITY_VALIDATOR_SOURCE = re.sub(
+    r"\s+",
+    " ",
+    """
+    SELECT (
+        manifest_sha256_value IS NULL
+        AND document_embedding_profile_value IS NULL
+        AND contract_json_value IS NULL
+    ) OR (
+        manifest_sha256_value IS NOT NULL
+        AND (manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE
+        AND document_embedding_profile_value IS NOT NULL
+        AND document_embedding_profile_value <> ''
+        AND (
+            contract_json_value IS NULL
+            OR (
+                contract_json_value IS NOT NULL
+                AND jsonb_typeof(contract_json_value) = 'object'
+            )
+        )
+    );
+    """,
+).strip()
+EXPECTED_IDENTITY_TRIGGER_SOURCE = re.sub(
+    r"\s+",
+    " ",
+    """
+    BEGIN
+        IF TG_OP = 'INSERT' THEN
+            IF NOT public.rag_release_manifest_identity_v2_is_valid(
+                NEW.manifest_sha256,
+                NEW.document_embedding_profile,
+                NEW.contract_json
+            ) OR NEW.contract_json IS NULL THEN
+                RAISE EXCEPTION 'new release requires verified manifest identity';
+            END IF;
+            RETURN NEW;
+        END IF;
+
+        IF NEW.expected_movies IS DISTINCT FROM OLD.expected_movies
+           OR NEW.expected_assets IS DISTINCT FROM OLD.expected_assets
+           OR NEW.expected_metadata_passages IS DISTINCT FROM OLD.expected_metadata_passages
+           OR NEW.expected_documents IS DISTINCT FROM OLD.expected_documents
+           OR NEW.expected_pdf_passages IS DISTINCT FROM OLD.expected_pdf_passages
+           OR NEW.embedding_model IS DISTINCT FROM OLD.embedding_model
+           OR NEW.embedding_dimension IS DISTINCT FROM OLD.embedding_dimension
+           OR NEW.generation_model IS DISTINCT FROM OLD.generation_model
+           OR NEW.access_mode IS DISTINCT FROM OLD.access_mode THEN
+            RAISE EXCEPTION 'release contract is immutable';
+        END IF;
+
+        IF OLD.manifest_sha256 IS NULL
+           AND OLD.document_embedding_profile IS NULL
+           AND OLD.contract_json IS NULL THEN
+            IF NOT public.rag_release_manifest_identity_v2_is_valid(
+                NEW.manifest_sha256,
+                NEW.document_embedding_profile,
+                NEW.contract_json
+            ) OR NEW.contract_json IS NULL THEN
+                RAISE EXCEPTION 'legacy release identity claim must be complete';
+            END IF;
+            RETURN NEW;
+        END IF;
+
+        IF OLD.manifest_sha256 IS NOT NULL
+           AND OLD.document_embedding_profile IS NOT NULL
+           AND OLD.contract_json IS NULL
+           AND NEW.manifest_sha256 IS NOT DISTINCT FROM OLD.manifest_sha256
+           AND NEW.document_embedding_profile IS NOT DISTINCT FROM OLD.document_embedding_profile
+           AND NEW.contract_json IS NOT NULL
+           AND public.rag_release_manifest_identity_v2_is_valid(
+               NEW.manifest_sha256,
+               NEW.document_embedding_profile,
+               NEW.contract_json
+           ) THEN
+            RETURN NEW;
+        END IF;
+
+        IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256
+           OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile
+           OR NEW.contract_json IS DISTINCT FROM OLD.contract_json THEN
+            RAISE EXCEPTION 'release manifest identity is immutable';
+        END IF;
+        RETURN NEW;
+    END;
+    """,
+).strip()
+
+
+def _normalized_migration_function_source(migration: str, function_name: str) -> str:
+    match = re.search(
+        rf"CREATE OR REPLACE FUNCTION public\.{function_name}\(.*?\)"
+        r".*?AS \$function\$(.*?)\$function\$;",
+        migration,
+        re.DOTALL,
+    )
+    assert match is not None
+    return " ".join(match.group(1).split())
 
 
 def _facet_records() -> tuple[dict[str, object], ...]:
@@ -253,9 +355,9 @@ def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> Non
     assert "document_embedding_profile text" in migration
     assert "contract_json jsonb" in migration
     assert "manifest_sha256 IS NOT NULL" in migration
-    assert "(manifest_sha256 ~ '^[0-9a-f]{64}$') IS TRUE" in migration
-    assert "document_embedding_profile IS NOT NULL" in migration
-    assert "document_embedding_profile <> ''" in migration
+    assert "(manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE" in migration
+    assert "document_embedding_profile_value IS NOT NULL" in migration
+    assert "document_embedding_profile_value <> ''" in migration
     assert "contract_json IS NOT NULL" in migration
     assert "TG_OP = 'INSERT'" in migration
     assert "OLD.manifest_sha256 IS NULL" in migration
@@ -270,6 +372,29 @@ def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> Non
     )
     assert "NEW.contract_json IS DISTINCT FROM OLD.contract_json" in migration
     assert "BEFORE INSERT OR UPDATE ON rag_releases" in migration
+
+
+def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() -> None:
+    """Breaks if valid two-field identities cannot survive adding contract_json."""
+    migration = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+
+    assert (
+        _normalized_migration_function_source(
+            migration, "rag_release_manifest_identity_v2_is_valid"
+        )
+        == EXPECTED_IDENTITY_VALIDATOR_SOURCE
+    )
+    assert (
+        "CHECK ( public.rag_release_manifest_identity_v2_is_valid( "
+        "manifest_sha256, document_embedding_profile, contract_json ) )"
+        in " ".join(migration.split())
+    )
+    assert (
+        _normalized_migration_function_source(
+            migration, "enforce_release_manifest_identity"
+        )
+        == EXPECTED_IDENTITY_TRIGGER_SOURCE
+    )
 
 
 def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
@@ -1432,13 +1557,83 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
 
     status_sql = connection.calls[0].sql
     assert "pg_get_constraintdef" in status_sql
-    assert "manifest_sha256 IS NOT NULL" in status_sql
-    assert "contract_json IS NOT NULL" in status_sql
-    assert "pg_get_functiondef" in status_sql
-    assert "NEW.contract_json IS DISTINCT FROM OLD.contract_json" in status_sql
+    assert "pg_get_constraintdef(identity_constraint.oid, true) = %s" in status_sql
+    assert "identity_validator.prosrc" in status_sql
+    assert "trigger_function.prosrc" in status_sql
     assert "database_trigger.tgtype = 23" in status_sql
     assert "database_trigger.tgenabled = 'O'" in status_sql
     assert "trigger_function.pronamespace = to_regnamespace('public')" in status_sql
+
+
+def test_release_identity_schema_readiness_uses_exact_catalog_definitions(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if catalog readiness can be satisfied by scattered source snippets."""
+    status = repository._schema_status()
+
+    assert status[-1] is True
+    call = connection.calls[-1]
+    assert "pg_get_constraintdef(identity_constraint.oid, true) = %s" in call.sql
+    assert "regexp_replace(btrim(identity_validator.prosrc)" in call.sql
+    assert "regexp_replace(btrim(trigger_function.prosrc)" in call.sql
+    assert "identity_validator.prorettype = 'boolean'::regtype" in call.sql
+    assert "identity_validator.provolatile = 'i'" in call.sql
+    assert "trigger_function.prorettype = 'trigger'::regtype" in call.sql
+    assert "trigger_function.provolatile = 'v'" in call.sql
+    assert call.params == (
+        EXPECTED_IDENTITY_CHECK_DEFINITION,
+        EXPECTED_IDENTITY_VALIDATOR_SOURCE,
+        EXPECTED_IDENTITY_TRIGGER_SOURCE,
+    )
+
+
+def test_schema_status_escapes_literal_percent_when_binding_catalog_definitions(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if psycopg parses the poster LIKE pattern as a malformed placeholder."""
+    repository._schema_status()
+
+    assert "LIKE '%%derived_byte_length <= 16777216%%'" in " ".join(
+        connection.calls[-1].sql.split()
+    )
+
+
+@pytest.mark.parametrize(
+    ("catalog_field", "altered_definition"),
+    [
+        (
+            "release_identity_constraint_definition",
+            EXPECTED_IDENTITY_CHECK_DEFINITION[:-1] + " OR TRUE)",
+        ),
+        (
+            "release_identity_validator_source",
+            "SELECT TRUE OR ("
+            + EXPECTED_IDENTITY_VALIDATOR_SOURCE.removeprefix("SELECT ").removesuffix(";")
+            + ");",
+        ),
+        (
+            "release_identity_trigger_source",
+            EXPECTED_IDENTITY_TRIGGER_SOURCE.replace(
+                "BEGIN IF TG_OP",
+                "BEGIN IF FALSE THEN RAISE NOTICE 'unreachable expected snippets'; "
+                "END IF; IF TG_OP",
+                1,
+            ),
+        ),
+    ],
+)
+def test_release_identity_schema_readiness_rejects_altered_exact_definitions(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    catalog_field: str,
+    altered_definition: str,
+) -> None:
+    """Breaks if OR TRUE or an altered function body is accepted as equivalent."""
+    setattr(connection, catalog_field, altered_definition)
+
+    assert repository._schema_status()[-1] is False
 
 
 def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
@@ -1654,6 +1849,108 @@ def test_begin_release_allows_identical_interrupted_loading_contract(
     assert not any("UPDATE rag_releases" in call.sql for call in connection.calls)
 
 
+def test_begin_release_completes_an_exact_edc6ae6_loading_contract_under_lock(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a valid two-field loading release cannot receive contract_json once."""
+    contract = _bundle().contract
+    connection.release_status = "loading"
+    connection.release_manifest_sha256 = contract.manifest_sha256
+    connection.release_embedding_profile = contract.document_embedding_profile
+    connection.release_contract_json = None
+
+    assert repository.begin_release(contract) == EXPECTED_RELEASE
+
+    transaction = connection.transactions[-1]
+    lock_index = next(
+        index
+        for index, call in enumerate(transaction)
+        if "FROM rag_releases AS release" in call.sql and "FOR UPDATE" in call.sql
+    )
+    claim_index, claim = next(
+        (index, call)
+        for index, call in enumerate(transaction)
+        if "SET contract_json = %s::jsonb" in call.sql
+    )
+    assert claim_index > lock_index
+    assert "SET manifest_sha256" not in claim.sql
+    assert "status = 'loading'" in claim.sql
+    assert "manifest_sha256 = %s" in claim.sql
+    assert "document_embedding_profile = %s" in claim.sql
+    assert json.loads(str(claim.params[0])) == asdict(contract)
+    assert claim.params[1:] == (
+        EXPECTED_RELEASE,
+        contract.manifest_sha256,
+        contract.document_embedding_profile,
+    )
+
+
+def test_begin_release_completes_a_pre_0004_loading_identity_under_lock(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a pre-identity loading release cannot resume before record writes."""
+    contract = _bundle().contract
+    connection.release_status = "loading"
+    connection.release_manifest_sha256 = None
+    connection.release_embedding_profile = None
+    connection.release_contract_json = None
+
+    assert repository.begin_release(contract) == EXPECTED_RELEASE
+
+    transaction = connection.transactions[-1]
+    lock_index = next(
+        index
+        for index, call in enumerate(transaction)
+        if "FROM rag_releases AS release" in call.sql and "FOR UPDATE" in call.sql
+    )
+    claim_index, claim = next(
+        (index, call)
+        for index, call in enumerate(transaction)
+        if "SET manifest_sha256 = %s" in call.sql
+    )
+    assert claim_index > lock_index
+    assert "status = 'loading'" in claim.sql
+    assert "manifest_sha256 IS NULL" in claim.sql
+    assert "document_embedding_profile IS NULL" in claim.sql
+    assert "contract_json IS NULL" in claim.sql
+    assert claim.params[:2] == (
+        contract.manifest_sha256,
+        contract.document_embedding_profile,
+    )
+    assert json.loads(str(claim.params[2])) == asdict(contract)
+    assert claim.params[3] == EXPECTED_RELEASE
+
+
+@pytest.mark.parametrize(
+    ("manifest_sha256", "profile", "contract_payload"),
+    [
+        (None, "vertex-title-text-v1", None),
+        ("a" * 64, None, None),
+        ("not-a-sha", "vertex-title-text-v1", None),
+        ("a" * 64, "", None),
+        (None, None, {"schema_version": "1.2"}),
+    ],
+)
+def test_begin_release_rejects_partial_invalid_stored_identity_states(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    manifest_sha256: str | None,
+    profile: str | None,
+    contract_payload: Mapping[str, object] | None,
+) -> None:
+    """Breaks if any state outside legacy, transitional, or complete can resume."""
+    connection.release_manifest_sha256 = manifest_sha256
+    connection.release_embedding_profile = profile
+    connection.release_contract_json = contract_payload
+
+    with pytest.raises(RagDatabaseError, match="stored release contract is invalid"):
+        repository.begin_release(_bundle().contract)
+
+    assert not any("SET contract_json = %s::jsonb" in call.sql for call in connection.calls)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -1737,6 +2034,63 @@ def test_active_bundle_check_claims_both_null_legacy_identities_once_under_lock(
     assert update.params[:2] == ("a" * 64, "vertex-title-text-v1")
     assert json.loads(str(update.params[2])) == asdict(_bundle().contract)
     assert update.params[3] == EXPECTED_RELEASE
+
+
+def test_active_bundle_check_completes_transitional_contract_only_after_exact_comparison(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if an edc6ae6 active row can claim contract_json before content proof."""
+    contract = _bundle().contract
+    connection.release_status = "active"
+    connection.release_manifest_sha256 = contract.manifest_sha256
+    connection.release_embedding_profile = contract.document_embedding_profile
+    connection.release_contract_json = None
+    movie = {
+        "record_kind": "movie",
+        "movie_id": "movie-0000",
+        "chinese_title": "原片名",
+    }
+    payload_json = json.dumps(
+        movie, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    facets = _facet_records()
+    connection.active_bundle_rows = [
+        (
+            "movie",
+            "movie-0000",
+            {
+                "movie_id": "movie-0000",
+                "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                "payload": movie,
+            },
+        )
+    ]
+    connection.facet_rows = _stored_facet_rows(facets)
+
+    repository.assert_active_bundle_matches(
+        EXPECTED_RELEASE,
+        (movie, *facets),
+        contract=contract,
+    )
+
+    transaction = connection.transactions[-1]
+    claim_index, claim = next(
+        (index, call)
+        for index, call in enumerate(transaction)
+        if "SET contract_json = %s::jsonb" in call.sql
+    )
+    facet_index = next(
+        index for index, call in enumerate(transaction) if "FROM movie_facets" in call.sql
+    )
+    assert claim_index > facet_index
+    assert "SET manifest_sha256" not in claim.sql
+    assert "status = 'active'" in claim.sql
+    assert claim.params[1:] == (
+        EXPECTED_RELEASE,
+        contract.manifest_sha256,
+        contract.document_embedding_profile,
+    )
 
 
 @pytest.mark.parametrize("tamper", ["missing", "mismatch"])
@@ -2642,6 +2996,9 @@ class RecordingConnection:
     poster_ceiling_ready: bool = True
     release_identity_exists: bool = True
     release_identity_ready: bool = True
+    release_identity_constraint_definition: str = EXPECTED_IDENTITY_CHECK_DEFINITION
+    release_identity_validator_source: str = EXPECTED_IDENTITY_VALIDATOR_SOURCE
+    release_identity_trigger_source: str = EXPECTED_IDENTITY_TRIGGER_SOURCE
     reject_missing_facet_regclass_cast: bool = False
     active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
     reuse_contract_row: tuple[object, ...] = (
@@ -2713,11 +3070,22 @@ class RecordingCursor:
         if "ADD COLUMN IF NOT EXISTS manifest_sha256" in sql:
             self.connection.release_identity_exists = True
             self.connection.release_identity_ready = True
-        if "SET manifest_sha256" in sql:
+        if "SET manifest_sha256" in sql or "SET contract_json = %s::jsonb" in sql:
             self.rowcount = 1
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
+            exact_identity_catalog = (
+                "pg_get_constraintdef(identity_constraint.oid, true) = %s" in self.sql
+                and "regexp_replace(btrim(identity_validator.prosrc)" in self.sql
+                and "regexp_replace(btrim(trigger_function.prosrc)" in self.sql
+                and self.params
+                == (
+                    self.connection.release_identity_constraint_definition,
+                    self.connection.release_identity_validator_source,
+                    self.connection.release_identity_trigger_source,
+                )
+            )
             return (
                 self.connection.schema_exists,
                 self.connection.schema_ready,
@@ -2725,7 +3093,7 @@ class RecordingCursor:
                 self.connection.facets_ready,
                 self.connection.poster_ceiling_ready,
                 self.connection.release_identity_exists,
-                self.connection.release_identity_ready,
+                self.connection.release_identity_ready and exact_identity_catalog,
             )
         if "source_release.status AS source_status" in self.sql:
             return self.connection.reuse_contract_row

@@ -3,40 +3,55 @@ ALTER TABLE rag_releases
     ADD COLUMN IF NOT EXISTS document_embedding_profile text,
     ADD COLUMN IF NOT EXISTS contract_json jsonb;
 
+CREATE OR REPLACE FUNCTION public.rag_release_manifest_identity_v2_is_valid(
+    manifest_sha256_value text,
+    document_embedding_profile_value text,
+    contract_json_value jsonb
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+AS $function$
+SELECT (
+    manifest_sha256_value IS NULL
+    AND document_embedding_profile_value IS NULL
+    AND contract_json_value IS NULL
+) OR (
+    manifest_sha256_value IS NOT NULL
+    AND (manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE
+    AND document_embedding_profile_value IS NOT NULL
+    AND document_embedding_profile_value <> ''
+    AND (
+        contract_json_value IS NULL
+        OR (
+            contract_json_value IS NOT NULL
+            AND jsonb_typeof(contract_json_value) = 'object'
+        )
+    )
+);
+$function$;
+
 ALTER TABLE rag_releases
     DROP CONSTRAINT IF EXISTS rag_releases_manifest_identity_format;
 
-DO $migration$
-BEGIN
-    ALTER TABLE rag_releases
-        ADD CONSTRAINT rag_releases_manifest_identity_format CHECK (
-            (
-                manifest_sha256 IS NULL
-                AND document_embedding_profile IS NULL
-                AND contract_json IS NULL
-            )
-            OR (
-                manifest_sha256 IS NOT NULL
-                AND (manifest_sha256 ~ '^[0-9a-f]{64}$') IS TRUE
-                AND document_embedding_profile IS NOT NULL
-                AND document_embedding_profile <> ''
-                AND contract_json IS NOT NULL
-                AND jsonb_typeof(contract_json) = 'object'
-            )
-        );
-END
-$migration$;
+ALTER TABLE rag_releases
+    ADD CONSTRAINT rag_releases_manifest_identity_format CHECK (
+        public.rag_release_manifest_identity_v2_is_valid(
+            manifest_sha256, document_embedding_profile, contract_json
+        )
+    );
 
-CREATE OR REPLACE FUNCTION enforce_release_manifest_identity()
-RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION public.enforce_release_manifest_identity()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $function$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF NEW.manifest_sha256 IS NULL
-           OR NEW.manifest_sha256 !~ '^[0-9a-f]{64}$'
-           OR NEW.document_embedding_profile IS NULL
-           OR NEW.document_embedding_profile = ''
-           OR NEW.contract_json IS NULL
-           OR jsonb_typeof(NEW.contract_json) <> 'object' THEN
+        IF NOT public.rag_release_manifest_identity_v2_is_valid(
+            NEW.manifest_sha256,
+            NEW.document_embedding_profile,
+            NEW.contract_json
+        ) OR NEW.contract_json IS NULL THEN
             RAISE EXCEPTION 'new release requires verified manifest identity';
         END IF;
         RETURN NEW;
@@ -57,14 +72,27 @@ BEGIN
     IF OLD.manifest_sha256 IS NULL
        AND OLD.document_embedding_profile IS NULL
        AND OLD.contract_json IS NULL THEN
-        IF NEW.manifest_sha256 IS NULL
-           OR NEW.manifest_sha256 !~ '^[0-9a-f]{64}$'
-           OR NEW.document_embedding_profile IS NULL
-           OR NEW.document_embedding_profile = ''
-           OR NEW.contract_json IS NULL
-           OR jsonb_typeof(NEW.contract_json) <> 'object' THEN
+        IF NOT public.rag_release_manifest_identity_v2_is_valid(
+            NEW.manifest_sha256,
+            NEW.document_embedding_profile,
+            NEW.contract_json
+        ) OR NEW.contract_json IS NULL THEN
             RAISE EXCEPTION 'legacy release identity claim must be complete';
         END IF;
+        RETURN NEW;
+    END IF;
+
+    IF OLD.manifest_sha256 IS NOT NULL
+       AND OLD.document_embedding_profile IS NOT NULL
+       AND OLD.contract_json IS NULL
+       AND NEW.manifest_sha256 IS NOT DISTINCT FROM OLD.manifest_sha256
+       AND NEW.document_embedding_profile IS NOT DISTINCT FROM OLD.document_embedding_profile
+       AND NEW.contract_json IS NOT NULL
+       AND public.rag_release_manifest_identity_v2_is_valid(
+           NEW.manifest_sha256,
+           NEW.document_embedding_profile,
+           NEW.contract_json
+       ) THEN
         RETURN NEW;
     END IF;
 
@@ -75,10 +103,10 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
-$$;
+$function$;
 
 DROP TRIGGER IF EXISTS rag_releases_manifest_identity_immutable ON rag_releases;
 
 CREATE TRIGGER rag_releases_manifest_identity_immutable
     BEFORE INSERT OR UPDATE ON rag_releases
-    FOR EACH ROW EXECUTE FUNCTION enforce_release_manifest_identity();
+    FOR EACH ROW EXECUTE FUNCTION public.enforce_release_manifest_identity();

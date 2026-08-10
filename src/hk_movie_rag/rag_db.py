@@ -54,6 +54,97 @@ _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
+_RELEASE_IDENTITY_CHECK_DEFINITION = (
+    "CHECK (rag_release_manifest_identity_v2_is_valid(manifest_sha256, "
+    "document_embedding_profile, contract_json))"
+)
+_RELEASE_IDENTITY_VALIDATOR_SOURCE = re.sub(
+    r"\s+",
+    " ",
+    """
+    SELECT (
+        manifest_sha256_value IS NULL
+        AND document_embedding_profile_value IS NULL
+        AND contract_json_value IS NULL
+    ) OR (
+        manifest_sha256_value IS NOT NULL
+        AND (manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE
+        AND document_embedding_profile_value IS NOT NULL
+        AND document_embedding_profile_value <> ''
+        AND (
+            contract_json_value IS NULL
+            OR (
+                contract_json_value IS NOT NULL
+                AND jsonb_typeof(contract_json_value) = 'object'
+            )
+        )
+    );
+    """,
+).strip()
+_RELEASE_IDENTITY_TRIGGER_SOURCE = re.sub(
+    r"\s+",
+    " ",
+    """
+    BEGIN
+        IF TG_OP = 'INSERT' THEN
+            IF NOT public.rag_release_manifest_identity_v2_is_valid(
+                NEW.manifest_sha256,
+                NEW.document_embedding_profile,
+                NEW.contract_json
+            ) OR NEW.contract_json IS NULL THEN
+                RAISE EXCEPTION 'new release requires verified manifest identity';
+            END IF;
+            RETURN NEW;
+        END IF;
+
+        IF NEW.expected_movies IS DISTINCT FROM OLD.expected_movies
+           OR NEW.expected_assets IS DISTINCT FROM OLD.expected_assets
+           OR NEW.expected_metadata_passages IS DISTINCT FROM OLD.expected_metadata_passages
+           OR NEW.expected_documents IS DISTINCT FROM OLD.expected_documents
+           OR NEW.expected_pdf_passages IS DISTINCT FROM OLD.expected_pdf_passages
+           OR NEW.embedding_model IS DISTINCT FROM OLD.embedding_model
+           OR NEW.embedding_dimension IS DISTINCT FROM OLD.embedding_dimension
+           OR NEW.generation_model IS DISTINCT FROM OLD.generation_model
+           OR NEW.access_mode IS DISTINCT FROM OLD.access_mode THEN
+            RAISE EXCEPTION 'release contract is immutable';
+        END IF;
+
+        IF OLD.manifest_sha256 IS NULL
+           AND OLD.document_embedding_profile IS NULL
+           AND OLD.contract_json IS NULL THEN
+            IF NOT public.rag_release_manifest_identity_v2_is_valid(
+                NEW.manifest_sha256,
+                NEW.document_embedding_profile,
+                NEW.contract_json
+            ) OR NEW.contract_json IS NULL THEN
+                RAISE EXCEPTION 'legacy release identity claim must be complete';
+            END IF;
+            RETURN NEW;
+        END IF;
+
+        IF OLD.manifest_sha256 IS NOT NULL
+           AND OLD.document_embedding_profile IS NOT NULL
+           AND OLD.contract_json IS NULL
+           AND NEW.manifest_sha256 IS NOT DISTINCT FROM OLD.manifest_sha256
+           AND NEW.document_embedding_profile IS NOT DISTINCT FROM OLD.document_embedding_profile
+           AND NEW.contract_json IS NOT NULL
+           AND public.rag_release_manifest_identity_v2_is_valid(
+               NEW.manifest_sha256,
+               NEW.document_embedding_profile,
+               NEW.contract_json
+           ) THEN
+            RETURN NEW;
+        END IF;
+
+        IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256
+           OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile
+           OR NEW.contract_json IS DISTINCT FROM OLD.contract_json THEN
+            RAISE EXCEPTION 'release manifest identity is immutable';
+        END IF;
+        RETURN NEW;
+    END;
+    """,
+).strip()
 _CREDIT_TOKEN_PREDICATE = """
                       AND (
                           cardinality(%s::text[]) = 0 OR EXISTS (
@@ -460,7 +551,7 @@ class RagRepository:
                           AND poster_constraint.contype = 'c'
                           AND poster_constraint.convalidated
                           AND pg_get_constraintdef(poster_constraint.oid) LIKE
-                              '%derived_byte_length <= 16777216%'
+                              '%%derived_byte_length <= 16777216%%'
                     ) AS poster_ceiling_ready,
                     (
                         SELECT COUNT(*) = 3
@@ -503,32 +594,38 @@ class RagRepository:
                               'rag_releases_manifest_identity_format'
                           AND identity_constraint.contype = 'c'
                           AND identity_constraint.convalidated
-                          AND position(
-                              'manifest_sha256 IS NOT NULL'
-                              IN pg_get_constraintdef(identity_constraint.oid)
-                          ) > 0
-                          AND position(
-                              'document_embedding_profile IS NOT NULL'
-                              IN pg_get_constraintdef(identity_constraint.oid)
-                          ) > 0
-                          AND position(
-                              'contract_json IS NOT NULL'
-                              IN pg_get_constraintdef(identity_constraint.oid)
-                          ) > 0
-                          AND position(
-                              'IS TRUE'
-                              IN pg_get_constraintdef(identity_constraint.oid)
-                          ) > 0
-                          AND position(
-                              'jsonb_typeof(contract_json)'
-                              IN pg_get_constraintdef(identity_constraint.oid)
-                          ) > 0
+                          AND pg_get_constraintdef(identity_constraint.oid, true) = %s
+                    )
+                    AND EXISTS (
+                        SELECT 1
+                        FROM pg_proc AS identity_validator
+                        JOIN pg_language AS validator_language
+                          ON validator_language.oid = identity_validator.prolang
+                        WHERE identity_validator.proname =
+                              'rag_release_manifest_identity_v2_is_valid'
+                          AND identity_validator.pronamespace =
+                              to_regnamespace('public')
+                          AND identity_validator.pronargs = 3
+                          AND oidvectortypes(identity_validator.proargtypes) =
+                              'text, text, jsonb'
+                          AND identity_validator.prorettype = 'boolean'::regtype
+                          AND NOT identity_validator.proretset
+                          AND NOT identity_validator.proisstrict
+                          AND identity_validator.provolatile = 'i'
+                          AND identity_validator.prokind = 'f'
+                          AND NOT identity_validator.prosecdef
+                          AND validator_language.lanname = 'sql'
+                          AND regexp_replace(btrim(identity_validator.prosrc),
+                              '[[:space:]]+', ' ', 'g'
+                          ) = %s
                     )
                     AND EXISTS (
                         SELECT 1
                         FROM pg_trigger AS database_trigger
                         JOIN pg_proc AS trigger_function
                           ON trigger_function.oid = database_trigger.tgfoid
+                        JOIN pg_language AS trigger_language
+                          ON trigger_language.oid = trigger_function.prolang
                         WHERE database_trigger.tgname =
                               'rag_releases_manifest_identity_immutable'
                           AND NOT database_trigger.tgisinternal
@@ -538,16 +635,23 @@ class RagRepository:
                           AND trigger_function.proname =
                               'enforce_release_manifest_identity'
                           AND trigger_function.pronamespace = to_regnamespace('public')
-                          AND position(
-                              'NEW.contract_json IS DISTINCT FROM OLD.contract_json'
-                              IN pg_get_functiondef(trigger_function.oid)
-                          ) > 0
-                          AND position(
-                              'NEW.expected_documents IS DISTINCT FROM OLD.expected_documents'
-                              IN pg_get_functiondef(trigger_function.oid)
-                          ) > 0
+                          AND trigger_function.pronargs = 0
+                          AND trigger_function.prorettype = 'trigger'::regtype
+                          AND NOT trigger_function.proretset
+                          AND trigger_function.provolatile = 'v'
+                          AND trigger_function.prokind = 'f'
+                          AND NOT trigger_function.prosecdef
+                          AND trigger_language.lanname = 'plpgsql'
+                          AND regexp_replace(btrim(trigger_function.prosrc),
+                              '[[:space:]]+', ' ', 'g'
+                          ) = %s
                     ) AS release_identity_ready
-                """
+                """,
+                (
+                    _RELEASE_IDENTITY_CHECK_DEFINITION,
+                    _RELEASE_IDENTITY_VALIDATOR_SOURCE,
+                    _RELEASE_IDENTITY_TRIGGER_SOURCE,
+                ),
             )
             row = cursor.fetchone()
         if row is None or len(row) != 7:
@@ -663,9 +767,66 @@ class RagRepository:
             if row is None:
                 raise RagDatabaseError("release state is unavailable")
             stored = self._stored_contract_from_row(contract.rag_release_id, row)
-            self._assert_stored_contract_matches(contract, stored)
+            self._assert_stored_contract_matches(
+                contract,
+                stored,
+                allow_legacy_identity=stored.status == "loading",
+                allow_transitional_contract=stored.status == "loading",
+            )
             if stored.status not in {"loading", "active"}:
                 raise RagDatabaseError("failed release cannot be resumed")
+            if (
+                stored.status == "loading"
+                and stored.manifest_sha256 is None
+                and stored.document_embedding_profile is None
+                and stored.persisted_contract is None
+            ):
+                cursor.execute(
+                    """
+                    UPDATE rag_releases
+                    SET manifest_sha256 = %s,
+                        document_embedding_profile = %s,
+                        contract_json = %s::jsonb
+                    WHERE release_id = %s
+                      AND status = 'loading'
+                      AND manifest_sha256 IS NULL
+                      AND document_embedding_profile IS NULL
+                      AND contract_json IS NULL
+                    """,
+                    (
+                        contract.manifest_sha256,
+                        contract.document_embedding_profile,
+                        self._contract_json(contract),
+                        contract.rag_release_id,
+                    ),
+                )
+                if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
+                    raise RagDatabaseError("legacy release identity claim failed")
+            elif (
+                stored.status == "loading"
+                and stored.manifest_sha256 is not None
+                and stored.document_embedding_profile is not None
+                and stored.persisted_contract is None
+            ):
+                cursor.execute(
+                    """
+                    UPDATE rag_releases
+                    SET contract_json = %s::jsonb
+                    WHERE release_id = %s
+                      AND status = 'loading'
+                      AND manifest_sha256 = %s
+                      AND document_embedding_profile = %s
+                      AND contract_json IS NULL
+                    """,
+                    (
+                        self._contract_json(contract),
+                        contract.rag_release_id,
+                        contract.manifest_sha256,
+                        contract.document_embedding_profile,
+                    ),
+                )
+                if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
+                    raise RagDatabaseError("transitional release contract claim failed")
         return contract.rag_release_id
 
     def release_state(self, release_id: str) -> ReleaseState:
@@ -734,6 +895,7 @@ class RagRepository:
                     contract,
                     stored_contract,
                     allow_legacy_identity=True,
+                    allow_transitional_contract=True,
                 )
             cursor.execute(
                 """
@@ -846,6 +1008,31 @@ class RagRepository:
                 )
                 if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
                     raise RagDatabaseError("legacy release identity claim failed")
+            elif (
+                contract is not None
+                and stored_contract.manifest_sha256 is not None
+                and stored_contract.document_embedding_profile is not None
+                and stored_contract.persisted_contract is None
+            ):
+                cursor.execute(
+                    """
+                    UPDATE rag_releases
+                    SET contract_json = %s::jsonb
+                    WHERE release_id = %s
+                      AND status = 'active'
+                      AND manifest_sha256 = %s
+                      AND document_embedding_profile = %s
+                      AND contract_json IS NULL
+                    """,
+                    (
+                        self._contract_json(contract),
+                        release_id,
+                        contract.manifest_sha256,
+                        contract.document_embedding_profile,
+                    ),
+                )
+                if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
+                    raise RagDatabaseError("transitional release contract claim failed")
 
     def assert_query_ready(self, release_id: str) -> None:
         """Fail closed unless one active-release snapshot matches the complete query contract."""
@@ -2325,10 +2512,18 @@ class RagRepository:
         identities = (manifest_sha256, profile, contract_payload)
         if identities == (None, None, None):
             persisted_contract = None
-        elif None in identities:
-            raise RagDatabaseError("stored release contract is invalid")
         else:
-            persisted_contract = cls._contract_from_payload(contract_payload)
+            if (
+                not isinstance(manifest_sha256, str)
+                or _SHA256.fullmatch(manifest_sha256) is None
+                or not isinstance(profile, str)
+                or not profile
+            ):
+                raise RagDatabaseError("stored release contract is invalid")
+            if contract_payload is None:
+                persisted_contract = None
+            else:
+                persisted_contract = cls._contract_from_payload(contract_payload)
         return _StoredReleaseContract(
             release_id=release_id,
             status=cast(str, status),
@@ -2350,6 +2545,7 @@ class RagRepository:
         stored: _StoredReleaseContract,
         *,
         allow_legacy_identity: bool = False,
+        allow_transitional_contract: bool = False,
     ) -> None:
         expected = (
             contract.rag_release_id,
@@ -2378,9 +2574,18 @@ class RagRepository:
             if allow_legacy_identity:
                 return
             raise RagDatabaseError("legacy release requires verified bundle claim")
+        if stored.persisted_contract is None:
+            if (
+                stored.manifest_sha256 != contract.manifest_sha256
+                or stored.document_embedding_profile
+                != contract.document_embedding_profile
+            ):
+                raise RagDatabaseError("release contract is immutable")
+            if allow_transitional_contract:
+                return
+            raise RagDatabaseError("transitional release requires complete contract claim")
         if (
-            None in identities
-            or stored.manifest_sha256 != contract.manifest_sha256
+            stored.manifest_sha256 != contract.manifest_sha256
             or stored.document_embedding_profile != contract.document_embedding_profile
             or stored.persisted_contract != contract
         ):
