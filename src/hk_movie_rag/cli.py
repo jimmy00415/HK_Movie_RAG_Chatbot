@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -114,7 +116,7 @@ def main() -> None:
     rag_stats_parser = subparsers.add_parser("rag-db-stats")
     rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
     poster_fleet_parser = subparsers.add_parser("verify-poster-fleet")
-    poster_fleet_parser.add_argument("--manifest", required=True, type=Path)
+    poster_fleet_parser.add_argument("--manifest", required=True)
     poster_fleet_parser.add_argument("--bucket", required=True)
     poster_fleet_parser.add_argument("--workers", type=int, default=16)
     staging_parser = subparsers.add_parser("validate-staging")
@@ -211,19 +213,54 @@ def main() -> None:
     if args.command == "verify-rag-bundle":
         try:
             rag_verify_result = verify_rag_bundle(args.path)
+            manifest_bytes = args.path.read_bytes()
+            if (
+                hashlib.sha256(manifest_bytes).hexdigest()
+                != rag_verify_result.contract.manifest_sha256
+            ):
+                raise RagBundleError("RAG manifest changed after verification")
+            manifest = json.loads(manifest_bytes)
+            if not isinstance(manifest, dict) or not isinstance(
+                manifest.get("documents"), list
+            ):
+                raise RagBundleError("verified RAG manifest has no exact document array")
+            contract = rag_verify_result.contract
+            release_id = contract.rag_release_id
+            if (
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?", release_id)
+                is None
+                or ".." in release_id
+            ):
+                raise RagBundleError("RAG release ID is unsafe for immutable object names")
         except (OSError, RagBundleError) as exc:
             parser.error(str(exc))
         print(
             json.dumps(
                 {
+                    "access_mode": contract.access_mode,
+                    "bundle_sha256": contract.bundle_sha256,
                     "document_count": rag_verify_result.document_count,
+                    "document_embedding_profile": contract.document_embedding_profile,
+                    "documents": manifest["documents"],
                     "embedding_dimension": rag_verify_result.embedding_dimension,
                     "embedding_model": rag_verify_result.embedding_model,
+                    "expected_embedding_count": contract.expected_embeddings,
                     "facet_count": rag_verify_result.facet_count,
+                    "gcs_prefix": f"rag/{release_id}/",
+                    "generation_model": contract.generation_model,
+                    "manifest_sha256": contract.manifest_sha256,
+                    "metadata_passage_count": contract.counts.metadata_passages,
                     "movie_count": rag_verify_result.movie_count,
+                    "parent_release_manifest_sha256": (
+                        contract.parent_release_manifest_sha256
+                    ),
                     "pilot_count": rag_verify_result.pilot_count,
                     "pdf_passage_count": rag_verify_result.pdf_passage_count,
+                    "poster_authority_sha256": contract.poster_authority_sha256,
                     "poster_row_count": rag_verify_result.poster_row_count,
+                    "rag_release_id": release_id,
+                    "rag_schema_version": contract.schema_version,
+                    "relevance_policy_sha256": contract.relevance_policy_sha256,
                     "tier_a_count": rag_verify_result.tier_a_count,
                     "tier_b_count": rag_verify_result.tier_b_count,
                     "tier_s_count": rag_verify_result.tier_s_count,
@@ -238,6 +275,8 @@ def main() -> None:
                     "derived_inventory_sha256": (
                         rag_verify_result.derived_inventory_sha256
                     ),
+                    "schema_version": "rag-bundle-verification/v2",
+                    "text_extraction_profile": contract.text_extraction_profile,
                     "valid": True,
                 },
                 sort_keys=True,
@@ -325,22 +364,23 @@ def main() -> None:
     if args.command == "verify-poster-fleet":
         release_id = POSTER_FLEET_RELEASE_ID
         try:
-            bundle = verify_rag_bundle(args.manifest)
-            release_id = bundle.rag_release_id
-            poster_authority = load_poster_serving_authority(
-                bundle.rag_release_id,
-                bundle.contract.poster_authority_sha256,
-                contract=bundle.contract,
-            )
-            with _repository_from_env() as repository:
-                fleet = verify_poster_fleet(
-                    repository,
-                    GcsPosterFleetStorage(),
-                    bundle,
-                    args.bucket,
-                    workers=args.workers,
-                    authority=poster_authority,
+            project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
+            with verified_bundle_source(args.manifest, project_id=project_id) as bundle:
+                release_id = bundle.rag_release_id
+                poster_authority = load_poster_serving_authority(
+                    bundle.rag_release_id,
+                    bundle.contract.poster_authority_sha256,
+                    contract=bundle.contract,
                 )
+                with _repository_from_env() as repository:
+                    fleet = verify_poster_fleet(
+                        repository,
+                        GcsPosterFleetStorage(),
+                        bundle,
+                        args.bucket,
+                        workers=args.workers,
+                        authority=poster_authority,
+                    )
         except Exception:  # noqa: BLE001 - the CLI must redact every provider/DB failure
             fleet = PosterFleetReport(
                 release_id,

@@ -15,7 +15,7 @@ POSTER_SERVING_AUTHORITY_SHA256 = (
     "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
 )
 POSTER_SERVING_AUTHORITY_V2_SHA256 = (
-    "d0379128561fc450e50d2ff38d3a07b79aaf32cdac7a7ace766bf08b20a23212"
+    "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 )
 _AUTHORITY_FILENAME = "poster_serving_authority_v1.json"
 _AUTHORITY_V2_FILENAME = "poster_serving_authority_v2.json"
@@ -171,7 +171,8 @@ def load_poster_serving_authority(
         canonical = _canonical_bytes(parsed)
         if raw != canonical + b"\n":
             raise PosterAuthorityError(_INVALID_AUTHORITY)
-        digest = hashlib.sha256(canonical).hexdigest()
+        digest_source = raw if expected_payload is _EXPECTED_V2_PAYLOAD else canonical
+        digest = hashlib.sha256(digest_source).hexdigest()
         if digest != expected_artifact_sha256:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         if expected_payload is _EXPECTED_V2_PAYLOAD:

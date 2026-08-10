@@ -2521,6 +2521,17 @@ def test_assert_query_ready_uses_selected_contract_facet_and_poster_expectations
     repository.assert_query_ready(EXPECTED_RELEASE)
 
 
+def test_query_ready_contract_returns_the_exact_persisted_active_authority(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if runtime must reconstruct release authority from environment values."""
+    _configure_query_ready(connection)
+    expected = _bundle().contract
+
+    assert repository.query_ready_contract(EXPECTED_RELEASE) == expected
+
+
 def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transaction(
     repository: RagRepository,
     connection: RecordingConnection,

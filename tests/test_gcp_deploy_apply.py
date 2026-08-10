@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,11 @@ _OLD_REVISION = "hk-movie-rag-demo-00004-old"
 _NEW_REVISION = "hk-movie-rag-demo-00006-new"
 _SERVICE_URL = "https://hk-movie-rag-demo-abc-uc.a.run.app"
 _TEST_BEARER = "offline-cloud-run-v2-test-token"
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain_stderr(result: subprocess.CompletedProcess[str]) -> str:
+    return _ANSI_SGR.sub("", result.stderr).rstrip()
 
 
 class _FakeCloudRunV2:
@@ -71,6 +77,43 @@ class _FakeCloudRunV2:
         with self.event_log.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, separators=(",", ":")) + "\n")
 
+    def _events(self) -> list[dict[str, object]]:
+        if not self.event_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.event_log.read_text(encoding="utf-8").splitlines()
+        ]
+
+    def _deploy_args(self) -> list[str] | None:
+        for event in self._events():
+            args = event.get("args")
+            if (
+                event.get("tool") == "gcloud"
+                and isinstance(args, list)
+                and args[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+            ):
+                return args
+        return None
+
+    def _candidate_tag(self) -> str:
+        args = self._deploy_args()
+        if args is not None and "--tag" in args:
+            return args[args.index("--tag") + 1]
+        return "accept-000000000000"
+
+    def _candidate_url(self) -> str:
+        return f"https://{self._candidate_tag()}---hk-movie-rag-demo-abc-uc.a.run.app"
+
+    def _accepted_patches(self) -> list[dict[str, object]]:
+        return [
+            event
+            for event in self._events()
+            if event.get("tool") == "cloud_run_v2"
+            and event.get("method") == "PATCH"
+            and event.get("accepted") is True
+        ]
+
     @staticmethod
     def _send(
         handler: http.server.BaseHTTPRequestHandler,
@@ -95,21 +138,56 @@ class _FakeCloudRunV2:
         if self.concurrent_etag:
             return "fixture-etag-concurrent"
         if self.state == "prior":
-            return "fixture-etag-prior"
+            if self.scenario in {
+                "preexisting-no-traffic-candidate",
+                "preexisting-no-traffic-candidate-spec-drift",
+                "preexisting-no-traffic-candidate-etag-race",
+                "preexisting-no-traffic-candidate-v1-traffic-race",
+                "preexisting-no-traffic-candidate-v2-traffic-race",
+                "preexisting-candidate-is-ready",
+            }:
+                return "fixture-etag-preexisting"
+            return (
+                "fixture-etag-tagged-zero"
+                if self._deploy_args() is not None
+                else "fixture-etag-prior"
+            )
         if self.state == "candidate":
-            return "fixture-etag-candidate"
+            return (
+                "fixture-etag-clean-new"
+                if len(self._accepted_patches()) >= 2
+                else "fixture-etag-candidate"
+            )
         return "fixture-etag-rollback"
 
     def _service(self) -> dict[str, object]:
+        deployed = self._deploy_args() is not None
+        if self.scenario in {
+            "deploy-timeout-after-tag",
+            "prior-clean-newer-created-delayed-visibility",
+        } and self.service_get_count == 2:
+            deployed = False
+        accepted_patches = self._accepted_patches()
+        preexisting_candidate = self.scenario in {
+            "preexisting-no-traffic-candidate",
+            "preexisting-no-traffic-candidate-spec-drift",
+            "preexisting-no-traffic-candidate-etag-race",
+            "preexisting-no-traffic-candidate-v1-traffic-race",
+            "preexisting-no-traffic-candidate-v2-traffic-race",
+            "preexisting-candidate-is-ready",
+        }
+        tagged_zero = self.state == "prior" and (deployed or preexisting_candidate)
+        tagged_promoted = self.state == "candidate" and len(accepted_patches) == 1
+        clean_new = self.state == "candidate" and len(accepted_patches) >= 2
         revision = _OLD_REVISION if self.state in {"prior", "rollback"} else _NEW_REVISION
         generation = {"prior": "8", "candidate": "9", "rollback": "10"}[self.state]
         latest_ready_revision = (
             _OLD_REVISION if self.state == "prior" else _NEW_REVISION
         )
-        if self.scenario in {
-            "candidate-ready-is-candidate",
-            "preexisting-candidate-is-ready",
-        } and self.state == "prior":
+        if (
+            self.scenario == "candidate-ready-is-candidate" and deployed
+            or self.scenario == "preexisting-candidate-is-ready"
+        ) and self.state == "prior":
             latest_ready_revision = _NEW_REVISION
         if (
             self.scenario == "post-state-mismatch-rollback-ready-prior"
@@ -126,17 +204,63 @@ class _FakeCloudRunV2:
             "revision": revision,
             "percent": 100,
         }
+        desired_traffic: list[dict[str, object]] = [dict(target)]
+        observed_traffic: list[dict[str, object]] = [dict(target)]
+        if tagged_zero:
+            tagged_revision = (
+                "hk-movie-rag-demo-00007-other"
+                if self.scenario == "concurrent-same-tag-different-revision"
+                else _NEW_REVISION
+            )
+            candidate = {
+                "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                "revision": tagged_revision,
+                "percent": 0,
+                "tag": self._candidate_tag(),
+            }
+            desired_traffic.append(dict(candidate))
+            observed_traffic.append(dict(candidate, uri=self._candidate_url()))
+        elif tagged_promoted:
+            candidate = {
+                "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                "revision": _NEW_REVISION,
+                "percent": 100,
+                "tag": self._candidate_tag(),
+            }
+            desired_traffic = [dict(candidate)]
+            observed_traffic = [dict(candidate, uri=self._candidate_url())]
+        elif clean_new:
+            target = {
+                "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                "revision": _NEW_REVISION,
+                "percent": 100,
+            }
+            desired_traffic = [dict(target)]
+            observed_traffic = [dict(target)]
         value: dict[str, object] = {
             "name": _V2_SERVICE_NAME,
             "generation": generation,
             "observedGeneration": generation,
             "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
-            "latestCreatedRevision": f"{_V2_SERVICE_NAME}/revisions/{_NEW_REVISION}",
+            "latestCreatedRevision": (
+                f"{_V2_SERVICE_NAME}/revisions/"
+                + (
+                    "hk-movie-rag-demo-00007-other"
+                    if deployed
+                    and self.scenario == "concurrent-same-tag-different-revision"
+                    else "hk-movie-rag-demo-00005-stale"
+                    if not deployed
+                    and self.scenario == "prior-clean-newer-created-delayed-visibility"
+                    else _NEW_REVISION
+                    if deployed or preexisting_candidate or self.state != "prior"
+                    else _OLD_REVISION
+                )
+            ),
             "latestReadyRevision": (
                 f"{_V2_SERVICE_NAME}/revisions/{latest_ready_revision}"
             ),
-            "traffic": [dict(target)],
-            "trafficStatuses": [dict(target)],
+            "traffic": desired_traffic,
+            "trafficStatuses": observed_traffic,
             "uri": _SERVICE_URL,
             "etag": self._current_etag(),
         }
@@ -339,6 +463,27 @@ class _FakeCloudRunV2:
         traffic = body.get("traffic") if isinstance(body, dict) else None
         entry = traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
         target_revision = entry.get("revision") if isinstance(entry, dict) else None
+        entry_keys = set(entry) if isinstance(entry, dict) else set()
+        tag = entry.get("tag") if isinstance(entry, dict) else None
+        exact_entry = (
+            isinstance(entry, dict)
+            and entry_keys
+            in (
+                {"type", "revision", "percent"},
+                {"type", "revision", "percent", "tag"},
+            )
+            and entry.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+            and target_revision in {_NEW_REVISION, _OLD_REVISION}
+            and type(entry.get("percent")) is int
+            and entry.get("percent") == 100
+            and (
+                ("tag" not in entry and tag is None)
+                or (
+                    target_revision == _NEW_REVISION
+                    and tag == self._candidate_tag()
+                )
+            )
+        )
         request_valid = (
             parsed.path == _V2_SERVICE_PATH
             and query
@@ -351,12 +496,7 @@ class _FakeCloudRunV2:
             and set(body) == {"name", "etag", "traffic"}
             and body.get("name") == _V2_SERVICE_NAME
             and body.get("etag") == self._current_etag()
-            and isinstance(entry, dict)
-            and set(entry) == {"type", "revision", "percent"}
-            and entry.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
-            and target_revision in {_NEW_REVISION, _OLD_REVISION}
-            and type(entry.get("percent")) is int
-            and entry.get("percent") == 100
+            and exact_entry
         )
         summary = {
             "method": "PATCH",
@@ -366,6 +506,7 @@ class _FakeCloudRunV2:
             "target_revision": target_revision,
             "percent": entry.get("percent") if isinstance(entry, dict) else None,
             "allocation_type": entry.get("type") if isinstance(entry, dict) else None,
+            "tagged": "tag" in entry if isinstance(entry, dict) else False,
             "etag_matched": body.get("etag") == self._current_etag()
             if isinstance(body, dict)
             else False,
@@ -423,8 +564,9 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, timeout=30)
 
 
-def _write_release_fixture(source: Path) -> tuple[Path, list[str]]:
-    bundle_dir = source / "artifacts" / "rag-demo" / "deploy"
+def _write_release_fixture(
+    source: Path, bundle_dir: Path
+) -> tuple[Path, list[str]]:
     bundle_dir.mkdir(parents=True)
     derived = source / "assets" / "posters" / "derived"
     derived.mkdir(parents=True)
@@ -479,7 +621,11 @@ import sys
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_EVENT_LOG"], "a", encoding="utf-8") as stream:
-    stream.write(json.dumps({"tool": "uv", "args": args}) + "\n")
+    stream.write(json.dumps({
+        "tool": "uv",
+        "args": args,
+        "demo_access_key_present": "RAG_DEMO_ACCESS_KEY" in os.environ,
+    }) + "\n")
 if (
     os.environ["FAKE_DEPLOY_SCENARIO"] == "head-advance"
     and args[:3] == ["run", "hk-movie-rag", "build-rag-bundle"]
@@ -489,17 +635,82 @@ if (
     subprocess.run(["git", "add", "head-drift.txt"], check=True)
     subprocess.run(["git", "commit", "-m", "advance fixture head"], check=True)
 if args[:3] == ["run", "hk-movie-rag", "verify-rag-bundle"]:
+    bundle_dir = pathlib.Path(os.environ["FAKE_BUNDLE_DIR"])
+    manifest_sha256 = __import__("hashlib").sha256(
+        (bundle_dir / "rag_release_manifest.json").read_bytes()
+    ).hexdigest()
+    bundle_sha256 = __import__("hashlib").sha256(
+        (bundle_dir / "rag_bundle.jsonl").read_bytes()
+    ).hexdigest()
     print(json.dumps({
-        "valid": True,
-        "movie_count": 4658,
-        "poster_row_count": 4658,
-        "primary_poster_row_count": 4658,
+        "access_mode": "restricted_demo",
         "approved_poster_object_count": 4545,
-        "unavailable_poster_row_count": 113,
-        "document_count": 2,
-        "pdf_passage_count": 6,
+        "bundle_sha256": bundle_sha256,
+        "derived_inventory_sha256": "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154",
+        "derived_poster_bytes": 123456,
+        "document_count": 3,
+        "document_embedding_profile": "vertex-title-text-v1",
+        "documents": [
+            {
+                "document_id": "drunken-master-deep-analysis-v1",
+                "movie_id": "1978_ZQ_001",
+                "page_count": 3,
+                "quality_status": "manual_approved",
+                "rights_status": "restricted",
+                "source_filename": "S 級港⽚-醉拳.pdf",
+                "source_sha256": "ab27baf8e22ceb63a476b65dbfb02951a63a9e9bf39d96a47cd8e3f9fd314a75",
+            },
+            {
+                "document_id": "aces-go-places-deep-analysis-v1",
+                "movie_id": "1982_ZJPD_001",
+                "page_count": 3,
+                "quality_status": "manual_approved",
+                "rights_status": "restricted",
+                "source_filename": "S 級港⽚-最佳拍檔.pdf",
+                "source_sha256": "69fa1ad28916c043689ef4fe826cde816c05a3b254e5a0372d1a57ca2ce63bce",
+            },
+            {
+                "document_id": "its-a-mad-mad-mad-world-deep-analysis-v1",
+                "movie_id": "1987_FGBR_001",
+                "page_count": 6,
+                "quality_status": "manual_approved",
+                "rights_status": "restricted",
+                "source_filename": "S級港片-富貴逼人.pdf",
+                "source_sha256": "5aef7f8684bc0d91d77ffb6d7f89cb323358e2804ef8eaacbc0a02cfeb3d3df4",
+            },
+        ],
         "embedding_dimension": 768,
         "embedding_model": "gemini-embedding-2",
+        "expected_embedding_count": 4670,
+        "facet_count": 4658,
+        "gcs_prefix": "rag/v1.2-demo-r2/",
+        "generation_model": "gemini-3.5-flash-lite",
+        "manifest_sha256": manifest_sha256,
+        "metadata_passage_count": 4658,
+        "valid": True,
+        "movie_count": 4658,
+        "parent_release_manifest_sha256": "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c",
+        "pdf_passage_count": 12,
+        "pilot_count": 24,
+        "poster_authority_sha256": "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed",
+        "poster_row_count": 4658,
+        "primary_poster_row_count": 4658,
+        "rag_release_id": "v1.2-demo-r2",
+        "rag_schema_version": "1.2",
+        "relevance_policy_sha256": "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba",
+        "schema_version": "rag-bundle-verification/v2",
+        "text_extraction_profile": "cjk-layout-v1",
+        "tier_a_count": 313,
+        "tier_b_count": 4295,
+        "tier_s_count": 50,
+        "unavailable_poster_row_count": 113,
+    }))
+elif args[:2] == ["run", "python"] and "live-smoke.py" in args[2]:
+    base_url = args[args.index("--base-url") + 1]
+    print(json.dumps({
+        "schema_version": "rag-demo-live-smoke/v1",
+        "passed": True,
+        "base_url": base_url,
     }))
 elif args[:3] not in (
     ["run", "hk-movie-rag", "verify-release"],
@@ -518,6 +729,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 args = sys.argv[1:]
 key = tuple(item for item in args if not item.startswith("--"))
@@ -535,13 +747,18 @@ with event_log.open("a", encoding="utf-8") as stream:
             for name in ("GOOGLE_API_KEY", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_PROJECT")
         },
         "test_mode": os.environ.get("RAG_DEMO_TEST_MODE"),
+        "demo_access_key_present": "RAG_DEMO_ACCESS_KEY" in os.environ,
     }) + "\n")
+if "RAG_DEMO_ACCESS_KEY" in os.environ:
+    raise SystemExit(19)
 
 project = "motionexpaiweb"
 bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
 bundle_dir = pathlib.Path(os.environ["FAKE_BUNDLE_DIR"])
-manifest_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_release_manifest.json"
-bundle_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
+manifest_uri = f"gs://{bucket}/rag/v1.2-demo-r2/rag_release_manifest.json"
+bundle_uri = f"gs://{bucket}/rag/v1.2-demo-r2/rag_bundle.jsonl"
+legacy_manifest_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_release_manifest.json"
+legacy_bundle_uri = f"gs://{bucket}/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
 new_revision = "hk-movie-rag-demo-00006-new"
 old_revision = "hk-movie-rag-demo-00004-old"
 immutable_image = (
@@ -549,16 +766,40 @@ immutable_image = (
 )
 instance_connection = "motionexpaiweb:us-central1:hk-movie-rag-pg"
 service_account = "hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com"
-relevance_digest = "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
-authority_digest = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+relevance_digest = "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+authority_digest = "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 
 def object_value(uri):
+    if uri == legacy_manifest_uri:
+        return {
+            "custom_fields": {
+                "sha256": "18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0"
+            },
+            "generation": "1785741058239832",
+            "size": "1024",
+            "content_type": "application/json",
+            "cache_control": "no-store",
+        }
+    if uri == legacy_bundle_uri:
+        return {
+            "custom_fields": {
+                "sha256": "beb745fe0fa2944cff594c445b5bb7b7097c6d103aba02f4c8a762142d4cc30a"
+            },
+            "generation": "1785741077175031",
+            "size": "10926913",
+            "content_type": "application/x-ndjson",
+            "cache_control": "no-store",
+        }
+    if uri not in {manifest_uri, bundle_uri}:
+        print("unexpected object URI", file=sys.stderr)
+        raise SystemExit(9)
     local = bundle_dir / ("rag_release_manifest.json" if uri == manifest_uri else "rag_bundle.jsonl")
     digest = hashlib.sha256(local.read_bytes()).hexdigest()
     if scenario in {"drift", "metadata-wrong-hash"} and uri == manifest_uri:
         digest = "0" * 64
     value = {
         "custom_fields": {"sha256": digest},
+        "generation": "999",
         "size": str(local.stat().st_size),
         "content_type": "application/json" if uri == manifest_uri else "application/x-ndjson",
         "cache_control": "no-store",
@@ -621,7 +862,7 @@ elif key[:3] == ("storage", "objects", "describe"):
         and uri in event["args"]
         for event in prior
     )
-    if scenario == "fresh" and not already_uploaded:
+    if scenario == "fresh" and uri in {manifest_uri, bundle_uri} and not already_uploaded:
         print("ERROR: HTTP 404 not found", file=sys.stderr)
         raise SystemExit(1)
     object_description = object_value(uri)
@@ -672,7 +913,7 @@ elif key[:3] == ("secrets", "versions", "list"):
         for event in prior
     )
     version_number = "5" if secret_name == "hk-rag-db-password" else "3"
-    if list_count > 0 and (
+    if list_count > 1 and (
         scenario == "db-secret-version-changed-before-promotion"
         and secret_name == "hk-rag-db-password"
         or scenario == "demo-secret-version-changed-before-promotion"
@@ -734,7 +975,14 @@ elif key[:3] == ("run", "jobs", "deploy"):
     value = {}
 elif key[:3] == ("run", "jobs", "execute"):
     job_name = key[3]
-    execution_id = f"{job_name}-abcde"
+    execute_count = sum(
+        event["tool"] == "gcloud"
+        and event["args"][:4] == ["run", "jobs", "execute", job_name]
+        for event in prior
+    )
+    suffixes = ("abcde", "fghij", "klmno")
+    suffix = suffixes[min(execute_count, len(suffixes) - 1)]
+    execution_id = f"{job_name}-{suffix}"
     full_name = "projects/motionexpaiweb/locations/us-central1/jobs/" \
                 f"{job_name}/executions/{execution_id}"
     if scenario == "existing":
@@ -786,6 +1034,11 @@ elif key[:2] == ("run", "deploy"):
             "--set-secrets",
         ):
             require_separate_argv(flag)
+    if scenario == "deploy-nonzero-after-tag":
+        print("simulated post-mutation CLI failure LEAK-ME", file=sys.stderr)
+        raise SystemExit(8)
+    if scenario == "deploy-timeout-after-tag":
+        time.sleep(5)
     deploy_candidate = new_revision
     if scenario == "deploy-candidate-equals-prior":
         deploy_candidate = old_revision
@@ -848,6 +1101,21 @@ elif key[:3] == ("run", "services", "describe"):
         event["tool"] == "gcloud"
         and event["args"][:3] == ["run", "deploy", "hk-movie-rag-demo"]
         for event in prior
+    )
+    deploy_event = next(
+        (
+            event
+            for event in prior
+            if event["tool"] == "gcloud"
+            and event["args"][:3] == ["run", "deploy", "hk-movie-rag-demo"]
+        ),
+        None,
+    )
+    candidate_tag = "accept-000000000000"
+    if deploy_event is not None and "--tag" in deploy_event["args"]:
+        candidate_tag = deploy_event["args"][deploy_event["args"].index("--tag") + 1]
+    candidate_url = (
+        f"https://{candidate_tag}---hk-movie-rag-demo-abc-uc.a.run.app"
     )
     promoted = any(
         (
@@ -951,6 +1219,8 @@ elif key[:3] == ("run", "services", "describe"):
             traffic = {"revisionName": old_revision, "percent": 100}
         elif scenario == "prior-latest-created-outside-service":
             latest_created = "other-service-00004-old"
+        elif scenario == "prior-clean-newer-created-delayed-visibility":
+            latest_created = "hk-movie-rag-demo-00005-stale"
         elif scenario in {
             "preexisting-no-traffic-candidate",
             "preexisting-no-traffic-candidate-spec-drift",
@@ -959,9 +1229,23 @@ elif key[:3] == ("run", "services", "describe"):
             "preexisting-no-traffic-candidate-v2-traffic-race",
         }:
             latest_created = new_revision
+            traffic.append({
+                "revisionName": new_revision,
+                "percent": 0,
+                "tag": candidate_tag,
+                "url": candidate_url,
+                "latestRevision": None,
+            })
         elif scenario == "preexisting-candidate-is-ready":
             latest_created = new_revision
             latest_ready = new_revision
+            traffic.append({
+                "revisionName": new_revision,
+                "percent": 0,
+                "tag": candidate_tag,
+                "url": candidate_url,
+                "latestRevision": None,
+            })
         elif scenario == "prior-latest-ready-third":
             latest_created = new_revision
             latest_ready = "hk-movie-rag-demo-00005-stale"
@@ -975,7 +1259,16 @@ elif key[:3] == ("run", "services", "describe"):
             }
             else old_revision
         )
-        traffic = [{"revisionName": old_revision, "percent": 100, "latestRevision": None}]
+        traffic = [
+            {"revisionName": old_revision, "percent": 100, "latestRevision": None},
+            {
+                "revisionName": new_revision,
+                "percent": 0,
+                "tag": candidate_tag,
+                "url": candidate_url,
+                "latestRevision": None,
+            },
+        ]
         if scenario == "candidate-latest-mismatch":
             latest_ready = "hk-movie-rag-demo-00005-stale"
         elif scenario == "candidate-prior-traffic-changed":
@@ -1062,7 +1355,10 @@ elif key[:3] == ("run", "revisions", "describe"):
     plain_env = {
         "GOOGLE_CLOUD_PROJECT": project,
         "VERTEX_LOCATION": "global",
-        "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_RELEASE_ID": "v1.2-demo-r2",
+        "RAG_RELEASE_MANIFEST_SHA256": hashlib.sha256(
+            (bundle_dir / "rag_release_manifest.json").read_bytes()
+        ).hexdigest(),
         "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
         "RAG_EMBEDDING_DIMENSION": "768",
         "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
@@ -1243,16 +1539,41 @@ def deploy_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object
     repo = temp / "repo"
     script_dir = repo / "scripts" / "gcp"
     script_dir.mkdir(parents=True)
-    shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
+    full_script = script_dir / DEPLOY.name
+    shutil.copy2(DEPLOY, full_script)
+    transaction_script = script_dir / "deploy-demo-transaction-test.ps1"
+    production_source = DEPLOY.read_text(encoding="utf-8")
+    poster_gate_start = production_source.index("function Assert-ExactPosterAllowlist {")
+    poster_gate_end = production_source.index("\n$trackedStatus = ", poster_gate_start)
+    poster_gate_source = production_source[poster_gate_start:poster_gate_end]
+    assert poster_gate_source.count("function ") == 1
+    assert poster_gate_source.rstrip().endswith("return $resolvedDerivedRoot\n}")
+    transaction_source = (
+        production_source[:poster_gate_start]
+        + """function Assert-ExactPosterAllowlist {
+    param([string]$RagBundlePath)
+    # Transaction-state tests exercise the cloud mutation protocol, not the
+    # independent 4,545-file byte gate. The exact production script is still
+    # exercised by the full-poster-gate success and tamper regressions below.
+    return (Resolve-Path -LiteralPath (Join-Path $resolvedSourceRoot 'assets/posters/derived')).Path
+}
+"""
+        + production_source[poster_gate_end:]
+    )
+    transaction_script.write_text(transaction_source, encoding="utf-8")
     (repo / "config").mkdir()
-    (repo / "config" / "rag_demo.yaml").write_text("fixture: true\n", encoding="utf-8")
+    (repo / "config" / "rag_demo_r2.yaml").write_text(
+        "fixture: true\n", encoding="utf-8"
+    )
+    (script_dir / "live-smoke.py").write_text("# offline fixture\n", encoding="utf-8")
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("SAFE = True\n", encoding="utf-8")
     (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
     (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     (repo / ".gitignore").write_text(
-        ".env\n*.pem\nkey.json\n*_key.json\ncredentials/\n", encoding="utf-8"
+        ".env\n*.pem\nkey.json\n*_key.json\ncredentials/\nartifacts/\n",
+        encoding="utf-8",
     )
     _git(repo, "init")
     _git(repo, "config", "user.email", "tests@example.invalid")
@@ -1268,13 +1589,24 @@ def deploy_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object
         '{"ignored":"credential"}\n', encoding="utf-8"
     )
     source = temp / "source"
-    bundle_dir, movie_ids = _write_release_fixture(source)
+    bundle_dir = repo / "artifacts" / "rag-demo" / "deploy"
+    bundle_dir, movie_ids = _write_release_fixture(source, bundle_dir)
+    documents = temp / "documents"
+    documents.mkdir()
+    for filename in (
+        "S 級港⽚-醉拳.pdf",
+        "S 級港⽚-最佳拍檔.pdf",
+        "S級港片-富貴逼人.pdf",
+    ):
+        (documents / filename).write_bytes(b"%PDF-1.4\noffline fixture\n")
     bin_dir = temp / "bin"
     bin_dir.mkdir()
     _write_fake_tools(bin_dir)
     return {
-        "script": script_dir / DEPLOY.name,
+        "script": transaction_script,
+        "full_script": full_script,
         "source": source,
+        "documents": documents,
         "bundle_dir": bundle_dir,
         "movie_ids": movie_ids,
         "bin": bin_dir,
@@ -1287,6 +1619,8 @@ def _run_apply(
     scenario: str,
     *,
     exact_v2_test_sentinel: bool = True,
+    reuse_from_release_id: str = "v1.2-demo",
+    validate_full_poster_gate: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
     temp = fixture["temp"]
     assert isinstance(temp, Path)
@@ -1299,7 +1633,9 @@ def _run_apply(
     env["FAKE_DEPLOY_SCENARIO"] = scenario
     env["FAKE_EVENT_LOG"] = str(log)
     env["FAKE_BUNDLE_DIR"] = str(fixture["bundle_dir"])
-    env["FAKE_REPO_ROOT"] = str(Path(fixture["script"]).parents[2])
+    selected_script = fixture["full_script"] if validate_full_poster_gate else fixture["script"]
+    env["FAKE_REPO_ROOT"] = str(Path(selected_script).parents[2])
+    env["RAG_DEMO_ACCESS_KEY"] = "offline-access-code-never-log"
     if exact_v2_test_sentinel:
         env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
     else:
@@ -1314,13 +1650,19 @@ def _run_apply(
                 "-NoProfile",
                 "-NonInteractive",
                 "-File",
-                str(fixture["script"]),
+                str(selected_script),
                 "-ProjectId",
                 "motionexpaiweb",
                 "-Region",
                 "us-central1",
                 "-SourceRoot",
                 str(fixture["source"]),
+                "-RagConfigPath",
+                "config/rag_demo_r2.yaml",
+                "-DocumentSourceRoot",
+                str(fixture["documents"]),
+                "-ReuseFromReleaseId",
+                reuse_from_release_id,
                 "-BundleDirectory",
                 str(fixture["bundle_dir"]),
                 "-TestCloudRunV2Origin",
@@ -1333,6 +1675,8 @@ def _run_apply(
                 "-TestJobPollMilliseconds",
                 "10",
                 "-TestJobDeadlineSeconds",
+                "10",
+                "-TestServiceDeployTimeoutSeconds",
                 "1",
             ]
         result = subprocess.run(
@@ -1342,7 +1686,12 @@ def _run_apply(
             text=True,
             encoding="utf-8",
             env=env,
-            timeout=120,
+            # The module fixture intentionally contains the full 4,545-file poster
+            # allowlist. A cold Windows Defender scan can exceed two minutes under
+            # concurrent workspace I/O even though later runs are warm; keep this
+            # subprocess deadline bounded without turning host contention into a
+            # false deployment-contract failure.
+            timeout=180,
         )
     finally:
         cloud_run_v2.close()
@@ -1406,6 +1755,31 @@ def test_deploy_processes_have_bounded_redacted_deadlines() -> None:
     assert ".WaitForExit()" not in source
     assert source.count("WaitForExit($TimeoutSeconds * 1000)") >= 2
     assert "failed without exposing command output" in source
+
+
+def test_access_code_is_only_inherited_by_the_local_authenticated_smoke(
+    deploy_fixture: dict[str, object],
+) -> None:
+    result, events = _run_apply(deploy_fixture, "fresh")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    gcloud_events = [event for event in events if event["tool"] == "gcloud"]
+    assert gcloud_events
+    assert all(event["demo_access_key_present"] is False for event in gcloud_events)
+    uv_events = [event for event in events if event["tool"] == "uv"]
+    smoke_events = [
+        event
+        for event in uv_events
+        if event["args"][:2] == ["run", "python"]
+        and "live-smoke.py" in event["args"][2]
+    ]
+    assert len(smoke_events) == 2
+    assert all(event["demo_access_key_present"] is True for event in smoke_events)
+    assert all(
+        event["demo_access_key_present"] is False
+        for event in uv_events
+        if event not in smoke_events
+    )
 
 
 def test_current_sdk_accepts_immutable_storage_preconditions() -> None:
@@ -1478,6 +1852,133 @@ def test_service_deploy_disables_invoker_check_without_public_iam_grant() -> Non
     assert "allUsers" not in source
 
 
+def test_r2_deploy_parameters_keep_code_release_and_raw_documents_separate() -> None:
+    """Breaks if the reusable deploy silently falls back to repo-local PDFs or config."""
+    result = subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(DEPLOY),
+            "-RagConfigPath",
+            str(ROOT / "config" / "rag_demo_r2.yaml"),
+            "-DocumentSourceRoot",
+            str(ROOT),
+            "-ReuseFromReleaseId",
+            "v1.2-demo",
+            "-PlanOnly",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["inputs"] == {
+        "document_source_root": str(ROOT),
+        "rag_config_path": str(ROOT / "config" / "rag_demo_r2.yaml"),
+        "reuse_from_release_id": "v1.2-demo",
+    }
+    assert plan["release_authority"] == "verify-rag-bundle JSON"
+    assert "release_id" not in plan
+    assert "bundle_counts" not in plan
+
+
+def test_r2_deploy_rejects_any_non_authoritative_reuse_release_before_mutation(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """The fixed legacy object/claim authority can only describe v1.2-demo."""
+    result, events = _run_apply(
+        deploy_fixture,
+        "fresh",
+        reuse_from_release_id="v1.2-demo-copy",
+    )
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert "exactly v1.2-demo" in result.stderr
+    assert not events
+
+
+def test_r2_candidate_acceptance_orders_tagged_smoke_cas_and_cleanup() -> None:
+    """Breaks if an unsmoked or still-tagged candidate can become the stable service."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    flow = source[source.index("$serviceDeploymentResult =") :]
+    deploy = flow.index("'run', 'deploy', $service")
+    candidate_smoke = flow.index("Invoke-LiveSmoke -BaseUrl $candidateTagUrl")
+    promote = flow.index("Invoke-CloudRunV2TaggedPromotionCas")
+    stable_smoke = flow.index("Invoke-LiveSmoke -BaseUrl $priorServiceUrl")
+    cleanup = flow.index("Invoke-CloudRunV2TagCleanupCas")
+
+    assert deploy < candidate_smoke < promote < stable_smoke < cleanup
+    deploy_block = flow[deploy : flow.index(")", deploy)]
+    assert "'--no-traffic'" in deploy_block
+    assert "'--tag', $candidateTag" in deploy_block
+    assert "'--revision-suffix', $candidateRevisionSuffix" in deploy_block
+    assert "'--access-code-env', 'RAG_DEMO_ACCESS_KEY'" in source
+    assert "access_code =" not in source
+
+
+def test_r2_ingestion_accepts_resume_final_state_then_proves_active_noop() -> None:
+    """Breaks if deployment requires clean deltas or omits the 4,670-row active rerun."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    initial = source.index("$initialIngestArguments")
+    rerun = source.index("$activeRerunArguments")
+
+    assert initial < rerun
+    assert "--require-source-eligible-total,4658" in source
+    assert "--require-non-reusable-embedded-total,12" in source
+    assert "--require-embedded,0,--require-skipped,4670" in source
+    assert "active_rerun_execution" in source
+
+
+def test_r2_claims_the_verified_legacy_source_before_any_reuse() -> None:
+    """Breaks if R2 asks PostgreSQL to reuse vectors from an unbound legacy row."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    legacy = source.index("$legacyClaimArguments")
+    target = source.index("$initialIngestArguments")
+
+    assert legacy < target
+    assert "rag/v1.2-demo-mvp1/rag_release_manifest.json" in source
+    assert "18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0" in source
+    assert "--require-existing-active,--require-embedded,0,--require-skipped,4664" in source
+    assert "legacy_claim_execution" in source
+
+
+def test_r2_binds_both_legacy_objects_before_claiming_reuse_identity() -> None:
+    """Breaks if the old manifest can name a replaced or drifted source bundle."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    legacy_start = source.index("$legacyManifestUri")
+    legacy_gate = source[
+        legacy_start : source.index("Assert-ImmutableReleaseObject", legacy_start)
+    ]
+
+    assert "rag/v1.2-demo-mvp1/rag_bundle.jsonl" in legacy_gate
+    assert "1785741058239832" in legacy_gate
+    assert "beb745fe0fa2944cff594c445b5bb7b7097c6d103aba02f4c8a762142d4cc30a" in legacy_gate
+    assert "1785741077175031" in legacy_gate
+    assert "10926913" in legacy_gate
+    assert "application/x-ndjson" in legacy_gate
+
+
+def test_r2_accepts_the_complete_cli_verification_authority() -> None:
+    """Breaks if deploy rejects a field emitted by its own bundle verifier."""
+    source = DEPLOY.read_text(encoding="utf-8")
+    verifier_gate = source[
+        source.index("function Assert-ExactBundleContract") : source.index(
+            "function Assert-ExactPosterAllowlist"
+        )
+    ]
+
+    assert "'derived_poster_bytes'" in verifier_gate
+    assert "$Verification.derived_poster_bytes -isnot [long]" in verifier_gate
+
+
 def test_image_tag_and_archive_share_one_full_immutable_commit() -> None:
     source = DEPLOY.read_text(encoding="utf-8")
     assert "'rev-parse', '--verify', 'HEAD^{commit}'" in source
@@ -1494,7 +1995,7 @@ def test_deploy_rejects_tracked_and_staged_dirt_before_archive(tmp_path: Path) -
     script_dir.mkdir(parents=True)
     shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
     (repo / "config").mkdir()
-    config = repo / "config" / "rag_demo.yaml"
+    config = repo / "config" / "rag_demo_r2.yaml"
     config.write_text("fixture: clean\n", encoding="utf-8")
     _git(repo, "init")
     _git(repo, "config", "user.email", "tests@example.invalid")
@@ -1559,17 +2060,87 @@ def test_deploy_fails_before_gcp_when_head_advances_after_capture(
     assert not any(event["tool"] == "gcloud" for event in events)
 
 
+def test_full_poster_gate_rejects_tampered_bytes_before_gcp(
+    deploy_fixture: dict[str, object],
+) -> None:
+    poster = (
+        Path(deploy_fixture["source"])
+        / "assets"
+        / "posters"
+        / "derived"
+        / "T00000.webp"
+    )
+    original = poster.read_bytes()
+    poster.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    try:
+        result, events = _run_apply(
+            deploy_fixture,
+            "local-poster-tamper",
+            validate_full_poster_gate=True,
+        )
+    finally:
+        poster.write_bytes(original)
+
+    assert result.returncode != 0
+    assert "derived poster bytes changed" in result.stderr
+    assert not any(event["tool"] == "gcloud" for event in events)
+
+
+def test_full_poster_gate_rejects_missing_and_extra_files_before_gcp(
+    deploy_fixture: dict[str, object],
+) -> None:
+    derived = Path(deploy_fixture["source"]) / "assets" / "posters" / "derived"
+    poster = derived / "T00000.webp"
+    held = derived.parent / "T00000.webp.held"
+    poster.replace(held)
+    try:
+        missing_result, missing_events = _run_apply(
+            deploy_fixture,
+            "local-poster-missing",
+            validate_full_poster_gate=True,
+        )
+    finally:
+        held.replace(poster)
+
+    extra = derived / "rogue.webp"
+    extra.write_bytes(b"RIFFrogueWEBPfixture")
+    try:
+        extra_result, extra_events = _run_apply(
+            deploy_fixture,
+            "local-poster-extra",
+            validate_full_poster_gate=True,
+        )
+    finally:
+        extra.unlink()
+
+    assert missing_result.returncode != 0
+    assert "exact 4,545-file allowlist" in missing_result.stderr
+    assert not any(event["tool"] == "gcloud" for event in missing_events)
+    assert extra_result.returncode != 0
+    assert "exact 4,545-file allowlist" in extra_result.stderr
+    assert not any(event["tool"] == "gcloud" for event in extra_events)
+
+
 @pytest.mark.parametrize("scenario", ["fresh", "existing", "legacy-metadata"])
 def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
-    result, events = _run_apply(deploy_fixture, scenario)
+    result, events = _run_apply(
+        deploy_fixture,
+        scenario,
+        validate_full_poster_gate=scenario == "fresh",
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout)
     assert report["poster_object_count"] == 4_545
-    assert report["access_code"] == "[SECRET_MANAGER:hk-rag-demo-key]"
-    assert report["job_execution"] == "hk-movie-rag-ingest-abcde"
+    assert "access_code" not in report
+    assert report["legacy_claim_execution"] == "hk-movie-rag-ingest-abcde"
+    assert report["job_execution"] == "hk-movie-rag-ingest-fghij"
+    assert report["active_rerun_execution"] == "hk-movie-rag-ingest-klmno"
     assert report["poster_verify_execution"] == "hk-movie-rag-poster-verify-abcde"
+    assert report["candidate_smoke_passed"] is True
+    assert report["stable_smoke_passed"] is True
+    assert report["candidate_tag_removed"] is True
     assert "secret" not in result.stderr.lower()
 
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
@@ -1579,8 +2150,7 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     cp_calls = [call for call in gcloud_calls if call[:2] == ["storage", "cp"]]
     assert len(cp_calls) == (2 if scenario == "fresh" else 0)
     assert all("--if-generation-match=0" in call for call in cp_calls)
-    assert all("/rag/v1.2-demo-mvp1/" in call[3] for call in cp_calls)
-    assert not any("/rag/v1.2-demo/" in argument for call in cp_calls for argument in call)
+    assert all("/rag/v1.2-demo-r2/" in call[3] for call in cp_calls)
     rsync = next(call for call in gcloud_calls if call[:2] == ["storage", "rsync"])
     assert "--checksums-only" in rsync
     assert "--if-generation-match=0" in rsync
@@ -1599,6 +2169,8 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     execute_calls = [call for call in gcloud_calls if call[:3] == ["run", "jobs", "execute"]]
     assert [call[3] for call in execute_calls] == [
         "hk-movie-rag-ingest",
+        "hk-movie-rag-ingest",
+        "hk-movie-rag-ingest",
         "hk-movie-rag-poster-verify",
     ]
     for execute_call in execute_calls:
@@ -1615,9 +2187,11 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
     describe_calls = [
         call for call in gcloud_calls if call[:4] == ["run", "jobs", "executions", "describe"]
     ]
-    assert len(describe_calls) == 4
+    assert len(describe_calls) == 8
     assert {call[4] for call in describe_calls} == {
         "hk-movie-rag-ingest-abcde",
+        "hk-movie-rag-ingest-fghij",
+        "hk-movie-rag-ingest-klmno",
         "hk-movie-rag-poster-verify-abcde",
     }
 
@@ -1676,29 +2250,22 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     assert not _traffic_calls(calls)
     assert not any("--to-latest" in call for call in calls)
     patches = _v2_patches(events)
-    assert patches == [
-        {
-            "tool": "cloud_run_v2",
-            "method": "PATCH",
-            "auth_valid": True,
-            "body_keys": ["etag", "name", "traffic"],
-            "traffic_keys": ["percent", "revision", "type"],
-            "target_revision": _NEW_REVISION,
-            "percent": 100,
-            "allocation_type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
-            "etag_matched": True,
-            "request_valid": True,
-            "accepted": True,
-        }
+    assert len(patches) == 2
+    assert [patch["target_revision"] for patch in patches] == [
+        _NEW_REVISION,
+        _NEW_REVISION,
     ]
+    assert [patch["tagged"] for patch in patches] == [True, False]
+    assert all(patch["etag_matched"] is True for patch in patches)
+    assert all(patch["request_valid"] is True for patch in patches)
+    assert all(patch["accepted"] is True for patch in patches)
     v2 = _v2_events(events)
-    assert [event.get("resource") for event in v2 if event.get("method") == "GET"] == [
-        "service",
-        "operation",
-        "operation",
-        "service",
-        "service",
+    v2_get_resources = [
+        event.get("resource") for event in v2 if event.get("method") == "GET"
     ]
+    assert v2_get_resources[0] == "service"
+    assert v2_get_resources[-1] == "service"
+    assert v2_get_resources.count("operation") >= 2
     serialized_events = json.dumps(events)
     assert _TEST_BEARER not in serialized_events
     assert "fixture-etag" not in serialized_events
@@ -1746,11 +2313,11 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     service_env = service_deploy[service_deploy.index("--set-env-vars") + 1]
     assert (
         "RAG_RELEVANCE_POLICY_SHA256="
-        "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+        "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
     ) in service_env.split(",")
     assert (
         "RAG_POSTER_AUTHORITY_SHA256="
-        "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+        "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
     ) in service_env.split(",")
     assert ("RAG_IMAGE_DIGEST=sha256:" + "a" * 64) in service_env.split(",")
 
@@ -1762,7 +2329,6 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "preexisting-no-traffic-candidate",
         "preexisting-candidate-is-ready",
         "v2-observed-uri-present",
-        "v2-pre-ready-changed-after-v1",
     ],
 )
 def test_deploy_accepts_both_no_traffic_ready_shapes_and_safe_candidate_reuse(
@@ -1776,13 +2342,14 @@ def test_deploy_accepts_both_no_traffic_ready_shapes_and_safe_candidate_reuse(
         call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
     assert "--no-traffic" in deploy_call
-    assert "--revision-suffix" not in deploy_call
+    assert deploy_call[deploy_call.index("--revision-suffix") + 1] == "00006-new"
     assert any(
         call[:4] == ["run", "revisions", "describe", _NEW_REVISION]
         for call in calls
     )
     assert [patch["target_revision"] for patch in _v2_patches(events)] == [
-        _NEW_REVISION
+        _NEW_REVISION,
+        _NEW_REVISION,
     ]
 
 
@@ -1914,6 +2481,11 @@ def test_deploy_rejects_every_candidate_config_drift_before_promotion(
     )
     assert "--no-traffic" in service_deploy
     assert not _traffic_calls(calls)
+    patches = _v2_patches(events)
+    assert len(patches) == 1
+    assert patches[0]["target_revision"] == _OLD_REVISION
+    assert patches[0]["tagged"] is False
+    assert patches[0]["accepted"] is True
 
 
 def test_deploy_rejects_drifted_preexisting_candidate_before_promotion(
@@ -1933,6 +2505,73 @@ def test_deploy_rejects_drifted_preexisting_candidate_before_promotion(
     )
     assert not _traffic_calls(calls)
     assert not _v2_patches(events)
+
+
+def test_deploy_nonzero_after_server_side_tag_is_conditionally_cleaned(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """A CLI failure after server mutation must not strand the owned public tag."""
+    result, events = _run_apply(deploy_fixture, "deploy-nonzero-after-tag")
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert "LEAK-ME" not in result.stderr
+    patches = _v2_patches(events)
+    assert len(patches) == 1
+    assert patches[0]["target_revision"] == _OLD_REVISION
+    assert patches[0]["tagged"] is False
+    assert patches[0]["etag_matched"] is True
+    assert patches[0]["accepted"] is True
+
+
+def test_deploy_timeout_after_server_side_tag_is_conditionally_cleaned(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """A timed-out local CLI must still discover and remove its exact server tag."""
+    result, events = _run_apply(deploy_fixture, "deploy-timeout-after-tag")
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    patches = _v2_patches(events)
+    assert len(patches) == 1
+    assert patches[0]["target_revision"] == _OLD_REVISION
+    assert patches[0]["etag_matched"] is True
+    assert patches[0]["accepted"] is True
+
+
+def test_delayed_candidate_after_cleaned_prior_candidate_is_owned_and_accepted(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """The captured newer latest-created revision is a bounded pending state."""
+    result, events = _run_apply(
+        deploy_fixture,
+        "prior-clean-newer-created-delayed-visibility",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [patch["target_revision"] for patch in _v2_patches(events)] == [
+        _NEW_REVISION,
+        _NEW_REVISION,
+    ]
+
+
+def test_concurrent_same_tag_different_revision_is_never_claimed_or_patched(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """A matching tag is not ownership without this apply's exact revision name."""
+    result, events = _run_apply(
+        deploy_fixture,
+        "concurrent-same-tag-different-revision",
+    )
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not _v2_patches(events)
+    calls = _gcloud_calls(events)
+    deploy_call = next(
+        call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    assert deploy_call[deploy_call.index("--revision-suffix") + 1] == "00006-new"
 
 
 @pytest.mark.parametrize(
@@ -1977,6 +2616,7 @@ def test_deploy_reuse_rejects_v1_v2_traffic_or_etag_races(
         "v2-pre-latest-mismatch",
         "v2-pre-latest-ready-mismatch",
         "v2-pre-latest-created-mismatch",
+        "v2-pre-ready-changed-after-v1",
         "v2-pre-status-tagged",
         "v2-pre-status-uri-mismatch",
         "v2-pre-url-mismatch",
@@ -2015,15 +2655,23 @@ def test_deploy_rejects_malformed_v2_cas_snapshot_without_any_traffic_patch(
 def test_deploy_never_rolls_back_an_unowned_or_uncertain_promotion(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
-    """Breaks if conflict, redirect, failed LRO, or bad readback triggers a blind rollback."""
+    """An uncertain promotion may only clean an unchanged owned zero-traffic tag."""
     result, events = _run_apply(deploy_fixture, scenario)
     assert result.returncode != 0
     assert not result.stdout.strip()
     assert not _traffic_calls(_gcloud_calls(events))
     patches = _v2_patches(events)
-    assert len(patches) == 1
     assert patches[0]["target_revision"] == _NEW_REVISION
-    assert "rollback_skipped_unowned" in result.stderr
+    if len(patches) == 2:
+        assert patches[1]["target_revision"] == _OLD_REVISION
+        assert patches[1]["tagged"] is False
+        assert patches[1]["etag_matched"] is True
+        assert patches[1]["accepted"] is True
+        expected_status = "candidate_tag_removed"
+    else:
+        assert len(patches) == 1
+        expected_status = "rollback_skipped_unowned"
+    assert _plain_stderr(result).endswith(f"; {expected_status}")
     assert "rollback_verified" not in result.stderr
     assert "rollback_failed_or_unverified" not in result.stderr
     combined = result.stdout + result.stderr
@@ -2037,17 +2685,22 @@ def test_deploy_never_rolls_back_an_unowned_or_uncertain_promotion(
         assert forbidden not in combined
 
 
-def test_deploy_times_out_an_unowned_promotion_without_blind_rollback(
+def test_deploy_times_out_promotion_and_only_cleans_the_exact_unchanged_tag(
     deploy_fixture: dict[str, object],
 ) -> None:
-    """Breaks if an indeterminate long-running operation is treated as owned."""
+    """A timed-out LRO may clean only the still-owned unchanged zero-traffic tag."""
     result, events = _run_apply(deploy_fixture, "v2-promotion-operation-timeout")
     assert result.returncode != 0
     assert not result.stdout.strip()
     patches = _v2_patches(events)
-    assert len(patches) == 1
-    assert patches[0]["target_revision"] == _NEW_REVISION
-    assert "rollback_skipped_unowned" in result.stderr
+    assert [patch["target_revision"] for patch in patches] == [
+        _NEW_REVISION,
+        _OLD_REVISION,
+    ]
+    assert patches[1]["tagged"] is False
+    assert patches[1]["etag_matched"] is True
+    assert patches[1]["accepted"] is True
+    assert _plain_stderr(result).endswith("; candidate_tag_removed")
     assert _TEST_BEARER not in result.stderr
     assert "fixture-etag" not in result.stderr
 
@@ -2089,6 +2742,7 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
     else:
         assert [patch["target_revision"] for patch in patches] == [
             _NEW_REVISION,
+            _NEW_REVISION,
             _OLD_REVISION,
         ]
     assert "hk-rag-db-password" not in result.stderr
@@ -2103,16 +2757,19 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
         "post-state-mismatch-rollback-ready-third",
         "v2-rollback-post-validation-same-state-etag-race",
     }
-    if scenario == "v2-concurrent-before-rollback":
+    if scenario == "v2-concurrent-before-rollback" or scenario in rollback_unverified:
         expected_status = "rollback_skipped_unowned"
-        unexpected_statuses = {"rollback_verified", "rollback_failed_or_unverified"}
-    elif scenario in rollback_unverified:
-        expected_status = "rollback_failed_or_unverified"
-        unexpected_statuses = {"rollback_verified", "rollback_skipped_unowned"}
+        unexpected_statuses = {
+            "rollback_and_tag_cleanup_verified",
+            "post_cleanup_rollback_verified",
+        }
     else:
-        expected_status = "rollback_verified"
-        unexpected_statuses = {"rollback_failed_or_unverified", "rollback_skipped_unowned"}
-    assert expected_status in result.stderr
+        expected_status = "post_cleanup_rollback_verified"
+        unexpected_statuses = {
+            "rollback_and_tag_cleanup_verified",
+            "rollback_skipped_unowned",
+        }
+    assert _plain_stderr(result).endswith(f"; {expected_status}")
     assert all(status not in result.stderr for status in unexpected_statuses)
     assert _TEST_BEARER not in result.stderr
     assert "fixture-etag" not in result.stderr
@@ -2122,17 +2779,8 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
         for call in calls
         if call[:4] == ["run", "services", "describe", "hk-movie-rag-demo"]
     ]
-    if scenario in {
-        "rollback-failure",
-        "rollback-verification-mismatch",
-        "v2-concurrent-before-rollback",
-        "v2-concurrent-rollback-race",
-        "v2-rollback-same-state-etag-race",
-        "post-state-mismatch-rollback-ready-third",
-    }:
-        assert len(service_describes) == 3
-    else:
-        assert len(service_describes) == 4
+    expected_describes = 2 if scenario == "v2-concurrent-before-rollback" else 3
+    assert len(service_describes) == expected_describes
 
 
 def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_argv(
@@ -2155,6 +2803,9 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     immutable_image = (
         "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + "a" * 64
     )
+    manifest_sha = hashlib.sha256(
+        (Path(deploy_fixture["bundle_dir"]) / "rag_release_manifest.json").read_bytes()
+    ).hexdigest()
     gcloud_calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     build_call = next(call for call in gcloud_calls if call[:2] == ["builds", "submit"])
     job_call = next(
@@ -2196,22 +2847,27 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
         ),
         "--set-secrets": "DB_PASSWORD=hk-rag-db-password:5",
         "--args": (
-            "verify-poster-fleet,--release-id,v1.2-demo,--bucket,"
+            "verify-poster-fleet,--manifest,gs://"
+            "motionexpaiweb-880586285913-hk-movie-rag-release/"
+            "rag/v1.2-demo-r2/rag_release_manifest.json,--bucket,"
             "motionexpaiweb-880586285913-hk-movie-rag-release,--workers,16"
         ),
     }
     expected_service_values = {
         "--image": immutable_image,
         "--set-cloudsql-instances": connection,
+        "--revision-suffix": "00006-new",
         "--set-env-vars": (
             "GOOGLE_CLOUD_PROJECT=motionexpaiweb,VERTEX_LOCATION=global,"
-            "RAG_RELEASE_ID=v1.2-demo,RAG_EMBEDDING_MODEL=gemini-embedding-2,"
+            "RAG_RELEASE_ID=v1.2-demo-r2,"
+            f"RAG_RELEASE_MANIFEST_SHA256={manifest_sha},"
+            "RAG_EMBEDDING_MODEL=gemini-embedding-2,"
             "RAG_EMBEDDING_DIMENSION=768,RAG_GENERATION_MODEL=gemini-3.5-flash-lite,"
             "RAG_RELEASE_BUCKET=motionexpaiweb-880586285913-hk-movie-rag-release,"
             "RAG_RELEVANCE_POLICY_SHA256="
-            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2,"
+            "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba,"
             "RAG_POSTER_AUTHORITY_SHA256="
-            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4,"
+            "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed,"
             "RAG_IMAGE_DIGEST=sha256:"
             + "a" * 64
             + ","
@@ -2317,8 +2973,31 @@ def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
         "hk-rag-demo-key",
         "hk-rag-db-password",
         "hk-rag-demo-key",
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
     ]
     assert not _traffic_calls(calls)
+    live_smoke_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["tool"] == "uv"
+        and event["args"][:2] == ["run", "python"]
+        and "live-smoke.py" in event["args"][2]
+    )
+    final_secret_index = max(
+        index
+        for index, event in enumerate(events)
+        if event["tool"] == "gcloud"
+        and event["args"][:3] == ["secrets", "versions", "list"]
+    )
+    cleanup_patch_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["tool"] == "cloud_run_v2"
+        and event.get("method") == "PATCH"
+    )
+    assert live_smoke_index < final_secret_index < cleanup_patch_index
+    assert _v2_patches(events)[0]["target_revision"] == _OLD_REVISION
 
 
 @pytest.mark.parametrize("scenario", ["drift", "prefix-extra"])

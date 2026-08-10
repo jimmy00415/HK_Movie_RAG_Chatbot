@@ -1015,8 +1015,8 @@ class RagRepository:
                 if hasattr(cursor, "rowcount") and cursor.rowcount != 1:
                     raise RagDatabaseError("transitional release contract claim failed")
 
-    def assert_query_ready(self, release_id: str) -> None:
-        """Fail closed unless one active-release snapshot matches the complete query contract."""
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+        """Return the exact persisted authority for one fully query-ready active release."""
         with self._cursor() as cursor:
             contract = self._lock_active_release(cursor, release_id)
             release, facets, posters = self._query_readiness_stats(cursor, release_id)
@@ -1043,6 +1043,11 @@ class RagRepository:
                 posters,
                 self._poster_expectations(selected),
             )
+        return selected
+
+    def assert_query_ready(self, release_id: str) -> None:
+        """Fail closed unless one active-release snapshot matches the complete query contract."""
+        self.query_ready_contract(release_id)
 
     def start_ingestion_run(self, release_id: str, run_id: str) -> None:
         if not run_id:

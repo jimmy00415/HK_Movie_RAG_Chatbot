@@ -21,6 +21,7 @@ from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, cast
 
+from hk_movie_rag.cloud_run_identity import is_cloud_run_revision_name
 from hk_movie_rag.poster_authority import load_poster_serving_authority
 from hk_movie_rag.rag_bundle import VerifiedRagBundle, verify_rag_bundle
 from hk_movie_rag.relevance import (
@@ -29,7 +30,6 @@ from hk_movie_rag.relevance import (
 )
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
-_REVISION_NAME = re.compile(r"^[a-z][a-z0-9-]{0,52}-[0-9]{5}-[a-z0-9]{3}$")
 _IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _REFUSAL_LANGUAGE = re.compile(
     r"(?:目前沒有足夠的檢索證據|目前只有結構化電影資料|"
@@ -53,6 +53,54 @@ _PDF_AUTHORITIES = {
         "1982_ZJPD_001",
         "S 級港⽚-最佳拍檔.pdf",
     ),
+}
+_R2_RELEASE_ID = "v1.2-demo-r2"
+_R2_PARENT_RELEASE_MANIFEST_SHA256 = (
+    "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+)
+_R2_DERIVED_INVENTORY_SHA256 = (
+    "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+)
+_R2_RELEVANCE_POLICY_SHA256 = (
+    "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+)
+_R2_POSTER_AUTHORITY_SHA256 = (
+    "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
+)
+_R2_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
+    "drunken-master-deep-analysis-v1": {
+        "movie_id": "1978_ZQ_001",
+        "document_id": "drunken-master-deep-analysis-v1",
+        "source_filename": "S 級港⽚-醉拳.pdf",
+        "source_sha256": (
+            "ab27baf8e22ceb63a476b65dbfb02951a63a9e9bf39d96a47cd8e3f9fd314a75"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 3,
+    },
+    "aces-go-places-deep-analysis-v1": {
+        "movie_id": "1982_ZJPD_001",
+        "document_id": "aces-go-places-deep-analysis-v1",
+        "source_filename": "S 級港⽚-最佳拍檔.pdf",
+        "source_sha256": (
+            "69fa1ad28916c043689ef4fe826cde816c05a3b254e5a0372d1a57ca2ce63bce"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 3,
+    },
+    "its-a-mad-mad-mad-world-deep-analysis-v1": {
+        "movie_id": "1987_FGBR_001",
+        "document_id": "its-a-mad-mad-mad-world-deep-analysis-v1",
+        "source_filename": "S級港片-富貴逼人.pdf",
+        "source_sha256": (
+            "5aef7f8684bc0d91d77ffb6d7f89cb323358e2804ef8eaacbc0a02cfeb3d3df4"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 6,
+    },
 }
 _EXPECTED_RELEVANCE_POLICY_SHA256 = (
     "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
@@ -549,6 +597,7 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
     try:
         bundle = verify_rag_bundle(manifest_path)
         contract = bundle.contract
+        _assert_exact_r2_release_authorities(bundle)
         counts = contract.counts
         if (
             contract.parent_release_manifest_sha256
@@ -589,6 +638,7 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
             or len(pilot_movie_ids) != counts.pilot_count
             or _KNOWN_UNAVAILABLE_MOVIE_ID not in posters
             or posters[_KNOWN_UNAVAILABLE_MOVIE_ID].available
+            or not _deep_cases_match_verified_authorities(deep_cases, citations)
         ):
             raise SmokeFailure("verified release authorities are invalid")
         return _SmokeAuthorities(
@@ -624,6 +674,118 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
         raise
     except Exception:  # noqa: BLE001 - artifact failures must remain one redacted boundary
         raise SmokeFailure("verified release authorities are invalid") from None
+
+
+def _assert_exact_r2_release_authorities(bundle: VerifiedRagBundle) -> None:
+    """Accept only the reviewed R2 child and its exact three document bindings."""
+    contract = bundle.contract
+    counts = contract.counts
+    if (
+        contract.schema_version != "1.2"
+        or contract.rag_release_id != _R2_RELEASE_ID
+        or contract.parent_release_manifest_sha256
+        != _R2_PARENT_RELEASE_MANIFEST_SHA256
+        or re.fullmatch(r"[0-9a-f]{64}", contract.manifest_sha256) is None
+        or re.fullmatch(r"[0-9a-f]{64}", contract.bundle_sha256) is None
+        or contract.derived_inventory_sha256 != _R2_DERIVED_INVENTORY_SHA256
+        or counts.movies != 4658
+        or counts.facet_count != 4658
+        or counts.tier_s_count != 50
+        or counts.tier_a_count != 313
+        or counts.tier_b_count != 4295
+        or counts.pilot_count != 24
+        or counts.poster_rows != 4658
+        or counts.primary_poster_rows != 4658
+        or counts.approved_poster_objects != 4545
+        or counts.unavailable_poster_rows != 113
+        or counts.derived_poster_bytes <= 0
+        or counts.metadata_passages != 4658
+        or counts.documents != 3
+        or counts.pdf_passages != 12
+        or contract.expected_embeddings != 4670
+        or contract.embedding_model != "gemini-embedding-2"
+        or contract.embedding_dimension != 768
+        or contract.generation_model != "gemini-3.5-flash-lite"
+        or contract.text_extraction_profile != "cjk-layout-v1"
+        or contract.document_embedding_profile != "vertex-title-text-v1"
+        or contract.relevance_policy_sha256 != _R2_RELEVANCE_POLICY_SHA256
+        or contract.poster_authority_sha256 != _R2_POSTER_AUTHORITY_SHA256
+        or contract.access_mode != "restricted_demo"
+    ):
+        raise SmokeFailure("verified release authorities are invalid")
+
+    records = tuple(bundle.iter_records())
+    observed_documents: dict[str, dict[str, object]] = {}
+    observed_pdf_pages: set[tuple[str, str, str, int]] = set()
+    for record in records:
+        if record.get("record_kind") == "document":
+            document_id = record.get("document_id")
+            if not isinstance(document_id, str) or document_id in observed_documents:
+                raise SmokeFailure("verified release authorities are invalid")
+            observed_documents[document_id] = {
+                key: value for key, value in record.items() if key != "record_kind"
+            }
+        elif record.get("record_kind") == "passage" and record.get(
+            "passage_kind"
+        ) == "pdf":
+            passage_id = record.get("passage_id")
+            movie_id = record.get("movie_id")
+            document_id = record.get("document_id")
+            page_number = record.get("page_number")
+            if (
+                not isinstance(passage_id, str)
+                or not isinstance(movie_id, str)
+                or not isinstance(document_id, str)
+                or not isinstance(page_number, int)
+                or isinstance(page_number, bool)
+            ):
+                raise SmokeFailure("verified release authorities are invalid")
+            observed_pdf_pages.add(
+                (passage_id, movie_id, document_id, page_number)
+            )
+    expected_pdf_pages = {
+        (
+            f"pdf:{document_id}:p{page_number}",
+            str(document["movie_id"]),
+            document_id,
+            page_number,
+        )
+        for document_id, document in _R2_DOCUMENT_AUTHORITIES.items()
+        for page_number in range(1, int(document["page_count"]) + 1)
+    }
+    if (
+        observed_documents != _R2_DOCUMENT_AUTHORITIES
+        or observed_pdf_pages != expected_pdf_pages
+    ):
+        raise SmokeFailure("verified release authorities are invalid")
+
+
+def _deep_cases_match_verified_authorities(
+    deep_cases: tuple[dict[str, object], ...],
+    citations: Mapping[str, _CitationAuthority],
+) -> bool:
+    if len(deep_cases) != 6:
+        return False
+    for case in deep_cases:
+        required_citations = case.get("required_citation_ids")
+        expected_movie_ids = case.get("expected_movie_ids")
+        if not isinstance(required_citations, list) or not isinstance(
+            expected_movie_ids, list
+        ):
+            return False
+        resolved = [citations.get(citation_id) for citation_id in required_citations]
+        if any(authority is None for authority in resolved):
+            return False
+        resolved_movie_ids = list(
+            dict.fromkeys(
+                authority.movie_id
+                for authority in resolved
+                if authority is not None
+            )
+        )
+        if resolved_movie_ids != expected_movie_ids:
+            return False
+    return True
 
 
 def _derive_bundle_authorities(
@@ -783,7 +945,7 @@ def main() -> int:
         if not 0 < args.timeout_seconds <= 120:
             raise SmokeFailure("timeout must be between 0 and 120 seconds")
         if (
-            _REVISION_NAME.fullmatch(args.expected_revision) is None
+            not is_cloud_run_revision_name(args.expected_revision)
             or _IMAGE_DIGEST.fullmatch(args.expected_image_digest) is None
         ):
             raise SmokeFailure("expected deployment identity is invalid")
@@ -1040,7 +1202,7 @@ def _execute(
     comedy_cards = _assert_structured_recommendation(comedy)
     if len(comedy_cards) != 3 or any(
         not _card_has_genre(card, "喜劇") for card in comedy_cards
-    ):
+    ) or not any(card.get("poster_url") is not None for card in comedy_cards):
         raise SmokeFailure("comedy recommendation contract failed")
     comedy_ordered_ids = [card["movie_id"] for card in comedy_cards]
     comedy_ids = {card["movie_id"] for card in comedy_cards}

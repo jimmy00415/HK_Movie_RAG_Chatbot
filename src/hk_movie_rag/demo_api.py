@@ -20,13 +20,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from google.cloud import storage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .cloud_run_identity import is_cloud_run_revision_name
 from .demo_auth import SessionAuth
 from .poster_authority import (
     POSTER_SERVING_AUTHORITY_SHA256,
-    PosterAuthorityError,
     load_poster_serving_authority,
 )
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
+from .rag_bundle import RagReleaseContract
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -44,7 +45,7 @@ from .rag_query import (
     QueryService,
     QueryValidationError,
 )
-from .relevance import GENERAL_RELEVANCE_POLICY_SHA256
+from .relevance import GENERAL_RELEVANCE_POLICY_SHA256, load_general_relevance_policy
 from .retrieval import ConversationExchange
 from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
 
@@ -120,34 +121,13 @@ class DemoSettings:
             raise DemoConfigurationError("embedding dimension must be 768")
         if self.generation_model != "gemini-3.5-flash-lite":
             raise DemoConfigurationError("generation model is not approved for this demo")
-        if (
-            re.fullmatch(
-                r"[a-z][a-z0-9-]{0,52}-[0-9]{5}-[a-z0-9]{3}",
-                self.serving_revision,
-            )
-            is None
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", self.image_digest) is None
+        if not is_cloud_run_revision_name(self.serving_revision) or (
+            re.fullmatch(r"sha256:[0-9a-f]{64}", self.image_digest) is None
         ):
             raise DemoConfigurationError("serving identity is invalid")
-        if self.relevance_policy_sha256 != GENERAL_RELEVANCE_POLICY_SHA256:
+        if _SHA256.fullmatch(self.relevance_policy_sha256) is None:
             raise DemoConfigurationError("relevance policy digest is invalid")
-        try:
-            authority = load_poster_serving_authority()
-        except PosterAuthorityError:
-            raise DemoConfigurationError("poster authority digest is invalid") from None
-        if (
-            self.poster_authority_sha256 != POSTER_SERVING_AUTHORITY_SHA256
-            or authority.artifact_sha256 != self.poster_authority_sha256
-            or authority.rag_release_id != self.release_id
-            or authority.access_mode != "restricted_demo"
-            or authority.delivery_scope != "authenticated_same_origin_private_proxy"
-            or authority.primary_poster_rows != 4658
-            or authority.approved_poster_objects != 4545
-            or authority.unavailable_poster_rows != 113
-            or authority.operator_permission_confirmed is not True
-            or authority.source_rights_mutation != "forbidden"
-            or authority.source_rights_status != "unknown"
-        ):
+        if _SHA256.fullmatch(self.poster_authority_sha256) is None:
             raise DemoConfigurationError("poster authority digest is invalid")
         if self.session_ttl_seconds < 1:
             raise DemoConfigurationError("session TTL must be positive")
@@ -534,7 +514,7 @@ def create_app(
         return {
             "access_mode": "restricted_demo",
             "rag_release_id": services.settings.release_id,
-            "rag_release_manifest_sha256": release.manifest_sha256,
+            "manifest_sha256": release.manifest_sha256,
             "status": release.status,
             "embedding_model": release.embedding_model,
             "embedding_dimension": release.embedding_dimension,
@@ -625,21 +605,65 @@ def create_app(
     return application
 
 
+def _assert_runtime_contract(
+    settings: DemoSettings, contract: RagReleaseContract
+) -> None:
+    if (
+        contract.schema_version != "1.2"
+        or contract.rag_release_id != settings.release_id
+        or contract.manifest_sha256 != settings.release_manifest_sha256
+        or contract.embedding_model != settings.embedding_model
+        or contract.embedding_dimension != settings.embedding_dimension
+        or contract.generation_model != settings.generation_model
+        or contract.access_mode != "restricted_demo"
+        or contract.relevance_policy_sha256 != settings.relevance_policy_sha256
+        or contract.poster_authority_sha256 != settings.poster_authority_sha256
+    ):
+        raise DemoConfigurationError("selected release authority is unavailable")
+
+
 def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
     values = os.environ if environ is None else environ
     settings = DemoSettings.from_env(values)
     pool = create_db_pool(DatabaseSettings.from_env(values))
     try:
         repository = RagRepository.from_pool(pool)
-        repository.assert_query_ready(settings.release_id)
-        release = repository.release_state(settings.release_id)
-        if (
-            release.status != "active"
-            or release.manifest_sha256 != settings.release_manifest_sha256
-            or release.embedding_model != settings.embedding_model
-            or release.embedding_dimension != settings.embedding_dimension
+        contract = repository.query_ready_contract(settings.release_id)
+        _assert_runtime_contract(settings, contract)
+        policy_sha256 = contract.relevance_policy_sha256
+        poster_authority_sha256 = contract.poster_authority_sha256
+        if not isinstance(policy_sha256, str) or not isinstance(
+            poster_authority_sha256, str
         ):
-            raise DemoConfigurationError("selected release identity is unavailable")
+            raise DemoConfigurationError("selected release authority is unavailable")
+        policy = load_general_relevance_policy(
+            contract.rag_release_id,
+            policy_sha256,
+        )
+        authority = load_poster_serving_authority(
+            contract.rag_release_id,
+            poster_authority_sha256,
+            contract=contract,
+        )
+        if (
+            policy.artifact_sha256 != policy_sha256
+            or policy.release_id != contract.rag_release_id
+            or policy.embedding_model != contract.embedding_model
+            or policy.embedding_dimension != contract.embedding_dimension
+            or authority.artifact_sha256 != poster_authority_sha256
+            or authority.access_mode != contract.access_mode
+            or authority.delivery_scope
+            != "authenticated_same_origin_private_proxy"
+            or authority.primary_poster_rows != contract.counts.primary_poster_rows
+            or authority.approved_poster_objects
+            != contract.counts.approved_poster_objects
+            or authority.unavailable_poster_rows
+            != contract.counts.unavailable_poster_rows
+            or authority.operator_permission_confirmed is not True
+            or authority.source_rights_mutation != "forbidden"
+            or authority.source_rights_status != "unknown"
+        ):
+            raise DemoConfigurationError("selected release authority is unavailable")
         query_service = QueryService(
             settings.release_id,
             settings.release_manifest_sha256,
@@ -655,6 +679,7 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
                 settings.vertex_location,
                 settings.generation_model,
             ),
+            expected_relevance_policy_sha256=policy_sha256,
         )
         return _DemoServices(
             settings=settings,
@@ -964,7 +989,7 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             poster_bucket="offline-private-bucket",
             relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
             poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
-            serving_revision="offline-local-00001-dev",
+            serving_revision="hk-movie-rag-demo-00000-offline",
             image_digest=f"sha256:{hashlib.sha256(b'offline-image').hexdigest()}",
             access_key=access_key,
         ),

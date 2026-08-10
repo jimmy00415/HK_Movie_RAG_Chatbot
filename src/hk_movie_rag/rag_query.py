@@ -593,20 +593,25 @@ class QueryService:
         repository: QueryRepository,
         embedding_client: QueryEmbeddingClient,
         generator: GenerationClient,
+        *,
+        expected_relevance_policy_sha256: str,
     ) -> None:
         if not release_id.strip():
             raise QueryValidationError("release ID must be non-empty")
         if re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None:
             raise QueryValidationError("release manifest SHA-256 is invalid")
         try:
-            policy = load_general_relevance_policy()
+            policy = load_general_relevance_policy(
+                release_id, expected_relevance_policy_sha256
+            )
             embedding_model, embedding_dimension = _validated_query_contract(
                 embedding_client
             )
         except (RelevancePolicyError, GroundingError):
             raise GroundingError("relevance policy contract is invalid") from None
         if (
-            policy.release_id != release_id
+            policy.artifact_sha256 != expected_relevance_policy_sha256
+            or policy.release_id != release_id
             or policy.embedding_model != embedding_model
             or policy.embedding_dimension != embedding_dimension
             or policy.distance_metric != "pgvector_cosine_distance"
