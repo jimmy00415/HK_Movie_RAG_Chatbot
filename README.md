@@ -1,4 +1,4 @@
-# Hong Kong Movie minimum verifiable RAG demo
+# Hong Kong Movie minimum verifiable RAG demo (R2)
 
 This branch adds one access-controlled Vertex AI chatbot vertical slice on top of the governed
 Release v1.2 data foundation. It is intentionally separate from any pre-existing movie product:
@@ -9,8 +9,9 @@ The slice proves these exact boundaries:
 
 - All 4,658 formal movies have one deterministic metadata passage and 768-dimensional embedding.
 - The unchanged 24-movie pilot remains a validation cohort, not a query restriction.
-- Exactly two supplied PDFs add six non-empty page passages: `醉拳` (`1978_ZQ_001`) and
-  `最佳拍檔` (`1982_ZJPD_001`). Every PDF answer must return a page citation.
+- Exactly three governed PDFs add 12 non-empty page passages: `醉拳` (`1978_ZQ_001`, three
+  pages), `最佳拍檔` (`1982_ZJPD_001`, three pages), and `富貴逼人` (`1987_FGBR_001`, six
+  pages). Every PDF-supported answer must return a page citation.
 - All 4,658 RAG poster-state rows are derived as `is_primary=true`; the original source value is
   retained as `source_is_primary` for audit. Exactly 4,545 canonical WebPs are available and 113
   rows deliberately have no object.
@@ -23,24 +24,54 @@ The slice proves these exact boundaries:
 This is a minimum verifiable product slice, not a production-readiness, public-CDN, end-user auth,
 or 768-vs-1,536 evaluation claim.
 
-## Build and verify the RAG bundle
+## Build and verify the R2 RAG bundle
 
-The source workspace must contain the immutable Release artifacts, the two hash-bound PDFs, and
-the 4,545 derived WebPs. The bundle builder reads only explicit authorities; it does not recursively
+Code, governed Release data, and raw PDF inputs are separate authorities. Run the code from a clean
+tracked worktree. `SourceRoot` points to the existing governed Release v1.2 data and 4,545 derived
+WebPs. `DocumentSourceRoot` is an operator-controlled directory outside the code worktree containing
+only the three exact PDF filenames declared by `config/rag_demo_r2.yaml`; raw PDFs are not copied
+into Git or the container image. The builder reads only these explicit paths and does not recursively
 discover additional PDFs or movies.
 
 ```powershell
+$CodeWorktree = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\.worktrees\rag-r2'
+$SourceRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG'
+$DocumentSourceRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG_INPUTS\v1.2-demo-r2'
+$RagConfigPath = Join-Path $CodeWorktree 'config\rag_demo_r2.yaml'
+$BundleDirectory = Join-Path $CodeWorktree 'artifacts\rag-demo\v1.2-demo-r2'
+
+if (-not (Test-Path -LiteralPath $DocumentSourceRoot -PathType Container)) {
+  throw 'prepare the external R2 document source directory first'
+}
+Set-Location $CodeWorktree
 uv sync --frozen
 uv run hk-movie-rag build-rag-bundle `
-  --source-root 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' `
-  --config config/rag_demo.yaml `
-  --output 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo'
+  --source-root $SourceRoot `
+  --document-source-root $DocumentSourceRoot `
+  --config $RagConfigPath `
+  --output $BundleDirectory
 uv run hk-movie-rag verify-rag-bundle `
-  'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo\rag_release_manifest.json'
+  (Join-Path $BundleDirectory 'rag_release_manifest.json')
 ```
 
+The external directory is deliberately not created or populated by Git. Before running the command,
+stage the exact config-bound files there without renaming them: `S 級港⽚-醉拳.pdf`,
+`S 級港⽚-最佳拍檔.pdf`, and `S級港片-富貴逼人.pdf`. The checked-in SHA-256 and page-count
+bindings, not the directory contents alone, decide whether each file is accepted.
+
 Expected counts are 4,658 movies, 4,658 metadata passages, 4,658 primary poster-state rows,
-4,545 private poster objects, two documents, six PDF passages, and 4,664 total embeddings.
+4,545 private poster objects, three documents, 12 PDF passages, and 4,670 total embeddings. Build
+fails closed if any declared PDF is missing, renamed, symlinked, hash-mismatched, or has a non-empty
+page range different from its configured `page_count`. Verification re-hashes the manifest and
+bundle and emits the exact release, model, profile, policy, poster-authority, count, document, and
+canonical `rag/v1.2-demo-r2/` GCS-prefix authority consumed by deployment.
+
+### Historical R1 record
+
+The original `config/rag_demo.yaml` remains the historical R1 definition: database release ID
+`v1.2-demo`, two PDFs, six PDF passages, and 4,664 embeddings. Its already-upgraded immutable cloud
+bundle is addressed at `rag/v1.2-demo-mvp1/`; this different object prefix does not rename the
+database release. R2 is a new child release and never rewrites either the R1 config or R1 objects.
 
 The conversational layer supports structured genre, decade/year, and S/A/B tier facets. A request
 may return at most eight recommendation cards. Each browser tab supplies at most the last four
@@ -69,13 +100,15 @@ packaged release/model/dimension/metric/cutoff/golden policy digest; `/api/confi
 non-secret digest for verification.
 
 Poster serving has a separate machine-readable authority at
-`src/hk_movie_rag/authorities/poster_serving_authority_v1.json`. Startup requires
-`RAG_POSTER_AUTHORITY_SHA256=ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4`
-to match the exact packaged canonical artifact, and `/api/config` exposes the same non-secret
-digest. The authority permits only `authenticated_same_origin_private_proxy` delivery for this
-restricted demo: 4,658 primary poster rows comprise 4,545 approved private objects and 113
-unavailable rows. Its `source_rights_status` remains `unknown`; operator confirmation authorizes
-this technical demo boundary but is not a legal-rights determination.
+`src/hk_movie_rag/authorities/poster_serving_authority_v2.json`. R2 binds the SHA-256 of its exact
+canonical artifact bytes, including the required terminating newline,
+as `poster_authority_sha256` in `config/rag_demo_r2.yaml`; verification carries that value into the
+manifest, and deployment derives `RAG_POSTER_AUTHORITY_SHA256` only from the verified contract.
+Startup must match the packaged authority, and `/api/config` exposes the same non-secret digest.
+The authority permits only `authenticated_same_origin_private_proxy` delivery for this restricted
+demo: 4,658 primary poster rows comprise 4,545 approved private objects and 113 unavailable rows.
+Its `source_rights_status` remains `unknown`; operator confirmation authorizes this technical demo
+boundary but is not a legal-rights determination.
 
 Run the immutable 30-calibration/10-holdout domain evaluation offline:
 
@@ -117,34 +150,76 @@ First inspect deterministic, non-mutating plans:
 pwsh scripts/gcp/provision-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
 pwsh scripts/gcp/deploy-demo.ps1 `
-  -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
+  -ProjectId motionexpaiweb -Region us-central1 `
+  -SourceRoot $SourceRoot `
+  -RagConfigPath $RagConfigPath `
+  -DocumentSourceRoot $DocumentSourceRoot `
+  -ReuseFromReleaseId v1.2-demo `
+  -BundleDirectory $BundleDirectory `
+  -PlanOnly
 ```
 
-The current `motionexpaiweb` environment is already provisioned and verified. Keep the
-provisioning command plan-only for audit; do not rerun provisioning in this existing environment.
-Apply only deployment from a clean tracked worktree:
+The R2 procedure assumes the separately provisioned `motionexpaiweb` resources pass the deployment
+preflight. Keep provisioning plan-only for audit unless a separately reviewed change authorizes
+resource mutation. Apply deployment only from the clean tracked `$CodeWorktree`. The script itself
+runs both authenticated acceptance smokes, so preload the existing access code in the environment;
+never put its value in command arguments, source, logs, or reports:
 
 ```powershell
+if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
+  throw 'operator must preload RAG_DEMO_ACCESS_KEY'
+}
 pwsh scripts/gcp/deploy-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 `
-  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' -Apply
+  -SourceRoot $SourceRoot `
+  -RagConfigPath $RagConfigPath `
+  -DocumentSourceRoot $DocumentSourceRoot `
+  -ReuseFromReleaseId v1.2-demo `
+  -BundleDirectory $BundleDirectory `
+  -Apply
+Remove-Item Env:RAG_DEMO_ACCESS_KEY
 ```
 
 The deployment preserves the existing database secret, demo access-code secret, and their active
 versions. It neither generates nor replaces secret values, and no secret is hardcoded in this
 runbook. For a separately authorized fresh environment, the provisioning script is create-if-absent
 and fails on incompatible drift; it is not part of this existing-environment deployment procedure.
-Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, and uploads the
-upgraded manifest/bundle create-only beneath the new immutable `rag/v1.2-demo-mvp1/` prefix. It
-never overwrites the older `rag/v1.2-demo/` objects. It submits a commit-addressed image context extracted solely from
-`git archive HEAD` into a validated temporary directory. Untracked and ignored workspace files
-cannot enter Cloud Build. Before ingestion it rejects any active execution, applies migrations and
-facet reconciliation through the ingestion path, and requires the active-release resume result
-`embedded=0, skipped=4664`. It then runs `hk-movie-rag-poster-verify`: all 4,545 approved WebPs are
+
+Deployment rebuilds and verifies the bundle, treats verifier JSON as the sole release authority,
+hashes the exact poster allowlist, and publishes the manifest and JSONL create-only beneath the
+immutable child prefix `rag/v1.2-demo-r2/`. An existing object may be accepted only when its exact
+SHA-256, size, content type, cache control, and custom metadata match; it is never overwritten.
+The image context is extracted solely from committed `git archive HEAD` bytes into a validated
+temporary directory, so raw PDFs and untracked or ignored workspace files cannot enter Cloud Build.
+
+Before R2 can reuse embeddings, deployment first verifies the exact immutable legacy manifest
+`gs://motionexpaiweb-880586285913-hk-movie-rag-release/rag/v1.2-demo-mvp1/rag_release_manifest.json`
+with remote SHA-256
+`18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0`. That manifest describes
+the database release ID `v1.2-demo`. The ingestion Job runs it with
+`--require-existing-active --require-embedded 0 --require-skipped 4664`, which permits the one-time
+legacy identity claim only after the complete old bundle is verified. A null or incompatible legacy
+row cannot become reuse authority by release name alone.
+
+The first R2 ingestion then requires the final state `source_eligible_total=4658` and
+`non_reusable_embedded_total=12`: all metadata embeddings are eligible for exact-profile reuse and
+the 12 new PDF page passages are embedded. This is a final-state resume gate, so a safely resumed
+partial run may report different per-attempt work without failing. Deployment immediately reruns the
+same R2 manifest as an already-ACTIVE release and requires the strict no-op result
+`embedded=0, skipped=4670`. It then runs `hk-movie-rag-poster-verify`: all 4,545 approved WebPs are
 fully streamed and checked against their canonical DB key, SHA-256, byte length, and MIME type,
 while all 113 unavailable rows must have no canonical object. The verifier uses at most 16 workers,
-closes every stream, and emits one redacted JSON report. Service deployment is blocked unless both
-Jobs succeed. Neither script deletes resources, weakens bucket IAM, or makes GCS public.
+closes every stream, and emits one redacted JSON report. Service deployment is blocked unless the
+legacy claim, both R2 ingestion executions, and poster-verification Job all succeed. The script does
+not delete resources, weaken bucket IAM, or make GCS public.
+
+The service rollout is candidate acceptance, not an immediate traffic switch. Cloud Run creates
+`accept-<git-sha-12>` on the new revision with `--no-traffic`, verifies the distinct candidate URL,
+and runs the authenticated smoke against that URL. Only an exact Cloud Run v2 state and ETag may be
+compare-and-swap promoted to 100% while retaining the tag. The stable service URL must then pass the
+same authenticated revision/image/manifest smoke before a second ETag-conditional update removes
+the candidate tag. On any failure, rollback or tag cleanup is attempted only against the exact state
+and ETag owned by this deployment; concurrent drift is never overwritten and acceptance fails.
 
 The exact resources are:
 
@@ -158,11 +233,12 @@ The exact resources are:
 - Cloud Run Jobs/service: `hk-movie-rag-ingest`, `hk-movie-rag-poster-verify`,
   `hk-movie-rag-demo`.
 
-The fleet verifier can also be executed directly in the configured runtime environment:
+The fleet verifier can also be executed directly in the configured runtime environment. The remote
+manifest, not a free-form release ID, supplies its complete authority:
 
 ```powershell
 uv run hk-movie-rag verify-poster-fleet `
-  --release-id v1.2-demo `
+  --manifest 'gs://motionexpaiweb-880586285913-hk-movie-rag-release/rag/v1.2-demo-r2/rag_release_manifest.json' `
   --bucket motionexpaiweb-880586285913-hk-movie-rag-release `
   --workers 16
 ```
@@ -175,9 +251,11 @@ authentication/authorization.
 
 ## Live acceptance
 
-An operator must preload the existing access code into `RAG_DEMO_ACCESS_KEY` without printing it.
-This runbook does not read or change Secret Manager. Confirm the variable is present, then run the
-fail-closed smoke against the deployment result URL:
+`deploy-demo.ps1 -Apply` already runs the fail-closed smoke first against the zero-traffic candidate
+URL and then against the stable URL after conditional promotion. An operator may independently rerun
+the same smoke using identity values from the redacted deployment-result JSON. Preload the existing
+access code into `RAG_DEMO_ACCESS_KEY` without printing it; this runbook does not read or change
+Secret Manager:
 
 ```powershell
 if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
@@ -195,16 +273,68 @@ Remove-Item Env:RAG_DEMO_ACCESS_KEY
 Take both expected identity values from the same redacted deployment-result JSON. The smoke checks
 the protected config before and after the query suite, so a stable URL serving another revision or
 image fails acceptance. The smoke reports redacted JSON and retains public-health, authentication,
-active counts/models,
-metadata, both page-cited PDFs, known poster bytes, logout, and post-logout rejection checks. It
+active counts/models, release-manifest identity, metadata, all three page-cited PDFs, known poster
+bytes, logout, and post-logout rejection checks. It
 also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
 prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
-behavior. The URL is deliverable only after this smoke and both deployment Jobs pass.
+behavior. The URL is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,
+poster verification, candidate/stable smokes, conditional promotion, and tag cleanup all pass.
 
 This remains a demo-to-MVP acceptance slice, not production readiness: access is a shared demo
 code, tab history is bounded and non-durable, there is no per-user authorization, public poster
 CDN, online source refresh, production SLO/on-call contract, or evaluation proving model/embedding
-optimality. Real cloud execution and traffic acceptance are a separately reviewed deployment step.
+optimality. README text, local builds, local tests, and plan output do not prove that any GCS object,
+database row, Cloud Run Job, revision, traffic update, or public link exists. Only a successful live
+apply plus its redacted Job, revision, digest, candidate/stable smoke, ETag-CAS, and final service
+observations can support that claim.
+
+## Add a fourth governed PDF
+
+Schema 1.2 already supports one or more explicit deep documents, so a fourth ordinary text PDF does
+not require a new parser or database table. It does require a new immutable child release and new
+acceptance bindings; never edit the published R2 manifest, JSONL, or `rag/v1.2-demo-r2/` objects.
+
+1. Put the exact PDF bytes directly under a new operator-controlled `DocumentSourceRoot`. Confirm
+   that its `movie_id` exists in the 4,658-movie parent Release and obtain the lowercase hash without
+   moving the file into Git:
+
+   ```powershell
+   $FourthPdf = Join-Path $DocumentSourceRoot 'EXACT-FOURTH-FILENAME.pdf'
+   (Get-FileHash -LiteralPath $FourthPdf -Algorithm SHA256).Hash.ToLowerInvariant()
+   ```
+
+2. Copy `config/rag_demo_r2.yaml` to a new tracked config such as `config/rag_demo_r3.yaml`, assign a
+   never-published child `rag_release_id`, and append one exact binding. `document_id`, filename, and
+   SHA-256 must each be unique; `source_filename` must be a direct filename; `page_count` must equal
+   the contiguous non-empty extracted range; and rights/quality values require explicit approval:
+
+   ```yaml
+   - movie_id: YYYY_CODE_001
+     document_id: unique-fourth-analysis-v1
+     source_filename: EXACT-FOURTH-FILENAME.pdf
+     source_sha256: <lowercase-sha256>
+     rights_status: restricted
+     quality_status: manual_approved
+     page_count: <P>
+   ```
+
+3. Build into a new worktree-local output directory and run `verify-rag-bundle` exactly as above.
+   With no other content change, the expected totals become four documents, `12 + P` PDF passages,
+   and `4670 + P` embeddings. Inspect the verifier JSON; do not calculate a cloud prefix from an
+   unverified config value.
+
+4. Before cloud apply, extend the deployment's exact contract and regression tests for the new
+   release ID/prefix, four document bindings, release-bound relevance/poster authority digests,
+   totals, and smoke cases. If active R2 is the reuse source and the embedding model, dimension,
+   title-text profile, and existing passage bytes are unchanged, the final-state gates should be
+   `source_eligible_total=4670` and `non_reusable_embedded_total=P`; the ACTIVE no-op rerun should be
+   `embedded=0, skipped=4670+P`. Derive and lock those values from verified bundle evidence rather
+   than weakening the current R2 assertions.
+
+5. Publish only under the verifier's new create-only child prefix, run poster fleet verification,
+   and use the same tagged-candidate authenticated smoke, ETag-CAS promotion, stable smoke, and
+   owned rollback/tag-cleanup sequence. A fourth PDF is complete only when its page-cited questions
+   are included in the live acceptance suite and the redacted live evidence passes.
 
 ## Cost and cleanup boundary
 

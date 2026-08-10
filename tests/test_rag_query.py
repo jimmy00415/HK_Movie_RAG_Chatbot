@@ -30,12 +30,13 @@ from hk_movie_rag.rag_query import (
     _selected_recommendation_evidence,
     _validated_selected_pdf_citation_ids,
 )
-from hk_movie_rag.relevance import has_strong_out_of_domain_signal
+from hk_movie_rag.relevance import has_strong_out_of_domain_signal, load_general_relevance_policy
 from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
 from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
 RELEASE_ID = "v1.2-demo"
 RELEASE_MANIFEST_SHA256 = "ab" * 32
+RELEVANCE_POLICY_SHA256 = load_general_relevance_policy().artifact_sha256
 
 
 def _passage(
@@ -325,6 +326,7 @@ def _service(
         repository,
         embedder,
         generator,
+        expected_relevance_policy_sha256=RELEVANCE_POLICY_SHA256,
     )
     return service, repository, embedder, generator
 
@@ -359,6 +361,23 @@ def test_query_service_validates_relevance_policy_identity_at_construction() -> 
             repository,
             embedder,
             generator,
+            expected_relevance_policy_sha256=RELEVANCE_POLICY_SHA256,
+        )
+
+
+def test_query_service_rejects_an_unselected_relevance_policy_digest() -> None:
+    repository = FakeRepository([])
+    embedder = FakeEmbeddingClient()
+    generator = FakeGenerationClient(GeneratedAnswer("unused", ()))
+
+    with pytest.raises(GroundingError, match="relevance policy"):
+        QueryService(
+            RELEASE_ID,
+            RELEASE_MANIFEST_SHA256,
+            repository,
+            embedder,
+            generator,
+            expected_relevance_policy_sha256="0" * 64,
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -149,6 +150,11 @@ def test_v2_authority_is_dataset_scoped_and_accepts_only_the_exact_child_contrac
     raw = resource.read_bytes()
     parsed = json.loads(raw)
 
+    assert POSTER_SERVING_AUTHORITY_V2_SHA256 == (
+        "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
+    )
+    assert hashlib.sha256(raw).hexdigest() == POSTER_SERVING_AUTHORITY_V2_SHA256
+
     authority = load_poster_serving_authority(
         R2_RELEASE_ID,
         POSTER_SERVING_AUTHORITY_V2_SHA256,
@@ -167,6 +173,21 @@ def test_v2_authority_is_dataset_scoped_and_accepts_only_the_exact_child_contrac
     assert authority.dataset_id == "v1.2"
     assert authority.rag_release_id is None
     assert authority.artifact_sha256 == POSTER_SERVING_AUTHORITY_V2_SHA256
+
+
+def test_v1_keeps_historical_canonical_digest_while_v2_binds_raw_artifact_bytes() -> None:
+    v1 = files("hk_movie_rag.authorities").joinpath(
+        "poster_serving_authority_v1.json"
+    ).read_bytes()
+    v2 = files("hk_movie_rag.authorities").joinpath(
+        "poster_serving_authority_v2.json"
+    ).read_bytes()
+
+    assert hashlib.sha256(v1.removesuffix(b"\n")).hexdigest() == (
+        POSTER_SERVING_AUTHORITY_SHA256
+    )
+    assert hashlib.sha256(v1).hexdigest() != POSTER_SERVING_AUTHORITY_SHA256
+    assert hashlib.sha256(v2).hexdigest() == POSTER_SERVING_AUTHORITY_V2_SHA256
 
 
 def test_v2_authority_selection_has_no_release_digest_or_contract_fallback() -> None:
@@ -308,7 +329,7 @@ def test_fresh_wheel_contains_the_exact_authority_resource(tmp_path: Path) -> No
                 "raw_v2=files('hk_movie_rag.authorities').joinpath("
                 "'poster_serving_authority_v2.json').read_bytes();"
                 "print(raw_v2.hex());"
-                "print(hashlib.sha256(raw_v2[:-1]).hexdigest())"
+                "print(hashlib.sha256(raw_v2).hexdigest())"
             ),
             str(install_root),
         ],

@@ -27,7 +27,7 @@
         <div>
           <p class="section-kicker">Access</p>
           <h2 id="access-title">輸入演示碼</h2>
-          <p class="supporting-copy">這是最小可驗證版本，內容限於 4,658 部電影的結構化資料與兩份深度分析。</p>
+          <p class="supporting-copy">這是最小可驗證版本；登入後會顯示當前已驗證資料庫的範圍。</p>
         </div>
         <form id="access-form" class="access-form">
           <label for="access-code">演示碼</label>
@@ -53,9 +53,11 @@
           </div>
 
           <div class="examples" aria-label="示例問題">
+            <button type="button" data-question="有沒有好的香港喜劇推薦？">喜劇推薦</button>
             <button type="button" data-question="醉拳的導演是誰？">醉拳的導演是誰？</button>
             <button type="button" data-question="醉拳的視覺美學有甚麼特色？">醉拳的視覺美學</button>
-            <button type="button" data-question="比較醉拳與最佳拍檔的動作設計。">比較兩片動作設計</button>
+            <button type="button" data-question="《富貴逼人》的視覺風格與空間設計？">富貴逼人的視覺與空間</button>
+            <button type="button" data-question="比較《醉拳》和《富貴逼人》的喜劇風格。">比較兩片喜劇風格</button>
           </div>
 
           <div id="conversation" class="conversation" aria-live="polite" aria-label="對話結果">
@@ -77,9 +79,9 @@
           <p class="section-kicker">Current scope</p>
           <h2>先證明垂直閉環</h2>
           <dl>
-            <div><dt>電影</dt><dd>4,658</dd></div>
-            <div><dt>深度文檔</dt><dd>2</dd></div>
-            <div><dt>深度頁面</dt><dd>6</dd></div>
+            <div><dt>電影</dt><dd id="scope-movies">—</dd></div>
+            <div><dt>深度文檔</dt><dd id="scope-documents">—</dd></div>
+            <div><dt>深度頁面</dt><dd id="scope-pages">—</dd></div>
           </dl>
           <p>沒有深度文檔支持的美學或敘事問題，系統會明確拒絕推測。</p>
         </aside>

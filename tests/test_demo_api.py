@@ -23,7 +23,11 @@ from hk_movie_rag.demo_api import (
     create_offline_app,
 )
 from hk_movie_rag.demo_auth import SessionAuth
-from hk_movie_rag.poster_authority import PosterAuthorityError
+from hk_movie_rag.poster_authority import (
+    POSTER_SERVING_AUTHORITY_V2_SHA256,
+    PosterAuthorityError,
+)
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
 from hk_movie_rag.relevance import load_general_relevance_policy
@@ -35,6 +39,51 @@ _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 _ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
 _POSTER_AUTHORITY_SHA256 = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
 _RELEASE_MANIFEST_SHA256 = "ab" * 32
+_R2_RELEASE_ID = "v1.2-demo-r2"
+_R2_RELEVANCE_POLICY_SHA256 = (
+    "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+)
+
+
+def _r2_release_contract(**overrides: object) -> RagReleaseContract:
+    values: dict[str, object] = {
+        "schema_version": "1.2",
+        "rag_release_id": _R2_RELEASE_ID,
+        "parent_release_manifest_sha256": (
+            "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+        ),
+        "manifest_sha256": _RELEASE_MANIFEST_SHA256,
+        "bundle_sha256": "bc" * 32,
+        "derived_inventory_sha256": (
+            "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+        ),
+        "counts": RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=1,
+            metadata_passages=4658,
+            documents=3,
+            pdf_passages=12,
+        ),
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "text_extraction_profile": "cjk-layout-v1",
+        "document_embedding_profile": "vertex-title-text-v1",
+        "relevance_policy_sha256": _R2_RELEVANCE_POLICY_SHA256,
+        "poster_authority_sha256": POSTER_SERVING_AUTHORITY_V2_SHA256,
+        "access_mode": "restricted_demo",
+    }
+    values.update(overrides)
+    return RagReleaseContract(**values)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)
@@ -130,6 +179,14 @@ class FakeRepository:
         self.readiness_calls.append(release_id)
         if self.readiness_failure is not None:
             raise self.readiness_failure
+
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+        self.operation_order.append("query_ready_contract")
+        self.readiness_calls.append(release_id)
+        if self.readiness_failure is not None:
+            raise self.readiness_failure
+        assert release_id == _R2_RELEASE_ID
+        return _r2_release_contract()
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.operation_order.append("release_state")
@@ -329,6 +386,35 @@ def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestCl
     assert "motionexpaiweb" not in combined
 
 
+def test_ui_scope_is_a_placeholder_until_authenticated_config_populates_counts(
+    client: TestClient,
+) -> None:
+    """Breaks if adding a document requires editing release-specific UI literals."""
+    page = client.get("/")
+    script = client.get("/static/app.js")
+
+    assert page.status_code == 200
+    assert script.status_code == 200
+    assert '<dd id="scope-movies">—</dd>' in page.text
+    assert '<dd id="scope-documents">—</dd>' in page.text
+    assert '<dd id="scope-pages">—</dd>' in page.text
+    assert "兩份深度分析" not in page.text
+    assert "scopeMovies.textContent = counts.movies.toLocaleString()" in script.text
+    assert "scopeDocuments.textContent = counts.movie_documents.toLocaleString()" in script.text
+    assert "scopePages.textContent = counts.pdf_passages.toLocaleString()" in script.text
+
+
+def test_quick_prompts_cover_general_rag_canonical_deep_and_comparison_paths(
+    client: TestClient,
+) -> None:
+    page = client.get("/")
+
+    assert 'data-question="有沒有好的香港喜劇推薦？">喜劇推薦<' in page.text
+    assert 'data-question="醉拳的導演是誰？"' in page.text
+    assert 'data-question="《富貴逼人》的視覺風格與空間設計？"' in page.text
+    assert 'data-question="比較《醉拳》和《富貴逼人》的喜劇風格。"' in page.text
+
+
 def test_session_cookie_is_signed_secure_http_only_strict_and_path_scoped(
     client: TestClient,
 ) -> None:
@@ -394,7 +480,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
     assert response.json() == {
         "access_mode": "restricted_demo",
         "rag_release_id": "v1.2-demo",
-        "rag_release_manifest_sha256": _RELEASE_MANIFEST_SHA256,
+        "manifest_sha256": _RELEASE_MANIFEST_SHA256,
         "status": "active",
         "embedding_model": "gemini-embedding-2",
         "embedding_dimension": 768,
@@ -634,14 +720,14 @@ def _runtime_environ() -> dict[str, str]:
     return {
         "GOOGLE_CLOUD_PROJECT": "motionexpaiweb",
         "VERTEX_LOCATION": "global",
-        "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_RELEASE_ID": _R2_RELEASE_ID,
         "RAG_RELEASE_MANIFEST_SHA256": _RELEASE_MANIFEST_SHA256,
         "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
         "RAG_EMBEDDING_DIMENSION": "768",
         "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
         "RAG_RELEASE_BUCKET": "private-demo-bucket",
-        "RAG_RELEVANCE_POLICY_SHA256": load_general_relevance_policy().artifact_sha256,
-        "RAG_POSTER_AUTHORITY_SHA256": _POSTER_AUTHORITY_SHA256,
+        "RAG_RELEVANCE_POLICY_SHA256": _R2_RELEVANCE_POLICY_SHA256,
+        "RAG_POSTER_AUTHORITY_SHA256": POSTER_SERVING_AUTHORITY_V2_SHA256,
         "K_REVISION": "hk-movie-rag-demo-00010-abc",
         "RAG_IMAGE_DIGEST": f"sha256:{'1' * 64}",
         "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
@@ -652,11 +738,13 @@ def _runtime_environ() -> dict[str, str]:
     }
 
 
-@pytest.mark.parametrize("configured", [None, "0" * 64])
-def test_demo_settings_require_exact_packaged_relevance_policy_digest(
+@pytest.mark.parametrize(
+    "configured", [None, "0" * 63, "A" * 64, "sha256:" + "0" * 64]
+)
+def test_demo_settings_require_lowercase_relevance_policy_digest_syntax(
     configured: str | None,
 ) -> None:
-    """Breaks if a revision can serve with a missing or unreviewed relevance policy."""
+    """Semantic authority comes from DB; settings still reject malformed identity."""
     environ = _runtime_environ()
     if configured is None:
         environ.pop("RAG_RELEVANCE_POLICY_SHA256")
@@ -685,7 +773,10 @@ def test_demo_settings_require_exact_lowercase_release_manifest_digest(
         DemoSettings.from_env(environ)
 
 
-@pytest.mark.parametrize("configured", [None, "0" * 64, _POSTER_AUTHORITY_SHA256.upper()])
+@pytest.mark.parametrize(
+    "configured",
+    [None, "0" * 63, POSTER_SERVING_AUTHORITY_V2_SHA256.upper(), "sha256:" + "0" * 64],
+)
 def test_demo_settings_require_exact_lowercase_poster_authority_digest(
     configured: str | None,
 ) -> None:
@@ -724,7 +815,38 @@ def test_demo_settings_require_exact_serving_identity(
         DemoSettings.from_env(environ)
 
 
-@pytest.mark.parametrize("configured", [None, "0" * 64, _POSTER_AUTHORITY_SHA256.upper()])
+def test_demo_settings_accept_unique_explicit_r2_revision_suffix() -> None:
+    environ = _runtime_environ()
+    environ["K_REVISION"] = (
+        "hk-movie-rag-demo-00000-r2-abcdef123456-0123456789abcdef"
+    )
+
+    settings = DemoSettings.from_env(environ)
+
+    assert settings.serving_revision == environ["K_REVISION"]
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        "other-service-00000-r2-abcdef123456-0123456789abcdef",
+        "hk-movie-rag-demo-00000-r2-abcdef123456-0123456789abcdef-",
+        "hk-movie-rag-demo-00000-r2-ABCDEF123456-0123456789abcdef",
+        "hk-movie-rag-demo-" + "a" * 46,
+    ],
+)
+def test_demo_settings_reject_non_scoped_or_unbounded_revision(revision: str) -> None:
+    environ = _runtime_environ()
+    environ["K_REVISION"] = revision
+
+    with pytest.raises(DemoConfigurationError, match="serving identity"):
+        DemoSettings.from_env(environ)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [None, "0" * 63, POSTER_SERVING_AUTHORITY_V2_SHA256.upper()],
+)
 def test_invalid_poster_authority_refuses_lifespan_before_external_factories(
     monkeypatch: pytest.MonkeyPatch,
     configured: str | None,
@@ -761,7 +883,7 @@ def test_invalid_poster_authority_refuses_lifespan_before_external_factories(
         "VertexGenerationClient",
         lambda *_args: calls.append("generation") or object(),
     )
-    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args, **_kwargs: object())
 
     application = create_app(environ=environ)
     with (
@@ -773,32 +895,187 @@ def test_invalid_poster_authority_refuses_lifespan_before_external_factories(
     assert calls == []
 
 
-def test_tampered_packaged_authority_refuses_lifespan_before_database_pool(
+def test_tampered_packaged_authority_closes_bound_pool_before_remote_clients(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Breaks if a configured digest can self-approve a changed packaged authority."""
+    """Packaged bytes are checked only after the persisted release selects them."""
     calls: list[str] = []
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    class ContractRepository(FakeRepository):
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+            calls.append("query_ready_contract")
+            assert release_id == _R2_RELEASE_ID
+            return _r2_release_contract()
+
     monkeypatch.setattr(
         demo_api,
         "load_poster_serving_authority",
-        lambda: (_ for _ in ()).throw(PosterAuthorityError("tampered-secret-detail")),
-        raising=False,
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            PosterAuthorityError("tampered-secret-detail")
+        ),
     )
     monkeypatch.setattr(
         demo_api,
         "create_db_pool",
-        lambda *_args: calls.append("db_pool") or object(),
+        lambda *_args: calls.append("db_pool") or Pool(),
+    )
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: ContractRepository()),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
     )
 
-    application = create_app(environ=_runtime_environ())
-    with (
-        pytest.raises(DemoConfigurationError, match="poster authority") as raised,
-        TestClient(application, base_url="https://testserver"),
-    ):
-        pass
+    with pytest.raises(RagDatabaseError, match="runtime service startup failed") as raised:
+        demo_api._runtime_services(_runtime_environ())
 
-    assert calls == []
+    assert calls == ["db_pool", "query_ready_contract", "pool_close"]
     assert "tampered-secret-detail" not in str(raised.value)
+
+
+def test_r2_runtime_binds_persisted_contract_before_authorities_or_remote_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if R2 startup trusts env-only policy/poster identities."""
+    calls: list[str] = []
+    contract = _r2_release_contract()
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    class ContractRepository(FakeRepository):
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+            calls.append("query_ready_contract")
+            assert release_id == _R2_RELEASE_ID
+            return contract
+
+    real_policy_loader = load_general_relevance_policy
+    real_poster_loader = demo_api.load_poster_serving_authority
+
+    def policy_loader(release_id: str, digest: str) -> object:
+        calls.append("policy")
+        assert (release_id, digest) == (
+            _R2_RELEASE_ID,
+            _R2_RELEVANCE_POLICY_SHA256,
+        )
+        return real_policy_loader(release_id, digest)
+
+    def poster_loader(
+        release_id: str,
+        digest: str,
+        *,
+        contract: RagReleaseContract,
+    ) -> object:
+        calls.append("poster_authority")
+        assert contract == _r2_release_contract()
+        return real_poster_loader(release_id, digest, contract=contract)
+
+    query_arguments: dict[str, object] = {}
+
+    def query_service(*args: object, **kwargs: object) -> FakeQueryService:
+        calls.append("query_service")
+        query_arguments["args"] = args
+        query_arguments["kwargs"] = kwargs
+        return FakeQueryService()
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: ContractRepository()),
+    )
+    monkeypatch.setattr(
+        demo_api, "load_general_relevance_policy", policy_loader, raising=False
+    )
+    monkeypatch.setattr(demo_api, "load_poster_serving_authority", poster_loader)
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: calls.append("generation") or object(),
+    )
+    monkeypatch.setattr(demo_api, "QueryService", query_service)
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+
+    services = demo_api._runtime_services(_runtime_environ())
+
+    assert calls == [
+        "query_ready_contract",
+        "policy",
+        "poster_authority",
+        "embedding",
+        "generation",
+        "query_service",
+        "gcs",
+    ]
+    assert query_arguments["kwargs"] == {
+        "expected_relevance_policy_sha256": _R2_RELEVANCE_POLICY_SHA256
+    }
+    services.closeable.close()
+    assert calls[-1] == "pool_close"
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ("RAG_RELEVANCE_POLICY_SHA256", "RAG_POSTER_AUTHORITY_SHA256"),
+)
+def test_well_formed_env_authority_drift_fails_after_db_binding_before_remotes(
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+) -> None:
+    calls: list[str] = []
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: FakeRepository()),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+    environ = _runtime_environ()
+    environ[field_name] = "0" * 64
+
+    with pytest.raises(RagDatabaseError, match="runtime service startup failed"):
+        demo_api._runtime_services(environ)
+
+    assert calls == ["pool_close"]
 
 
 def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
@@ -829,7 +1106,9 @@ def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
     )
     monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
     monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
-    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(
+        demo_api, "QueryService", lambda *_args, **_kwargs: query_service
+    )
     monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
 
     application = create_app(environ=_runtime_environ())
@@ -860,13 +1139,9 @@ def test_runtime_verifies_selected_release_before_vertex_or_gcs_construction(
             calls.append("pool_close")
 
     class OrderedRepository(FakeRepository):
-        def assert_query_ready(self, release_id: str) -> None:
-            calls.append("assert_query_ready")
-            super().assert_query_ready(release_id)
-
-        def release_state(self, release_id: str) -> ReleaseState:
-            calls.append("release_state")
-            return super().release_state(release_id)
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+            calls.append("query_ready_contract")
+            return super().query_ready_contract(release_id)
 
     pool = Pool()
     repository = OrderedRepository()
@@ -890,7 +1165,7 @@ def test_runtime_verifies_selected_release_before_vertex_or_gcs_construction(
     monkeypatch.setattr(
         demo_api,
         "QueryService",
-        lambda *_args: calls.append("query_service") or FakeQueryService(),
+        lambda *_args, **_kwargs: calls.append("query_service") or FakeQueryService(),
     )
     monkeypatch.setattr(
         demo_api.storage,
@@ -901,8 +1176,7 @@ def test_runtime_verifies_selected_release_before_vertex_or_gcs_construction(
     services = demo_api._runtime_services(_runtime_environ())
 
     assert calls == [
-        "assert_query_ready",
-        "release_state",
+        "query_ready_contract",
         "embedding",
         "generation",
         "query_service",
@@ -914,18 +1188,22 @@ def test_runtime_verifies_selected_release_before_vertex_or_gcs_construction(
 
 
 @pytest.mark.parametrize(
-    ("manifest_sha256", "embedding_model", "embedding_dimension"),
+    ("field_name", "value"),
     (
-        ("cd" * 32, "gemini-embedding-2", 768),
-        (_RELEASE_MANIFEST_SHA256, "other-model", 768),
-        (_RELEASE_MANIFEST_SHA256, "gemini-embedding-2", 1024),
+        ("rag_release_id", "v1.2-other"),
+        ("manifest_sha256", "cd" * 32),
+        ("embedding_model", "other-model"),
+        ("embedding_dimension", 1024),
+        ("generation_model", "other-generator"),
+        ("access_mode", "public"),
+        ("relevance_policy_sha256", "0" * 64),
+        ("poster_authority_sha256", "1" * 64),
     ),
 )
 def test_runtime_release_identity_mismatch_closes_pool_once_before_remote_clients(
     monkeypatch: pytest.MonkeyPatch,
-    manifest_sha256: str,
-    embedding_model: str,
-    embedding_dimension: int,
+    field_name: str,
+    value: object,
 ) -> None:
     calls: list[str] = []
 
@@ -937,15 +1215,9 @@ def test_runtime_release_identity_mismatch_closes_pool_once_before_remote_client
             self.close_calls += 1
 
     class MismatchedRepository(FakeRepository):
-        def release_state(self, release_id: str) -> ReleaseState:
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
             del release_id
-            return ReleaseState(
-                "active",
-                embedding_model,
-                embedding_dimension,
-                4670,
-                manifest_sha256,
-            )
+            return _r2_release_contract(**{field_name: value})
 
     pool = Pool()
     monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)

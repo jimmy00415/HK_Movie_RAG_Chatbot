@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -864,17 +865,14 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
     assert first["mode"] == "plan"
     assert first["project_id"] == "motionexpaiweb"
     assert first["region"] == "us-central1"
-    assert first["release_id"] == "v1.2-demo"
-    assert first["bundle_counts"] == {
-        "movies": 4658,
-        "poster_rows": 4658,
-        "primary_poster_rows": 4658,
-        "approved_poster_objects": 4545,
-        "unavailable_poster_rows": 113,
-        "documents": 2,
-        "pdf_passages": 6,
-        "embedding_dimension": 768,
+    assert first["inputs"] == {
+        "rag_config_path": "config/rag_demo_r2.yaml",
+        "document_source_root": "",
+        "reuse_from_release_id": "v1.2-demo",
     }
+    assert first["release_authority"] == "verify-rag-bundle JSON"
+    assert "release_id" not in first
+    assert "bundle_counts" not in first
     assert first["poster_upload"] == {
         "count": 4545,
         "content_type": "image/webp",
@@ -882,7 +880,7 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "public": False,
     }
     assert first["bundle_upload"] == {
-        "destination_prefix": "rag/v1.2-demo-mvp1/",
+        "destination_prefix": "[FROM_VERIFIED_RELEASE]",
         "immutable_create_only": True,
     }
     assert first["image_template"] == (
@@ -896,10 +894,15 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "build_image",
         "deploy_ingest_job",
         "execute_and_wait_ingest_job",
-        "require_zero_embedded_and_4664_skipped",
+        "require_4658_reusable_and_12_new_final_state",
+        "execute_and_wait_active_noop_rerun",
         "deploy_poster_verify_job",
         "execute_and_wait_poster_verify_job",
-        "deploy_access_gated_service",
+        "deploy_zero_traffic_tagged_candidate",
+        "authenticated_candidate_smoke",
+        "conditional_promotion",
+        "authenticated_stable_smoke",
+        "conditional_tag_cleanup",
         "emit_redacted_result",
     ]
     assert first["cloud_run_job"] == "hk-movie-rag-ingest"
@@ -943,7 +946,7 @@ def test_deploy_rejects_untracked_provenance_but_ignores_gitignored_outputs(
     script_dir.mkdir(parents=True)
     shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
     (repo / "config").mkdir()
-    (repo / "config" / "rag_demo.yaml").write_text("fixture: true\n", encoding="utf-8")
+    (repo / "config" / "rag_demo_r2.yaml").write_text("fixture: true\n", encoding="utf-8")
     source = repo / "source"
     source.mkdir()
     (source / ".gitkeep").write_text("", encoding="utf-8")
@@ -1095,7 +1098,9 @@ def _session_cookie_jar(
 class _SmokeHandler(BaseHTTPRequestHandler):
     access_code = "top-secret-never-print"
     session_token = "opaque-session-token-never-print"
-    serving_revision = "hk-movie-rag-demo-00010-abc"
+    serving_revision = (
+        "hk-movie-rag-demo-00000-r2-abcdef123456-0123456789abcdef"
+    )
     image_digest = f"sha256:{'1' * 64}"
     unavailable_movie_id = "1970_MTXD_001"
     extra_recommendation: ClassVar[str | None] = None
@@ -1103,6 +1108,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     person_followup_overlap: ClassVar[bool] = False
     person_genre_mismatch: ClassVar[bool] = False
     comedy_non_exact_genre: ClassVar[bool] = False
+    comedy_without_returned_poster: ClassVar[bool] = False
     followup_non_exact_genre: ClassVar[bool] = False
     person_non_exact_genre: ClassVar[bool] = False
     metadata_answer_missing_year: ClassVar[bool] = False
@@ -1390,6 +1396,15 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._recommendations(movies)
                 return
             if "推薦三部喜劇" in question:
+                if self.comedy_without_returned_poster:
+                    self._recommendations(
+                        [
+                            ("COMEDY_NULL_001", "喜劇", "S", None),
+                            ("COMEDY_NULL_002", "喜劇 / 動作", "A", None),
+                            ("COMEDY_NULL_003", "喜劇", "B", None),
+                        ]
+                    )
+                    return
                 self._recommendations(
                     [
                         (
@@ -2249,6 +2264,261 @@ def test_live_smoke_binds_r2_config_to_verified_manifest_and_dynamic_counts() ->
             expected_image_digest=_SmokeHandler.image_digest,
             authorities=authorities,
         )
+
+
+def _verified_r2_smoke_bundle(module: Any) -> object:
+    from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
+
+    documents = (
+        {
+            "movie_id": "1978_ZQ_001",
+            "document_id": "drunken-master-deep-analysis-v1",
+            "source_filename": "S 級港⽚-醉拳.pdf",
+            "source_sha256": (
+                "ab27baf8e22ceb63a476b65dbfb02951a63a9e9bf39d96a47cd8e3f9fd314a75"
+            ),
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+            "page_count": 3,
+        },
+        {
+            "movie_id": "1982_ZJPD_001",
+            "document_id": "aces-go-places-deep-analysis-v1",
+            "source_filename": "S 級港⽚-最佳拍檔.pdf",
+            "source_sha256": (
+                "69fa1ad28916c043689ef4fe826cde816c05a3b254e5a0372d1a57ca2ce63bce"
+            ),
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+            "page_count": 3,
+        },
+        {
+            "movie_id": "1987_FGBR_001",
+            "document_id": "its-a-mad-mad-mad-world-deep-analysis-v1",
+            "source_filename": "S級港片-富貴逼人.pdf",
+            "source_sha256": (
+                "5aef7f8684bc0d91d77ffb6d7f89cb323358e2804ef8eaacbc0a02cfeb3d3df4"
+            ),
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+            "page_count": 6,
+        },
+    )
+    movie_ids = (
+        "1978_ZQ_001",
+        "1982_ZJPD_001",
+        "1987_FGBR_001",
+        "1970_MTXD_001",
+        *(f"R2_FIXTURE_{index:04d}" for index in range(4654)),
+    )
+    unavailable_ids = {"1970_MTXD_001", *movie_ids[-112:]}
+    records: list[dict[str, object]] = []
+    for index, movie_id in enumerate(movie_ids):
+        metadata_body = f"movie_id: {movie_id}"
+        records.extend(
+            (
+                {
+                    "record_kind": "facet",
+                    "movie_id": movie_id,
+                    "pilot_movie": index < 24,
+                },
+                {
+                    "record_kind": "passage",
+                    "passage_kind": "metadata",
+                    "passage_id": f"metadata:{movie_id}",
+                    "movie_id": movie_id,
+                    "document_id": "",
+                    "page_number": 0,
+                    "body": metadata_body,
+                    "content_sha256": hashlib.sha256(
+                        metadata_body.encode("utf-8")
+                    ).hexdigest(),
+                },
+                {
+                    "record_kind": "poster",
+                    "movie_id": movie_id,
+                    "is_primary": True,
+                    "quality_status": (
+                        "missing" if movie_id in unavailable_ids else "machine_passed"
+                    ),
+                    "rights_status": "unknown",
+                    **(
+                        {}
+                        if movie_id in unavailable_ids
+                        else {
+                            "derived_content_sha256": hashlib.sha256(
+                                movie_id.encode("utf-8")
+                            ).hexdigest(),
+                            "derived_byte_length": 12,
+                            "derived_mime_type": "image/webp",
+                        }
+                    ),
+                },
+            )
+        )
+    for document in documents:
+        records.append({"record_kind": "document", **document})
+        for page_number in range(1, int(document["page_count"]) + 1):
+            body = f"{document['document_id']} page {page_number}"
+            records.append(
+                {
+                    "record_kind": "passage",
+                    "passage_kind": "pdf",
+                    "passage_id": (
+                        f"pdf:{document['document_id']}:p{page_number}"
+                    ),
+                    "movie_id": document["movie_id"],
+                    "document_id": document["document_id"],
+                    "page_number": page_number,
+                    "body": body,
+                    "content_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                }
+            )
+
+    contract = RagReleaseContract(
+        schema_version="1.2",
+        rag_release_id="v1.2-demo-r2",
+        parent_release_manifest_sha256=(
+            "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+        ),
+        manifest_sha256="c" * 64,
+        bundle_sha256="d" * 64,
+        derived_inventory_sha256=(
+            "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+        ),
+        counts=RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=54_540,
+            metadata_passages=4658,
+            documents=3,
+            pdf_passages=12,
+        ),
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        text_extraction_profile="cjk-layout-v1",
+        document_embedding_profile="vertex-title-text-v1",
+        relevance_policy_sha256=(
+            "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+        ),
+        poster_authority_sha256=(
+            "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
+        ),
+        access_mode="restricted_demo",
+    )
+
+    class Bundle:
+        def __init__(self) -> None:
+            self.contract = contract
+            self._records = records
+
+        def iter_records(self) -> Iterator[dict[str, object]]:
+            return iter(self._records)
+
+    return Bundle()
+
+
+def test_live_smoke_accepts_only_the_exact_r2_contract_and_document_authorities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if a valid-but-different child or PDF binding can reach promotion."""
+    module_spec = importlib.util.spec_from_file_location("exact_r2_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    bundle = _verified_r2_smoke_bundle(module)
+    monkeypatch.setattr(module, "verify_rag_bundle", lambda _path: bundle)
+    policy_calls: list[tuple[str, str]] = []
+    poster_calls: list[tuple[str, str, object]] = []
+    real_policy_loader = module.load_general_relevance_policy
+    real_poster_loader = module.load_poster_serving_authority
+
+    def policy_loader(release_id: str, digest: str) -> object:
+        policy_calls.append((release_id, digest))
+        return real_policy_loader(release_id, digest)
+
+    def poster_loader(
+        release_id: str, digest: str, *, contract: object
+    ) -> object:
+        poster_calls.append((release_id, digest, contract))
+        return real_poster_loader(release_id, digest, contract=contract)
+
+    monkeypatch.setattr(module, "load_general_relevance_policy", policy_loader)
+    monkeypatch.setattr(module, "load_poster_serving_authority", poster_loader)
+
+    authorities = module._load_smoke_authorities(Path("verified-r2.json"))
+
+    assert authorities.release_id == "v1.2-demo-r2"
+    assert authorities.counts == {
+        "movies": 4658,
+        "media_assets": 4658,
+        "metadata_passages": 4658,
+        "movie_documents": 3,
+        "pdf_passages": 12,
+        "embeddings": 4670,
+    }
+    assert authorities.citation_authorities[
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p5"
+    ] == module._CitationAuthority(
+        "1987_FGBR_001", "pdf_page", 5, "S級港片-富貴逼人.pdf"
+    )
+    assert policy_calls == [
+        (
+            "v1.2-demo-r2",
+            "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba",
+        )
+    ]
+    assert poster_calls == [
+        (
+            "v1.2-demo-r2",
+            "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed",
+            bundle.contract,
+        )
+    ]
+    fgbr_cases = {
+        str(case["case_id"]): case
+        for case in authorities.deep_cases
+        if case["case_id"] in {"fgbr-visual-p1", "fgbr-sound-followup-p5"}
+    }
+    assert fgbr_cases["fgbr-visual-p1"]["required_citation_ids"] == [
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1"
+    ]
+    assert fgbr_cases["fgbr-sound-followup-p5"]["history"] == [
+        {
+            "answer": "《富貴逼人》的視覺與空間分析集中在第一頁。",
+            "movie_ids": ["1987_FGBR_001"],
+            "question": "《富貴逼人》的視覺風格與空間設計？",
+        }
+    ]
+    assert fgbr_cases["fgbr-sound-followup-p5"]["required_citation_ids"] == [
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p5"
+    ]
+
+    bundle.contract = replace(bundle.contract, schema_version="1.1")
+    with pytest.raises(module.SmokeFailure, match="verified release authorities"):
+        module._load_smoke_authorities(Path("wrong-schema.json"))
+
+    bundle.contract = replace(bundle.contract, schema_version="1.2")
+    fgbr_document = next(
+        record
+        for record in bundle._records
+        if record.get("record_kind") == "document"
+        and record.get("movie_id") == "1987_FGBR_001"
+    )
+    fgbr_document["source_filename"] = "substituted-secret-document.pdf"
+    with pytest.raises(module.SmokeFailure, match="verified release authorities") as exc:
+        module._load_smoke_authorities(Path("wrong-document.json"))
+    assert "substituted-secret-document" not in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -3493,6 +3763,10 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
         ("person_followup_overlap", "person history follow-up contract failed"),
         ("person_genre_mismatch", "person and genre recommendation contract failed"),
         ("comedy_non_exact_genre", "comedy recommendation contract failed"),
+        (
+            "comedy_without_returned_poster",
+            "comedy recommendation contract failed",
+        ),
         ("followup_non_exact_genre", "history follow-up contract failed"),
         ("person_non_exact_genre", "person and genre recommendation contract failed"),
         ("metadata_answer_missing_year", "known metadata answer contract failed"),

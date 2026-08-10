@@ -516,11 +516,14 @@ def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
     def fake_repository() -> Iterator[_Repository]:
         yield _Repository([row])
 
+    @contextmanager
+    def fake_verified_source(_manifest: str, *, project_id: str) -> Iterator[_VerifiedBundle]:
+        assert project_id == "motionexpaiweb"
+        yield _VerifiedBundle(_r2_contract())
+
     monkeypatch.setattr(cli, "_repository_from_env", fake_repository)
     monkeypatch.setattr(cli, "GcsPosterFleetStorage", lambda: _Storage({str(row["derived_object_uri"]): body}))
-    monkeypatch.setattr(
-        cli, "verify_rag_bundle", lambda _path: _VerifiedBundle(_r2_contract())
-    )
+    monkeypatch.setattr(cli, "verified_bundle_source", fake_verified_source)
     monkeypatch.setattr(
         sys,
         "argv",

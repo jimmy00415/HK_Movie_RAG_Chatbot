@@ -14,6 +14,9 @@ const chatStatus = document.querySelector("#chat-status");
 const chatError = document.querySelector("#chat-error");
 const conversation = document.querySelector("#conversation");
 const releaseSummary = document.querySelector("#release-summary");
+const scopeMovies = document.querySelector("#scope-movies");
+const scopeDocuments = document.querySelector("#scope-documents");
+const scopePages = document.querySelector("#scope-pages");
 const POSTER_RETRY_DELAYS_MS = [200, 500];
 let successfulHistory = [];
 
@@ -52,6 +55,9 @@ async function loadConfig() {
   const config = await requestJson("/api/config");
   const counts = config.counts;
   releaseSummary.textContent = `${counts.movies.toLocaleString()} 部電影 · ${counts.movie_documents} 份深度文檔 · ${config.embedding_dimension}D`;
+  scopeMovies.textContent = counts.movies.toLocaleString();
+  scopeDocuments.textContent = counts.movie_documents.toLocaleString();
+  scopePages.textContent = counts.pdf_passages.toLocaleString();
   return config;
 }
 
