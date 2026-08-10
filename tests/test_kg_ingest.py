@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
+import subprocess
 import sys
+import traceback
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -198,6 +201,22 @@ def _set_release_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RAG_RELEASE_BUCKET", "release-bucket")
 
 
+def _rebound_authority_bytes(
+    projection: VerifiedGraphProjection, updates: Mapping[str, object]
+) -> bytes:
+    manifest = copy.deepcopy(dict(projection.manifest))
+    manifest.update(updates)
+    digest_input = {key: value for key, value in manifest.items() if key != "projection_digest"}
+    manifest["projection_digest"] = sha256_hex(
+        "hk-movie-kg/projection/v1", canonical_json_bytes(digest_input)
+    )
+    return canonical_json_bytes(manifest) + b"\n"
+
+
+def _rendered_exception(raised: pytest.ExceptionInfo[BaseException]) -> str:
+    return "".join(traceback.format_exception(raised.type, raised.value, raised.tb))
+
+
 def test_local_source_is_authority_verified_and_independent_of_bucket_env(
     monkeypatch: pytest.MonkeyPatch,
     projection: VerifiedGraphProjection,
@@ -226,6 +245,64 @@ def test_packaged_authority_rejects_identity_or_aggregate_digest_drift(
 
     with pytest.raises(GraphIngestionError):
         load_packaged_graph_authority(path)
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"schema_version": "9.9"},
+        {"unexpected_authority_field": True},
+    ],
+)
+def test_packaged_authority_rejects_schema_drift_even_with_rebound_digest(
+    updates: Mapping[str, object],
+    tmp_path: Path,
+    projection: VerifiedGraphProjection,
+) -> None:
+    path = tmp_path / "authority.json"
+    path.write_bytes(_rebound_authority_bytes(projection, updates))
+
+    with pytest.raises(GraphIngestionError):
+        load_packaged_graph_authority(path)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["normalization_policy_sha256", "recommendation_policy_sha256"],
+)
+def test_packaged_authority_rejects_packaged_policy_hash_drift(
+    field: str,
+    tmp_path: Path,
+    projection: VerifiedGraphProjection,
+) -> None:
+    path = tmp_path / "authority.json"
+    path.write_bytes(_rebound_authority_bytes(projection, {field: "0" * 64}))
+
+    with pytest.raises(GraphIngestionError):
+        load_packaged_graph_authority(path)
+
+
+@pytest.mark.parametrize(
+    "loader_name",
+    ["load_graph_normalization_policy_bytes", "load_graph_recommendation_policy_bytes"],
+)
+def test_packaged_authority_requires_packaged_policy_semantic_validation(
+    loader_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    projection: VerifiedGraphProjection,
+) -> None:
+    import hk_movie_rag.kg_ingest as module
+
+    def reject_semantics(raw: bytes) -> None:
+        assert raw
+        raise ValueError("C:\\secret\\invalid-policy.json")
+
+    monkeypatch.setattr(module, loader_name, reject_semantics, raising=False)
+
+    with pytest.raises(GraphIngestionError) as raised:
+        load_packaged_graph_authority(projection.manifest_path)
+
+    assert "secret" not in _rendered_exception(raised)
 
 
 def test_local_source_rejects_authority_drift_missing_artifact_and_symlink_escape(
@@ -340,6 +417,75 @@ def test_remote_source_rejects_every_noncanonical_uri_before_storage(
     assert storage.requested == []
 
 
+@pytest.mark.parametrize(
+    "configured_bucket",
+    [
+        "user@release-bucket",
+        "release-bucket:443",
+        "release-bucket?query",
+        "release-bucket#fragment",
+        "release%2Fbucket",
+        "release/bucket",
+        "release\\bucket",
+        "release-bucket/",
+        "release-bucket//",
+        "/release-bucket",
+        "release-bucket\\",
+        "release..bucket",
+        "release-bucket-",
+    ],
+)
+def test_remote_source_rejects_noncanonical_configured_bucket_before_storage(
+    configured_bucket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    authority: Path,
+) -> None:
+    calls: list[str] = []
+
+    class RecordingStorage:
+        def bucket(self, name: str) -> FakeBucket:
+            calls.append(name)
+            raise RuntimeError("storage must not be reached")
+
+    monkeypatch.setenv("RAG_RELEASE_BUCKET", configured_bucket)
+    source = f"gs://{configured_bucket}/{MANIFEST_OBJECT}"
+
+    with (
+        pytest.raises(GraphIngestionError),
+        verified_graph_projection_source(
+            source, project_id="motionexpaiweb", storage_client=RecordingStorage()
+        ),
+    ):
+        pass
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "configured_bucket",
+    [
+        "release-bucket",
+        "release--bucket",
+        "motionexpaiweb-880586285913-hk-movie-rag-release",
+    ],
+)
+def test_remote_source_preserves_canonical_configured_buckets(
+    configured_bucket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    monkeypatch.setenv("RAG_RELEASE_BUCKET", configured_bucket)
+    storage = FakeStorage(_remote_objects(projection), bucket_name=configured_bucket)
+
+    with verified_graph_projection_source(
+        f"gs://{configured_bucket}/{MANIFEST_OBJECT}",
+        project_id="motionexpaiweb",
+        storage_client=storage,
+    ) as verified:
+        assert verified.projection_digest == projection.projection_digest
+
+
 def test_remote_source_requires_configured_bucket_but_local_does_not(
     monkeypatch: pytest.MonkeyPatch,
     projection: VerifiedGraphProjection,
@@ -383,6 +529,8 @@ def test_remote_storage_client_failure_is_bounded_and_redacted(
 
     assert str(raised.value) == "remote graph storage is unavailable"
     assert "secret" not in str(raised.value)
+    assert "credential=raw" not in _rendered_exception(raised)
+    assert raised.value.__cause__ is None
 
 
 def test_remote_manifest_authority_is_compared_before_artifacts(
@@ -509,57 +657,24 @@ def _rebound_remote(
     return manifest_bytes, objects
 
 
-@pytest.mark.parametrize("damage", ["bytes", "row_count", "counts", "order", "field"])
-def test_every_downloaded_artifact_is_reverified_for_bytes_rows_counts_order_and_fields(
-    damage: str,
+@pytest.mark.parametrize("artifact_name", ARTIFACT_NAMES)
+def test_each_remote_artifact_rejects_metadata_size_before_download(
+    artifact_name: str,
     monkeypatch: pytest.MonkeyPatch,
     projection: VerifiedGraphProjection,
     authority: Path,
 ) -> None:
     _set_release_bucket(monkeypatch)
-    root = projection.manifest_path.parent
-    name = "kg_aliases.jsonl"
-    original = (root / name).read_bytes()
-    if damage == "bytes":
-        manifest_bytes = projection.manifest_bytes
-        objects = _remote_objects(projection)
-        objects[f"graph/v1.2-kg1/{name}"] = b"X" + original[1:]
-    elif damage == "row_count":
-
-        def mutate_rows(manifest: dict[str, object]) -> None:
-            artifacts = manifest["artifacts"]
-            assert isinstance(artifacts, list) and isinstance(artifacts[0], dict)
-            artifacts[0]["row_count"] = int(artifacts[0]["row_count"]) + 1
-
-        manifest_bytes, objects = _rebound_remote(projection, manifest_mutator=mutate_rows)
-    elif damage == "counts":
-
-        def mutate_counts(manifest: dict[str, object]) -> None:
-            counts = manifest["expected_counts"]
-            assert isinstance(counts, dict) and isinstance(counts["aliases"], dict)
-            counts["aliases"]["total"] = int(counts["aliases"]["total"]) + 1
-
-        manifest_bytes, objects = _rebound_remote(projection, manifest_mutator=mutate_counts)
-    else:
-        records = [json.loads(line) for line in original.splitlines()]
-        if damage == "order":
-            records = list(reversed(records))
-        else:
-            records[0].pop("alias_id")
-        damaged_bytes = b"".join(canonical_json_bytes(record) + b"\n" for record in records)
-        manifest_bytes, objects = _rebound_remote(
-            projection, artifact_name=name, artifact_bytes=damaged_bytes
-        )
-    authority.write_bytes(manifest_bytes)
+    objects = _remote_objects(projection)
     storage = FakeStorage(objects)
-    if damage == "bytes":
-        expected_size = len(original)
-        storage.blob_overrides[f"graph/v1.2-kg1/{name}"] = FakeBlob(
-            f"graph/v1.2-kg1/{name}",
-            objects[f"graph/v1.2-kg1/{name}"],
-            storage.destinations,
-            size=expected_size,
-        )
+    object_name = f"graph/v1.2-kg1/{artifact_name}"
+    blob = FakeBlob(
+        object_name,
+        objects[object_name],
+        storage.destinations,
+        size=len(objects[object_name]) + 1,
+    )
+    storage.blob_overrides[object_name] = blob
 
     with (
         pytest.raises(GraphIngestionError),
@@ -571,6 +686,143 @@ def test_every_downloaded_artifact_is_reverified_for_bytes_rows_counts_order_and
     ):
         pass
 
+    expected_order = [MANIFEST_OBJECT, *(f"graph/v1.2-kg1/{name}" for name in ARTIFACT_NAMES)]
+    assert storage.requested == expected_order[: expected_order.index(object_name) + 1]
+    assert blob.preconditions == []
+    assert all(not path.exists() for path in storage.destinations)
+
+
+@pytest.mark.parametrize("artifact_name", ARTIFACT_NAMES)
+def test_each_remote_artifact_rejects_content_hash_before_final_verification(
+    artifact_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    import hk_movie_rag.kg_ingest as module
+
+    _set_release_bucket(monkeypatch)
+    objects = _remote_objects(projection)
+    object_name = f"graph/v1.2-kg1/{artifact_name}"
+    original = objects[object_name]
+    objects[object_name] = b"X" + original[1:]
+    storage = FakeStorage(objects)
+    verifier_calls = 0
+
+    def forbidden_verifier(*args: object, **kwargs: object) -> VerifiedGraphProjection:
+        nonlocal verifier_calls
+        del args, kwargs
+        verifier_calls += 1
+        raise AssertionError("final verifier must not run after a hash failure")
+
+    monkeypatch.setattr(module, "verify_graph_projection", forbidden_verifier)
+
+    with (
+        pytest.raises(GraphIngestionError),
+        verified_graph_projection_source(
+            "gs://release-bucket/graph/v1.2-kg1/kg_projection_manifest.json",
+            project_id="motionexpaiweb",
+            storage_client=storage,
+        ),
+    ):
+        pass
+
+    target_blob = storage.blob_overrides[object_name]
+    assert target_blob.preconditions == [7]
+    assert verifier_calls == 0
+    assert all(not path.exists() for path in storage.destinations)
+
+
+@pytest.mark.parametrize("artifact_name", ARTIFACT_NAMES)
+@pytest.mark.parametrize("damage", ["row_count", "counts", "order", "field"])
+def test_each_remote_artifact_reaches_final_verifier_for_governed_damage(
+    artifact_name: str,
+    damage: str,
+    monkeypatch: pytest.MonkeyPatch,
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    import hk_movie_rag.kg_ingest as module
+
+    _set_release_bucket(monkeypatch)
+    section_name = {
+        "kg_aliases.jsonl": "aliases",
+        "kg_edges.jsonl": "edges",
+        "kg_entities.jsonl": "entities",
+    }[artifact_name]
+
+    if damage in {"row_count", "counts"}:
+
+        def mutate_manifest(manifest: dict[str, object]) -> None:
+            counts = manifest["expected_counts"]
+            artifacts = manifest["artifacts"]
+            assert isinstance(counts, dict) and isinstance(artifacts, list)
+            section = counts[section_name]
+            binding = next(
+                item
+                for item in artifacts
+                if isinstance(item, dict) and item.get("path") == artifact_name
+            )
+            assert isinstance(section, dict)
+            detail_keys = [key for key in section if key != "total"]
+            if damage == "row_count":
+                detail = detail_keys[0]
+                section[detail] = int(section[detail]) + 1
+                section["total"] = int(section["total"]) + 1
+                binding["row_count"] = int(binding["row_count"]) + 1
+            else:
+                donor = next(key for key in detail_keys if int(section[key]) > 0)
+                recipient = next(key for key in detail_keys if key != donor)
+                section[donor] = int(section[donor]) - 1
+                section[recipient] = int(section[recipient]) + 1
+
+        manifest_bytes, objects = _rebound_remote(projection, manifest_mutator=mutate_manifest)
+    else:
+        original = (projection.manifest_path.parent / artifact_name).read_bytes()
+        records = [json.loads(line) for line in original.splitlines()]
+        if damage == "order":
+            records.reverse()
+        else:
+            identity_field = {
+                "kg_aliases.jsonl": "alias_id",
+                "kg_edges.jsonl": "edge_id",
+                "kg_entities.jsonl": "entity_id",
+            }[artifact_name]
+            records[0].pop(identity_field)
+        damaged_bytes = b"".join(canonical_json_bytes(record) + b"\n" for record in records)
+        manifest_bytes, objects = _rebound_remote(
+            projection, artifact_name=artifact_name, artifact_bytes=damaged_bytes
+        )
+
+    authority.write_bytes(manifest_bytes)
+    storage = FakeStorage(objects)
+    verifier_calls: list[Path] = []
+
+    def recording_verifier(
+        manifest_path: Path, *, expected_authority_path: Path
+    ) -> VerifiedGraphProjection:
+        verifier_calls.append(manifest_path)
+        return verify_graph_projection(
+            manifest_path, expected_authority_path=expected_authority_path
+        )
+
+    monkeypatch.setattr(module, "verify_graph_projection", recording_verifier)
+
+    with (
+        pytest.raises(GraphIngestionError),
+        verified_graph_projection_source(
+            "gs://release-bucket/graph/v1.2-kg1/kg_projection_manifest.json",
+            project_id="motionexpaiweb",
+            storage_client=storage,
+        ),
+    ):
+        pass
+
+    assert len(verifier_calls) == 1
+    assert storage.requested == [
+        MANIFEST_OBJECT,
+        *(f"graph/v1.2-kg1/{name}" for name in ARTIFACT_NAMES),
+    ]
     assert all(not path.exists() for path in storage.destinations)
 
 
@@ -713,6 +965,29 @@ def test_missing_supplied_artifact_binding_is_controlled_before_database(
     assert repository.calls == []
 
 
+def test_arbitrary_supplied_binding_exception_is_controlled_without_path_traceback(
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    class ExplodingPath:
+        def resolve(self, *, strict: bool) -> Path:
+            assert strict is True
+            raise RuntimeError("C:\\secret\\binding\\kg_entities.jsonl")
+
+    repository = FakeRepository(projection)
+    forged = replace(projection, entities_path=ExplodingPath())  # type: ignore[arg-type]
+
+    with pytest.raises(GraphIngestionError) as raised:
+        ingest_graph_projection(forged, repository, packaged_authority=authority, run_id="run-1")
+
+    rendered = _rendered_exception(raised)
+    assert str(raised.value) == "supplied graph projection binding is inconsistent"
+    assert "secret" not in rendered
+    assert "kg_entities.jsonl" not in rendered
+    assert raised.value.__cause__ is None
+    assert repository.calls == []
+
+
 def test_active_identical_replay_still_uses_full_load_and_receipt_confirmation(
     projection: VerifiedGraphProjection,
     authority: Path,
@@ -751,6 +1026,11 @@ def test_load_failure_is_recorded_once_with_bounded_code_and_primary_error_is_re
     ]
     assert repository.failure_codes == ["UNEXPECTED_RUNTIME_ERROR"]
     assert str(raised.value) == "graph projection ingestion failed"
+    rendered = _rendered_exception(raised)
+    assert "postgresql://" not in rendered
+    assert "password" not in rendered
+    assert "credential.json" not in rendered
+    assert raised.value.__cause__ is None
 
 
 def test_begin_conflict_is_preserved_without_double_failure(
@@ -766,7 +1046,9 @@ def test_begin_conflict_is_preserved_without_double_failure(
             projection, repository, packaged_authority=authority, run_id="run-1"
         )
 
-    assert raised.value.__cause__.__class__ is GraphConflictError
+    assert str(raised.value) == "graph projection ingestion could not begin"
+    assert "active metadata conflict" not in _rendered_exception(raised)
+    assert raised.value.__cause__ is None
     assert repository.calls == ["ensure_schema", "begin_projection"]
 
 
@@ -774,11 +1056,12 @@ def test_failure_recording_error_does_not_replace_controlled_primary_failure(
     projection: VerifiedGraphProjection,
     authority: Path,
 ) -> None:
-    primary = RuntimeError("primary secret")
+    primary = RuntimeError("postgresql://user:password@host/db")
+    recording_error_type = type("UNBOUNDED_SECRET_" * 32, (RuntimeError,), {})
     repository = FakeRepository(
         projection,
         load_failure=primary,
-        fail_failure=RuntimeError("recording secret"),
+        fail_failure=recording_error_type("C:\\secret\\recording.json"),
     )
 
     with pytest.raises(GraphIngestionError) as raised:
@@ -786,8 +1069,97 @@ def test_failure_recording_error_does_not_replace_controlled_primary_failure(
             projection, repository, packaged_authority=authority, run_id="run-1"
         )
 
-    assert raised.value.__cause__ is primary
-    assert "secret" not in str(raised.value)
+    assert str(raised.value) == "graph projection ingestion failed"
+    assert raised.value.__cause__ is None
+    assert "password" not in _rendered_exception(raised)
+    assert getattr(primary, "__notes__", []) == [
+        "graph ingestion failure recording was unavailable"
+    ]
+
+
+def test_unexpected_active_state_validation_failure_is_bounded_and_redacted(
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    class ExplodingState:
+        @property
+        def projection_id(self) -> str:
+            raise RuntimeError("postgresql://user:password@host/db C:\\secret\\state.json")
+
+    repository = FakeRepository(
+        projection,
+        returned_state=ExplodingState(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(GraphIngestionError) as raised:
+        ingest_graph_projection(
+            projection, repository, packaged_authority=authority, run_id="run-1"
+        )
+
+    rendered = _rendered_exception(raised)
+    assert str(raised.value) == "graph projection activation validation failed"
+    assert "postgresql://" not in rendered
+    assert "password" not in rendered
+    assert "state.json" not in rendered
+    assert raised.value.__cause__ is None
+    assert repository.calls == [
+        "ensure_schema",
+        "begin_projection",
+        "load_and_activate_projection",
+    ]
+
+
+def test_summary_does_not_reread_repository_identity_after_validation(
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    counts = projection.manifest["expected_counts"]
+    assert isinstance(counts, Mapping)
+
+    class OneShotIdentityState:
+        status = "active"
+        expected_counts = counts
+        actual_counts = counts
+
+        def __init__(self) -> None:
+            self.reads: dict[str, int] = {}
+
+        def _once(self, name: str, value: str) -> str:
+            self.reads[name] = self.reads.get(name, 0) + 1
+            if self.reads[name] != 1:
+                raise RuntimeError("postgresql://user:password@host/db")
+            return value
+
+        @property
+        def projection_id(self) -> str:
+            return self._once("projection_id", projection.projection_id)
+
+        @property
+        def projection_digest(self) -> str:
+            return self._once("projection_digest", projection.projection_digest)
+
+        @property
+        def rag_release_id(self) -> str:
+            return self._once("rag_release_id", projection.rag_release_id)
+
+    state = OneShotIdentityState()
+    repository = FakeRepository(
+        projection,
+        returned_state=state,  # type: ignore[arg-type]
+    )
+
+    summary = ingest_graph_projection(
+        projection, repository, packaged_authority=authority, run_id="run-1"
+    )
+
+    assert summary.projection_id == projection.projection_id
+    assert summary.projection_digest == projection.projection_digest
+    assert summary.rag_release_id == projection.rag_release_id
+    assert state.reads == {
+        "projection_id": 1,
+        "projection_digest": 1,
+        "rag_release_id": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -809,8 +1181,83 @@ def test_graph_error_code_is_bounded_and_never_uses_exception_text(
 def test_ingestion_module_has_no_vertex_dependency() -> None:
     import hk_movie_rag.kg_ingest as module
 
-    assert "vertex" not in module.__dict__
-    assert all("vertex" not in name.lower() for name in sys.modules if name.endswith("kg_ingest"))
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    vertex_nodes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call))
+        and "vertex" in ast.unparse(node).lower()
+    ]
+    assert vertex_nodes == []
+
+
+def test_importing_cli_does_not_import_vertex_runtime() -> None:
+    script = (
+        "import sys\n"
+        "from hk_movie_rag import cli\n"
+        "del cli\n"
+        "raise SystemExit(int('hk_movie_rag.vertex_clients' in sys.modules))\n"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_graph_repository_context_uses_settings_connection_repository_and_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hk_movie_rag import cli
+
+    events: list[object] = []
+    settings = object()
+    repository = object()
+
+    class FakeConnection:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            events.append("close")
+
+    connection = FakeConnection()
+
+    def fake_from_env(cls: type[object]) -> object:
+        del cls
+        events.append("from_env")
+        return settings
+
+    def fake_connect(observed_settings: object) -> FakeConnection:
+        events.append(("connect_db", observed_settings))
+        return connection
+
+    def fake_repository(observed_connection: object) -> object:
+        events.append(("GraphRepository", observed_connection))
+        return repository
+
+    monkeypatch.setattr(cli.DatabaseSettings, "from_env", classmethod(fake_from_env))
+    monkeypatch.setattr(cli, "connect_db", fake_connect)
+    monkeypatch.setattr(cli, "GraphRepository", fake_repository)
+
+    with cli._graph_repository_from_env() as yielded:
+        assert yielded is repository
+        assert connection.closed is False
+        events.append("yield")
+
+    assert connection.closed is True
+    assert events == [
+        "from_env",
+        ("connect_db", settings),
+        ("GraphRepository", connection),
+        "yield",
+        "close",
+    ]
 
 
 def test_cli_exact_argv_authority_validation_repository_path_and_success_json(
@@ -822,6 +1269,11 @@ def test_cli_exact_argv_authority_validation_repository_path_and_success_json(
 
     observed: dict[str, object] = {}
     repository = object()
+
+    class ForbiddenVertex:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            raise AssertionError("graph ingestion must not construct a Vertex client")
 
     @contextmanager
     def fake_source(
@@ -864,6 +1316,7 @@ def test_cli_exact_argv_authority_validation_repository_path_and_success_json(
     monkeypatch.setattr(cli, "verified_graph_projection_source", fake_source, raising=False)
     monkeypatch.setattr(cli, "_graph_repository_from_env", fake_graph_repository, raising=False)
     monkeypatch.setattr(cli, "ingest_graph_projection", fake_ingest, raising=False)
+    monkeypatch.setattr(cli, "VertexEmbeddingClient", ForbiddenVertex, raising=False)
     monkeypatch.setenv("RAG_GCP_PROJECT_ID", "motionexpaiweb")
     monkeypatch.setenv("RAG_RELEASE_BUCKET", "release-bucket")
     monkeypatch.setattr(
@@ -893,6 +1346,63 @@ def test_cli_exact_argv_authority_validation_repository_path_and_success_json(
     assert "manifest" not in output
 
 
+@pytest.mark.parametrize(
+    "changed_field",
+    ["projection_id", "projection_digest", "rag_release_id", "manifest_bytes"],
+)
+def test_cli_rebinds_yielded_projection_to_authority_snapshot_before_repository(
+    changed_field: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    projection: VerifiedGraphProjection,
+) -> None:
+    from hk_movie_rag import cli
+
+    if changed_field == "projection_id":
+        yielded = replace(projection, projection_id="authority-b")
+    elif changed_field == "projection_digest":
+        yielded = replace(projection, projection_digest="0" * 64)
+    elif changed_field == "rag_release_id":
+        yielded = replace(projection, rag_release_id="authority-b")
+    else:
+        yielded = replace(projection, manifest_bytes=b'{"secret":"authority-b"}\n')
+    repository_opened = False
+
+    @contextmanager
+    def changed_source(*args: object, **kwargs: object) -> Iterator[VerifiedGraphProjection]:
+        del args, kwargs
+        yield yielded
+
+    @contextmanager
+    def forbidden_repository() -> Iterator[object]:
+        nonlocal repository_opened
+        repository_opened = True
+        yield object()
+
+    monkeypatch.setattr(cli, "PACKAGED_GRAPH_AUTHORITY", projection.manifest_path)
+    monkeypatch.setattr(cli, "verified_graph_projection_source", changed_source, raising=False)
+    monkeypatch.setattr(cli, "_graph_repository_from_env", forbidden_repository, raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "ingest-kg-projection",
+            "gs://release-bucket/graph/v1.2-kg1/kg_projection_manifest.json",
+            "--require-projection-id",
+            projection.projection_id,
+            "--require-projection-sha256",
+            projection.projection_digest,
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        cli.main()
+
+    assert repository_opened is False
+    assert capsys.readouterr().err == '{"error":"graph_ingestion_failed","ok":false}\n'
+
+
 @pytest.mark.parametrize("failure", ["argument", "runtime"])
 def test_cli_rejects_required_mismatch_before_repository_and_redacts_stderr_json(
     failure: str,
@@ -903,6 +1413,7 @@ def test_cli_rejects_required_mismatch_before_repository_and_redacts_stderr_json
     from hk_movie_rag import cli
 
     opened = False
+    source_entered = False
 
     @contextmanager
     def fake_graph_repository() -> Iterator[object]:
@@ -912,7 +1423,9 @@ def test_cli_rejects_required_mismatch_before_repository_and_redacts_stderr_json
 
     @contextmanager
     def failing_source(*args: object, **kwargs: object) -> Iterator[VerifiedGraphProjection]:
+        nonlocal source_entered
         del args, kwargs
+        source_entered = True
         raise RuntimeError("gs://secret/path postgresql://u:p@host/db C:\\credential.json")
         yield projection
 
@@ -944,6 +1457,7 @@ def test_cli_rejects_required_mismatch_before_repository_and_redacts_stderr_json
     assert "secret" not in captured.err
     assert "gs://" not in captured.err
     assert opened is False
+    assert source_entered is (failure == "runtime")
 
 
 def test_cli_parser_failure_is_one_redacted_stderr_json_object(

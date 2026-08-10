@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
+from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Protocol, cast
 
 from google.cloud import storage
+from jsonschema import Draft202012Validator
 
 from .kg_bundle import (
     GraphBundleError,
@@ -29,6 +33,10 @@ from .kg_db import (
     GraphRepository,
     GraphValidationError,
 )
+from .kg_policy import (
+    load_graph_normalization_policy_bytes,
+    load_graph_recommendation_policy_bytes,
+)
 
 PACKAGED_GRAPH_AUTHORITY = (
     Path(__file__).resolve().parent / "authorities" / "kg_projection_v1_2_kg1.json"
@@ -37,6 +45,7 @@ _MANIFEST_OBJECT = "graph/v1.2-kg1/kg_projection_manifest.json"
 _ARTIFACT_NAMES = ("kg_aliases.jsonl", "kg_edges.jsonl", "kg_entities.jsonl")
 _PREDICATES = ("ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY")
 _SHA256_CHARACTERS = frozenset("0123456789abcdef")
+_GCS_BUCKET_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\Z")
 
 
 class GraphIngestionError(RuntimeError):
@@ -152,11 +161,29 @@ def load_packaged_graph_authority(path: Path) -> PackagedGraphAuthority:
     try:
         manifest_bytes = path.read_bytes()
         manifest = _canonical_object(manifest_bytes)
+        _projection_manifest_validator().validate(manifest)
         projection_id = _required_text(manifest, "projection_id")
         projection_digest = _required_sha256(manifest, "projection_digest")
         rag_release_id = _required_text(manifest, "rag_release_id")
         if projection_id != "v1.2-kg1":
             raise GraphIngestionError("packaged graph projection ID is not authorized")
+        normalization_bytes = (
+            files("hk_movie_rag.policies").joinpath("kg_normalization_v1.json").read_bytes()
+        )
+        recommendation_bytes = (
+            files("hk_movie_rag.policies").joinpath("kg_recommendation_v1.json").read_bytes()
+        )
+        if (
+            _required_sha256(manifest, "normalization_policy_sha256")
+            != hashlib.sha256(normalization_bytes).hexdigest()
+            or _required_sha256(manifest, "recommendation_policy_sha256")
+            != hashlib.sha256(recommendation_bytes).hexdigest()
+        ):
+            raise GraphIngestionError("packaged graph policy binding is invalid")
+        normalization_policy = load_graph_normalization_policy_bytes(normalization_bytes)
+        load_graph_recommendation_policy_bytes(recommendation_bytes)
+        if normalization_policy.projection_id != projection_id:
+            raise GraphIngestionError("packaged graph normalization policy is not authorized")
         digest_input = {key: value for key, value in manifest.items() if key != "projection_digest"}
         if projection_digest != sha256_hex(
             "hk-movie-kg/projection/v1", canonical_json_bytes(digest_input)
@@ -170,10 +197,8 @@ def load_packaged_graph_authority(path: Path) -> PackagedGraphAuthority:
             or _required_int(bindings["kg_edges.jsonl"], "row_count") != stats.edge_count
         ):
             raise GraphIngestionError("packaged graph artifact row counts are inconsistent")
-    except GraphIngestionError:
-        raise
-    except Exception as exc:
-        raise GraphIngestionError("packaged graph authority is unavailable") from exc
+    except Exception:  # noqa: BLE001 - redact every malformed packaged resource failure
+        raise GraphIngestionError("packaged graph authority is invalid") from None
     return PackagedGraphAuthority(
         projection_id,
         projection_digest,
@@ -197,14 +222,15 @@ def verified_graph_projection_source(
             verified = verify_graph_projection(
                 Path(source_text), expected_authority_path=PACKAGED_GRAPH_AUTHORITY
             )
-        except Exception as exc:
-            raise GraphIngestionError("local graph projection verification failed") from exc
+        except Exception:  # noqa: BLE001 - local paths are untrusted public inputs
+            raise GraphIngestionError("local graph projection verification failed") from None
         yield verified
         return
 
     bucket_name = os.environ.get("RAG_RELEASE_BUCKET")
     if not bucket_name:
         raise GraphIngestionError("configured graph release bucket is required")
+    _require_canonical_bucket_name(bucket_name)
     expected_uri = f"gs://{bucket_name}/{_MANIFEST_OBJECT}"
     if source_text != expected_uri:
         raise GraphIngestionError("graph projection GCS URI is not canonical")
@@ -216,8 +242,8 @@ def verified_graph_projection_source(
         else:
             client = storage_client
         bucket = client.bucket(bucket_name)
-    except Exception as exc:
-        raise GraphIngestionError("remote graph storage is unavailable") from exc
+    except Exception:  # noqa: BLE001 - provider failures must cross a redacted boundary
+        raise GraphIngestionError("remote graph storage is unavailable") from None
 
     with TemporaryDirectory(prefix="hk-movie-kg-projection-") as temporary:
         root = Path(temporary)
@@ -247,9 +273,28 @@ def verified_graph_projection_source(
             )
         except GraphIngestionError:
             raise
-        except Exception as exc:
-            raise GraphIngestionError("remote graph projection verification failed") from exc
+        except Exception:  # noqa: BLE001 - downloaded content and providers are untrusted
+            raise GraphIngestionError("remote graph projection verification failed") from None
         yield verified
+
+
+def assert_projection_matches_authority(
+    projection: VerifiedGraphProjection, authority: PackagedGraphAuthority
+) -> None:
+    """Reject a yielded projection that is not the captured authority snapshot."""
+    try:
+        matches = (
+            projection.projection_id == authority.projection_id
+            and projection.projection_digest == authority.projection_digest
+            and projection.rag_release_id == authority.rag_release_id
+            and projection.manifest_bytes == authority.manifest_bytes
+            and canonical_json_bytes(projection.manifest)
+            == canonical_json_bytes(authority.manifest)
+        )
+    except Exception:  # noqa: BLE001 - injected projection fields are untrusted
+        raise GraphIngestionError("graph projection differs from captured authority") from None
+    if not matches:
+        raise GraphIngestionError("graph projection differs from captured authority")
 
 
 def ingest_graph_projection(
@@ -264,12 +309,12 @@ def ingest_graph_projection(
         fresh = verify_graph_projection(
             projection.manifest_path, expected_authority_path=packaged_authority
         )
-    except Exception as exc:
-        raise GraphIngestionError("graph projection verification failed") from exc
+    except Exception:  # noqa: BLE001 - verification failures cross a public boundary
+        raise GraphIngestionError("graph projection verification failed") from None
     try:
         binding_matches = _same_projection_binding(projection, fresh)
-    except OSError as exc:
-        raise GraphIngestionError("supplied graph projection binding is inconsistent") from exc
+    except Exception:  # noqa: BLE001 - supplied path-like and mapping fields are untrusted
+        raise GraphIngestionError("supplied graph projection binding is inconsistent") from None
     if not binding_matches:
         raise GraphIngestionError("supplied graph projection binding is inconsistent")
     _require_identifier("run_id", run_id)
@@ -277,12 +322,12 @@ def ingest_graph_projection(
     try:
         repository.ensure_schema()
         repository.begin_projection(fresh, run_id)
-    except Exception as exc:
-        raise GraphIngestionError("graph projection ingestion could not begin") from exc
+    except Exception:  # noqa: BLE001 - repository failures cross a public boundary
+        raise GraphIngestionError("graph projection ingestion could not begin") from None
 
     try:
         state = repository.load_and_activate_projection(fresh, run_id)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - record every repository load failure
         error_code = graph_error_code(exc)
         try:
             repository.fail_projection_ingestion(
@@ -291,22 +336,24 @@ def ingest_graph_projection(
                 run_id,
                 error_code,
             )
-        except Exception as recording_error:  # noqa: BLE001 - preserve the primary failure
-            exc.add_note(
-                "graph ingestion failure recording was unavailable: "
-                f"{type(recording_error).__name__}"
-            )
-        raise GraphIngestionError("graph projection ingestion failed") from exc
+        except Exception:  # noqa: BLE001 - preserve the primary failure
+            exc.add_note("graph ingestion failure recording was unavailable")
+        raise GraphIngestionError("graph projection ingestion failed") from None
 
-    stats = _validated_active_stats(fresh, state)
+    try:
+        stats = _validated_active_stats(fresh, state)
+    except GraphIngestionError:
+        raise
+    except Exception:  # noqa: BLE001 - repository-returned state may be untrusted
+        raise GraphIngestionError("graph projection activation validation failed") from None
     try:
         repository.finish_projection_run(run_id, stats)
-    except Exception as exc:
-        raise GraphIngestionError("graph projection completion receipt is invalid") from exc
+    except Exception:  # noqa: BLE001 - receipt failures cross a public boundary
+        raise GraphIngestionError("graph projection completion receipt is invalid") from None
     return GraphIngestionSummary(
-        projection_id=state.projection_id,
-        projection_digest=state.projection_digest,
-        rag_release_id=state.rag_release_id,
+        projection_id=fresh.projection_id,
+        projection_digest=fresh.projection_digest,
+        rag_release_id=fresh.rag_release_id,
         run_id=run_id,
         active=True,
         entity_count=stats.entity_count,
@@ -327,6 +374,21 @@ def graph_error_code(exc: Exception) -> str:
     if isinstance(exc, OSError):
         return "GRAPH_SOURCE_UNAVAILABLE"
     return "UNEXPECTED_RUNTIME_ERROR"
+
+
+def _require_canonical_bucket_name(value: str) -> None:
+    if _GCS_BUCKET_PATTERN.fullmatch(value) is None or ".." in value:
+        raise GraphIngestionError("configured graph release bucket is not canonical")
+
+
+@cache
+def _projection_manifest_validator() -> Draft202012Validator:
+    schema = json.loads(
+        files("hk_movie_rag.schemas")
+        .joinpath("kg_projection_manifest.schema.json")
+        .read_text(encoding="utf-8")
+    )
+    return Draft202012Validator(schema)
 
 
 def _download_bound_object(

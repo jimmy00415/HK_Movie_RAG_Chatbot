@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn, cast
 
 from .cleanup import (
     CleanupError,
@@ -53,6 +53,7 @@ from .kg_bundle import (
 from .kg_db import GraphRepository
 from .kg_ingest import (
     PACKAGED_GRAPH_AUTHORITY,
+    assert_projection_matches_authority,
     ingest_graph_projection,
     load_packaged_graph_authority,
     verified_graph_projection_source,
@@ -67,12 +68,10 @@ from .poster_fleet import (
 from .posters import build_posters, load_release_ids
 from .rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
 from .rag_db import DatabaseSettings, RagDatabaseError, RagRepository, connect_db
-from .rag_ingest import IngestionError, ingest_bundle, verified_bundle_source
 from .release_data import build_release_data
 from .release_lock import ReleaseLockError
 from .release_manifest import ManifestError, build_release_manifest, verify_release_manifest
 from .staging import StagingError, validate_analysis_submission, validate_poster_submission
-from .vertex_clients import VertexEmbeddingClient, VertexEmbeddingError
 
 
 class _RedactedArgumentParser(argparse.ArgumentParser):
@@ -330,30 +329,45 @@ def main() -> None:
         )
         return
     if args.command == "ingest-rag-bundle":
+        from . import rag_ingest as rag_ingest_runtime
+        from . import vertex_clients as vertex_runtime
+
+        bundle_source = cast(
+            Any,
+            globals().get("verified_bundle_source", rag_ingest_runtime.verified_bundle_source),
+        )
+        bundle_ingest = cast(
+            Any,
+            globals().get("ingest_bundle", rag_ingest_runtime.ingest_bundle),
+        )
+        vertex_client_factory = cast(
+            Any,
+            globals().get("VertexEmbeddingClient", vertex_runtime.VertexEmbeddingClient),
+        )
         project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
         location = os.environ.get("RAG_VERTEX_LOCATION", "global")
         try:
-            with verified_bundle_source(args.manifest, project_id=project_id) as bundle:
-                embedding_client = VertexEmbeddingClient(
+            with bundle_source(args.manifest, project_id=project_id) as bundle:
+                embedding_client = vertex_client_factory(
                     project_id,
                     location,
                     bundle.embedding_model,
                     bundle.embedding_dimension,
                 )
                 with _repository_from_env() as repository:
-                    ingestion = ingest_bundle(
+                    ingestion = bundle_ingest(
                         bundle,
                         repository,
                         embedding_client,
                         require_existing_active=args.require_existing_active,
                     )
         except (
-            IngestionError,
+            rag_ingest_runtime.IngestionError,
             OSError,
             RagBundleError,
             RagDatabaseError,
             ValueError,
-            VertexEmbeddingError,
+            vertex_runtime.VertexEmbeddingError,
         ) as exc:
             parser.error(str(exc))
         required = (args.require_embedded, args.require_skipped)
@@ -386,18 +400,17 @@ def main() -> None:
             ):
                 _emit_graph_ingestion_cli_failure(exit_code=2)
             project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
-            with (
-                verified_graph_projection_source(
-                    args.manifest, project_id=project_id
-                ) as graph_projection,
-                _graph_repository_from_env() as graph_repository,
-            ):
-                graph_ingestion = ingest_graph_projection(
-                    graph_projection,
-                    graph_repository,
-                    packaged_authority=PACKAGED_GRAPH_AUTHORITY,
-                    run_id=uuid.uuid4().hex,
-                )
+            with verified_graph_projection_source(
+                args.manifest, project_id=project_id
+            ) as graph_projection:
+                assert_projection_matches_authority(graph_projection, graph_authority)
+                with _graph_repository_from_env() as graph_repository:
+                    graph_ingestion = ingest_graph_projection(
+                        graph_projection,
+                        graph_repository,
+                        packaged_authority=PACKAGED_GRAPH_AUTHORITY,
+                        run_id=uuid.uuid4().hex,
+                    )
         except SystemExit:
             raise
         except Exception:  # noqa: BLE001 - this command is a strict redaction boundary
