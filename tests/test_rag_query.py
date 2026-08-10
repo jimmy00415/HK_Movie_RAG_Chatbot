@@ -1262,6 +1262,24 @@ def test_exact_target_qualitative_question_sends_only_that_movies_pdf() -> None:
     assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
 
 
+@pytest.mark.parametrize(
+    "unsafe_analysis",
+    (
+        "片長是99分鐘。[pdf:fgbr:p3]",
+        "主演還有虛構演員。[pdf:fgbr:p3]",
+    ),
+)
+def test_qualitative_only_rejects_pdf_claims_about_any_canonical_field(
+    unsafe_analysis: str,
+) -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
+    )
+
+    with pytest.raises(GroundingError, match="canonical field"):
+        service.answer("富貴逼人的視覺風格如何？")
+
+
 def test_mixed_exact_target_composes_metadata_facts_with_pdf_only_analysis() -> None:
     service, _, _, generator = _service(
         _flying_mr_boo_evidence(),
@@ -1334,6 +1352,72 @@ def test_mixed_exact_target_rejects_pdf_claims_about_requested_canonical_fields(
 
     with pytest.raises(GroundingError, match="canonical field"):
         service.answer("富貴逼人的主演和片長是甚麼，並分析它的視覺或聲音？")
+
+
+def test_mixed_exact_target_rejects_unrequested_pdf_canonical_claim() -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(),
+        "片長是99分鐘。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    with pytest.raises(GroundingError, match="canonical field"):
+        service.answer("富貴逼人的導演和視覺風格？")
+
+
+@pytest.mark.parametrize("connector", ("以及", "跟"))
+def test_natural_mixed_connectors_preserve_clean_qualitative_prompt(
+    connector: str,
+) -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(),
+        "擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer(f"富貴逼人的片長{connector}視覺風格？")
+
+    assert generator.calls[0][0] == "視覺風格？"
+    assert "100" in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1987_FGBR_001",
+        "pdf:fgbr:p3",
+    ]
+
+
+@pytest.mark.parametrize("title", ("第一類型危險", "臨時演員"))
+def test_exact_title_canonical_words_do_not_create_false_metadata_intent(
+    title: str,
+) -> None:
+    metadata = _passage(
+        "metadata:title-words",
+        "title-words",
+        chinese_title=title,
+        english_title="Canonical Word Title",
+    )
+    pdf = _passage(
+        "pdf:title-words:p1",
+        "title-words",
+        chinese_title=title,
+        english_title="Canonical Word Title",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="title-words.pdf",
+    )
+    service, _, _, generator = _service(
+        [metadata, pdf],
+        "構圖形成不安感。[pdf:title-words:p1]",
+        ("pdf:title-words:p1",),
+    )
+
+    result = service.answer(f"{title}的視覺風格如何？")
+
+    assert [item.passage_id for item in generator.calls[0][1]] == [
+        "pdf:title-words:p1"
+    ]
+    assert [item.citation_id for item in result.citations] == [
+        "pdf:title-words:p1"
+    ]
 
 
 @pytest.mark.parametrize(
