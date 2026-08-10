@@ -489,6 +489,30 @@ def test_verifier_rejects_v12_release_id_with_a_self_consistent_different_parent
         verify_rag_bundle(result.manifest_path)
 
 
+def test_schema_v12_child_release_can_bind_the_governed_v12_parent(
+    rag_source: RagSource, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document_root = _configure_v12(rag_source, document_count=2)
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    parent_sha256 = config["parent_release_manifest_sha256"]
+    monkeypatch.setattr(rag_bundle, "_V12_PARENT_MANIFEST_SHA256", parent_sha256)
+    config["rag_release_id"] = "v1.2-demo-r2"
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    verified = verify_rag_bundle(result.manifest_path)
+
+    assert verified.contract.rag_release_id == "v1.2-demo-r2"
+    assert verified.contract.parent_release_manifest_sha256 == parent_sha256
+
+
 def test_builder_rejects_configured_poster_semantic_split_drift(
     rag_source: RagSource, tmp_path: Path
 ) -> None:
