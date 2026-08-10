@@ -273,6 +273,85 @@ def test_semantic_alias_simplified_key_tamper_is_rejected_after_digest_rebinding
         verify_graph_projection(result.manifest_path)
 
 
+@pytest.mark.parametrize("operation", ["verify", "bind"])
+def test_duplicate_english_title_source_slot_is_rejected_after_full_rebinding(
+    tmp_path: Path, operation: str
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    aliases = _jsonl(result.aliases_path)
+    forged_label = "Forged English Title"
+    occurrence = {
+        "source_field": "english_title",
+        "source_label": forged_label,
+        "source_movie_id": "tiny-001",
+        "source_position": 0,
+        "source_value_sha256": sha256_hex(
+            "hk-movie-kg/source-value/v1", forged_label.encode("utf-8")
+        ),
+    }
+    forged_alias = {
+        "alias_id": sha256_hex(
+            "hk-movie-kg/alias-id/v1",
+            canonical_json_bytes(["v1.2-kg1", "movie:tiny-001", forged_label]),
+        ),
+        "entity_id": "movie:tiny-001",
+        "evidence_set_sha256": sha256_hex(
+            "hk-movie-kg/evidence-set/v1", canonical_json_bytes([occurrence])
+        ),
+        "normalized_exact_key": "forged english title",
+        "occurrence_count": 1,
+        "projection_id": "v1.2-kg1",
+        "simplified_query_key": "forged english title",
+        "source_fields": ["english_title"],
+        "source_label": forged_label,
+        "source_occurrences": [occurrence],
+    }
+    aliases.append(forged_alias)
+    aliases.sort(
+        key=lambda item: (
+            item["entity_id"],
+            item["source_label"].encode("utf-8"),
+            item["alias_id"],
+        )
+    )
+    manifest = json.loads(result.manifest_path.read_bytes())
+    expected_counts = manifest["expected_counts"]
+    expected_counts["aliases"]["movie"] += 1
+    expected_counts["aliases"]["total"] += 1
+    _rewrite_artifact_and_manifest(
+        result,
+        "kg_aliases.jsonl",
+        aliases,
+        manifest_updates={"expected_counts": expected_counts},
+    )
+
+    authority = tmp_path / "forged-authority.json"
+    with pytest.raises(GraphBundleError, match="source slot|title|occurrence|semantic"):
+        if operation == "verify":
+            verify_graph_projection(result.manifest_path)
+        else:
+            bind_graph_projection_authority(result.manifest_path, authority)
+    assert not authority.exists()
+
+
+def test_duplicate_source_slot_inside_one_alias_is_rejected_after_full_rebinding(
+    tmp_path: Path,
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    aliases = _jsonl(result.aliases_path)
+    alias = next(item for item in aliases if item["source_label"] == "Dragon Gate")
+    alias["source_occurrences"].append(dict(alias["source_occurrences"][0]))
+    alias["occurrence_count"] = 2
+    alias["evidence_set_sha256"] = sha256_hex(
+        "hk-movie-kg/evidence-set/v1",
+        canonical_json_bytes(alias["source_occurrences"]),
+    )
+    _rewrite_artifact_and_manifest(result, "kg_aliases.jsonl", aliases)
+
+    with pytest.raises(GraphBundleError, match="source slot|occurrence|semantic"):
+        verify_graph_projection(result.manifest_path)
+
+
 @pytest.mark.parametrize("entity_type", ["movie", "genre"])
 def test_movie_and_genre_semantic_tamper_is_rejected_after_digest_rebinding(
     tmp_path: Path, entity_type: str

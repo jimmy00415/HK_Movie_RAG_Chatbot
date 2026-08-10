@@ -444,8 +444,17 @@ def _verify_record_bindings(
     }
     simplified_converter = OpenCC(normalization_policy.simplified_query_config)
     seen_alias_ids: set[str] = set()
+    seen_source_slots: set[tuple[str, str, int]] = set()
     for alias in aliases:
         bound_entity = entity_by_id.get(alias.entity_id)
+        source_slots = [
+            (
+                occurrence.source_movie_id,
+                occurrence.source_field,
+                occurrence.source_position,
+            )
+            for occurrence in alias.source_occurrences
+        ]
         if (
             alias.projection_id != projection_id
             or bound_entity is None
@@ -458,9 +467,11 @@ def _verify_record_bindings(
                 occurrence.source_movie_id not in movie_ids
                 for occurrence in alias.source_occurrences
             )
+            or len(source_slots) != len(set(source_slots))
+            or any(source_slot in seen_source_slots for source_slot in source_slots)
         ):
             raise GraphBundleError(
-                "alias identity, endpoint, evidence, or simplified semantics are invalid"
+                "alias identity, endpoint, evidence, source slot, or simplified semantics are invalid"
             )
         if bound_entity is None:
             raise AssertionError("alias endpoint validation did not fail closed")
@@ -474,6 +485,7 @@ def _verify_record_bindings(
         if not set(alias.source_fields).issubset(allowed_fields):
             raise GraphBundleError("alias source-field semantics are invalid")
         seen_alias_ids.add(alias.alias_id)
+        seen_source_slots.update(source_slots)
         aliases_by_entity[alias.entity_id].append(alias)
         occurrences_by_entity[alias.entity_id].extend(alias.source_occurrences)
         occurrence_keys_by_entity[alias.entity_id].update(
@@ -580,8 +592,17 @@ def _verify_entity_semantics(
                 for occurrence in occurrences
                 if occurrence.source_field == "chinese_title"
             ]
-            if len(chinese_titles) != 1:
-                raise GraphBundleError("movie semantic Chinese-title authority is invalid")
+            english_titles = [
+                occurrence.source_label
+                for occurrence in occurrences
+                if occurrence.source_field == "english_title"
+            ]
+            if (
+                len(chinese_titles) != 1
+                or len(english_titles) > 1
+                or any(occurrence.source_position != 0 for occurrence in occurrences)
+            ):
+                raise GraphBundleError("movie semantic title cardinality or position is invalid")
             canonical_label = chinese_titles[0]
             if (
                 entity.entity_id != f"movie:{movie_id}"
