@@ -2410,6 +2410,39 @@ def test_live_smoke_bounded_pdf_outcomes_require_exact_pdf_authority() -> None:
         module._load_general_relevance_golden()
 
 
+def test_live_smoke_bounded_disclosure_does_not_require_an_obsolete_document_count() -> None:
+    """Breaks if adding a governed document makes the unchanged 40-case gate impossible."""
+    module_spec = importlib.util.spec_from_file_location("bounded_disclosure_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    answer = {
+        "answer_markdown": (
+            "基於本次答案選取的深度文檔，以下只比較《醉拳》和《最佳拍檔》的"
+            "動作喜劇特色，不能外推為所有香港動作喜劇的共同特徵。"
+        ),
+        "citations": [
+            {
+                "citation_id": "pdf:drunken-master-deep-analysis-v1:p1",
+                "movie_id": "1978_ZQ_001",
+                "source_kind": "pdf_page",
+            },
+            {
+                "citation_id": "pdf:aces-go-places-deep-analysis-v1:p1",
+                "movie_id": "1982_ZJPD_001",
+                "source_kind": "pdf_page",
+            },
+        ],
+        "movies": [
+            {"movie_id": "1978_ZQ_001"},
+            {"movie_id": "1982_ZJPD_001"},
+        ],
+    }
+
+    module._assert_general_relevance_movie_case("cal-movie-01", answer)
+
+
 def test_live_smoke_runs_governed_deep_cases_with_typed_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2474,6 +2507,40 @@ def test_live_smoke_runs_governed_deep_cases_with_typed_history(
         == 1
     )
     assert seen == [history]
+
+
+def test_live_smoke_requires_semantic_limited_evidence_disclosure() -> None:
+    """Breaks if mere source attribution can masquerade as an evidence-limit disclosure."""
+    module_spec = importlib.util.spec_from_file_location("limited_evidence_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    case = {
+        "case_id": "bounded-broad",
+        "expected_movie_ids": ["A"],
+        "forbidden_answer_terms": [],
+        "forbidden_source_kinds": [],
+        "history": [],
+        "question": "這些電影有什麼共同特色？",
+        "required_answer_terms": [],
+        "required_any_answer_terms": ["提供的分析"],
+        "required_citation_ids": ["metadata:A"],
+        "requires_limited_evidence_disclosure": True,
+    }
+    answer = {
+        "answer_markdown": "根據提供的分析，香港電影普遍都如此。[metadata:A]",
+        "citations": [{"citation_id": "metadata:A", "source_kind": "movie_metadata"}],
+        "movies": [{"movie_id": "A"}],
+    }
+
+    with pytest.raises(module.SmokeFailure, match="deep answer case contract"):
+        module._assert_deep_answer_case(case, answer)
+
+    answer["answer_markdown"] = (
+        "僅基於這份有限的、所提供的分析，不能外推至所有香港電影。[metadata:A]"
+    )
+    module._assert_deep_answer_case(case, answer)
 
 
 def test_live_smoke_wrong_code_probe_is_fixed_and_not_credential_derived() -> None:
@@ -3100,6 +3167,35 @@ def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
             5,
             "rag_demo_session=fixture",
             poster_expectations=expected,
+        )
+
+
+def test_live_smoke_requires_explicit_null_poster_url_for_unavailable_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if an omitted API field is mistaken for the governed explicit null state."""
+    module_spec = importlib.util.spec_from_file_location("null_poster_field_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    monkeypatch.setattr(
+        module,
+        "_parallel_mobile_poster_requests",
+        lambda *_args, **_kwargs: [module.HttpResult(404, {}, b"")],
+    )
+
+    with pytest.raises(module.SmokeFailure, match="poster URL is invalid"):
+        module._assert_returned_posters(
+            "http://localhost",
+            {"movies": [{"movie_id": "1970_MTXD_001"}]},
+            5,
+            "rag_demo_session=fixture",
+            poster_expectations={
+                "1970_MTXD_001": module._PosterExpectation(
+                    False, None, None, None, "unknown"
+                )
+            },
         )
 
 

@@ -229,6 +229,7 @@ def _selected_fleet_contract(
         if (
             not isinstance(release_id, str)
             or _RELEASE_ID.fullmatch(release_id) is None
+            or contract.rag_release_id != release_id
             or authority is None
             or authority.schema_version != "poster-serving-authority/v2"
             or authority.rag_release_id is not None
