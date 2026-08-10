@@ -61,7 +61,7 @@ _EXPECTED_R2_POLICY: Mapping[str, object] = MappingProxyType(
         "distance_metric": "pgvector_cosine_distance",
         "distance_cutoff": 0.36,
         "golden_sha256": "f56b81c15d8876f1078356913740f6d028a7c13addd84252c01629301ae3c489",
-        "deep_cases_sha256": "41a60422a4afe7bbb3a0f17bfd8f149048d6fb53d44bbd5dfc65985a91b22eb3",
+        "deep_cases_sha256": "99c34194a8ee863bbf2c823f791feedb2dabdcb71a07e38a1c59f81bfa905d51",
     }
 )
 _POLICY_SELECTIONS: Mapping[tuple[str, str], tuple[str, Mapping[str, object], str | None]] = (
@@ -73,7 +73,7 @@ _POLICY_SELECTIONS: Mapping[tuple[str, str], tuple[str, Mapping[str, object], st
             ): (_LEGACY_POLICY_RESOURCE, _EXPECTED_LEGACY_POLICY, None),
             (
                 "v1.2-demo-r2",
-                "e0972969d9652d4e3063183fc5c7b3cc6a2e9e8f71053da62e836ea595612d5f",
+                "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba",
             ): (_R2_POLICY_RESOURCE, _EXPECTED_R2_POLICY, _R2_DEEP_CASES_RESOURCE),
         }
     )

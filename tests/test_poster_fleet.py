@@ -277,6 +277,39 @@ def test_r2_fleet_rejects_missing_authority_before_database_or_storage_reads() -
     assert storage.requested == []
 
 
+def test_r2_fleet_rejects_wrapper_release_that_differs_from_verified_contract() -> None:
+    """Breaks if one child can query another release under an unrelated contract."""
+    contract = _r2_contract()
+    authority = load_poster_serving_authority(
+        _R2_RELEASE,
+        POSTER_SERVING_AUTHORITY_V2_SHA256,
+        contract=contract,
+    )
+
+    @dataclass(frozen=True)
+    class MismatchedBundle:
+        rag_release_id: str
+        contract: RagReleaseContract
+
+    repository = _Repository([])
+    storage = _Storage({})
+
+    report = verify_poster_fleet(
+        repository,
+        storage,
+        MismatchedBundle("v1.2-demo-other", contract),
+        _BUCKET,
+        authority=authority,
+    )
+
+    assert report.release_id == "v1.2-demo-other"
+    assert [(failure.movie_id, failure.reason) for failure in report.failures] == [
+        ("[fleet]", "authority_invalid")
+    ]
+    assert repository.reads == []
+    assert storage.requested == []
+
+
 def test_repository_reads_release_primary_poster_rows_in_one_scoped_query() -> None:
     """Breaks if the fleet DB snapshot is sampled, cross-release, or split across queries."""
     cursor = _Cursor(

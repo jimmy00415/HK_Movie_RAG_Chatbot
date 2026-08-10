@@ -63,6 +63,16 @@ _EXPECTED_CONTROLLED_INSUFFICIENCY = (
     "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
     "導演、演員等已治理欄位。"
 )
+_LIMITED_EVIDENCE_DISCLOSURE_TERMS = (
+    "有限",
+    "少量",
+    "僅基於",
+    "仅基于",
+    "只基於",
+    "只基于",
+    "不能外推",
+    "不可外推",
+)
 _CANONICAL_CHOW_NAME = "周星馳"
 _CREDIT_SEPARATOR = re.compile(r"[、,，;/／|]+")
 _INLINE_CITATION = re.compile(r"\[([^\[\]\r\n]+)\]")
@@ -323,7 +333,12 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
         (
             ("動作", "动作"),
             ("喜劇", "喜剧"),
-            ("兩份深度文檔", "两份深度文档"),
+            (
+                "本次答案選取的深度文檔",
+                "本次答案选取的深度文档",
+                "目前 Release 內",
+                "目前 Release 内",
+            ),
             ("不能外推",),
         ),
         expected_movie_ids=("1978_ZQ_001", "1982_ZJPD_001"),
@@ -1305,8 +1320,10 @@ def _assert_deep_answer_case(
     required_citations = cast(list[str], case.get("required_citation_ids"))
     expected_movie_ids = cast(list[str], case.get("expected_movie_ids"))
     forbidden_source_kinds = cast(list[str], case.get("forbidden_source_kinds"))
+    requires_limited_disclosure = case.get("requires_limited_evidence_disclosure")
     if (
-        not all(term.casefold() in answer_markdown.casefold() for term in required_terms)
+        type(requires_limited_disclosure) is not bool
+        or not all(term.casefold() in answer_markdown.casefold() for term in required_terms)
         or (
             required_any_terms
             and not any(
@@ -1315,6 +1332,13 @@ def _assert_deep_answer_case(
             )
         )
         or any(term.casefold() in answer_markdown.casefold() for term in forbidden_terms)
+        or (
+            requires_limited_disclosure
+            and not any(
+                term.casefold() in answer_markdown.casefold()
+                for term in _LIMITED_EVIDENCE_DISCLOSURE_TERMS
+            )
+        )
         or [
             citation.get("citation_id") if isinstance(citation, dict) else None
             for citation in citations
@@ -2030,6 +2054,8 @@ def _assert_returned_posters(
             if poster_expectations is not None
             else None
         )
+        if "poster_url" not in movie:
+            raise SmokeFailure("returned poster URL is invalid")
         if poster_expectations is not None and expected is None:
             raise SmokeFailure("returned poster authority is missing")
         expected_available = expected.available if expected is not None else poster_url is not None
