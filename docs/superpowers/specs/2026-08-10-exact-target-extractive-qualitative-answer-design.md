@@ -2,7 +2,7 @@
 
 ## Outcome
 
-For an exactly resolved movie, qualitative-only and mixed qualitative answers must
+For exactly one resolved movie, qualitative-only and mixed qualitative answers must
 never return model-authored prose. Vertex may choose which eligible same-movie PDF
 passages matter, but the server renders every qualitative line as a bounded verbatim
 span from those selected passages. Canonical facts remain metadata-only.
@@ -21,9 +21,13 @@ Three approaches were considered:
 
 ## Authority and data flow
 
-The exact-target authority partition remains the first gate. Metadata passages answer
-canonical intents; only PDF passages for the resolved movie are eligible for
-qualitative selection.
+The singular exact-target authority partition remains the first gate. Metadata passages
+answer canonical intents; only PDF passages for the one resolved movie are eligible for
+qualitative selection. A qualitative query that resolves two or more movie titles
+declines this singular branch and keeps the existing general/cross-movie generation and
+citation contract. Multi-title canonical-only queries remain deterministic metadata;
+multi-title mixed or canonically ambiguous queries return a controlled response before
+generation.
 
 For an exact-target qualitative branch:
 
@@ -64,6 +68,8 @@ intent.
 - Each excerpt is bounded to 240 characters after normalization.
 - Unknown, duplicate, empty, metadata, or cross-movie selected IDs raise
   `GroundingError`.
+- Direct selector/extractor calls reject evidence spanning more than one movie, while
+  the query service routes valid multi-title comparisons around the singular branch.
 - No safe excerpt is a controlled insufficiency, not permission to fall back to model
   prose or metadata as qualitative evidence.
 
@@ -81,6 +87,8 @@ Regression tests must prove:
   `喜劇張力` span;
 - simplified `临时演员` queries for `上映日期` and `主演` remain metadata-only and do
   not invoke generation;
+- multi-title qualitative comparisons retain the existing general generation path,
+  canonical-only queries stay metadata-only, and mixed queries fail controlled;
 - non-exact/general generation continues to validate and return model prose under the
   existing contract.
 
