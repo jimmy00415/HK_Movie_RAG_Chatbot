@@ -2735,6 +2735,22 @@ _QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
         ("聲音", "声音", "聲效", "声效"),
         ("聲場", "声场", "聲效", "声效", "音樂", "音乐", "音響", "音响", "噪音"),
     ),
+    (
+        ("節奏", "节奏"),
+        (
+            "節拍",
+            "节拍",
+            "拍節",
+            "拍节",
+            "鑼鼓",
+            "锣鼓",
+            "聲畫",
+            "声画",
+            "音效",
+            "戲曲",
+            "戏曲",
+        ),
+    ),
 )
 
 
@@ -2841,13 +2857,25 @@ def _extractive_qualitative_answer(
 
     if not selected_lines:
         return _QUALITATIVE_INSUFFICIENCY, ()
+    first_passage = evidence_by_id[selected_ids[0]]
+    title = _movie_text(first_passage.movie, "chinese_title") or first_passage.movie_id
+    selected_lines[0] = f"《{title}》：{selected_lines[0]}"
     return "\n".join(selected_lines), tuple(selected_ids)
 
 
 def _normalized_qualitative_source(body: str) -> str:
     normalized_newlines = body.replace("\r\n", "\n").replace("\r", "\n")
-    paragraph_bounded = re.sub(r"\n\s*\n+", "。", normalized_newlines)
-    return _normalized_excerpt_text(paragraph_bounded)
+    # PDF text extraction can insert blank lines inside one English token (for
+    # example ``zoom\n\nin``).  Treating every blank line as a sentence boundary
+    # creates fabricated punctuation and lets an extract start mid-clause.  An
+    # explicit section heading is a reliable boundary; all other layout
+    # whitespace is collapsed without inventing prose punctuation.
+    section_bounded = re.sub(
+        r"(?<![。！？!?；;])\n\s*\n+(?=\s*(?:【|#{1,6}(?:\s|$)))",
+        "。",
+        normalized_newlines,
+    )
+    return _normalized_excerpt_text(section_bounded)
 
 
 def _safe_qualitative_segment(segment: str, normalized_source: str) -> bool:

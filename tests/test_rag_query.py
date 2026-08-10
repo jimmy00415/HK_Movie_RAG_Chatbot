@@ -1472,6 +1472,7 @@ def test_exact_target_qualitative_ranks_one_span_per_passage_and_two_lines() -> 
         page["body"] = f"無關的畫面描述。{selected}"
         pages.append(page)
         expected_lines.append(f"{selected}[{passage_id}]")
+    expected_lines[0] = f"《摘錄電影》：{expected_lines[0]}"
     service, _, _, _ = _service(
         [metadata, *pages],
         "",
@@ -1485,6 +1486,65 @@ def test_exact_target_qualitative_ranks_one_span_per_passage_and_two_lines() -> 
         "pdf:extractive:p1",
         "pdf:extractive:p2",
     ]
+
+
+def test_exact_target_qualitative_handles_real_pdf_line_breaks_and_rhythm() -> None:
+    movie = {
+        "movie_id": "1978_ZQ_001",
+        "chinese_title": "醉拳",
+        "english_title": "Drunken Master",
+    }
+    page_one = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p1",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body=(
+            "【美學特徵分析】\n"
+            "視覺美學：鏡頭體系以完整呈現武打動作為最高原則，偏好中全景"
+            "機位或緩慢橫移，單個打鬥段落常以一分鐘以上的長鏡頭展示招式"
+            "連貫性，且頻繁使用 zoom\n\nin/ 或\n\nzoom\n\nout\n"
+            "的鏡頭運動呈現喜劇及風格化的畫面節奏，不僅經常作為轉換場景"
+            "時的開場畫面，在角色的打鬥段落中更尤其突出，全片幾乎在所有"
+            "涉及開始動作戲的鏡頭設計上皆使用 zoom out，並以兩段式運動從"
+            "近鏡轉到中景及遠景，展露更多人物間打鬥時與空間的互動。\n\n"
+            "武術設計是這部電影的核心，使每一次出招都包含一個錯誤動作"
+            "引發的笑點，並以雜耍般的小動作營造詼諧輕盈感。"
+        ),
+        page_number=1,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    page_two = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p2",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body=(
+            "喜劇機制以表情動作笑點為絕對主導，依靠精準的動作編排和"
+            "鏡頭運動而非對白或剪輯。\n\n"
+            "聲畫關係上，喜劇動作的節拍均與鑼鼓點精準對齊，將戲曲的"
+            "邏輯移植於電影。"
+        ),
+        page_number=2,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (page_one.passage_id, page_two.passage_id),
+        (page_one, page_two),
+    )
+
+    lines = answer.splitlines()
+    assert lines[0].startswith("《醉拳》：")
+    assert "zoom。in" not in answer
+    assert "out。的鏡頭" not in answer
+    assert any(term in answer for term in ("武術", "功夫", "武打", "鏡頭"))
+    assert any(term in answer for term in ("笑點", "詼諧", "諧趣"))
+    assert "鑼鼓" in answer
+    assert citation_ids == (page_one.passage_id, page_two.passage_id)
 
 
 @pytest.mark.parametrize(
