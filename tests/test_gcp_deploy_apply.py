@@ -1961,6 +1961,22 @@ def test_r2_candidate_tag_respects_cloud_run_combined_name_limit() -> None:
     assert "$service.Length + $candidateTag.Length -gt 46" in source
 
 
+def test_r2_deploy_persists_the_redacted_live_smoke_report() -> None:
+    """A candidate assertion failure must remain diagnosable after safe rollback."""
+    source = DEPLOY.read_text(encoding="utf-8")
+
+    assert (
+        "$liveSmokeReportDirectory = Join-Path $repoRoot 'artifacts/rag-demo'"
+    ) in source
+    assert '"live-smoke-$candidateRevisionSuffix-$Phase.json"' in source
+    assert "'--output', $script:LiveSmokeReportPath" in source
+    assert "function Test-CurrentLiveSmokeFailureReport" in source
+    assert "$report.base_url -cne $script:LiveSmokeExpectedBaseUrl" in source
+    assert "$report.access_code -cne '[REDACTED]'" in source
+    assert "redacted_report=$($script:LiveSmokeReportRelativePath)" in source
+    assert "Remove-Item -LiteralPath $liveSmokeReportPath" not in source
+
+
 def test_r2_ingestion_accepts_resume_final_state_then_proves_active_noop() -> None:
     """Breaks if deployment requires clean deltas or omits the 4,670-row active rerun."""
     source = DEPLOY.read_text(encoding="utf-8")

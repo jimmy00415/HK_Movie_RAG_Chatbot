@@ -129,6 +129,10 @@ if ($PlanOnly) {
 }
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$liveSmokeReportDirectory = Join-Path $repoRoot 'artifacts/rag-demo'
+$script:LiveSmokeReportPath = ''
+$script:LiveSmokeReportRelativePath = ''
+$script:LiveSmokeExpectedBaseUrl = ''
 $resolvedSourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 $ragConfigCandidate = if ([System.IO.Path]::IsPathRooted($RagConfigPath)) {
     $RagConfigPath
@@ -569,7 +573,8 @@ function Invoke-LiveSmoke {
         [Parameter(Mandatory = $true)][string]$BaseUrl,
         [Parameter(Mandatory = $true)][string]$ExpectedRevision,
         [Parameter(Mandatory = $true)][string]$ExpectedImageDigest,
-        [Parameter(Mandatory = $true)][string]$ManifestPath
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][ValidateSet('candidate', 'stable')][string]$Phase
     )
     if (
         $env:RAG_DEMO_ACCESS_KEY -isnot [string] -or
@@ -577,13 +582,25 @@ function Invoke-LiveSmoke {
     ) {
         throw 'RAG_DEMO_ACCESS_KEY must be preloaded for authenticated acceptance'
     }
+    if (-not (Test-Path -LiteralPath $liveSmokeReportDirectory -PathType Container)) {
+        throw 'live smoke report directory does not exist'
+    }
+    $reportFileName = "live-smoke-$candidateRevisionSuffix-$Phase.json"
+    $reportPath = Join-Path $liveSmokeReportDirectory $reportFileName
+    if (Test-Path -LiteralPath $reportPath) {
+        throw 'unique live smoke report path already exists'
+    }
+    $script:LiveSmokeReportPath = $reportPath
+    $script:LiveSmokeReportRelativePath = "artifacts/rag-demo/$reportFileName"
+    $script:LiveSmokeExpectedBaseUrl = $BaseUrl
     $smokeText = Invoke-Local -Executable 'uv' -Arguments @(
         'run', 'python', (Join-Path $repoRoot 'scripts/gcp/live-smoke.py'),
         '--base-url', $BaseUrl,
         '--expected-revision', $ExpectedRevision,
         '--expected-image-digest', $ExpectedImageDigest,
         '--manifest', $ManifestPath,
-        '--access-code-env', 'RAG_DEMO_ACCESS_KEY'
+        '--access-code-env', 'RAG_DEMO_ACCESS_KEY',
+        '--output', $script:LiveSmokeReportPath
     ) -WorkingDirectory $repoRoot `
         -InheritDemoAccessKey `
         -TimeoutSeconds 1800
@@ -800,6 +817,48 @@ function ConvertFrom-ExactJsonObject {
         throw "$Context did not return one exact JSON object"
     }
     return $value
+}
+
+function Test-CurrentLiveSmokeFailureReport {
+    if (
+        [string]::IsNullOrWhiteSpace($script:LiveSmokeReportPath) -or
+        [string]::IsNullOrWhiteSpace($script:LiveSmokeReportRelativePath) -or
+        [string]::IsNullOrWhiteSpace($script:LiveSmokeExpectedBaseUrl) -or
+        -not (Test-Path -LiteralPath $script:LiveSmokeReportPath -PathType Leaf)
+    ) {
+        return $false
+    }
+    try {
+        $reportText = [System.IO.File]::ReadAllText($script:LiveSmokeReportPath)
+        if ($reportText.Length -gt 2097152) {
+            return $false
+        }
+        $report = ConvertFrom-ExactJsonObject `
+            -Text $reportText `
+            -Context 'persisted live smoke failure report'
+        Assert-ExactObjectProperties `
+            -Object $report `
+            -Names @('access_code', 'base_url', 'checks', 'error', 'passed', 'schema_version') `
+            -Context 'persisted live smoke failure report'
+        if (
+            $report.schema_version -cne 'rag-demo-live-smoke/v1' -or
+            $report.base_url -cne $script:LiveSmokeExpectedBaseUrl -or
+            $report.access_code -cne '[REDACTED]' -or
+            $report.passed -isnot [bool] -or
+            $report.passed -ne $false -or
+            $report.checks -isnot [pscustomobject] -or
+            $report.error -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($report.error) -or
+            $report.error.Length -gt 512 -or
+            $report.error -match '[\x00-\x08\x0b\x0c\x0e-\x1f]'
+        ) {
+            return $false
+        }
+        return $true
+    }
+    catch {
+        return $false
+    }
 }
 
 function Get-CloudRunV2AccessToken {
@@ -3023,7 +3082,8 @@ try {
     Invoke-LiveSmoke -BaseUrl $candidateTagUrl `
         -ExpectedRevision $candidateRevision `
         -ExpectedImageDigest $imageDigest `
-        -ManifestPath $manifestPath
+        -ManifestPath $manifestPath `
+        -Phase 'candidate'
     $candidateSmokePassed = $true
 
     # The smoke may take up to 1,800 seconds. Resolve both numeric versions
@@ -3069,7 +3129,8 @@ try {
     Invoke-LiveSmoke -BaseUrl $priorServiceUrl `
         -ExpectedRevision $candidateRevision `
         -ExpectedImageDigest $imageDigest `
-        -ManifestPath $manifestPath
+        -ManifestPath $manifestPath `
+        -Phase 'stable'
     $stableSmokePassed = $true
 
     $preCleanup = Get-CloudRunV2TaggedState `
@@ -3228,7 +3289,13 @@ catch {
             # Never overwrite state after an ownership drift.
         }
     }
-    throw "Cloud Run candidate acceptance failed; $rollbackStatus"
+    $redactedReportStatus = if (Test-CurrentLiveSmokeFailureReport) {
+        "redacted_report=$($script:LiveSmokeReportRelativePath)"
+    }
+    else {
+        'redacted_report=not_available'
+    }
+    throw "Cloud Run candidate acceptance failed; $rollbackStatus; $redactedReportStatus"
 }
 
 $serviceUrl = $priorServiceUrl

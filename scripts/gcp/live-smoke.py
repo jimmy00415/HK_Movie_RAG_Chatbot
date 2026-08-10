@@ -441,7 +441,11 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
         genre_any=("功夫", "動作", "武俠"),
     ),
     "cal-movie-08": _MovieCaseContract(
-        (("節奏明快", "节奏明快", "高密度節奏"), ("動作", "动作"), ("metadata",)),
+        (
+            ("節奏明快", "节奏明快", "高密度節奏"),
+            ("動作", "动作"),
+            ("未被本次證據覆蓋", "未被本次证据覆盖"),
+        ),
         genre_any=("動作",),
         expected_movie_ids=("1982_ZJPD_001",),
         expected_passage_ids=("pdf:aces-go-places-deep-analysis-v1:p1",),

@@ -1656,7 +1656,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             ),
             "cal-movie-08": (
                 "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
-                "香港動作片；這不代表其他只有 metadata 的影片也已驗證。"
+                "香港動作片；這不代表未被本次證據覆蓋的影片也已驗證。"
             ),
         }
         passage_ids = {
@@ -2711,6 +2711,32 @@ def test_live_smoke_bounded_disclosure_does_not_require_an_obsolete_document_cou
     }
 
     module._assert_general_relevance_movie_case("cal-movie-01", answer)
+
+
+def test_live_smoke_bounded_tempo_contract_accepts_the_production_scope_note() -> None:
+    """Breaks if the smoke oracle drifts from the deterministic bounded planner."""
+    from hk_movie_rag.retrieval import plan_bounded_analysis
+
+    module_spec = importlib.util.spec_from_file_location("tempo_scope_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    plan = plan_bounded_analysis("想看節奏明快的香港動作片")
+    assert plan is not None
+    answer = {
+        "answer_markdown": f"{plan.scope_note}\n{plan.answer_summary}",
+        "citations": [
+            {
+                "citation_id": plan.passage_ids[0],
+                "movie_id": plan.movie_ids[0],
+                "source_kind": "pdf_page",
+            }
+        ],
+        "movies": [{"movie_id": plan.movie_ids[0], "genre": "動作"}],
+    }
+
+    module._assert_general_relevance_movie_case("cal-movie-08", answer)
 
 
 def test_live_smoke_runs_governed_deep_cases_with_typed_history(
