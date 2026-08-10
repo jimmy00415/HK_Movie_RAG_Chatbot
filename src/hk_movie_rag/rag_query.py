@@ -2084,9 +2084,21 @@ def _selected_qualitative_citation_ids(
     question: str,
     evidence: Sequence[EvidencePassage],
 ) -> tuple[str, ...]:
-    """Use a server-owned lexical fallback only for an empty Vertex page selection."""
+    """Normalize harmless repeats and fall back only for an empty page selection."""
     if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ():
         return _deterministic_qualitative_citation_ids(question, evidence)
+    if (
+        isinstance(generated, GeneratedAnswer)
+        and isinstance(generated.citation_ids, tuple)
+        and all(
+            isinstance(citation_id, str) and citation_id
+            for citation_id in generated.citation_ids
+        )
+    ):
+        generated = GeneratedAnswer(
+            answer_markdown=generated.answer_markdown,
+            citation_ids=tuple(dict.fromkeys(generated.citation_ids)),
+        )
     return _validated_selected_pdf_citation_ids(generated, evidence)
 
 

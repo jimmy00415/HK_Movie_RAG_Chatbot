@@ -1640,7 +1640,6 @@ def test_exact_target_qualitative_empty_model_selection_uses_grounded_page_fallb
     ("citation_ids", "error"),
     (
         (("pdf:missing:p1",), "unknown citation"),
-        (("pdf:fgbr:p3", "pdf:fgbr:p3"), "duplicate citation"),
         (("metadata:1987_FGBR_001",), "unknown citation"),
     ),
 )
@@ -1655,6 +1654,19 @@ def test_exact_target_qualitative_rejects_invalid_selected_pdf_ids(
 
     with pytest.raises(GroundingError, match=error):
         service.answer("富貴逼人的視覺風格如何？")
+
+
+def test_exact_target_qualitative_deduplicates_repeated_valid_vertex_page() -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(),
+        "擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3", "pdf:fgbr:p3"),
+    )
+
+    result = service.answer("富貴逼人的視覺風格如何？")
+
+    assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+    assert result.answer_markdown.count("[pdf:fgbr:p3]") == 1
 
 
 def test_mixed_exact_target_composes_metadata_facts_with_pdf_only_analysis() -> None:
