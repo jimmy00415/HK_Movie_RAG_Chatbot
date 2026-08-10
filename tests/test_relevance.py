@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from hk_movie_rag.relevance import (
     RelevancePolicyError,
     has_static_movie_domain_signal,
+    load_deep_answer_cases,
     load_general_relevance_policy,
     validate_general_relevance_policy,
 )
@@ -17,6 +20,9 @@ from hk_movie_rag.relevance_eval import evaluate_general_relevance
 
 GOLDEN_PATH = Path("evals/general_relevance_golden.jsonl")
 REPORT_PATH = Path("evals/general_relevance_report.json")
+R2_RELEASE_ID = "v1.2-demo-r2"
+R2_POLICY_RESOURCE = "general_relevance_v1_2_demo_r2.json"
+R2_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r2.jsonl"
 
 EXPECTED_QUESTIONS = (
     "香港動作喜劇有什麼代表特色？",
@@ -110,6 +116,97 @@ def test_packaged_policy_is_bound_to_release_model_metric_cutoff_and_golden_dige
     assert len(policy.golden_sha256) == 64
     assert len(policy.artifact_sha256) == 64
     assert policy.golden_sha256 == policy.sha256_bytes(GOLDEN_PATH.read_bytes())
+
+
+def test_r2_policy_requires_exact_release_digest_and_binds_the_unchanged_golden() -> None:
+    """Breaks if R2 can fall back to v1 or select an unreviewed policy by release alone."""
+    raw = files("hk_movie_rag.policies").joinpath(R2_POLICY_RESOURCE).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+
+    policy = load_general_relevance_policy(R2_RELEASE_ID, digest)
+
+    assert policy.release_id == R2_RELEASE_ID
+    assert policy.golden_sha256 == hashlib.sha256(GOLDEN_PATH.read_bytes()).hexdigest()
+    assert policy.deep_cases_sha256 == hashlib.sha256(
+        files("hk_movie_rag.policies").joinpath(R2_DEEP_CASES_RESOURCE).read_bytes()
+    ).hexdigest()
+    assert policy.artifact_sha256 == digest
+    with pytest.raises(RelevancePolicyError):
+        load_general_relevance_policy(R2_RELEASE_ID, "0" * 64)
+    with pytest.raises(RelevancePolicyError):
+        load_general_relevance_policy("v1.2-unknown", digest)
+    with pytest.raises(RelevancePolicyError):
+        load_general_relevance_policy(R2_RELEASE_ID)
+
+
+def test_r2_deep_cases_are_strict_canonical_and_cover_each_fgbr_answer_authority() -> None:
+    """Breaks if a conversational case can omit exact evidence, history, or false-answer gates."""
+    policy_raw = files("hk_movie_rag.policies").joinpath(R2_POLICY_RESOURCE).read_bytes()
+    policy_digest = hashlib.sha256(policy_raw).hexdigest()
+    raw = files("hk_movie_rag.policies").joinpath(R2_DEEP_CASES_RESOURCE).read_bytes()
+
+    cases = load_deep_answer_cases(R2_RELEASE_ID, policy_digest)
+
+    assert raw.endswith(b"\n")
+    assert len(cases) == 6
+    assert tuple(case["case_id"] for case in cases) == (
+        "fgbr-visual-p1",
+        "fgbr-sound-followup-p5",
+        "fgbr-cast-runtime-metadata",
+        "fgbr-runtime-visual-mixed",
+        "fgbr-comb-symbolism-p2",
+        "fgbr-bounded-broad-analysis",
+    )
+    assert all(case["expected_movie_ids"] == ["1987_FGBR_001"] for case in cases[:5])
+    assert cases[0]["required_citation_ids"] == [
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1"
+    ]
+    assert cases[1]["required_citation_ids"] == [
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p5"
+    ]
+    assert cases[1]["history"] == [
+        {
+            "answer": "《富貴逼人》的視覺與空間分析集中在第一頁。",
+            "movie_ids": ["1987_FGBR_001"],
+            "question": "《富貴逼人》的視覺風格與空間設計？",
+        }
+    ]
+    assert cases[2]["required_citation_ids"] == ["metadata:1987_FGBR_001"]
+    assert cases[2]["forbidden_source_kinds"] == ["pdf_page"]
+    assert cases[2]["required_answer_terms"] == ["董驃", "沈殿霞", "100"]
+    assert "99" in cases[2]["forbidden_answer_terms"]
+    assert cases[3]["required_citation_ids"] == [
+        "metadata:1987_FGBR_001",
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1",
+    ]
+    assert cases[4]["required_citation_ids"] == [
+        "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p2"
+    ]
+    assert cases[4]["required_any_answer_terms"]
+    assert cases[5]["requires_limited_evidence_disclosure"] is True
+    for line, case in zip(raw.decode("utf-8").splitlines(), cases, strict=True):
+        assert line == json.dumps(
+            case, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+
+
+def test_deep_case_loader_rejects_policy_pair_or_artifact_tamper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if deep cases are loaded without the selected policy's exact digest chain."""
+    policy_raw = files("hk_movie_rag.policies").joinpath(R2_POLICY_RESOURCE).read_bytes()
+    policy_digest = hashlib.sha256(policy_raw).hexdigest()
+    monkeypatch.setattr(
+        "hk_movie_rag.relevance._read_policy_resource",
+        lambda name: (
+            b'{"case_id":"tampered"}\n'
+            if name == R2_DEEP_CASES_RESOURCE
+            else files("hk_movie_rag.policies").joinpath(name).read_bytes()
+        ),
+    )
+
+    with pytest.raises(RelevancePolicyError):
+        load_deep_answer_cases(R2_RELEASE_ID, policy_digest)
 
 
 @pytest.mark.parametrize(

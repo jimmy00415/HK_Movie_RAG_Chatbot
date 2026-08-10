@@ -2178,6 +2178,79 @@ def test_live_smoke_requires_exact_relevance_policy_digest(
         )
 
 
+def test_live_smoke_binds_r2_config_to_verified_manifest_and_dynamic_counts() -> None:
+    """Breaks if an R2 deployment can substitute another child manifest or old counts."""
+    module_spec = importlib.util.spec_from_file_location("r2_config_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    counts = {
+        "movies": 4658,
+        "media_assets": 4658,
+        "metadata_passages": 4658,
+        "movie_documents": 3,
+        "pdf_passages": 12,
+        "embeddings": 4670,
+    }
+    facets = {
+        "total": 4658,
+        "tier_s": 50,
+        "tier_a": 313,
+        "tier_b": 4295,
+        "pilot_movies": 24,
+    }
+    authorities = module._SmokeAuthorities(
+        release_id="v1.2-demo-r2",
+        manifest_sha256="c" * 64,
+        access_mode="restricted_demo",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        relevance_policy_sha256="a" * 64,
+        poster_authority_sha256="b" * 64,
+        counts=counts,
+        facets=facets,
+        citation_authorities={},
+        poster_expectations={},
+        pilot_movie_ids=frozenset(),
+        deep_cases=(),
+    )
+    payload = {
+        "access_mode": "restricted_demo",
+        "rag_release_id": "v1.2-demo-r2",
+        "manifest_sha256": "c" * 64,
+        "status": "active",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "relevance_policy_sha256": "a" * 64,
+        "poster_authority_sha256": "b" * 64,
+        "serving_revision": _SmokeHandler.serving_revision,
+        "image_digest": _SmokeHandler.image_digest,
+        "counts": counts,
+        "facets": facets,
+    }
+    result = module.HttpResult(200, {}, json.dumps(payload).encode())
+
+    module._assert_config(
+        result,
+        expected_revision=_SmokeHandler.serving_revision,
+        expected_image_digest=_SmokeHandler.image_digest,
+        authorities=authorities,
+    )
+
+    payload["manifest_sha256"] = "d" * 64
+    drifted = module.HttpResult(200, {}, json.dumps(payload).encode())
+    with pytest.raises(module.SmokeFailure, match="release contract"):
+        module._assert_config(
+            drifted,
+            expected_revision=_SmokeHandler.serving_revision,
+            expected_image_digest=_SmokeHandler.image_digest,
+            authorities=authorities,
+        )
+
+
 @pytest.mark.parametrize(
     ("expected_revision", "expected_image_digest"),
     (
@@ -2335,6 +2408,72 @@ def test_live_smoke_bounded_pdf_outcomes_require_exact_pdf_authority() -> None:
 
     with pytest.raises(module.SmokeFailure, match="golden artifact"):
         module._load_general_relevance_golden()
+
+
+def test_live_smoke_runs_governed_deep_cases_with_typed_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if the follow-up case is hard-coded or loses its governed history shape."""
+    module_spec = importlib.util.spec_from_file_location("deep_cases_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    citation_id = "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p5"
+    history = [
+        {
+            "question": "《富貴逼人》的視覺風格與空間設計？",
+            "answer": "受控前文",
+            "movie_ids": ["1987_FGBR_001"],
+        }
+    ]
+    case = {
+        "case_id": "fgbr-sound-followup-p5",
+        "expected_movie_ids": ["1987_FGBR_001"],
+        "forbidden_answer_terms": [],
+        "forbidden_source_kinds": ["movie_metadata"],
+        "history": history,
+        "question": "那它的聲音設計呢？",
+        "required_answer_terms": [],
+        "required_any_answer_terms": ["聲音"],
+        "required_citation_ids": [citation_id],
+        "requires_limited_evidence_disclosure": False,
+    }
+    authorities = module._SmokeAuthorities(
+        release_id="v1.2-demo-r2",
+        manifest_sha256="c" * 64,
+        access_mode="restricted_demo",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        relevance_policy_sha256="a" * 64,
+        poster_authority_sha256="b" * 64,
+        counts={},
+        facets={},
+        citation_authorities={},
+        poster_expectations={},
+        pilot_movie_ids=frozenset(),
+        deep_cases=(case,),
+    )
+    seen: list[object] = []
+
+    def fake_chat(*_args: object, **kwargs: object) -> dict[str, object]:
+        seen.append(kwargs.get("history"))
+        return {
+            "answer_markdown": f"這段聲音設計分析。[{citation_id}]",
+            "citations": [{"citation_id": citation_id, "source_kind": "pdf_page"}],
+            "movies": [{"movie_id": "1987_FGBR_001"}],
+        }
+
+    monkeypatch.setattr(module, "_chat", fake_chat)
+
+    assert (
+        module._run_deep_answer_gate(
+            object(), "https://example.test", 5, "rag_demo_session=x", authorities
+        )
+        == 1
+    )
+    assert seen == [history]
 
 
 def test_live_smoke_wrong_code_probe_is_fixed_and_not_credential_derived() -> None:
@@ -2602,6 +2741,112 @@ def test_live_smoke_accepts_only_known_exact_pdf_bindings(
     )
 
 
+def test_live_smoke_accepts_any_positive_page_only_when_verified_bundle_contains_it() -> None:
+    """Breaks if syntax alone authorizes a page or if p5 is still rejected statically."""
+    module_spec = importlib.util.spec_from_file_location("dynamic_pdf_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    citation_id = "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p5"
+    authorities = {
+        citation_id: module._CitationAuthority(
+            "1987_FGBR_001", "pdf_page", 5, "S 級港片-富貴逼人.pdf"
+        )
+    }
+    answer = _pdf_answer(
+        citation_id=citation_id,
+        movie_id="1987_FGBR_001",
+        movie_title="富貴逼人",
+        page_number=5,
+        source_filename="S 級港片-富貴逼人.pdf",
+    )
+
+    module._assert_ordered_citation_card_equality(
+        answer, citation_authorities=authorities
+    )
+
+    missing_page = _pdf_answer(
+        citation_id="pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p6",
+        movie_id="1987_FGBR_001",
+        movie_title="富貴逼人",
+        page_number=6,
+        source_filename="S 級港片-富貴逼人.pdf",
+    )
+    with pytest.raises(module.SmokeFailure, match="grounded answer contract"):
+        module._assert_ordered_citation_card_equality(
+            missing_page, citation_authorities=authorities
+        )
+
+
+def test_live_smoke_derives_document_page_and_poster_authorities_from_bundle() -> None:
+    """Breaks if smoke authority silently returns to a static document/poster table."""
+    module_spec = importlib.util.spec_from_file_location("bundle_authority_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    document_id = "its-a-mad-mad-mad-world-deep-analysis-v1"
+    poster_sha256 = "a" * 64
+    records = (
+        {
+            "record_kind": "document",
+            "document_id": document_id,
+            "movie_id": "1987_FGBR_001",
+            "source_filename": "S 級港片-富貴逼人.pdf",
+        },
+        {
+            "record_kind": "passage",
+            "passage_kind": "metadata",
+            "passage_id": "metadata:1987_FGBR_001",
+            "movie_id": "1987_FGBR_001",
+        },
+        {
+            "record_kind": "passage",
+            "passage_kind": "pdf",
+            "passage_id": f"pdf:{document_id}:p5",
+            "movie_id": "1987_FGBR_001",
+            "document_id": document_id,
+            "page_number": 5,
+        },
+        {
+            "record_kind": "poster",
+            "movie_id": "1987_FGBR_001",
+            "is_primary": True,
+            "quality_status": "machine_passed",
+            "rights_status": "unknown",
+            "derived_content_sha256": poster_sha256,
+            "derived_byte_length": 123,
+            "derived_mime_type": "image/webp",
+        },
+        {
+            "record_kind": "facet",
+            "movie_id": "1987_FGBR_001",
+            "pilot_movie": False,
+        },
+    )
+
+    class Bundle:
+        contract = type("Contract", (), {"counts": type("Counts", (), {"facet_count": 1})()})()
+
+        @staticmethod
+        def iter_records() -> Iterator[dict[str, object]]:
+            return iter(records)
+
+    citations, posters, pilots = module._derive_bundle_authorities(Bundle())
+
+    assert citations[f"pdf:{document_id}:p5"] == module._CitationAuthority(
+        "1987_FGBR_001", "pdf_page", 5, "S 級港片-富貴逼人.pdf"
+    )
+    assert citations["metadata:1987_FGBR_001"] == module._CitationAuthority(
+        "1987_FGBR_001", "movie_metadata", None, None
+    )
+    assert posters["1987_FGBR_001"] == module._PosterExpectation(
+        True, poster_sha256, 123, "image/webp", "unknown"
+    )
+    assert pilots == set()
+
+
 @pytest.mark.parametrize(
     ("citation_id", "movie_id", "movie_title", "page_number", "source_filename"),
     [
@@ -2791,6 +3036,71 @@ def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_r
         "iPhone" in user_agent and "Mobile" in user_agent
         for _cookie, user_agent in _SmokeHandler.poster_request_headers
     )
+
+
+def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if a card can define its own availability or bypass exact poster bytes."""
+    module_spec = importlib.util.spec_from_file_location("poster_identity_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    body = b"RIFF" + b"\x04\x00\x00\x00" + b"WEBP"
+    expected = {
+        "1987_FGBR_001": module._PosterExpectation(
+            True, hashlib.sha256(body).hexdigest(), len(body), "image/webp", "unknown"
+        ),
+        "1970_MTXD_001": module._PosterExpectation(
+            False, None, None, None, "unknown"
+        ),
+    }
+    results = [
+        module.HttpResult(
+            200,
+            {
+                "content-type": "image/webp",
+                "cache-control": "private, no-store",
+                "x-rag-rights-status": "unknown",
+            },
+            body,
+        ),
+        module.HttpResult(404, {}, b""),
+    ]
+    monkeypatch.setattr(
+        module, "_parallel_mobile_poster_requests", lambda *_args, **_kwargs: results
+    )
+    answer = {
+        "movies": [
+            {
+                "movie_id": "1987_FGBR_001",
+                "poster_url": "/api/posters/1987_FGBR_001",
+            },
+            {"movie_id": "1970_MTXD_001", "poster_url": None},
+        ]
+    }
+
+    module._assert_returned_posters(
+        "http://localhost",
+        answer,
+        5,
+        "rag_demo_session=fixture",
+        poster_expectations=expected,
+    )
+
+    bad = [module.HttpResult(200, results[0].headers, body + b"drift"), results[1]]
+    monkeypatch.setattr(
+        module, "_parallel_mobile_poster_requests", lambda *_args, **_kwargs: bad
+    )
+    with pytest.raises(module.SmokeFailure, match="poster proxy contract"):
+        module._assert_returned_posters(
+            "http://localhost",
+            answer,
+            5,
+            "rag_demo_session=fixture",
+            poster_expectations=expected,
+        )
 
 
 def test_live_smoke_refuses_cross_origin_poster_redirect_without_forwarding_cookie() -> None:
@@ -3025,6 +3335,7 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
     module._EXPECTED_POSTERS = {
         movie_id: {
             "sha256": hashlib.sha256(body).hexdigest(),
@@ -3049,6 +3360,8 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
                     _SmokeHandler.serving_revision,
                     "--expected-image-digest",
                     _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
                 ],
             )
             exit_code = module.main()
@@ -3097,6 +3410,7 @@ def test_live_smoke_fails_closed_on_person_or_ood_contract_drift(
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
     module._EXPECTED_POSTERS = {
         movie_id: {
             "sha256": hashlib.sha256(body).hexdigest(),
@@ -3121,6 +3435,8 @@ def test_live_smoke_fails_closed_on_person_or_ood_contract_drift(
                     _SmokeHandler.serving_revision,
                     "--expected-image-digest",
                     _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
                 ],
             )
             exit_code = module.main()
@@ -3306,6 +3622,7 @@ def test_live_smoke_fails_closed_on_auth_or_redirect_drift(
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
     module._EXPECTED_POSTERS = {
         movie_id: {
             "sha256": hashlib.sha256(body).hexdigest(),
@@ -3330,6 +3647,8 @@ def test_live_smoke_fails_closed_on_auth_or_redirect_drift(
                     _SmokeHandler.serving_revision,
                     "--expected-image-digest",
                     _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
                 ],
             )
             exit_code = module.main()
@@ -3355,6 +3674,7 @@ def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
     _SmokeHandler.config_extra_secret = True
     try:
         with _smoke_server() as base_url:
@@ -3370,6 +3690,8 @@ def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
                     _SmokeHandler.serving_revision,
                     "--expected-image-digest",
                     _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
                 ],
             )
             exit_code = module.main()
@@ -3394,6 +3716,7 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[module_spec.name] = module
     module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
     module._EXPECTED_POSTERS = {
         movie_id: {
             "sha256": hashlib.sha256(body).hexdigest(),
@@ -3417,6 +3740,8 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
                 _SmokeHandler.serving_revision,
                 "--expected-image-digest",
                 _SmokeHandler.image_digest,
+                "--manifest",
+                "verified-manifest.json",
                 "--access-code-env",
                 "RAG_DEMO_ACCESS_KEY",
                 "--output",
@@ -3441,7 +3766,9 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert report["checks"] == {
         "authenticated_config": True,
         "comedy_exact_three": True,
+        "corpus_wide_recommendation": False,
         "deep_aces_go_places": True,
+        "deep_document_cases": 0,
         "deep_drunken_master": True,
         "followup_inherits_comedy_and_excludes_prior": True,
         "general_relevance_movie_cases": 20,

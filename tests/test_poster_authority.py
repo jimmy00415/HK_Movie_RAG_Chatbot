@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 import zipfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
 
@@ -15,9 +15,11 @@ import pytest
 from hk_movie_rag import poster_authority
 from hk_movie_rag.poster_authority import (
     POSTER_SERVING_AUTHORITY_SHA256,
+    POSTER_SERVING_AUTHORITY_V2_SHA256,
     PosterAuthorityError,
     load_poster_serving_authority,
 )
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 
 EXPECTED_AUTHORITY = {
     "access_mode": "restricted_demo",
@@ -49,6 +51,26 @@ EXPECTED_CANONICAL = (
     b'"source_rights_mutation":"forbidden","source_rights_status":"unknown",'
     b'"unavailable_poster_rows":113}'
 )
+R2_RELEASE_ID = "v1.2-demo-r2"
+EXPECTED_V2_AUTHORITY = {
+    "access_mode": "restricted_demo",
+    "approved_poster_objects": 4545,
+    "dataset_id": "v1.2",
+    "decision": "authorized",
+    "delivery_scope": "authenticated_same_origin_private_proxy",
+    "derived_inventory_sha256": (
+        "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+    ),
+    "operator_permission_confirmed": True,
+    "parent_release_manifest_sha256": (
+        "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+    ),
+    "primary_poster_rows": 4658,
+    "schema_version": "poster-serving-authority/v2",
+    "source_rights_mutation": "forbidden",
+    "source_rights_status": "unknown",
+    "unavailable_poster_rows": 113,
+}
 
 
 def _canonical_bytes(payload: object) -> bytes:
@@ -77,8 +99,105 @@ def test_packaged_authority_has_exact_payload_canonical_bytes_and_fixed_digest()
     authority = load_poster_serving_authority()
     assert asdict(authority) == {
         **EXPECTED_AUTHORITY,
+        "dataset_id": None,
         "artifact_sha256": POSTER_SERVING_AUTHORITY_SHA256,
     }
+
+
+def _r2_contract() -> RagReleaseContract:
+    return RagReleaseContract(
+        schema_version="1.2",
+        rag_release_id=R2_RELEASE_ID,
+        parent_release_manifest_sha256=EXPECTED_V2_AUTHORITY[
+            "parent_release_manifest_sha256"
+        ],
+        manifest_sha256="a" * 64,
+        bundle_sha256="b" * 64,
+        derived_inventory_sha256=EXPECTED_V2_AUTHORITY["derived_inventory_sha256"],
+        counts=RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=1,
+            metadata_passages=4658,
+            documents=3,
+            pdf_passages=12,
+        ),
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        text_extraction_profile="cjk-layout-v1",
+        document_embedding_profile="vertex-title-text-v1",
+        relevance_policy_sha256="c" * 64,
+        poster_authority_sha256=POSTER_SERVING_AUTHORITY_V2_SHA256,
+        access_mode="restricted_demo",
+    )
+
+
+def test_v2_authority_is_dataset_scoped_and_accepts_only_the_exact_child_contract() -> None:
+    """Breaks if poster authority becomes child-document scoped or skips dataset identity."""
+    resource = files("hk_movie_rag.authorities").joinpath(
+        "poster_serving_authority_v2.json"
+    )
+    raw = resource.read_bytes()
+    parsed = json.loads(raw)
+
+    authority = load_poster_serving_authority(
+        R2_RELEASE_ID,
+        POSTER_SERVING_AUTHORITY_V2_SHA256,
+        contract=_r2_contract(),
+    )
+
+    assert raw == _canonical_bytes(EXPECTED_V2_AUTHORITY) + b"\n"
+    assert parsed == EXPECTED_V2_AUTHORITY
+    assert "rag_release_id" not in parsed
+    assert not {
+        "documents",
+        "pdf_passages",
+        "embeddings",
+        "rag_manifest_sha256",
+    }.intersection(parsed)
+    assert authority.dataset_id == "v1.2"
+    assert authority.rag_release_id is None
+    assert authority.artifact_sha256 == POSTER_SERVING_AUTHORITY_V2_SHA256
+
+
+def test_v2_authority_selection_has_no_release_digest_or_contract_fallback() -> None:
+    """Breaks if a valid authority can authorize a different child or mismatched dataset."""
+    contract = _r2_contract()
+    mismatches = (
+        replace(contract, parent_release_manifest_sha256="0" * 64),
+        replace(contract, derived_inventory_sha256="0" * 64),
+        replace(contract, access_mode="public"),
+        replace(contract, counts=replace(contract.counts, primary_poster_rows=4657)),
+        replace(contract, counts=replace(contract.counts, approved_poster_objects=4544)),
+        replace(contract, counts=replace(contract.counts, unavailable_poster_rows=114)),
+        replace(contract, poster_authority_sha256="0" * 64),
+    )
+    for mismatched in mismatches:
+        with pytest.raises(PosterAuthorityError):
+            load_poster_serving_authority(
+                R2_RELEASE_ID,
+                POSTER_SERVING_AUTHORITY_V2_SHA256,
+                contract=mismatched,
+            )
+    with pytest.raises(PosterAuthorityError):
+        load_poster_serving_authority(R2_RELEASE_ID, POSTER_SERVING_AUTHORITY_V2_SHA256)
+    with pytest.raises(PosterAuthorityError):
+        load_poster_serving_authority(R2_RELEASE_ID, "0" * 64, contract=contract)
+    with pytest.raises(PosterAuthorityError):
+        load_poster_serving_authority(
+            "v1.2-demo",
+            POSTER_SERVING_AUTHORITY_V2_SHA256,
+            contract=contract,
+        )
 
 
 @pytest.mark.parametrize(
@@ -151,6 +270,13 @@ def test_fresh_wheel_contains_the_exact_authority_resource(tmp_path: Path) -> No
         / "authorities"
         / "poster_serving_authority_v1.json"
     ).read_bytes()
+    repository_v2_resource = (
+        root
+        / "src"
+        / "hk_movie_rag"
+        / "authorities"
+        / "poster_serving_authority_v2.json"
+    ).read_bytes()
     result = subprocess.run(
         ["uv", "build", "--wheel", "--out-dir", str(tmp_path)],
         cwd=root,
@@ -178,7 +304,11 @@ def test_fresh_wheel_contains_the_exact_authority_resource(tmp_path: Path) -> No
                 "raw=files('hk_movie_rag.authorities').joinpath("
                 "'poster_serving_authority_v1.json').read_bytes();"
                 "print(raw.hex());"
-                "print(hashlib.sha256(raw[:-1]).hexdigest())"
+                "print(hashlib.sha256(raw[:-1]).hexdigest());"
+                "raw_v2=files('hk_movie_rag.authorities').joinpath("
+                "'poster_serving_authority_v2.json').read_bytes();"
+                "print(raw_v2.hex());"
+                "print(hashlib.sha256(raw_v2[:-1]).hexdigest())"
             ),
             str(install_root),
         ],
@@ -189,6 +319,14 @@ def test_fresh_wheel_contains_the_exact_authority_resource(tmp_path: Path) -> No
         timeout=30,
     )
     assert probe.returncode == 0, probe.stdout + probe.stderr
-    installed_hex, installed_digest = probe.stdout.splitlines()
+    installed_hex, installed_digest, installed_v2_hex, installed_v2_digest = (
+        probe.stdout.splitlines()
+    )
     assert bytes.fromhex(installed_hex) == repository_resource == EXPECTED_CANONICAL + b"\n"
     assert installed_digest == POSTER_SERVING_AUTHORITY_SHA256
+    assert (
+        bytes.fromhex(installed_v2_hex)
+        == repository_v2_resource
+        == _canonical_bytes(EXPECTED_V2_AUTHORITY) + b"\n"
+    )
+    assert installed_v2_digest == POSTER_SERVING_AUTHORITY_V2_SHA256

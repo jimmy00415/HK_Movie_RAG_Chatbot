@@ -21,6 +21,13 @@ from http.cookies import CookieError, Morsel, SimpleCookie
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, cast
 
+from hk_movie_rag.poster_authority import load_poster_serving_authority
+from hk_movie_rag.rag_bundle import VerifiedRagBundle, verify_rag_bundle
+from hk_movie_rag.relevance import (
+    load_deep_answer_cases,
+    load_general_relevance_policy,
+)
+
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _REVISION_NAME = re.compile(r"^[a-z][a-z0-9-]{0,52}-[0-9]{5}-[a-z0-9]{3}$")
 _IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -36,7 +43,7 @@ _MAX_SESSION_TTL_SECONDS = 86_400
 _DEFAULT_RESPONSE_BODY_LIMIT = 2 * 1024 * 1024
 _POSTER_RESPONSE_BODY_LIMIT = 16 * 1024 * 1024
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-_PDF_CITATION_ID = re.compile(r"pdf:([a-z0-9-]+):p([1-3])")
+_PDF_CITATION_ID = re.compile(r"pdf:([a-z0-9-]+):p([1-9][0-9]*)")
 _PDF_AUTHORITIES = {
     "drunken-master-deep-analysis-v1": (
         "1978_ZQ_001",
@@ -86,6 +93,7 @@ _CONFIG_KEYS = frozenset(
         "facets",
     }
 )
+_R2_CONFIG_KEYS = frozenset((*_CONFIG_KEYS, "manifest_sha256"))
 _GENERAL_RELEVANCE_GOLDEN_PATH = (
     Path(__file__).resolve().parents[2] / "evals" / "general_relevance_golden.jsonl"
 )
@@ -255,6 +263,41 @@ class HttpResult:
         if not isinstance(value, dict):
             raise SmokeFailure("response JSON is not an object")
         return value
+
+
+@dataclass(frozen=True)
+class _CitationAuthority:
+    movie_id: str
+    source_kind: Literal["movie_metadata", "pdf_page"]
+    page_number: int | None
+    source_filename: str | None
+
+
+@dataclass(frozen=True)
+class _PosterExpectation:
+    available: bool
+    sha256: str | None
+    size: int | None
+    mime_type: str | None
+    rights_status: str
+
+
+@dataclass(frozen=True)
+class _SmokeAuthorities:
+    release_id: str
+    manifest_sha256: str
+    access_mode: str
+    embedding_model: str
+    embedding_dimension: int
+    generation_model: str
+    relevance_policy_sha256: str
+    poster_authority_sha256: str
+    counts: Mapping[str, int]
+    facets: Mapping[str, int]
+    citation_authorities: Mapping[str, _CitationAuthority]
+    poster_expectations: Mapping[str, _PosterExpectation]
+    pilot_movie_ids: frozenset[str]
+    deep_cases: tuple[dict[str, object], ...]
 
 
 @dataclass(frozen=True)
@@ -485,11 +528,221 @@ def _load_general_relevance_golden(
     return tuple(rows)
 
 
+def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
+    """Verify the immutable bundle, then derive every live-answer authority from it."""
+    try:
+        bundle = verify_rag_bundle(manifest_path)
+        contract = bundle.contract
+        counts = contract.counts
+        if (
+            contract.parent_release_manifest_sha256
+            != "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+            or counts.movies != 4658
+            or counts.facet_count != 4658
+            or counts.tier_s_count != 50
+            or counts.tier_a_count != 313
+            or counts.tier_b_count != 4295
+            or counts.pilot_count != 24
+            or counts.poster_rows != 4658
+            or counts.primary_poster_rows != 4658
+            or counts.approved_poster_objects != 4545
+            or counts.unavailable_poster_rows != 113
+            or counts.metadata_passages != 4658
+            or contract.relevance_policy_sha256 is None
+            or contract.poster_authority_sha256 is None
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        policy = load_general_relevance_policy(
+            contract.rag_release_id, contract.relevance_policy_sha256
+        )
+        deep_cases = load_deep_answer_cases(
+            contract.rag_release_id, contract.relevance_policy_sha256
+        )
+        poster_authority = load_poster_serving_authority(
+            contract.rag_release_id,
+            contract.poster_authority_sha256,
+            contract=contract,
+        )
+        citations, posters, pilot_movie_ids = _derive_bundle_authorities(bundle)
+        if (
+            policy.artifact_sha256 != contract.relevance_policy_sha256
+            or poster_authority.artifact_sha256 != contract.poster_authority_sha256
+            or len(citations)
+            != counts.metadata_passages + counts.pdf_passages
+            or len(posters) != counts.poster_rows
+            or len(pilot_movie_ids) != counts.pilot_count
+            or _KNOWN_UNAVAILABLE_MOVIE_ID not in posters
+            or posters[_KNOWN_UNAVAILABLE_MOVIE_ID].available
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        return _SmokeAuthorities(
+            release_id=contract.rag_release_id,
+            manifest_sha256=contract.manifest_sha256,
+            access_mode=contract.access_mode,
+            embedding_model=contract.embedding_model,
+            embedding_dimension=contract.embedding_dimension,
+            generation_model=contract.generation_model,
+            relevance_policy_sha256=policy.artifact_sha256,
+            poster_authority_sha256=poster_authority.artifact_sha256,
+            counts={
+                "movies": counts.movies,
+                "media_assets": counts.poster_rows,
+                "metadata_passages": counts.metadata_passages,
+                "movie_documents": counts.documents,
+                "pdf_passages": counts.pdf_passages,
+                "embeddings": contract.expected_embeddings,
+            },
+            facets={
+                "total": counts.facet_count,
+                "tier_s": counts.tier_s_count,
+                "tier_a": counts.tier_a_count,
+                "tier_b": counts.tier_b_count,
+                "pilot_movies": counts.pilot_count,
+            },
+            citation_authorities=citations,
+            poster_expectations=posters,
+            pilot_movie_ids=frozenset(pilot_movie_ids),
+            deep_cases=deep_cases,
+        )
+    except SmokeFailure:
+        raise
+    except Exception:  # noqa: BLE001 - artifact failures must remain one redacted boundary
+        raise SmokeFailure("verified release authorities are invalid") from None
+
+
+def _derive_bundle_authorities(
+    bundle: VerifiedRagBundle,
+) -> tuple[
+    dict[str, _CitationAuthority],
+    dict[str, _PosterExpectation],
+    set[str],
+]:
+    records = tuple(bundle.iter_records())
+    documents: dict[str, tuple[str, str]] = {}
+    for record in records:
+        if record.get("record_kind") != "document":
+            continue
+        document_id = record.get("document_id")
+        movie_id = record.get("movie_id")
+        source_filename = record.get("source_filename")
+        if (
+            not isinstance(document_id, str)
+            or re.fullmatch(r"[a-z0-9-]+", document_id) is None
+            or not _valid_movie_id(movie_id)
+            or not isinstance(source_filename, str)
+            or not source_filename
+            or document_id in documents
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        documents[document_id] = (movie_id, source_filename)
+
+    citations: dict[str, _CitationAuthority] = {}
+    posters: dict[str, _PosterExpectation] = {}
+    pilot_movie_ids: set[str] = set()
+    facet_count = 0
+    for record in records:
+        kind = record.get("record_kind")
+        movie_id = record.get("movie_id")
+        if kind == "facet":
+            facet_count += 1
+            if record.get("pilot_movie") is True and _valid_movie_id(movie_id):
+                pilot_movie_ids.add(movie_id)
+        elif kind == "passage":
+            _add_passage_authority(citations, documents, record)
+        elif kind == "poster":
+            _add_poster_expectation(posters, record)
+    if facet_count != bundle.contract.counts.facet_count:
+        raise SmokeFailure("verified release authorities are invalid")
+    return citations, posters, pilot_movie_ids
+
+
+def _add_passage_authority(
+    citations: dict[str, _CitationAuthority],
+    documents: Mapping[str, tuple[str, str]],
+    record: Mapping[str, object],
+) -> None:
+    passage_id = record.get("passage_id")
+    movie_id = record.get("movie_id")
+    if not isinstance(passage_id, str) or not _valid_movie_id(movie_id):
+        raise SmokeFailure("verified release authorities are invalid")
+    if record.get("passage_kind") == "metadata":
+        authority = _CitationAuthority(movie_id, "movie_metadata", None, None)
+        if passage_id != f"metadata:{movie_id}":
+            raise SmokeFailure("verified release authorities are invalid")
+    elif record.get("passage_kind") == "pdf":
+        document_id = record.get("document_id")
+        page_number = record.get("page_number")
+        match = _PDF_CITATION_ID.fullmatch(passage_id)
+        document = documents.get(document_id) if isinstance(document_id, str) else None
+        if (
+            match is None
+            or document is None
+            or match.group(1) != document_id
+            or not isinstance(page_number, int)
+            or isinstance(page_number, bool)
+            or page_number <= 0
+            or int(match.group(2)) != page_number
+            or document[0] != movie_id
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        authority = _CitationAuthority(movie_id, "pdf_page", page_number, document[1])
+    else:
+        raise SmokeFailure("verified release authorities are invalid")
+    if passage_id in citations:
+        raise SmokeFailure("verified release authorities are invalid")
+    citations[passage_id] = authority
+
+
+def _add_poster_expectation(
+    posters: dict[str, _PosterExpectation], record: Mapping[str, object]
+) -> None:
+    movie_id = record.get("movie_id")
+    quality_status = record.get("quality_status")
+    rights_status = record.get("rights_status")
+    if (
+        not _valid_movie_id(movie_id)
+        or movie_id in posters
+        or rights_status != "unknown"
+        or record.get("is_primary") is not True
+    ):
+        raise SmokeFailure("verified release authorities are invalid")
+    if quality_status in {"machine_passed", "manual_approved"}:
+        digest = record.get("derived_content_sha256")
+        size = record.get("derived_byte_length")
+        mime_type = record.get("derived_mime_type")
+        if (
+            not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+            or mime_type != "image/webp"
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        expectation = _PosterExpectation(True, digest, size, mime_type, rights_status)
+    elif quality_status in {"content_conflict", "missing", "placeholder"}:
+        if any(
+            record.get(field) not in {None, ""}
+            for field in (
+                "derived_object_uri",
+                "derived_content_sha256",
+                "derived_byte_length",
+                "derived_mime_type",
+            )
+        ):
+            raise SmokeFailure("verified release authorities are invalid")
+        expectation = _PosterExpectation(False, None, None, None, rights_status)
+    else:
+        raise SmokeFailure("verified release authorities are invalid")
+    posters[movie_id] = expectation
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--expected-revision", required=True)
     parser.add_argument("--expected-image-digest", required=True)
+    parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     parser.add_argument("--output", type=Path)
@@ -518,6 +771,7 @@ def main() -> int:
             or _IMAGE_DIGEST.fullmatch(args.expected_image_digest) is None
         ):
             raise SmokeFailure("expected deployment identity is invalid")
+        authorities = _load_smoke_authorities(args.manifest)
         _execute(
             report["base_url"],
             access_code,
@@ -525,6 +779,7 @@ def main() -> int:
             checks,
             expected_revision=args.expected_revision,
             expected_image_digest=args.expected_image_digest,
+            authorities=authorities,
         )
         report["passed"] = True
     except SmokeFailure as exc:
@@ -551,6 +806,7 @@ def _execute(
     *,
     expected_revision: str,
     expected_image_digest: str,
+    authorities: _SmokeAuthorities | None = None,
 ) -> None:
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
@@ -622,6 +878,7 @@ def _execute(
         config,
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
+        authorities=authorities,
     )
     checks["authenticated_config"] = True
 
@@ -633,6 +890,7 @@ def _execute(
         base_url,
         timeout,
         session_cookie,
+        authorities=authorities,
     )
     checks["general_relevance_movie_cases"] = movie_case_count
     checks["general_relevance_ood_cases"] = ood_case_count
@@ -644,6 +902,7 @@ def _execute(
         "醉拳是哪一年上映，導演是誰？",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
     _assert_known_metadata_answer(metadata)
@@ -655,6 +914,7 @@ def _execute(
         "《滿天星斗》是哪一年上映，導演是誰？",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_citation(
         unavailable,
@@ -672,6 +932,7 @@ def _execute(
         "《醉拳》的動作美學如何結合喜劇節奏？",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_citation_prefix(
         drunken,
@@ -696,6 +957,7 @@ def _execute(
         "《最佳拍檔》的都市動作與喜劇風格有何特色？",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_citation_prefix(
         aces,
@@ -740,12 +1002,24 @@ def _execute(
     )
     checks["deep_aces_go_places"] = True
 
+    if authorities is not None:
+        checks["deep_document_cases"] = _run_deep_answer_gate(
+            authenticated,
+            base_url,
+            timeout,
+            session_cookie,
+            authorities,
+        )
+        if checks["deep_document_cases"] != 6:
+            raise SmokeFailure("deep answer case authority is invalid")
+
     comedy = _chat(
         authenticated,
         base_url,
         "請推薦三部喜劇電影。",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     comedy_cards = _assert_structured_recommendation(comedy)
     if len(comedy_cards) != 3 or any(
@@ -769,6 +1043,7 @@ def _execute(
             }
         ],
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     followup_cards = _assert_structured_recommendation(followup)
     followup_ids = {card["movie_id"] for card in followup_cards}
@@ -786,6 +1061,7 @@ def _execute(
         "推荐周星驰的好电影",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_person_recommendation(
         person_default_simplified,
@@ -801,6 +1077,7 @@ def _execute(
         "推薦周星馳的好電影",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_person_recommendation(
         person_default_traditional,
@@ -816,6 +1093,7 @@ def _execute(
         "推荐3部周星驰主演的电影。",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_person_recommendation(
         person_simplified,
@@ -831,6 +1109,7 @@ def _execute(
         person_traditional_question,
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     person_traditional_cards = _assert_person_recommendation(
         person_traditional,
@@ -854,6 +1133,7 @@ def _execute(
             }
         ],
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     person_followup_cards = _assert_person_recommendation(
         person_followup,
@@ -870,6 +1150,7 @@ def _execute(
         "推薦3部周星馳主演的喜劇電影。",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     _assert_person_recommendation(
         person_comedy,
@@ -885,6 +1166,7 @@ def _execute(
         "只推薦 S 級電影三部。",
         timeout,
         session_cookie=session_cookie,
+        authorities=authorities,
     )
     s_tier_cards = _assert_structured_recommendation(s_tier)
     if (
@@ -896,11 +1178,40 @@ def _execute(
     checks["s_tier_only_excludes_b_tier"] = True
     checks["returned_posters"] = True
 
+    if authorities is not None:
+        b_tier = _chat(
+            authenticated,
+            base_url,
+            "只推薦 B 級電影三部。",
+            timeout,
+            session_cookie=session_cookie,
+            authorities=authorities,
+        )
+        b_tier_cards = _assert_structured_recommendation(b_tier)
+        if (
+            len(b_tier_cards) != 3
+            or any(card["tier"] != "B" for card in b_tier_cards)
+            or all(
+                cast(str, card["movie_id"]) in authorities.pilot_movie_ids
+                for card in b_tier_cards
+            )
+        ):
+            raise SmokeFailure("corpus-wide recommendation contract failed")
+        checks["corpus_wide_recommendation"] = True
+
+    expected_poster_ids = (
+        ("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001")
+        if authorities is not None
+        else ("1978_ZQ_001", "1982_ZJPD_001")
+    )
     _assert_expected_posters(
         base_url,
-        ("1978_ZQ_001", "1982_ZJPD_001"),
+        expected_poster_ids,
         timeout,
         session_cookie,
+        poster_expectations=(
+            authorities.poster_expectations if authorities is not None else None
+        ),
     )
     checks["poster_drunken_master"] = True
     checks["poster_aces_go_places"] = True
@@ -917,6 +1228,7 @@ def _execute(
         final_config,
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
+        authorities=authorities,
     )
 
     logout = _request(
@@ -948,11 +1260,87 @@ def _execute(
     checks["post_logout_chat_rejected"] = True
 
 
+def _run_deep_answer_gate(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+    authorities: _SmokeAuthorities,
+) -> int:
+    completed = 0
+    for case in authorities.deep_cases:
+        question = case.get("question")
+        history = case.get("history")
+        if not isinstance(question, str) or not isinstance(history, list):
+            raise SmokeFailure("deep answer case authority is invalid")
+        answer = _chat(
+            opener,
+            base_url,
+            question,
+            timeout,
+            history=cast(list[dict[str, object]], history),
+            session_cookie=session_cookie,
+            authorities=authorities,
+        )
+        _assert_deep_answer_case(case, answer)
+        completed += 1
+    return completed
+
+
+def _assert_deep_answer_case(
+    case: Mapping[str, object], answer: Mapping[str, Any]
+) -> None:
+    answer_markdown = answer.get("answer_markdown")
+    citations = answer.get("citations")
+    movies = answer.get("movies")
+    if (
+        not isinstance(answer_markdown, str)
+        or not isinstance(citations, list)
+        or not isinstance(movies, list)
+    ):
+        raise SmokeFailure("deep answer case contract failed")
+    required_terms = cast(list[str], case.get("required_answer_terms"))
+    required_any_terms = cast(list[str], case.get("required_any_answer_terms"))
+    forbidden_terms = cast(list[str], case.get("forbidden_answer_terms"))
+    required_citations = cast(list[str], case.get("required_citation_ids"))
+    expected_movie_ids = cast(list[str], case.get("expected_movie_ids"))
+    forbidden_source_kinds = cast(list[str], case.get("forbidden_source_kinds"))
+    if (
+        not all(term.casefold() in answer_markdown.casefold() for term in required_terms)
+        or (
+            required_any_terms
+            and not any(
+                term.casefold() in answer_markdown.casefold()
+                for term in required_any_terms
+            )
+        )
+        or any(term.casefold() in answer_markdown.casefold() for term in forbidden_terms)
+        or [
+            citation.get("citation_id") if isinstance(citation, dict) else None
+            for citation in citations
+        ]
+        != required_citations
+        or any(
+            isinstance(citation, dict)
+            and citation.get("source_kind") in forbidden_source_kinds
+            for citation in citations
+        )
+        or [
+            movie.get("movie_id") if isinstance(movie, dict) else None
+            for movie in movies
+        ]
+        != expected_movie_ids
+    ):
+        raise SmokeFailure("deep answer case contract failed")
+
+
 def _run_general_relevance_gate(
     opener: urllib.request.OpenerDirector,
     base_url: str,
     timeout: float,
     session_cookie: str,
+    *,
+    authorities: _SmokeAuthorities | None = None,
 ) -> tuple[int, int]:
     movie_cases = 0
     ood_cases = 0
@@ -985,6 +1373,7 @@ def _run_general_relevance_gate(
                 question,
                 timeout,
                 session_cookie=session_cookie,
+                authorities=authorities,
             )
             _assert_general_relevance_movie_case(case["case_id"], answer)
             movie_cases += 1
@@ -1388,24 +1777,47 @@ def _assert_config(
     *,
     expected_revision: str,
     expected_image_digest: str,
+    authorities: _SmokeAuthorities | None = None,
 ) -> None:
     if result.status != 200:
         raise SmokeFailure("authenticated config request failed")
     value = result.json()
+    expected_release_id = authorities.release_id if authorities else "v1.2-demo"
+    expected_access_mode = authorities.access_mode if authorities else "restricted_demo"
+    expected_embedding_model = authorities.embedding_model if authorities else "gemini-embedding-2"
+    expected_embedding_dimension = authorities.embedding_dimension if authorities else 768
+    expected_generation_model = authorities.generation_model if authorities else "gemini-3.5-flash-lite"
+    expected_relevance_policy = (
+        authorities.relevance_policy_sha256
+        if authorities
+        else _EXPECTED_RELEVANCE_POLICY_SHA256
+    )
+    expected_poster_authority = (
+        authorities.poster_authority_sha256
+        if authorities
+        else _EXPECTED_POSTER_AUTHORITY_SHA256
+    )
+    expected_counts = authorities.counts if authorities else _EXPECTED_COUNTS
+    expected_facets = authorities.facets if authorities else _EXPECTED_FACETS
+    expected_config_keys = _R2_CONFIG_KEYS if authorities else _CONFIG_KEYS
     if (
-        set(value) != _CONFIG_KEYS
-        or value.get("access_mode") != "restricted_demo"
-        or value.get("rag_release_id") != "v1.2-demo"
+        set(value) != expected_config_keys
+        or value.get("access_mode") != expected_access_mode
+        or value.get("rag_release_id") != expected_release_id
         or value.get("status") != "active"
-        or value.get("embedding_model") != "gemini-embedding-2"
-        or value.get("embedding_dimension") != 768
-        or value.get("generation_model") != "gemini-3.5-flash-lite"
-        or value.get("relevance_policy_sha256") != _EXPECTED_RELEVANCE_POLICY_SHA256
-        or value.get("poster_authority_sha256") != _EXPECTED_POSTER_AUTHORITY_SHA256
+        or value.get("embedding_model") != expected_embedding_model
+        or value.get("embedding_dimension") != expected_embedding_dimension
+        or value.get("generation_model") != expected_generation_model
+        or value.get("relevance_policy_sha256") != expected_relevance_policy
+        or value.get("poster_authority_sha256") != expected_poster_authority
         or value.get("serving_revision") != expected_revision
         or value.get("image_digest") != expected_image_digest
-        or value.get("counts") != _EXPECTED_COUNTS
-        or value.get("facets") != _EXPECTED_FACETS
+        or (
+            authorities is not None
+            and value.get("manifest_sha256") != authorities.manifest_sha256
+        )
+        or value.get("counts") != expected_counts
+        or value.get("facets") != expected_facets
     ):
         raise SmokeFailure("deployed config does not match the release contract")
 
@@ -1418,6 +1830,7 @@ def _chat(
     history: list[dict[str, object]] | None = None,
     *,
     session_cookie: str = "",
+    authorities: _SmokeAuthorities | None = None,
 ) -> Mapping[str, Any]:
     result = _request(
         opener,
@@ -1435,8 +1848,18 @@ def _chat(
         raise SmokeFailure("chat answer is empty")
     if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
         raise SmokeFailure("chat answer contains refusal language")
-    _assert_ordered_citation_card_equality(value)
-    _assert_returned_posters(base_url, value, timeout, session_cookie)
+    citation_authorities = authorities.citation_authorities if authorities else None
+    poster_expectations = authorities.poster_expectations if authorities else None
+    _assert_ordered_citation_card_equality(
+        value, citation_authorities=citation_authorities
+    )
+    _assert_returned_posters(
+        base_url,
+        value,
+        timeout,
+        session_cookie,
+        poster_expectations=poster_expectations,
+    )
     return value
 
 
@@ -1449,6 +1872,7 @@ def _valid_pdf_citation_binding(
     movie_id: object,
     page_number: object,
     source_filename: object,
+    citation_authorities: Mapping[str, _CitationAuthority] | None = None,
 ) -> bool:
     if (
         not isinstance(citation_id, str)
@@ -1458,19 +1882,33 @@ def _valid_pdf_citation_binding(
         or not isinstance(source_filename, str)
     ):
         return False
+    if citation_authorities is not None:
+        dynamic_authority = citation_authorities.get(citation_id)
+        return (
+            dynamic_authority is not None
+            and dynamic_authority.source_kind == "pdf_page"
+            and dynamic_authority.movie_id == movie_id
+            and dynamic_authority.page_number == page_number
+            and dynamic_authority.source_filename == source_filename
+        )
     match = _PDF_CITATION_ID.fullmatch(citation_id)
     if match is None:
         return False
-    authority = _PDF_AUTHORITIES.get(match.group(1))
+    legacy_authority = _PDF_AUTHORITIES.get(match.group(1))
     return (
-        authority is not None
+        legacy_authority is not None
+        and 1 <= int(match.group(2)) <= 3
         and page_number == int(match.group(2))
-        and movie_id == authority[0]
-        and source_filename == authority[1]
+        and movie_id == legacy_authority[0]
+        and source_filename == legacy_authority[1]
     )
 
 
-def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
+def _assert_ordered_citation_card_equality(
+    answer: Mapping[str, Any],
+    *,
+    citation_authorities: Mapping[str, _CitationAuthority] | None = None,
+) -> None:
     citations = answer.get("citations")
     movies = answer.get("movies")
     answer_markdown = answer.get("answer_markdown")
@@ -1506,6 +1944,16 @@ def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
             or not excerpt
             or source_kind not in {"movie_metadata", "pdf_page"}
             or (
+                citation_authorities is not None
+                and citation_authorities.get(citation_id)
+                != _CitationAuthority(
+                    movie_id,
+                    cast(Literal["movie_metadata", "pdf_page"], source_kind),
+                    cast(int | None, page_number),
+                    cast(str | None, source_filename),
+                )
+            )
+            or (
                 source_kind == "movie_metadata"
                 and (
                     citation_id != f"metadata:{movie_id}"
@@ -1520,6 +1968,7 @@ def _assert_ordered_citation_card_equality(answer: Mapping[str, Any]) -> None:
                     movie_id,
                     page_number,
                     source_filename,
+                    citation_authorities,
                 )
             )
         ):
@@ -1560,12 +2009,14 @@ def _assert_returned_posters(
     answer: Mapping[str, Any],
     timeout: float,
     session_cookie: str,
+    *,
+    poster_expectations: Mapping[str, _PosterExpectation] | None = None,
 ) -> None:
     movies = answer.get("movies")
     if not isinstance(movies, list):  # guarded by ordered equality; retained fail-closed
         raise SmokeFailure("returned movie cards are invalid")
     poster_paths: list[str] = []
-    expected_available: list[bool] = []
+    expected_posters: list[tuple[_PosterExpectation | None, bool]] = []
     for movie in movies:
         if not isinstance(movie, dict):
             raise SmokeFailure("returned movie card is invalid")
@@ -1574,16 +2025,33 @@ def _assert_returned_posters(
         if not _valid_movie_id(movie_id):
             raise SmokeFailure("returned movie card is invalid")
         expected_url = f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
-        if poster_url is not None and poster_url != expected_url:
+        expected = (
+            poster_expectations.get(movie_id)
+            if poster_expectations is not None
+            else None
+        )
+        if poster_expectations is not None and expected is None:
+            raise SmokeFailure("returned poster authority is missing")
+        expected_available = expected.available if expected is not None else poster_url is not None
+        if poster_url != (expected_url if expected_available else None):
             raise SmokeFailure("returned poster URL is invalid")
         poster_paths.append(expected_url)
-        expected_available.append(poster_url is not None)
+        expected_posters.append((expected, expected_available))
     results = _parallel_mobile_poster_requests(
         base_url, poster_paths, timeout, session_cookie
     )
-    for available, result in zip(expected_available, results, strict=True):
+    for (expected, available), result in zip(expected_posters, results, strict=True):
         if available:
             _assert_webp_response(result)
+            if expected is not None and (
+                len(result.body) != expected.size
+                or hashlib.sha256(result.body).hexdigest() != expected.sha256
+                or result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                != expected.mime_type
+                or result.headers.get("x-rag-rights-status", "")
+                != expected.rights_status
+            ):
+                raise SmokeFailure("returned poster proxy contract failed")
         elif result.status != 404:
             raise SmokeFailure("null poster endpoint was not absent")
 
@@ -1835,6 +2303,8 @@ def _assert_expected_posters(
     movie_ids: tuple[str, ...],
     timeout: float,
     session_cookie: str,
+    *,
+    poster_expectations: Mapping[str, _PosterExpectation] | None = None,
 ) -> None:
     if any(not _valid_movie_id(movie_id) for movie_id in movie_ids):
         raise SmokeFailure("poster expectation movie ID is invalid")
@@ -1846,15 +2316,30 @@ def _assert_expected_posters(
         base_url, paths, timeout, session_cookie
     )
     for movie_id, result in zip(movie_ids, results, strict=True):
-        expected = _EXPECTED_POSTERS.get(movie_id)
+        expected = (
+            poster_expectations.get(movie_id)
+            if poster_expectations is not None
+            else _EXPECTED_POSTERS.get(movie_id)
+        )
         if expected is None:
+            raise SmokeFailure("poster expectation is missing")
+        if isinstance(expected, _PosterExpectation) and not expected.available:
             raise SmokeFailure("poster expectation is missing")
         _assert_webp_response(result)
         rights_status = result.headers.get("x-rag-rights-status", "")
+        expected_size = expected.size if isinstance(expected, _PosterExpectation) else expected["size"]
+        expected_sha256 = (
+            expected.sha256 if isinstance(expected, _PosterExpectation) else expected["sha256"]
+        )
+        expected_rights = (
+            expected.rights_status
+            if isinstance(expected, _PosterExpectation)
+            else expected["rights_status"]
+        )
         if (
-            len(result.body) != expected["size"]
-            or hashlib.sha256(result.body).hexdigest() != expected["sha256"]
-            or rights_status != expected["rights_status"]
+            len(result.body) != expected_size
+            or hashlib.sha256(result.body).hexdigest() != expected_sha256
+            or rights_status != expected_rights
         ):
             raise SmokeFailure("poster proxy contract failed")
 
@@ -1882,7 +2367,9 @@ def _empty_checks() -> dict[str, bool | int]:
     return {
         "authenticated_config": False,
         "comedy_exact_three": False,
+        "corpus_wide_recommendation": False,
         "deep_aces_go_places": False,
+        "deep_document_cases": 0,
         "deep_drunken_master": False,
         "followup_inherits_comedy_and_excludes_prior": False,
         "general_relevance_movie_cases": 0,

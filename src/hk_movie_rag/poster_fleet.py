@@ -12,11 +12,14 @@ from typing import IO, Protocol
 
 from google.cloud import storage as google_storage
 
+from .poster_authority import PosterServingAuthority
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
+from .rag_bundle import RagReleaseContract
 
 _APPROVED_STATES = frozenset({"machine_passed", "manual_approved"})
 _UNAVAILABLE_STATES = frozenset({"content_conflict", "missing", "placeholder"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_RELEASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _EXPECTED_PRIMARY = 4_658
 _EXPECTED_APPROVED = 4_545
@@ -28,6 +31,14 @@ POSTER_FLEET_RELEASE_ID = "v1.2-demo"
 
 class PosterFleetRepository(Protocol):
     def poster_fleet_rows(self, release_id: str) -> Sequence[Mapping[str, object]]: ...
+
+
+class VerifiedPosterBundle(Protocol):
+    @property
+    def rag_release_id(self) -> str: ...
+
+    @property
+    def contract(self) -> RagReleaseContract: ...
 
 
 @dataclass(frozen=True)
@@ -95,9 +106,11 @@ class PosterFleetReport:
 def verify_poster_fleet(
     repository: PosterFleetRepository,
     storage: PosterFleetStorage,
-    release_id: str,
+    release: str | VerifiedPosterBundle,
     bucket: str,
     workers: int = 16,
+    *,
+    authority: PosterServingAuthority | None = None,
 ) -> PosterFleetReport:
     """Read the release rows once and prove every canonical derivative or absence."""
     if (
@@ -106,7 +119,17 @@ def verify_poster_fleet(
         or not 1 <= workers <= _MAX_WORKERS
     ):
         raise ValueError("workers must be between 1 and 16")
-    if release_id != POSTER_FLEET_RELEASE_ID:
+    selected = _selected_fleet_contract(release, authority)
+    if selected is None:
+        if isinstance(release, str):
+            return _fleet_failure(POSTER_FLEET_RELEASE_ID, "release_id_invalid")
+        release_id = getattr(release, "rag_release_id", "")
+        safe_release_id = release_id if isinstance(release_id, str) and _RELEASE_ID.fullmatch(
+            release_id
+        ) else POSTER_FLEET_RELEASE_ID
+        return _fleet_failure(safe_release_id, "authority_invalid")
+    release_id, expected_primary, expected_approved, expected_unavailable = selected
+    if isinstance(release, str) and release_id != POSTER_FLEET_RELEASE_ID:
         return _fleet_failure(POSTER_FLEET_RELEASE_ID, "release_id_invalid")
     if not isinstance(bucket, str) or not bucket:
         return _fleet_failure(release_id, "bucket_invalid")
@@ -115,7 +138,7 @@ def verify_poster_fleet(
     except Exception:  # noqa: BLE001 - repository implementations are an external boundary
         return _fleet_failure(release_id, "repository_read_failed")
     primary_rows = len(rows)
-    if primary_rows != _EXPECTED_PRIMARY:
+    if primary_rows != expected_primary:
         return PosterFleetReport(
             release_id,
             primary_rows,
@@ -153,9 +176,9 @@ def verify_poster_fleet(
             continue
         normalized.append(row)
 
-    if approved != _EXPECTED_APPROVED:
+    if approved != expected_approved:
         failures.append(PosterFleetFailure("[fleet]", "approved_count_mismatch"))
-    if unavailable != _EXPECTED_UNAVAILABLE:
+    if unavailable != expected_unavailable:
         failures.append(PosterFleetFailure("[fleet]", "unavailable_count_mismatch"))
 
     verified = 0
@@ -171,9 +194,9 @@ def verify_poster_fleet(
     ordered = tuple(sorted(failures))
     passed = (
         not ordered
-        and approved == _EXPECTED_APPROVED
-        and unavailable == _EXPECTED_UNAVAILABLE
-        and verified == _EXPECTED_APPROVED
+        and approved == expected_approved
+        and unavailable == expected_unavailable
+        and verified == expected_approved
     )
     return PosterFleetReport(
         release_id,
@@ -184,6 +207,50 @@ def verify_poster_fleet(
         ordered,
         passed,
     )
+
+
+def _selected_fleet_contract(
+    release: str | VerifiedPosterBundle,
+    authority: PosterServingAuthority | None,
+) -> tuple[str, int, int, int] | None:
+    if isinstance(release, str):
+        if release != POSTER_FLEET_RELEASE_ID or authority is not None:
+            return None
+        return (
+            POSTER_FLEET_RELEASE_ID,
+            _EXPECTED_PRIMARY,
+            _EXPECTED_APPROVED,
+            _EXPECTED_UNAVAILABLE,
+        )
+    try:
+        release_id = release.rag_release_id
+        contract = release.contract
+        counts = contract.counts
+        if (
+            not isinstance(release_id, str)
+            or _RELEASE_ID.fullmatch(release_id) is None
+            or authority is None
+            or authority.schema_version != "poster-serving-authority/v2"
+            or authority.rag_release_id is not None
+            or authority.dataset_id != "v1.2"
+            or authority.artifact_sha256 != contract.poster_authority_sha256
+            or authority.parent_release_manifest_sha256
+            != contract.parent_release_manifest_sha256
+            or authority.derived_inventory_sha256 != contract.derived_inventory_sha256
+            or authority.access_mode != contract.access_mode
+            or authority.primary_poster_rows != counts.primary_poster_rows
+            or authority.approved_poster_objects != counts.approved_poster_objects
+            or authority.unavailable_poster_rows != counts.unavailable_poster_rows
+        ):
+            return None
+        return (
+            release_id,
+            authority.primary_poster_rows,
+            authority.approved_poster_objects,
+            authority.unavailable_poster_rows,
+        )
+    except (AttributeError, TypeError):
+        return None
 
 
 def _verify_row(
