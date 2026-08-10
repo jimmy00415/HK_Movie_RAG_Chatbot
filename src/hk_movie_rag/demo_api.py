@@ -53,7 +53,6 @@ _POSTER_CHUNK_BYTES = 64 * 1024
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
 _REQUIRED_FACET_COUNTS = FacetStats(4658, 50, 313, 4295, 24)
 _LOGGER = logging.getLogger(__name__)
 _FailureStage = Literal["config_db", "chat_backend", "poster_db", "poster_storage"]
@@ -83,6 +82,7 @@ class DemoSettings:
     project_id: str
     vertex_location: str
     release_id: str
+    release_manifest_sha256: str
     embedding_model: str
     embedding_dimension: int
     generation_model: str
@@ -99,6 +99,7 @@ class DemoSettings:
             "GOOGLE_CLOUD_PROJECT": self.project_id,
             "VERTEX_LOCATION": self.vertex_location,
             "RAG_RELEASE_ID": self.release_id,
+            "RAG_RELEASE_MANIFEST_SHA256": self.release_manifest_sha256,
             "RAG_EMBEDDING_MODEL": self.embedding_model,
             "RAG_GENERATION_MODEL": self.generation_model,
             "RAG_RELEASE_BUCKET": self.poster_bucket,
@@ -113,6 +114,8 @@ class DemoSettings:
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         if self.vertex_location != "global":
             raise DemoConfigurationError("Vertex location must be global")
+        if _SHA256.fullmatch(self.release_manifest_sha256) is None:
+            raise DemoConfigurationError("release manifest digest is invalid")
         if self.embedding_dimension != 768:
             raise DemoConfigurationError("embedding dimension must be 768")
         if self.generation_model != "gemini-3.5-flash-lite":
@@ -158,6 +161,7 @@ class DemoSettings:
             "GOOGLE_CLOUD_PROJECT",
             "VERTEX_LOCATION",
             "RAG_RELEASE_ID",
+            "RAG_RELEASE_MANIFEST_SHA256",
             "RAG_EMBEDDING_MODEL",
             "RAG_EMBEDDING_DIMENSION",
             "RAG_GENERATION_MODEL",
@@ -170,6 +174,8 @@ class DemoSettings:
         )
         missing = [name for name in required if not values.get(name)]
         if missing:
+            if "RAG_RELEASE_MANIFEST_SHA256" in missing:
+                raise DemoConfigurationError("release manifest digest is invalid")
             if "RAG_RELEVANCE_POLICY_SHA256" in missing:
                 raise DemoConfigurationError("relevance policy digest is invalid")
             if "RAG_POSTER_AUTHORITY_SHA256" in missing:
@@ -186,6 +192,7 @@ class DemoSettings:
             project_id=values["GOOGLE_CLOUD_PROJECT"],
             vertex_location=values["VERTEX_LOCATION"],
             release_id=values["RAG_RELEASE_ID"],
+            release_manifest_sha256=values["RAG_RELEASE_MANIFEST_SHA256"],
             embedding_model=values["RAG_EMBEDDING_MODEL"],
             embedding_dimension=dimension,
             generation_model=values["RAG_GENERATION_MODEL"],
@@ -514,16 +521,9 @@ def create_app(
                 release.status != "active"
                 or release.embedding_model != services.settings.embedding_model
                 or release.embedding_dimension != services.settings.embedding_dimension
+                or release.manifest_sha256
+                != services.settings.release_manifest_sha256
                 or release.embeddings != counts.embeddings
-                or (
-                    counts.movies,
-                    counts.assets,
-                    counts.metadata_passages,
-                    counts.documents,
-                    counts.pdf_passages,
-                    counts.embeddings,
-                )
-                != _REQUIRED_DEMO_COUNTS
                 or not isinstance(facets, FacetStats)
                 or facets != _REQUIRED_FACET_COUNTS
             ):
@@ -534,6 +534,7 @@ def create_app(
         return {
             "access_mode": "restricted_demo",
             "rag_release_id": services.settings.release_id,
+            "rag_release_manifest_sha256": release.manifest_sha256,
             "status": release.status,
             "embedding_model": release.embedding_model,
             "embedding_dimension": release.embedding_dimension,
@@ -630,8 +631,18 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
     pool = create_db_pool(DatabaseSettings.from_env(values))
     try:
         repository = RagRepository.from_pool(pool)
+        repository.assert_query_ready(settings.release_id)
+        release = repository.release_state(settings.release_id)
+        if (
+            release.status != "active"
+            or release.manifest_sha256 != settings.release_manifest_sha256
+            or release.embedding_model != settings.embedding_model
+            or release.embedding_dimension != settings.embedding_dimension
+        ):
+            raise DemoConfigurationError("selected release identity is unavailable")
         query_service = QueryService(
             settings.release_id,
+            settings.release_manifest_sha256,
             cast(QueryRepository, repository),
             VertexEmbeddingClient(
                 settings.project_id,
@@ -873,7 +884,7 @@ class _OfflineRepository:
 
     def release_state(self, release_id: str) -> ReleaseState:
         del release_id
-        return ReleaseState("active", "gemini-embedding-2", 768, 4664)
+        return ReleaseState("active", "gemini-embedding-2", 768, 4664, "0" * 64)
 
     def release_stats(self, release_id: str) -> ReleaseStats:
         del release_id
@@ -946,6 +957,7 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             project_id="offline-local",
             vertex_location="global",
             release_id="v1.2-demo",
+            release_manifest_sha256="0" * 64,
             embedding_model="gemini-embedding-2",
             embedding_dimension=768,
             generation_model="gemini-3.5-flash-lite",

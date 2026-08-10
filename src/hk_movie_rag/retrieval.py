@@ -478,7 +478,7 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             movie_ids=("1978_ZQ_001", "1982_ZJPD_001"),
             passage_ids=(drunken_p1, aces_p1),
             scope_note=(
-                "基於目前 Release 內僅有的兩份深度文檔，以下只比較《醉拳》和"
+                "基於本次答案選取的深度文檔，以下只比較《醉拳》和"
                 "《最佳拍檔》的動作喜劇特色，不能外推為所有香港動作喜劇的共同特徵。"
             ),
             answer_summary=(
@@ -492,7 +492,7 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             movie_ids=("1978_ZQ_001",),
             passage_ids=(drunken_p1,),
             scope_note=(
-                "目前 Release 只有《醉拳》一部七十年代功夫片的深度文檔，因此"
+                "本次答案只選取《醉拳》的深度文檔，因此"
                 "以下是單片觀察，不能證明七十年代功夫片的「常見」元素。"
             ),
             answer_summary=(
@@ -506,7 +506,7 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             movie_ids=("1978_ZQ_001",),
             passage_ids=(drunken_p2,),
             scope_note=(
-                "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，"
+                "本次答案選取《醉拳》的深度文檔作為例子，說明師徒關係如何表現，"
                 "不能概括全部香港電影。"
             ),
             answer_summary=(
@@ -520,7 +520,7 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             movie_ids=("1982_ZJPD_001",),
             passage_ids=(aces_p1,),
             scope_note=(
-                "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，"
+                "本次答案選取《最佳拍檔》的深度文檔作為例子，說明都市空間如何呈現，"
                 "不能概括全部港產片。"
             ),
             answer_summary=(
@@ -536,8 +536,8 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
             movie_ids=("1982_ZJPD_001",),
             passage_ids=(aces_p1,),
             scope_note=(
-                "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
-                "香港動作片；這不代表其他只有 metadata 的影片也已驗證。"
+                "就本次答案選取的證據，《最佳拍檔》可被可靠確認為節奏明快的"
+                "香港動作片；這不代表未被本次證據覆蓋的影片也已驗證。"
             ),
             answer_summary=(
                 "《最佳拍檔》的剪輯節奏明快，並幾乎每四至五分鐘安排一次肢體衝突"

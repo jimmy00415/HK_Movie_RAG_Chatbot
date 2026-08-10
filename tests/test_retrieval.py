@@ -82,7 +82,7 @@ def test_unobservable_broad_analysis_is_classified_before_vector_search(
                 "pdf:drunken-master-deep-analysis-v1:p1",
                 "pdf:aces-go-places-deep-analysis-v1:p1",
             ),
-            ("兩份深度文檔", "動作喜劇", "不能外推"),
+            ("本次答案選取", "動作喜劇", "不能外推"),
             ("動作設計", "長鏡頭", "都市空間", "明快剪輯"),
             (("長鏡頭", "笑點"), ("中環", "節奏明快")),
         ),
@@ -114,7 +114,7 @@ def test_unobservable_broad_analysis_is_classified_before_vector_search(
             "想看節奏明快的香港動作片",
             ("1982_ZJPD_001",),
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
-            ("最佳拍檔", "節奏明快", "metadata"),
+            ("最佳拍檔", "節奏明快", "未被本次證據覆蓋"),
             ("剪輯節奏明快", "每四至五分鐘", "肢體衝突", "交通工具特技"),
             (("節奏明快", "每四至五分鐘"),),
         ),
@@ -137,6 +137,28 @@ def test_bounded_analysis_plans_pin_immutable_pdf_authority(
     assert all(term in plan.answer_summary for term in summary_terms)
     assert plan.excerpt_terms == excerpt_terms
     assert not has_unsupported_broad_analysis_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "香港動作喜劇有什麼代表特色？",
+        "七十年代功夫片常見什麼元素？",
+        "香港電影裡的師徒關係如何表現？",
+        "港產片如何呈現都市空間？",
+        "想看節奏明快的香港動作片",
+    ),
+)
+def test_bounded_scope_describes_answer_evidence_not_corpus_inventory(
+    question: str,
+) -> None:
+    plan = plan_bounded_analysis(question)
+
+    assert plan is not None
+    assert "Release 內僅有" not in plan.scope_note
+    assert "Release 只有" not in plan.scope_note
+    assert "目前深度文檔只能" not in plan.scope_note
+    assert "目前有深度文檔的電影" not in plan.scope_note
 
 
 @pytest.mark.parametrize(
