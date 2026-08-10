@@ -57,6 +57,7 @@ class ScriptedConnection:
     movie_rows: list[tuple[str, str, Mapping[str, object]]] = field(default_factory=list)
     projection_row: tuple[object, ...] | None = None
     run_statuses: dict[tuple[str, str], tuple[str, str | None]] = field(default_factory=dict)
+    run_receipts: dict[tuple[str, str], tuple[int, object]] = field(default_factory=dict)
     failure_operation: str | None = None
     finish_candidates: list[tuple[object, ...]] | None = None
     graph_schema_exists: bool = True
@@ -66,18 +67,27 @@ class ScriptedConnection:
     rollbacks: int = 0
     temp_rows: dict[str, list[tuple[object, ...]]] = field(default_factory=dict)
     _snapshot: (
-        tuple[tuple[object, ...] | None, dict[tuple[str, str], tuple[str, str | None]]] | None
+        tuple[
+            tuple[object, ...] | None,
+            dict[tuple[str, str], tuple[str, str | None]],
+            dict[tuple[str, str], tuple[int, object]],
+        ]
+        | None
     ) = None
 
     @contextmanager
     def transaction(self) -> Iterator[ScriptedConnection]:
         self.transactions += 1
-        self._snapshot = (copy.deepcopy(self.projection_row), copy.deepcopy(self.run_statuses))
+        self._snapshot = (
+            copy.deepcopy(self.projection_row),
+            copy.deepcopy(self.run_statuses),
+            copy.deepcopy(self.run_receipts),
+        )
         try:
             yield self
         except Exception:
             assert self._snapshot is not None
-            self.projection_row, self.run_statuses = self._snapshot
+            self.projection_row, self.run_statuses, self.run_receipts = self._snapshot
             self.rollbacks += 1
             raise
         finally:
@@ -135,7 +145,6 @@ class ScriptedCursor:
             else:
                 total, release_id, run_id, projection_id = self.params
                 legacy_finish = False
-            del total
             key = (str(release_id), str(run_id))
             current = self.connection.run_statuses.get(key)
             projection_row = self.connection.projection_row
@@ -162,6 +171,11 @@ class ScriptedCursor:
                 self.rowcount = 0
             else:
                 self.connection.run_statuses[key] = (str(projection_id), "complete")
+                assert type(total) is int
+                self.connection.run_receipts[key] = (
+                    total,
+                    "2000-01-01T00:00:00+00:00",
+                )
         elif self.operation == "fail_projection":
             projection_id, release_id = self.params
             projection_row = self.connection.projection_row
@@ -246,20 +260,45 @@ class ScriptedCursor:
     def fetchall(self) -> list[tuple[object, ...]]:
         if self.operation == "lock_movies":
             return list(self.connection.movie_rows)
-        if self.operation == "lock_run_for_finish":
-            if self.connection.finish_candidates is not None:
-                return list(self.connection.finish_candidates)
+        if self.operation == "lock_completed_run_for_finish_confirmation":
             (run_id,) = map(str, self.params)
             row = self.connection.projection_row
             if row is None:
                 return []
+            candidates: list[tuple[object, ...]] = (
+                list(self.connection.finish_candidates)
+                if self.connection.finish_candidates is not None
+                else [
+                    (
+                        release_id,
+                        projection_id,
+                        status,
+                        row[13],
+                        row[11],
+                        row[12],
+                        *self.connection.run_receipts.get(
+                            (release_id, candidate_run_id), (0, None)
+                        ),
+                    )
+                    for (release_id, candidate_run_id), (
+                        projection_id,
+                        status,
+                    ) in self.connection.run_statuses.items()
+                    if candidate_run_id == run_id
+                ]
+            )
+            sql = self.connection.calls[-1].sql
+            if re.search(r"\brun\.status\s*=\s*'complete'", sql):
+                candidates = [candidate for candidate in candidates if candidate[2] == "complete"]
+            if re.search(r"\brun\.status\s*,", sql):
+                return candidates
             return [
-                (release_id, projection_id, row[13], row[11], row[12])
-                for (release_id, candidate_run_id), (
-                    projection_id,
-                    status,
-                ) in self.connection.run_statuses.items()
-                if candidate_run_id == run_id and status == "running"
+                (
+                    candidate[0],
+                    candidate[1],
+                    *candidate[3:],
+                )
+                for candidate in candidates
             ]
         return []
 
@@ -1219,36 +1258,46 @@ def test_failure_marking_accepts_only_bounded_redacted_error_codes(
     )
 
 
-def test_finish_projection_run_persists_only_aggregate_graph_count(
+def test_public_finish_rejects_unverified_active_replay_and_only_confirms_verified_run(
     repository: GraphRepository,
     connection: ScriptedConnection,
     projection: VerifiedGraphProjection,
 ) -> None:
     _begin_and_load(repository, projection, "run-initial")
     repository.begin_projection(projection, "run-finish")
-    repository.finish_projection_run(
-        "run-finish",
-        GraphProjectionStats(
-            entity_count=4,
-            alias_count=5,
-            edge_count=3,
-            predicate_counts={
-                "ACTED_IN": 1,
-                "DIRECTED_BY": 1,
-                "HAS_GENRE": 1,
-                "WRITTEN_BY": 0,
-            },
-        ),
+    exact_stats = GraphProjectionStats(
+        entity_count=4,
+        alias_count=5,
+        edge_count=3,
+        predicate_counts={
+            "ACTED_IN": 1,
+            "DIRECTED_BY": 1,
+            "HAS_GENRE": 1,
+            "WRITTEN_BY": 0,
+        },
     )
-    call = next(
-        item
-        for item in connection.calls
-        if item.operation == "finish_run" and item.params[2] == "run-finish"
+
+    before_direct_finish = len(connection.calls)
+    with pytest.raises(GraphConflictError, match="complete|verified|replay"):
+        repository.finish_projection_run("run-finish", exact_stats)
+    assert [call.operation for call in connection.calls[before_direct_finish:]] == [
+        "lock_completed_run_for_finish_confirmation"
+    ]
+    assert connection.run_statuses[("v1.2-demo", "run-finish")] == (
+        "v1.2-kg1",
+        "running",
     )
-    assert call.params == (12, "v1.2-demo", "run-finish", "v1.2-kg1")
-    assert "projection.actual_counts = projection.expected_counts" in call.sql
-    assert "projection.status = 'active'" in call.sql
-    assert "run.projection_id = %s" in call.sql
+
+    repository.load_and_activate_projection(projection, "run-finish")
+    assert connection.run_statuses[("v1.2-demo", "run-finish")] == (
+        "v1.2-kg1",
+        "complete",
+    )
+    before_confirmation = len(connection.calls)
+    repository.finish_projection_run("run-finish", exact_stats)
+    assert [call.operation for call in connection.calls[before_confirmation:]] == [
+        "lock_completed_run_for_finish_confirmation"
+    ]
     assert not hasattr(repository, "_run_bindings")
 
 
@@ -1257,8 +1306,9 @@ def test_finish_projection_run_rejects_caller_stats_that_differ_from_locked_coun
     connection: ScriptedConnection,
     projection: VerifiedGraphProjection,
 ) -> None:
-    _begin_and_load(repository, projection, "run-initial")
-    repository.begin_projection(projection, "run-false-stats")
+    _begin_and_load(repository, projection, "run-false-stats")
+    before_receipt = connection.run_receipts[("v1.2-demo", "run-false-stats")]
+    before_finish_writes = sum(call.operation == "finish_run" for call in connection.calls)
     with pytest.raises(GraphConflictError, match="statistics|counts"):
         repository.finish_projection_run(
             "run-false-stats",
@@ -1274,11 +1324,42 @@ def test_finish_projection_run_rejects_caller_stats_that_differ_from_locked_coun
                 },
             ),
         )
-    assert connection.run_statuses[("v1.2-demo", "run-false-stats")][1] == "running"
-    assert not any(
-        call.operation == "finish_run" and call.params[2] == "run-false-stats"
-        for call in connection.calls
-    )
+    assert connection.run_statuses[("v1.2-demo", "run-false-stats")][1] == "complete"
+    assert connection.run_receipts[("v1.2-demo", "run-false-stats")] == before_receipt
+    assert sum(call.operation == "finish_run" for call in connection.calls) == before_finish_writes
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        (11, "2000-01-01T00:00:00+00:00"),
+        (12, None),
+    ],
+)
+def test_public_finish_rejects_incomplete_or_wrong_aggregate_completion_receipt(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+    receipt: tuple[int, object | None],
+) -> None:
+    _begin_and_load(repository, projection, "run-bad-receipt")
+    connection.run_receipts[("v1.2-demo", "run-bad-receipt")] = receipt
+
+    with pytest.raises(GraphConflictError, match="completion receipt|verified counts"):
+        repository.finish_projection_run(
+            "run-bad-receipt",
+            GraphProjectionStats(
+                entity_count=4,
+                alias_count=5,
+                edge_count=3,
+                predicate_counts={
+                    "ACTED_IN": 1,
+                    "DIRECTED_BY": 1,
+                    "HAS_GENRE": 1,
+                    "WRITTEN_BY": 0,
+                },
+            ),
+        )
 
 
 def test_finish_projection_run_rejects_loading_projection_and_rolls_back(
@@ -1314,6 +1395,7 @@ def test_finish_projection_run_rejects_duplicate_run_id_across_releases(
 ) -> None:
     state = _begin_and_load(repository, projection, "run-initial")
     repository.begin_projection(projection, "shared-run")
+    repository.load_and_activate_projection(projection, "shared-run")
     connection.run_statuses[("another-release", "shared-run")] = (
         "another-projection",
         "running",
@@ -1322,18 +1404,25 @@ def test_finish_projection_run_rejects_duplicate_run_id_across_releases(
         (
             "v1.2-demo",
             "v1.2-kg1",
+            "complete",
             "active",
             dict(state.expected_counts),
             dict(state.actual_counts or {}),
+            12,
+            "2000-01-01T00:00:00+00:00",
         ),
         (
             "another-release",
             "another-projection",
+            "running",
             "active",
             dict(state.expected_counts),
             dict(state.actual_counts or {}),
+            12,
+            "2000-01-01T00:00:00+00:00",
         ),
     ]
+    before_finish_writes = sum(call.operation == "finish_run" for call in connection.calls)
     with pytest.raises(GraphConflictError, match="unique|ambiguous|completed"):
         repository.finish_projection_run(
             "shared-run",
@@ -1349,13 +1438,10 @@ def test_finish_projection_run_rejects_duplicate_run_id_across_releases(
                 },
             ),
         )
-    assert not any(
-        call.operation == "finish_run" and call.params[2] == "shared-run"
-        for call in connection.calls
-    )
+    assert sum(call.operation == "finish_run" for call in connection.calls) == before_finish_writes
 
 
-def test_finish_projection_run_rejects_ambiguous_update_rowcount(
+def test_verified_active_replay_rolls_back_when_internal_finish_rowcount_is_not_one(
     repository: GraphRepository,
     connection: ScriptedConnection,
     projection: VerifiedGraphProjection,
@@ -1364,20 +1450,7 @@ def test_finish_projection_run_rejects_ambiguous_update_rowcount(
     repository.begin_projection(projection, "run-rowcount")
     connection.failure_operation = "finish_run"
     with pytest.raises(GraphConflictError, match="cannot be completed"):
-        repository.finish_projection_run(
-            "run-rowcount",
-            GraphProjectionStats(
-                entity_count=4,
-                alias_count=5,
-                edge_count=3,
-                predicate_counts={
-                    "ACTED_IN": 1,
-                    "DIRECTED_BY": 1,
-                    "HAS_GENRE": 1,
-                    "WRITTEN_BY": 0,
-                },
-            ),
-        )
+        repository.load_and_activate_projection(projection, "run-rowcount")
     assert connection.run_statuses[("v1.2-demo", "run-rowcount")][1] == "running"
 
 

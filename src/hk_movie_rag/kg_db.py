@@ -1817,26 +1817,42 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
         with self._cursor() as cursor:
             cursor.execute(
                 """
-                /* kg:lock_run_for_finish */
-                SELECT run.release_id, run.projection_id, projection.status,
-                       projection.expected_counts, projection.actual_counts
+                /* kg:lock_completed_run_for_finish_confirmation */
+                SELECT run.release_id, run.projection_id, run.status,
+                       projection.status,
+                       projection.expected_counts, projection.actual_counts,
+                       run.embedded_count, run.completed_at
                 FROM ingestion_runs AS run
                 JOIN kg_projections AS projection
                   ON projection.projection_id = run.projection_id
                  AND projection.rag_release_id = run.release_id
                 WHERE run.run_id = %s AND run.run_kind = 'kg_projection'
-                  AND run.status = 'running'
                 ORDER BY run.release_id, run.projection_id
-                FOR UPDATE OF run, projection
+                FOR SHARE OF run, projection
                 """,
                 (run_id,),
             )
             rows = cursor.fetchall()
-            if len(rows) != 1 or len(rows[0]) != 5:
-                raise GraphConflictError("graph ingestion run is not uniquely bound for completion")
-            release_id, projection_id, status, expected_value, actual_value = rows[0]
+            if len(rows) != 1 or len(rows[0]) != 8:
+                raise GraphConflictError(
+                    "graph ingestion run is not uniquely bound as already completed"
+                )
+            (
+                release_id,
+                projection_id,
+                run_status,
+                status,
+                expected_value,
+                actual_value,
+                embedded_count,
+                completed_at,
+            ) = rows[0]
             if not isinstance(release_id, str) or not isinstance(projection_id, str):
                 raise GraphConflictError("graph ingestion run binding is invalid")
+            if run_status != "complete":
+                raise GraphConflictError(
+                    "graph ingestion run requires an already-completed verified replay"
+                )
             if status != "active" or actual_value is None:
                 raise GraphConflictError(
                     "graph ingestion run requires an active verified projection"
@@ -1847,7 +1863,24 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 raise GraphConflictError(
                     "graph ingestion run requires an active verified projection"
                 )
-            self._finish_run(cursor, projection_id, release_id, run_id, stats, actual)
+            authoritative_stats = _stats_from_counts(actual)
+            if stats != authoritative_stats:
+                raise GraphConflictError(
+                    "graph ingestion run statistics differ from locked projection counts"
+                )
+            authoritative_total = (
+                authoritative_stats.entity_count
+                + authoritative_stats.alias_count
+                + authoritative_stats.edge_count
+            )
+            if (
+                type(embedded_count) is not int
+                or embedded_count != authoritative_total
+                or completed_at is None
+            ):
+                raise GraphConflictError(
+                    "graph ingestion run completion receipt conflicts with verified counts"
+                )
 
     def fail_projection_ingestion(
         self,
