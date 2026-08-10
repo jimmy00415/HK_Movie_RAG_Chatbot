@@ -24,9 +24,11 @@ from hk_movie_rag.rag_query import (
     _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
+    _extractive_qualitative_answer,
     _relevant_excerpt,
     _selected_deep_recommendation_evidence,
     _selected_recommendation_evidence,
+    _validated_selected_pdf_citation_ids,
 )
 from hk_movie_rag.relevance import has_strong_out_of_domain_signal
 from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, RecommendationSearch
@@ -1006,6 +1008,7 @@ def test_pdf_page_citation_is_preserved_from_repository_record() -> None:
         source_filename="S 級港⽚-醉拳.pdf",
         poster_available=True,
     )
+    page["body"] = "第二頁以動作節奏分析電影美學。"
     service, *_ = _service(
         [metadata, page],
         "分析見第二頁。[pdf:drunken-master:p2]",
@@ -1020,7 +1023,7 @@ def test_pdf_page_citation_is_preserved_from_repository_record() -> None:
     assert result.movies[0].poster_url == "/api/posters/1978_ZQ_001"
 
 
-def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_state() -> None:
+def test_multi_title_qualitative_comparison_uses_general_generation() -> None:
     drunken_metadata = _passage(
         "metadata:1978_ZQ_001",
         "1978_ZQ_001",
@@ -1048,7 +1051,7 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
         source_filename="aces.pdf",
         poster_available=False,
     )
-    service, repository, *_ = _service(
+    service, repository, _, generator = _service(
         [drunken_metadata, drunken_page, aces_page],
         "兩片的分析可比較。[pdf:drunken:p1][pdf:aces:p1]",
         ("pdf:drunken:p1", "pdf:aces:p1"),
@@ -1056,21 +1059,109 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
 
     result = service.answer("比較醉拳和最佳拍檔")
 
-    assert [movie.movie_id for movie in result.movies] == ["1978_ZQ_001", "1982_ZJPD_001"]
-    assert result.movies[0].poster_url == "/api/posters/1978_ZQ_001"
-    assert result.movies[1].poster_url is None
+    assert result.answer_markdown == "兩片的分析可比較。[pdf:drunken:p1][pdf:aces:p1]"
+    assert [item.citation_id for item in result.citations] == [
+        "pdf:drunken:p1",
+        "pdf:aces:p1",
+    ]
+    assert [movie.movie_id for movie in result.movies] == [
+        "1978_ZQ_001",
+        "1982_ZJPD_001",
+    ]
+    assert generator.calls[0][0] == "比較醉拳和最佳拍檔"
     assert repository.poster_batch_calls == [
         (RELEASE_ID, ("1978_ZQ_001", "1982_ZJPD_001"))
     ]
 
 
-def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset() -> None:
-    first_metadata = _passage(
-        "metadata:first",
-        "first",
-        chinese_title="第一部",
-        english_title="First Film",
+@pytest.mark.parametrize(
+    "question",
+    (
+        "醉拳和最佳拍檔的導演？",
+        "醉拳和最佳拍檔的主演？",
+    ),
+)
+def test_multi_title_canonical_query_uses_metadata_only(question: str) -> None:
+    drunken = _passage(
+        "metadata:drunken",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+        director="袁和平",
+        cast="成龍、袁小田",
     )
+    aces = _passage(
+        "metadata:aces",
+        "1982_ZJPD_001",
+        chinese_title="最佳拍檔",
+        english_title="Aces Go Places",
+        director="曾志偉",
+        cast="許冠傑、麥嘉",
+    )
+    service, _, _, generator = _service(
+        [drunken, aces],
+        "模型不應回答多片規範欄位。[metadata:drunken][metadata:aces]",
+        ("metadata:drunken", "metadata:aces"),
+    )
+
+    result = service.answer(question)
+
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:drunken",
+        "metadata:aces",
+    ]
+    assert all(item.source_kind == "movie_metadata" for item in result.citations)
+    assert generator.calls == []
+
+
+def test_multi_title_mixed_query_fails_controlled_before_generation() -> None:
+    drunken = _passage(
+        "metadata:drunken",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    aces = _passage(
+        "metadata:aces",
+        "1982_ZJPD_001",
+        chinese_title="最佳拍檔",
+        english_title="Aces Go Places",
+    )
+    drunken_pdf = _passage(
+        "pdf:drunken:p1",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="drunken.pdf",
+    )
+    aces_pdf = _passage(
+        "pdf:aces:p1",
+        "1982_ZJPD_001",
+        chinese_title="最佳拍檔",
+        english_title="Aces Go Places",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="aces.pdf",
+    )
+    service, _, _, generator = _service(
+        [drunken, drunken_pdf, aces, aces_pdf],
+        "模型不應混寫導演與視覺分析。[pdf:drunken:p1][pdf:aces:p1]",
+        ("pdf:drunken:p1", "pdf:aces:p1"),
+    )
+
+    result = service.answer("醉拳和最佳拍檔的導演和視覺風格？")
+
+    assert "目前只有結構化電影資料" in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:drunken",
+        "metadata:aces",
+    ]
+    assert generator.calls == []
+
+
+def _cross_movie_pdf_evidence() -> tuple[EvidencePassage, ...]:
     first = _passage(
         "pdf:first:p1",
         "first",
@@ -1079,12 +1170,6 @@ def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset
         passage_kind="pdf",
         page_number=1,
         source_filename="first.pdf",
-    )
-    second_metadata = _passage(
-        "metadata:second",
-        "second",
-        chinese_title="第二部",
-        english_title="Second Film",
     )
     second = _passage(
         "pdf:second:p1",
@@ -1095,23 +1180,31 @@ def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset
         page_number=1,
         source_filename="second.pdf",
     )
-    service, repository, _, _ = _service(
-        [first_metadata, first, second_metadata, second],
-        "第一部提供可用比較證據。[pdf:first:p1]",
+    first["body"] = "第一部以構圖形成張力。"
+    second["body"] = "第二部以聲音形成節奏。"
+    return tuple(_evidence_from_record(record) for record in (first, second))
+
+
+def test_exact_target_pdf_selector_rejects_cross_movie_eligible_evidence() -> None:
+    evidence = _cross_movie_pdf_evidence()
+    generated = GeneratedAnswer(
+        "模型只選第一部。[pdf:first:p1]",
         ("pdf:first:p1",),
     )
-    repository.approved_poster_ids = frozenset({"first", "second"})
 
-    result = service.answer("比較第一部和第二部的視覺風格")
+    with pytest.raises(GroundingError, match="one exact movie"):
+        _validated_selected_pdf_citation_ids(generated, evidence)
 
-    assert [item.movie_id for item in result.movies] == ["first", "second"]
-    assert [item.poster_url for item in result.movies] == [
-        "/api/posters/first",
-        "/api/posters/second",
-    ]
-    assert repository.poster_batch_calls == [
-        (RELEASE_ID, ("first", "second"))
-    ]
+
+def test_exact_target_extractor_rejects_cross_movie_selected_evidence() -> None:
+    evidence = _cross_movie_pdf_evidence()
+
+    with pytest.raises(GroundingError, match="one exact movie"):
+        _extractive_qualitative_answer(
+            "比較第一部和第二部的視覺風格",
+            ("pdf:first:p1", "pdf:second:p1"),
+            evidence,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1230,8 +1323,9 @@ def _flying_mr_boo_evidence() -> list[dict[str, object]]:
         "1987_FGBR_001",
         chinese_title="富貴逼人",
         english_title="It's a Mad, Mad, Mad World",
-        director="王晶",
+        director="高志森",
         cast="董驃、沈殿霞、曾志偉",
+        genre="喜劇、家庭、奇幻",
     )
     pdf = _passage(
         "pdf:fgbr:p3",
@@ -1243,7 +1337,8 @@ def _flying_mr_boo_evidence() -> list[dict[str, object]]:
         source_filename="富貴逼人分析.pdf",
     )
     pdf["body"] = (
-        "畫面以擠迫構圖和喧鬧聲場表現家庭喜劇；"
+        "畫面以擠迫構圖和喧鬧聲場形成喜劇張力；"
+        "影片以1984與1997的時代對照強化家庭轉折；"
         "另稱主演還有虛構演員，片長99分鐘。"
     )
     return [metadata, pdf]
@@ -1267,10 +1362,16 @@ def test_exact_target_canonical_facts_are_deterministic_metadata_only() -> None:
     assert generator.calls == []
 
 
-def test_exact_target_qualitative_question_sends_only_that_movies_pdf() -> None:
+@pytest.mark.parametrize(
+    "model_answer",
+    ("", "虛構者在1988年執導全片。[pdf:fgbr:p3]"),
+)
+def test_exact_target_qualitative_question_sends_only_that_movies_pdf(
+    model_answer: str,
+) -> None:
     service, _, _, generator = _service(
         _flying_mr_boo_evidence(),
-        "擠迫構圖與喧鬧聲場形成喜劇張力。[pdf:fgbr:p3]",
+        model_answer,
         ("pdf:fgbr:p3",),
     )
 
@@ -1278,49 +1379,120 @@ def test_exact_target_qualitative_question_sends_only_that_movies_pdf() -> None:
 
     assert [item.source_kind for item in generator.calls[0][1]] == ["pdf_page"]
     assert [item.movie_id for item in generator.calls[0][1]] == ["1987_FGBR_001"]
+    assert "喜劇張力" in result.answer_markdown
+    assert "虛構者" not in result.answer_markdown
+    assert "1988" not in result.answer_markdown
+    assert "虛構演員" not in result.answer_markdown
+    assert "99" not in result.answer_markdown
+    assert result.answer_markdown.endswith("[pdf:fgbr:p3]")
+    assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+
+
+def test_exact_target_qualitative_allows_verbatim_analytical_years() -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(),
+        "模型年份不應控制輸出。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer("富貴逼人的視覺如何呈現1984與1997的時代對照？")
+
+    assert "1984與1997" in result.answer_markdown
+    assert "模型年份" not in result.answer_markdown
+    assert "喜劇張力" not in result.answer_markdown
     assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
 
 
 @pytest.mark.parametrize(
-    "unsafe_analysis",
+    "unsafe_body",
     (
-        "片長是99分鐘。[pdf:fgbr:p3]",
-        "主演還有虛構演員。[pdf:fgbr:p3]",
+        "主演：虛構演員；全片共99分鐘。",
+        "更多分析見https://example.com/report。",
+        "構圖詳見[forged]。",
     ),
 )
-def test_qualitative_only_rejects_pdf_claims_about_any_canonical_field(
-    unsafe_analysis: str,
+def test_exact_target_qualitative_fails_closed_when_no_safe_span_exists(
+    unsafe_body: str,
 ) -> None:
+    evidence = _flying_mr_boo_evidence()
+    evidence[1]["body"] = unsafe_body
     service, _, _, _ = _service(
-        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
+        evidence,
+        "模型自行補寫構圖分析。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
     )
 
-    with pytest.raises(GroundingError, match="canonical field"):
-        service.answer("富貴逼人的視覺風格如何？")
+    result = service.answer("富貴逼人的視覺風格如何？")
+
+    assert result.answer_markdown == "目前沒有可安全抽取的定性分析證據。"
+    assert result.citations == ()
+    assert result.movies == ()
+
+
+def test_exact_target_qualitative_ranks_one_span_per_passage_and_two_lines() -> None:
+    metadata = _passage(
+        "metadata:extractive",
+        "extractive",
+        chinese_title="摘錄電影",
+        english_title="Extractive Film",
+    )
+    pages: list[dict[str, object]] = []
+    expected_lines: list[str] = []
+    for page_number, detail in enumerate(("低頻", "鼓點", "靜默"), start=1):
+        passage_id = f"pdf:extractive:p{page_number}"
+        page = _passage(
+            passage_id,
+            "extractive",
+            chinese_title="摘錄電影",
+            english_title="Extractive Film",
+            passage_kind="pdf",
+            page_number=page_number,
+            source_filename="extractive.pdf",
+        )
+        selected = f"聲音設計以{detail}形成節奏。"
+        page["body"] = f"無關的畫面描述。{selected}"
+        pages.append(page)
+        expected_lines.append(f"{selected}[{passage_id}]")
+    service, _, _, _ = _service(
+        [metadata, *pages],
+        "",
+        tuple(f"pdf:extractive:p{page_number}" for page_number in range(1, 4)),
+    )
+
+    result = service.answer("摘錄電影的聲音風格如何？")
+
+    assert result.answer_markdown.splitlines() == expected_lines[:2]
+    assert [item.citation_id for item in result.citations] == [
+        "pdf:extractive:p1",
+        "pdf:extractive:p2",
+    ]
 
 
 @pytest.mark.parametrize(
-    "unsafe_analysis",
+    ("citation_ids", "error"),
     (
-        "董驃、沈殿霞與虛構者共同表演，帶出家庭喜劇。[pdf:fgbr:p3]",
-        "本片於1988年推出，以擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+        (("pdf:missing:p1",), "unknown citation"),
+        (("pdf:fgbr:p3", "pdf:fgbr:p3"), "duplicate citation"),
+        (("metadata:1987_FGBR_001",), "unknown citation"),
     ),
 )
-def test_qualitative_only_rejects_unlabelled_credit_or_year_claims(
-    unsafe_analysis: str,
+def test_exact_target_qualitative_rejects_invalid_selected_pdf_ids(
+    citation_ids: tuple[str, ...], error: str
 ) -> None:
     service, _, _, _ = _service(
-        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
+        _flying_mr_boo_evidence(),
+        "模型文字不受信任。",
+        citation_ids,
     )
 
-    with pytest.raises(GroundingError, match="canonical field"):
+    with pytest.raises(GroundingError, match=error):
         service.answer("富貴逼人的視覺風格如何？")
 
 
 def test_mixed_exact_target_composes_metadata_facts_with_pdf_only_analysis() -> None:
     service, _, _, generator = _service(
         _flying_mr_boo_evidence(),
-        "擠迫構圖與喧鬧聲場形成喜劇張力。[pdf:fgbr:p3]",
+        "虛構者在1988年執導全片。[pdf:fgbr:p3]",
         ("pdf:fgbr:p3",),
     )
 
@@ -1334,6 +1506,9 @@ def test_mixed_exact_target_composes_metadata_facts_with_pdf_only_analysis() -> 
     assert [item.source_kind for item in generated_evidence] == ["pdf_page"]
     assert "董驃、沈殿霞、曾志偉" in result.answer_markdown
     assert "100" in result.answer_markdown
+    assert "喜劇張力" in result.answer_markdown
+    assert "虛構者" not in result.answer_markdown
+    assert "1988" not in result.answer_markdown
     assert "99" not in result.answer_markdown
     assert [item.citation_id for item in result.citations] == [
         "metadata:1987_FGBR_001",
@@ -1372,45 +1547,23 @@ def test_canonical_conjunction_keeps_cast_and_runtime_in_one_metadata_branch() -
     assert generator.calls == []
 
 
-@pytest.mark.parametrize(
-    "unsafe_analysis",
-    (
-        "片長是99分鐘。[pdf:fgbr:p3]",
-        "全片共一百零一分鐘。[pdf:fgbr:p3]",
-        "主演還有虛構演員。[pdf:fgbr:p3]",
-    ),
-)
-def test_mixed_exact_target_rejects_pdf_claims_about_requested_canonical_fields(
-    unsafe_analysis: str,
-) -> None:
+def test_mixed_exact_target_keeps_metadata_when_pdf_has_no_safe_span() -> None:
+    evidence = _flying_mr_boo_evidence()
+    evidence[1]["body"] = "主演：虛構演員；全片共99分鐘。"
     service, _, _, _ = _service(
-        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
-    )
-
-    with pytest.raises(GroundingError, match="canonical field"):
-        service.answer("富貴逼人的主演和片長是甚麼，並分析它的視覺或聲音？")
-
-
-def test_mixed_exact_target_rejects_unrequested_pdf_canonical_claim() -> None:
-    service, _, _, _ = _service(
-        _flying_mr_boo_evidence(),
-        "片長是99分鐘。[pdf:fgbr:p3]",
+        evidence,
+        "模型自行補寫視覺分析。[pdf:fgbr:p3]",
         ("pdf:fgbr:p3",),
     )
 
-    with pytest.raises(GroundingError, match="canonical field"):
-        service.answer("富貴逼人的導演和視覺風格？")
+    result = service.answer("富貴逼人的片長和視覺風格？")
 
-
-def test_mixed_exact_target_rejects_unlabelled_metadata_credit_value() -> None:
-    service, _, _, _ = _service(
-        _flying_mr_boo_evidence(),
-        "王晶以擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
-        ("pdf:fgbr:p3",),
-    )
-
-    with pytest.raises(GroundingError, match="canonical field"):
-        service.answer("富貴逼人的片長和視覺風格？")
+    assert "100" in result.answer_markdown
+    assert "目前沒有可安全抽取的定性分析證據" in result.answer_markdown
+    assert "99" not in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1987_FGBR_001"
+    ]
 
 
 @pytest.mark.parametrize("connector", ("以及", "跟"))
@@ -1452,6 +1605,7 @@ def test_exact_title_canonical_words_do_not_create_false_metadata_intent(
         page_number=1,
         source_filename="title-words.pdf",
     )
+    pdf["body"] = "構圖形成不安感。"
     service, _, _, generator = _service(
         [metadata, pdf],
         "構圖形成不安感。[pdf:title-words:p1]",
@@ -1484,6 +1638,7 @@ def test_simplified_query_masks_traditional_exact_title_before_intent_scan() -> 
         page_number=1,
         source_filename="temporary-actor.pdf",
     )
+    pdf["body"] = "構圖形成不安感。"
     service, _, _, generator = _service(
         [metadata, pdf],
         "構圖形成不安感。[pdf:temporary-actor:p1]",
@@ -1498,6 +1653,46 @@ def test_simplified_query_masks_traditional_exact_title_before_intent_scan() -> 
     assert [item.citation_id for item in result.citations] == [
         "pdf:temporary-actor:p1"
     ]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    (
+        ("临时演员的上映日期？", "1978-10-05"),
+        ("临时演员的主演？", "測試演員"),
+    ),
+)
+def test_simplified_exact_title_canonical_intents_use_metadata_only(
+    question: str, expected: str
+) -> None:
+    metadata = _passage(
+        "metadata:temporary-actor",
+        "temporary-actor",
+        chinese_title="臨時演員",
+        english_title="Temporary Actor",
+    )
+    pdf = _passage(
+        "pdf:temporary-actor:p1",
+        "temporary-actor",
+        chinese_title="臨時演員",
+        english_title="Temporary Actor",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="temporary-actor.pdf",
+    )
+    service, _, _, generator = _service(
+        [metadata, pdf],
+        "模型不應被調用。[pdf:temporary-actor:p1]",
+        ("pdf:temporary-actor:p1",),
+    )
+
+    result = service.answer(question)
+
+    assert expected in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:temporary-actor"
+    ]
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize(
