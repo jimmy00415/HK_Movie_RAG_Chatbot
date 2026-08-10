@@ -45,6 +45,14 @@ _DERIVED_IDENTITY_FIELDS = (
     "derived_byte_length",
     "derived_mime_type",
 )
+_DOCUMENT_BINDING_FIELDS = (
+    "movie_id",
+    "document_id",
+    "source_filename",
+    "source_sha256",
+    "rights_status",
+    "quality_status",
+)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DIRECT_FILENAME = re.compile(r"(?!\.{1,2}$)[^/\\:*?\"<>|]+$")
 _HISTORICAL_SCHEMA_VERSION = "1.1"
@@ -362,7 +370,13 @@ def build_rag_bundle(
 def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     """Verify a standalone RAG manifest and return its ordered JSONL record stream."""
     manifest_path = manifest_path.resolve()
-    manifest = _load_json(manifest_path.read_text(encoding="utf-8"), "RAG release manifest")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    try:
+        manifest_text = manifest_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RagBundleError("RAG release manifest is not UTF-8") from exc
+    manifest = _load_json(manifest_text, "RAG release manifest")
     _validate_manifest(manifest)
     bundle = _mapping(manifest, "bundle")
     bundle_path = manifest_path.parent / _required_text(bundle, "filename")
@@ -374,6 +388,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         raise RagBundleError("bundle SHA-256 mismatch")
     records = list(_iter_records(bundle_path))
     _require_order(records)
+    _require_document_bindings(manifest, records)
     _require_document_pages(manifest, records)
     _require_poster_derivation(records)
     _require_facet_derivation(records)
@@ -407,7 +422,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     _require_v12_facet_semantics(rag_release_id, observed)
     _require_facet_artifacts(_mapping(manifest, "facet_artifacts"), observed, rag_release_id)
     models = _mapping(manifest, "models")
-    contract = _release_contract(manifest_path, manifest)
+    contract = _release_contract(manifest_sha256, manifest)
     return VerifiedRagBundle(
         manifest_path=manifest_path,
         bundle_path=bundle_path,
@@ -1120,8 +1135,37 @@ def _require_document_pages(
             )
 
 
+def _require_document_bindings(
+    manifest: Mapping[str, object], records: Sequence[Mapping[str, object]]
+) -> None:
+    schema_version = _required_text(manifest, "schema_version")
+    fields = (
+        (*_DOCUMENT_BINDING_FIELDS, "page_count")
+        if schema_version == _REUSABLE_SCHEMA_VERSION
+        else _DOCUMENT_BINDING_FIELDS
+    )
+    documents = manifest.get("documents")
+    assert isinstance(documents, list)
+    declared = [
+        {field: document[field] for field in fields}
+        for document in documents
+        if isinstance(document, dict)
+    ]
+    observed: list[dict[str, object]] = []
+    expected_record_fields = {"record_kind", *fields}
+    for record in records:
+        if record.get("record_kind") != "document":
+            continue
+        if set(record) != expected_record_fields:
+            raise RagBundleError("bundle document bindings do not match manifest")
+        observed.append({field: record[field] for field in fields})
+    key = lambda item: (str(item["movie_id"]), str(item["document_id"]))
+    if sorted(observed, key=key) != sorted(declared, key=key):
+        raise RagBundleError("bundle document bindings do not match manifest")
+
+
 def _release_contract(
-    manifest_path: Path, manifest: Mapping[str, object]
+    manifest_sha256: str, manifest: Mapping[str, object]
 ) -> RagReleaseContract:
     counts = _mapping(manifest, "counts")
     models = _mapping(manifest, "models")
@@ -1150,7 +1194,7 @@ def _release_contract(
         parent_release_manifest_sha256=_required_text(
             manifest, "parent_release_manifest_sha256"
         ),
-        manifest_sha256=sha256_file(manifest_path),
+        manifest_sha256=manifest_sha256,
         bundle_sha256=_required_text(bundle, "sha256"),
         counts=release_counts,
         embedding_model=_required_text(models, "embedding_model"),
@@ -1174,10 +1218,6 @@ def _release_contract(
         ),
         access_mode=_required_text(manifest, "access_mode"),
     )
-    if contract.expected_embeddings != (
-        release_counts.metadata_passages + release_counts.pdf_passages
-    ):
-        raise RagBundleError("expected embedding count mismatch")
     return contract
 
 

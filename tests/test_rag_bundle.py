@@ -706,6 +706,75 @@ def test_schema_1_2_verifier_rejects_invalid_page_contract(
 
 
 @pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("movie_id", "1982_ZJPD_001"),
+        ("source_filename", "other.pdf"),
+        ("source_sha256", "9" * 64),
+        ("rights_status", "cleared"),
+        ("quality_status", "machine_passed"),
+        ("page_count", 2),
+    ],
+)
+def test_schema_1_2_verifier_binds_document_records_to_manifest(
+    rag_source: RagSource,
+    tmp_path: Path,
+    field: str,
+    replacement: object,
+) -> None:
+    """Breaks if a bundle document record can drift from its verified declaration."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    records = list(verify_rag_bundle(result.manifest_path).iter_records())
+    document = next(record for record in records if record["record_kind"] == "document")
+    document[field] = replacement
+    _rewrite_bundle_identity(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(
+        RagBundleError, match="bundle document bindings do not match manifest"
+    ):
+        verify_rag_bundle(result.manifest_path)
+
+
+def test_verifier_hashes_the_exact_manifest_bytes_it_parses(
+    rag_source: RagSource,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if replacement after parsing can change the returned manifest identity."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    original_manifest = result.manifest_path.read_bytes()
+    original_load_json = rag_bundle._load_json
+    replaced = False
+
+    def replace_after_parse(text: str, label: str) -> dict[str, object]:
+        nonlocal replaced
+        value = original_load_json(text, label)
+        if label == "RAG release manifest" and not replaced:
+            replaced = True
+            result.manifest_path.write_bytes(b'{"replacement":true}\n')
+        return value
+
+    monkeypatch.setattr(rag_bundle, "_load_json", replace_after_parse)
+
+    verified = verify_rag_bundle(result.manifest_path)
+
+    assert replaced is True
+    assert verified.contract.manifest_sha256 == hashlib.sha256(original_manifest).hexdigest()
+
+
+@pytest.mark.parametrize(
     ("section", "field", "value", "message"),
     [
         ("counts", "documents", 2, "manifest document count mismatch"),
