@@ -218,8 +218,24 @@ class _FakeCloudRunV2:
                 "percent": 0,
                 "tag": self._candidate_tag(),
             }
-            desired_traffic.append(dict(candidate))
-            observed_traffic.append(dict(candidate, uri=self._candidate_url()))
+            desired_candidate = dict(candidate)
+            observed_candidate = dict(candidate, uri=self._candidate_url())
+            if self.scenario == "v2-candidate-desired-zero-omitted":
+                desired_candidate.pop("percent")
+            elif self.scenario == "v2-candidate-observed-zero-omitted":
+                observed_candidate.pop("percent")
+            elif self.scenario == "v2-candidate-desired-zero-null":
+                desired_candidate["percent"] = None
+            elif self.scenario == "v2-candidate-observed-zero-null":
+                observed_candidate["percent"] = None
+            elif self.scenario == "v2-candidate-desired-zero-string":
+                desired_candidate["percent"] = "0"
+            elif self.scenario == "v2-candidate-desired-zero-bool":
+                desired_candidate["percent"] = False
+            elif self.scenario == "v2-candidate-desired-zero-nonzero":
+                desired_candidate["percent"] = 1
+            desired_traffic.append(desired_candidate)
+            observed_traffic.append(observed_candidate)
         elif tagged_promoted:
             candidate = {
                 "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
@@ -1277,6 +1293,16 @@ elif key[:3] == ("run", "services", "describe"):
             traffic = [{"revisionName": new_revision, "percent": 100}]
         elif scenario == "candidate-prior-traffic-floating":
             traffic[0]["latestRevision"] = True
+        candidate_percent_values = {
+            "candidate-v1-zero-null": None,
+            "candidate-v1-zero-string": "0",
+            "candidate-v1-zero-bool": False,
+            "candidate-v1-zero-nonzero": 1,
+        }
+        if scenario == "candidate-v1-zero-omitted":
+            traffic[1].pop("percent")
+        elif scenario in candidate_percent_values:
+            traffic[1]["percent"] = candidate_percent_values[scenario]
     elif rolled_back:
         latest_created = new_revision
         latest_ready = new_revision
@@ -2326,6 +2352,7 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     "scenario",
     [
         "candidate-ready-is-candidate",
+        "candidate-v1-zero-omitted",
         "preexisting-no-traffic-candidate",
         "preexisting-candidate-is-ready",
         "v2-observed-uri-present",
@@ -2351,6 +2378,50 @@ def test_deploy_accepts_both_no_traffic_ready_shapes_and_safe_candidate_reuse(
         _NEW_REVISION,
         _NEW_REVISION,
     ]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "v2-candidate-desired-zero-omitted",
+        "v2-candidate-observed-zero-omitted",
+    ],
+)
+def test_deploy_accepts_an_omitted_default_zero_candidate_percent(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Cloud Run v2 may omit its proto-default zero in desired or observed traffic."""
+    result, events = _run_apply(deploy_fixture, scenario)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["revision"] == _NEW_REVISION
+    assert [patch["target_revision"] for patch in _v2_patches(events)] == [
+        _NEW_REVISION,
+        _NEW_REVISION,
+    ]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "v2-candidate-desired-zero-null",
+        "v2-candidate-observed-zero-null",
+        "v2-candidate-desired-zero-string",
+        "v2-candidate-desired-zero-bool",
+        "v2-candidate-desired-zero-nonzero",
+    ],
+)
+def test_deploy_rejects_present_noncanonical_zero_candidate_percent(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Only field absence carries the proto default; present values remain exact."""
+    result, events = _run_apply(deploy_fixture, scenario)
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    assert not any(
+        patch["target_revision"] == _NEW_REVISION for patch in _v2_patches(events)
+    )
 
 
 @pytest.mark.parametrize(
@@ -2403,6 +2474,10 @@ def test_deploy_rejects_malformed_prior_traffic_before_every_mutation(
         "candidate-latest-mismatch",
         "candidate-prior-traffic-changed",
         "candidate-prior-traffic-floating",
+        "candidate-v1-zero-null",
+        "candidate-v1-zero-string",
+        "candidate-v1-zero-bool",
+        "candidate-v1-zero-nonzero",
         "candidate-service-stale-generation",
         "candidate-service-not-ready",
         "candidate-service-array-singleton",
