@@ -63,15 +63,16 @@ _EXPECTED_CONTROLLED_INSUFFICIENCY = (
     "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
     "導演、演員等已治理欄位。"
 )
-_LIMITED_EVIDENCE_DISCLOSURE_TERMS = (
-    "有限",
-    "少量",
-    "僅基於",
-    "仅基于",
-    "只基於",
-    "只基于",
-    "不能外推",
-    "不可外推",
+_LIMITED_EVIDENCE_DISCLOSURE = re.compile(
+    r"(?:"
+    r"(?:不能|不可)外推"
+    r"|(?:僅|仅|只)基(?:於|于)"
+    r"[^，,。！？!?；;：:\r\n]{0,32}(?:分析|深度文[檔档]|文[檔档]|[證证]據)"
+    r"|(?:分析|深度文[檔档]|文[檔档]|[證证]據)"
+    r"[^，,。！？!?；;：:\r\n]{0,16}(?:有限|少量)"
+    r"|(?:有限|少量)"
+    r"[^，,。！？!?；;：:\r\n]{0,16}(?:分析|深度文[檔档]|文[檔档]|[證证]據)"
+    r")"
 )
 _CANONICAL_CHOW_NAME = "周星馳"
 _CREDIT_SEPARATOR = re.compile(r"[、,，;/／|]+")
@@ -1334,10 +1335,7 @@ def _assert_deep_answer_case(
         or any(term.casefold() in answer_markdown.casefold() for term in forbidden_terms)
         or (
             requires_limited_disclosure
-            and not any(
-                term.casefold() in answer_markdown.casefold()
-                for term in _LIMITED_EVIDENCE_DISCLOSURE_TERMS
-            )
+            and _LIMITED_EVIDENCE_DISCLOSURE.search(answer_markdown) is None
         )
         or [
             citation.get("citation_id") if isinstance(citation, dict) else None
