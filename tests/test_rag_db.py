@@ -1562,6 +1562,13 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
     assert "trigger_function.prosrc" in status_sql
     assert "database_trigger.tgtype = 23" in status_sql
     assert "database_trigger.tgenabled = 'O'" in status_sql
+    assert "database_trigger.tgqual IS NULL" in status_sql
+    assert "database_trigger.tgnargs = 0" in status_sql
+    assert "database_trigger.tgattr = ''::int2vector" in status_sql
+    assert "database_trigger.tgparentid = 0" in status_sql
+    assert "database_trigger.tgconstraint = 0" in status_sql
+    assert "database_trigger.tgoldtable IS NULL" in status_sql
+    assert "database_trigger.tgnewtable IS NULL" in status_sql
     assert "trigger_function.pronamespace = to_regnamespace('public')" in status_sql
 
 
@@ -1632,6 +1639,16 @@ def test_release_identity_schema_readiness_rejects_altered_exact_definitions(
 ) -> None:
     """Breaks if OR TRUE or an altered function body is accepted as equivalent."""
     setattr(connection, catalog_field, altered_definition)
+
+    assert repository._schema_status()[-1] is False
+
+
+def test_release_identity_schema_readiness_rejects_trigger_when_bypass(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a same-named ``WHEN (false)`` trigger is accepted as ready."""
+    connection.release_identity_trigger_has_predicate = True
 
     assert repository._schema_status()[-1] is False
 
@@ -2999,6 +3016,7 @@ class RecordingConnection:
     release_identity_constraint_definition: str = EXPECTED_IDENTITY_CHECK_DEFINITION
     release_identity_validator_source: str = EXPECTED_IDENTITY_VALIDATOR_SOURCE
     release_identity_trigger_source: str = EXPECTED_IDENTITY_TRIGGER_SOURCE
+    release_identity_trigger_has_predicate: bool = False
     reject_missing_facet_regclass_cast: bool = False
     active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
     reuse_contract_row: tuple[object, ...] = (
@@ -3079,6 +3097,10 @@ class RecordingCursor:
                 "pg_get_constraintdef(identity_constraint.oid, true) = %s" in self.sql
                 and "regexp_replace(btrim(identity_validator.prosrc)" in self.sql
                 and "regexp_replace(btrim(trigger_function.prosrc)" in self.sql
+                and "database_trigger.tgqual IS NULL" in self.sql
+                and "database_trigger.tgnargs = 0" in self.sql
+                and "database_trigger.tgattr = ''::int2vector" in self.sql
+                and not self.connection.release_identity_trigger_has_predicate
                 and self.params
                 == (
                     self.connection.release_identity_constraint_definition,

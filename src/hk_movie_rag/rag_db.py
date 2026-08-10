@@ -632,6 +632,17 @@ class RagRepository:
                           AND database_trigger.tgrelid = to_regclass('public.rag_releases')
                           AND database_trigger.tgtype = 23
                           AND database_trigger.tgenabled = 'O'
+                          AND database_trigger.tgqual IS NULL
+                          AND database_trigger.tgnargs = 0
+                          AND database_trigger.tgattr = ''::int2vector
+                          AND database_trigger.tgparentid = 0
+                          AND database_trigger.tgconstraint = 0
+                          AND database_trigger.tgconstrrelid = 0
+                          AND database_trigger.tgconstrindid = 0
+                          AND NOT database_trigger.tgdeferrable
+                          AND NOT database_trigger.tginitdeferred
+                          AND database_trigger.tgoldtable IS NULL
+                          AND database_trigger.tgnewtable IS NULL
                           AND trigger_function.proname =
                               'enforce_release_manifest_identity'
                           AND trigger_function.pronamespace = to_regnamespace('public')
