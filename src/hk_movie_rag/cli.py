@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,6 +50,13 @@ from .kg_bundle import (
     build_graph_projection,
     verify_graph_projection,
 )
+from .kg_db import GraphRepository
+from .kg_ingest import (
+    PACKAGED_GRAPH_AUTHORITY,
+    ingest_graph_projection,
+    load_packaged_graph_authority,
+    verified_graph_projection_source,
+)
 from .poster_fleet import (
     POSTER_FLEET_RELEASE_ID,
     GcsPosterFleetStorage,
@@ -71,11 +79,26 @@ class _RedactedArgumentParser(argparse.ArgumentParser):
     """Keep poster-verifier command errors to one controlled JSON object."""
 
     def error(self, message: str) -> NoReturn:
+        if len(sys.argv) > 1 and sys.argv[1] == "ingest-kg-projection":
+            del message
+            _emit_graph_ingestion_cli_failure(exit_code=2)
         if len(sys.argv) > 1 and sys.argv[1] == "verify-poster-fleet":
             del message
             _emit_poster_fleet_cli_failure("cli_arguments_invalid")
             raise SystemExit(2)
         super().error(message)
+
+
+def _emit_graph_ingestion_cli_failure(*, exit_code: int = 1) -> NoReturn:
+    print(
+        json.dumps(
+            {"error": "graph_ingestion_failed", "ok": False},
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        file=sys.stderr,
+    )
+    raise SystemExit(exit_code)
 
 
 def _emit_poster_fleet_cli_failure(reason: str) -> None:
@@ -119,6 +142,10 @@ def main() -> None:
     kg_bind_parser.add_argument("manifest", type=Path)
     kg_bind_parser.add_argument("authority", type=Path)
     kg_bind_parser.add_argument("--check", action="store_true")
+    kg_ingest_parser = subparsers.add_parser("ingest-kg-projection")
+    kg_ingest_parser.add_argument("manifest")
+    kg_ingest_parser.add_argument("--require-projection-id", required=True)
+    kg_ingest_parser.add_argument("--require-projection-sha256", required=True)
     rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
     rag_ingest_parser.add_argument("manifest")
     rag_ingest_parser.add_argument("--require-existing-active", action="store_true")
@@ -193,16 +220,10 @@ def main() -> None:
                     "tier_b_count": rag_build_result.tier_b_count,
                     "tier_s_count": rag_build_result.tier_s_count,
                     "primary_poster_row_count": rag_build_result.primary_poster_row_count,
-                    "approved_poster_object_count": (
-                        rag_build_result.approved_poster_object_count
-                    ),
-                    "unavailable_poster_row_count": (
-                        rag_build_result.unavailable_poster_row_count
-                    ),
+                    "approved_poster_object_count": (rag_build_result.approved_poster_object_count),
+                    "unavailable_poster_row_count": (rag_build_result.unavailable_poster_row_count),
                     "derived_poster_bytes": rag_build_result.derived_poster_bytes,
-                    "derived_inventory_sha256": (
-                        rag_build_result.derived_inventory_sha256
-                    ),
+                    "derived_inventory_sha256": (rag_build_result.derived_inventory_sha256),
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -236,9 +257,7 @@ def main() -> None:
                         rag_verify_result.unavailable_poster_row_count
                     ),
                     "derived_poster_bytes": rag_verify_result.derived_poster_bytes,
-                    "derived_inventory_sha256": (
-                        rag_verify_result.derived_inventory_sha256
-                    ),
+                    "derived_inventory_sha256": (rag_verify_result.derived_inventory_sha256),
                     "valid": True,
                 },
                 sort_keys=True,
@@ -357,6 +376,33 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
+        return
+    if args.command == "ingest-kg-projection":
+        try:
+            graph_authority = load_packaged_graph_authority(PACKAGED_GRAPH_AUTHORITY)
+            if (
+                args.require_projection_id != graph_authority.projection_id
+                or args.require_projection_sha256 != graph_authority.projection_digest
+            ):
+                _emit_graph_ingestion_cli_failure(exit_code=2)
+            project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
+            with (
+                verified_graph_projection_source(
+                    args.manifest, project_id=project_id
+                ) as graph_projection,
+                _graph_repository_from_env() as graph_repository,
+            ):
+                graph_ingestion = ingest_graph_projection(
+                    graph_projection,
+                    graph_repository,
+                    packaged_authority=PACKAGED_GRAPH_AUTHORITY,
+                    run_id=uuid.uuid4().hex,
+                )
+        except SystemExit:
+            raise
+        except Exception:  # noqa: BLE001 - this command is a strict redaction boundary
+            _emit_graph_ingestion_cli_failure()
+        print(json.dumps(graph_ingestion.to_dict(), sort_keys=True, separators=(",", ":")))
         return
     if args.command == "verify-poster-fleet":
         if args.release_id != POSTER_FLEET_RELEASE_ID:
@@ -641,6 +687,15 @@ def _repository_from_env() -> Iterator[RagRepository]:
         repository = RagRepository(connection)
         repository.ensure_schema()
         yield repository
+    finally:
+        connection.close()
+
+
+@contextmanager
+def _graph_repository_from_env() -> Iterator[GraphRepository]:
+    connection = connect_db(DatabaseSettings.from_env())
+    try:
+        yield GraphRepository(connection)
     finally:
         connection.close()
 
