@@ -19,6 +19,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from hk_movie_rag import rag_bundle
 from hk_movie_rag.poster_policy import MAX_POSTER_BYTES
 from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
+from hk_movie_rag.rag_payload import canonical_rag_movie_payload_bytes
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,14 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     assert first.pdf_passage_count == 2
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
+    first_movie = next(
+        record
+        for record in verify_rag_bundle(first.manifest_path).iter_records()
+        if record["record_kind"] == "movie"
+    )
+    assert first.bundle_path.read_bytes().splitlines()[0] == canonical_rag_movie_payload_bytes(
+        first_movie
+    )
 
 
 def test_bundle_includes_one_authoritative_facet_per_movie(

@@ -19,6 +19,7 @@ from pgvector import Vector
 from psycopg_pool import ConnectionPool
 
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
+from .rag_payload import canonical_rag_movie_payload_bytes, rag_movie_payload_sha256
 from .retrieval import (
     ExplicitMovieResolution,
     PersonRole,
@@ -1801,13 +1802,17 @@ class RagRepository:
             kind = record.get("record_kind")
             if kind == "facet":
                 continue
-            payload_json = cls._canonical_json(record)
+            payload_json = (
+                canonical_rag_movie_payload_bytes(record).decode("utf-8")
+                if kind == "movie"
+                else cls._canonical_json(record)
+            )
             payload = json.loads(payload_json)
             if kind == "movie":
                 record_id = cls._text(record, "movie_id")
                 body = {
                     "movie_id": record_id,
-                    "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                    "payload_sha256": rag_movie_payload_sha256(record),
                     "payload": payload,
                 }
             elif kind == "poster":
@@ -2241,7 +2246,8 @@ class RagRepository:
         kind = record.get("record_kind")
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if kind == "movie":
-            payload_sha256 = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            payload = canonical_rag_movie_payload_bytes(record).decode("utf-8")
+            payload_sha256 = rag_movie_payload_sha256(record)
             cursor.execute(
                 """
                 INSERT INTO movies (release_id, movie_id, payload_sha256, payload)

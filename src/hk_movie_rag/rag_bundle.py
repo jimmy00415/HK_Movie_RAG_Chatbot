@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from .hashing import sha256_file
 from .pdf_extract import PdfExtractError, PdfPage, extract_pdf_pages
 from .poster_policy import MAX_POSTER_BYTES
+from .rag_payload import build_rag_movie_record
 from .release_manifest import ManifestError, verify_release_manifest
 
 _MOVIE_FIELDS = (
@@ -486,7 +487,7 @@ def _records(
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for movie_id, movie in movies.items():
-        records.append({"record_kind": "movie", **movie})
+        records.append(build_rag_movie_record(movie))
         source_poster = dict(posters[movie_id])
         for field in _DERIVED_IDENTITY_FIELDS:
             source_poster.pop(field, None)

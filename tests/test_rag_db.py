@@ -26,6 +26,7 @@ from hk_movie_rag.rag_db import (
     RagRepository,
     connect_db,
 )
+from hk_movie_rag.rag_payload import rag_movie_payload_sha256
 from hk_movie_rag.retrieval import RecommendationPlan
 
 EXPECTED_RELEASE = "v1.2-demo"
@@ -953,7 +954,6 @@ def test_active_bundle_comparison_rejects_one_changed_non_facet_record(
         "body": "original body",
         "content_sha256": "b" * 64,
     }
-    movie_payload = json.dumps(movie, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     connection.release_status = "active"
     connection.active_bundle_rows = [
         (
@@ -961,7 +961,7 @@ def test_active_bundle_comparison_rejects_one_changed_non_facet_record(
             "movie-1",
             {
                 "movie_id": "movie-1",
-                "payload_sha256": hashlib.sha256(movie_payload.encode()).hexdigest(),
+                "payload_sha256": rag_movie_payload_sha256(movie),
                 "payload": movie,
             },
         ),
@@ -1021,7 +1021,6 @@ def test_active_bundle_comparison_accepts_exact_movie_document_chunk_and_poster(
         "body": "verified body",
         "content_sha256": "d" * 64,
     }
-    movie_payload = json.dumps(movie, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     connection.release_status = "active"
     connection.active_bundle_rows = [
         (
@@ -1042,7 +1041,7 @@ def test_active_bundle_comparison_accepts_exact_movie_document_chunk_and_poster(
             "movie-1",
             {
                 "movie_id": "movie-1",
-                "payload_sha256": hashlib.sha256(movie_payload.encode()).hexdigest(),
+                "payload_sha256": rag_movie_payload_sha256(movie),
                 "payload": movie,
             },
         ),
@@ -1381,6 +1380,11 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     assert all("醉拳" not in call.sql for call in writes)
     assert {call.params[0] for call in writes} == {EXPECTED_RELEASE}
     assert any("INSERT INTO document_chunks" in call.sql for call in writes)
+    movie_write = next(call for call in writes if "INSERT INTO movies" in call.sql)
+    assert movie_write.params[2] == "81599e7fbea2c8fd12173094a1ca9e1ffddd67b2f3e91767f8da77334a2f5d85"
+    assert movie_write.params[3] == (
+        '{"chinese_title":"醉拳","movie_id":"1978_ZQ_001","record_kind":"movie"}'
+    )
     asset_write = next(call for call in writes if "INSERT INTO media_assets" in call.sql)
     assert "derived_content_sha256" in asset_write.sql
     assert "derived_byte_length" in asset_write.sql
