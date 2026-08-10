@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
-from hk_movie_rag.pdf_extract import PdfExtractError, normalize_pdf_text
+import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from hk_movie_rag.pdf_extract import PdfExtractError, extract_pdf_pages, normalize_pdf_text
 
 
 def test_cjk_layout_profile_collapses_only_cjk_layout_spacing() -> None:
@@ -35,3 +39,40 @@ def test_pdf_normalization_rejects_unknown_profile() -> None:
     """Breaks if an undeclared extraction algorithm can enter release identity."""
     with pytest.raises(PdfExtractError, match="unknown PDF text extraction profile"):
         normalize_pdf_text("text", profile="future-profile")
+
+
+def test_cjk_layout_extraction_omits_a_trailing_blank_physical_page(
+    tmp_path: Path,
+) -> None:
+    """Breaks if a harmless blank sheet after the logical document is rejected."""
+    path = tmp_path / "trailing-blank.pdf"
+    _write_pdf_pages(path, ("page one", "page two", None))
+
+    pages = extract_pdf_pages(path, profile="cjk-layout-v1")
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert [page.body for page in pages] == ["page one", "page two"]
+
+
+def _write_pdf_pages(path: Path, page_texts: tuple[str | None, ...]) -> None:
+    writer = PdfWriter()
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    font_reference = writer._add_object(font)
+    for text in page_texts:
+        page = writer.add_blank_page(width=100, height=100)
+        if text is None:
+            continue
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_reference})}
+        )
+        contents = DecodedStreamObject()
+        contents.set_data(f"BT /F1 12 Tf 10 50 Td ({text}) Tj ET".encode())
+        page[NameObject("/Contents")] = writer._add_object(contents)
+    with path.open("wb") as stream:
+        writer.write(stream)

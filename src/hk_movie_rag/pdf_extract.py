@@ -49,8 +49,6 @@ def extract_pdf_pages(
         pages = []
         for page_number, page in enumerate(reader.pages, start=1):
             body = normalize_pdf_text(page.extract_text() or "", profile=profile)
-            if profile == _CJK_LAYOUT_PROFILE and not body:
-                raise PdfExtractError(f"PDF page has empty normalized text: page {page_number}")
             if body:
                 pages.append(
                     PdfPage(

@@ -581,12 +581,70 @@ def test_schema_1_2_builds_positive_dynamic_document_contract(
     assert verified.contract.poster_authority_sha256 == "b" * 64
 
 
+def test_schema_1_2_accepts_blank_physical_pages_only_after_declared_range(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if a trailing blank sheet invalidates a contiguous logical document."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    _write_pdf_pages(rag_source.pdf_paths[0], ("page one", "page two", None))
+    _rebind_document(rag_source, page_count=2)
+
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    records = [
+        json.loads(line)
+        for line in result.bundle_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert [
+        record["page_number"]
+        for record in records
+        if record.get("passage_kind") == "pdf"
+    ] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("page_texts", "declared_page_count"),
+    [
+        (("page one", None, "page three"), 2),
+        (("page one", None), 2),
+        (("page one", "page two", "page three"), 2),
+    ],
+    ids=("internal-blank", "missing-declared-page", "later-nonempty-page"),
+)
+def test_schema_1_2_rejects_physical_pages_outside_exact_declared_range(
+    rag_source: RagSource,
+    tmp_path: Path,
+    page_texts: tuple[str | None, ...],
+    declared_page_count: int,
+) -> None:
+    """Breaks if count-only validation accepts gaps or undeclared later content."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    _write_pdf_pages(rag_source.pdf_paths[0], page_texts)
+    _rebind_document(rag_source, page_count=declared_page_count)
+
+    with pytest.raises(RagBundleError, match="exact declared range"):
+        build_rag_bundle(
+            rag_source.root,
+            rag_source.config,
+            tmp_path / "out",
+            document_source_root=document_root,
+        )
+
+
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
         (lambda docs: docs.__setitem__(1, {**docs[1], "document_id": docs[0]["document_id"]}), "duplicate document_id"),
         (lambda docs: docs.__setitem__(1, {**docs[1], "source_filename": docs[0]["source_filename"]}), "duplicate source binding"),
-        (lambda docs: docs.__setitem__(0, {**docs[0], "page_count": 2}), "page count mismatch"),
+        (
+            lambda docs: docs.__setitem__(0, {**docs[0], "page_count": 2}),
+            "exact declared range",
+        ),
     ],
 )
 def test_schema_1_2_rejects_invalid_document_declarations(
@@ -858,6 +916,15 @@ def _configure_v12(rag_source: RagSource, *, document_count: int) -> Path:
     return document_root
 
 
+def _rebind_document(rag_source: RagSource, *, page_count: int) -> None:
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["deep_documents"][0]["source_sha256"] = _sha256(rag_source.pdf_paths[0])
+    config["deep_documents"][0]["page_count"] = page_count
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+
 def _rewrite_bundle_identity(
     manifest_path: Path, bundle_path: Path, records: list[dict[str, object]]
 ) -> None:
@@ -928,8 +995,11 @@ def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
 
 
 def _write_one_page_pdf(path: Path, text: str) -> None:
+    _write_pdf_pages(path, (text,))
+
+
+def _write_pdf_pages(path: Path, page_texts: tuple[str | None, ...]) -> None:
     writer = PdfWriter()
-    page = writer.add_blank_page(width=100, height=100)
     font = DictionaryObject(
         {
             NameObject("/Type"): NameObject("/Font"),
@@ -937,12 +1007,17 @@ def _write_one_page_pdf(path: Path, text: str) -> None:
             NameObject("/BaseFont"): NameObject("/Helvetica"),
         }
     )
-    page[NameObject("/Resources")] = DictionaryObject(
-        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
-    )
-    contents = DecodedStreamObject()
-    contents.set_data(f"BT /F1 12 Tf 10 50 Td ({text}) Tj ET".encode())
-    page[NameObject("/Contents")] = writer._add_object(contents)
+    font_reference = writer._add_object(font)
+    for text in page_texts:
+        page = writer.add_blank_page(width=100, height=100)
+        if text is None:
+            continue
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_reference})}
+        )
+        contents = DecodedStreamObject()
+        contents.set_data(f"BT /F1 12 Tf 10 50 Td ({text}) Tj ET".encode())
+        page[NameObject("/Contents")] = writer._add_object(contents)
     with path.open("wb") as stream:
         writer.write(stream)
 

@@ -603,10 +603,12 @@ def _declared_documents(
             raise RagBundleError(str(exc)) from exc
         if schema_version == _REUSABLE_SCHEMA_VERSION:
             page_count = _required_positive_int(raw, "page_count")
-            if len(pages) != page_count:
+            expected_page_numbers = list(range(1, page_count + 1))
+            observed_page_numbers = [page.page_number for page in pages]
+            if observed_page_numbers != expected_page_numbers:
                 raise RagBundleError(
-                    f"page count mismatch for {binding['document_id']}: "
-                    f"expected {page_count}, got {len(pages)}"
+                    f"PDF pages for {binding['document_id']} do not match the exact "
+                    f"declared range 1..{page_count}"
                 )
             binding["page_count"] = page_count
         documents.append(_Document(binding=binding, pages=pages))
