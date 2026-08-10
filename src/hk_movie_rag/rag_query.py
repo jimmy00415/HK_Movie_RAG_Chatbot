@@ -36,6 +36,7 @@ from .retrieval import (
     controlled_title_policy,
     explicit_movie_id_intent_position,
     explicit_title_intent_position,
+    has_deep_analysis_intent,
     has_explicit_nonmovie_object_term,
     has_unsupported_broad_analysis_intent,
     normalize_query_text,
@@ -489,6 +490,17 @@ class ChatAnswer:
     movies: tuple[MovieCard, ...]
 
 
+@dataclass(frozen=True)
+class _ExactTargetAuthority:
+    """Server-owned evidence branches for an exactly resolved movie target."""
+
+    canonical_fields: frozenset[str]
+    metadata: tuple[EvidencePassage, ...]
+    qualitative: tuple[EvidencePassage, ...]
+    qualitative_question: str | None
+    blocked: bool = False
+
+
 class QueryRepository(Protocol):
     """Read boundary required by :class:`QueryService`."""
 
@@ -545,6 +557,7 @@ class QueryReleaseState(Protocol):
     status: str
     embedding_model: str
     embedding_dimension: int
+    manifest_sha256: str | None
 
 
 class QueryEmbeddingClient(Protocol):
@@ -576,12 +589,15 @@ class QueryService:
     def __init__(
         self,
         release_id: str,
+        expected_manifest_sha256: str,
         repository: QueryRepository,
         embedding_client: QueryEmbeddingClient,
         generator: GenerationClient,
     ) -> None:
         if not release_id.strip():
             raise QueryValidationError("release ID must be non-empty")
+        if re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None:
+            raise QueryValidationError("release manifest SHA-256 is invalid")
         try:
             policy = load_general_relevance_policy()
             embedding_model, embedding_dimension = _validated_query_contract(
@@ -597,6 +613,7 @@ class QueryService:
         ):
             raise GroundingError("relevance policy contract is invalid")
         self.release_id = release_id
+        self.expected_manifest_sha256 = expected_manifest_sha256
         self.repository = repository
         self.embedding_client = embedding_client
         self.generator = generator
@@ -772,8 +789,11 @@ class QueryService:
             release_state.status != "active"
             or release_state.embedding_model != embedding_model
             or release_state.embedding_dimension != embedding_dimension
+            or release_state.manifest_sha256 != self.expected_manifest_sha256
         ):
-            raise GroundingError("active release does not match query embedding contract")
+            raise GroundingError(
+                "active release identity does not match query embedding contract"
+            )
         context_text = (
             normalized
             if bounded_analysis_plan is not None
@@ -820,7 +840,7 @@ class QueryService:
             return ChatAnswer(
                 answer_markdown=answer_markdown,
                 citations=citations,
-                movies=self._authoritative_movie_cards(citations, evidence),
+                movies=self._authoritative_movie_cards(evidence),
             )
         if recommendation_plan is not None:
             search_plan = recommendation_plan
@@ -869,7 +889,7 @@ class QueryService:
             return ChatAnswer(
                 answer_markdown=answer_markdown,
                 citations=citations,
-                movies=self._authoritative_movie_cards(citations, evidence),
+                movies=self._authoritative_movie_cards(evidence),
             )
 
         retrieval_target_movie_ids = (
@@ -925,7 +945,7 @@ class QueryService:
                 ),
                 citations=citations,
                 movies=self._authoritative_movie_cards(
-                    citations, bounded_evidence
+                    bounded_evidence
                 ),
             )
         if target_movie_ids and any(
@@ -939,14 +959,16 @@ class QueryService:
                 movies=(),
             )
 
-        evidence, blocked_evidence = _metadata_target_policy(
+        target_authority = _exact_target_authority(
             normalized,
             evidence,
             resolved_target_movie_ids=target_movie_ids,
         )
-        if blocked_evidence:
-            citation_ids = tuple(passage.passage_id for passage in blocked_evidence)
-            citations = _build_citations(citation_ids, blocked_evidence)
+        if target_authority is not None and target_authority.blocked:
+            citation_ids = tuple(
+                passage.passage_id for passage in target_authority.metadata
+            )
+            citations = _build_citations(citation_ids, target_authority.metadata)
             markers = "".join(f"[{citation_id}]" for citation_id in citation_ids)
             return ChatAnswer(
                 answer_markdown=(
@@ -954,8 +976,53 @@ class QueryService:
                     f"{markers}"
                 ),
                 citations=citations,
-                movies=self._authoritative_movie_cards(citations, blocked_evidence),
+                movies=self._authoritative_movie_cards(target_authority.metadata),
             )
+
+        if target_authority is not None and target_authority.canonical_fields:
+            canonical_answer, canonical_ids = _canonical_metadata_answer(
+                target_authority.metadata,
+                target_authority.canonical_fields,
+            )
+            canonical_citations = _build_citations(
+                canonical_ids, target_authority.metadata
+            )
+            if target_authority.qualitative_question is None:
+                return ChatAnswer(
+                    answer_markdown=canonical_answer,
+                    citations=canonical_citations,
+                    movies=self._authoritative_movie_cards(target_authority.metadata),
+                )
+            generated = self.generator.generate_grounded(
+                target_authority.qualitative_question,
+                target_authority.qualitative,
+                mode="general",
+                conversation_context=conversation_context,
+                required_citation_ids=(),
+            )
+            qualitative_answer, qualitative_ids = _validated_generated_answer(
+                generated, target_authority.qualitative
+            )
+            if not qualitative_ids:
+                raise GroundingError("qualitative answer requires PDF evidence")
+            _validate_qualitative_canonical_boundary(
+                qualitative_answer, target_authority.canonical_fields
+            )
+            qualitative_citations = _build_citations(
+                qualitative_ids, target_authority.qualitative
+            )
+            selected_evidence = (
+                *target_authority.metadata,
+                *target_authority.qualitative,
+            )
+            return ChatAnswer(
+                answer_markdown=f"{canonical_answer}\n{qualitative_answer}",
+                citations=(*canonical_citations, *qualitative_citations),
+                movies=self._authoritative_movie_cards(selected_evidence),
+            )
+
+        if target_authority is not None:
+            evidence = target_authority.qualitative
 
         generated = self.generator.generate_grounded(
             normalized,
@@ -965,11 +1032,13 @@ class QueryService:
             required_citation_ids=(),
         )
         answer_markdown, citation_ids = _validated_generated_answer(generated, evidence)
+        if target_authority is not None and not citation_ids:
+            raise GroundingError("qualitative answer requires PDF evidence")
         citations = _build_citations(citation_ids, evidence)
         return ChatAnswer(
             answer_markdown=answer_markdown,
             citations=citations,
-            movies=self._authoritative_movie_cards(citations, evidence),
+            movies=self._authoritative_movie_cards(evidence),
         )
 
     def _approved_poster_movie_ids(
@@ -1001,13 +1070,12 @@ class QueryService:
 
     def _authoritative_movie_cards(
         self,
-        citations: Sequence[Citation],
         evidence: Sequence[EvidencePassage],
     ) -> tuple[MovieCard, ...]:
-        movie_ids = tuple(dict.fromkeys(citation.movie_id for citation in citations))
+        movie_ids = tuple(dict.fromkeys(passage.movie_id for passage in evidence))
         approved = self._approved_poster_movie_ids(movie_ids)
         return _build_movie_cards(
-            citations,
+            movie_ids,
             evidence,
             approved_poster_movie_ids=approved,
         )
@@ -1722,7 +1790,7 @@ def _insufficient_deep_recommendation(
         ),
         citations=citations,
         movies=_build_movie_cards(
-            citations,
+            tuple(dict.fromkeys(passage.movie_id for passage in evidence)),
             evidence,
             approved_poster_movie_ids=approved_poster_movie_ids,
         ),
@@ -2083,14 +2151,14 @@ def _build_citations(
 
 
 def _build_movie_cards(
-    citations: Sequence[Citation],
+    movie_ids: Sequence[str],
     evidence: Sequence[EvidencePassage],
     *,
     approved_poster_movie_ids: frozenset[str] | None = None,
 ) -> tuple[MovieCard, ...]:
-    cited_movie_ids = dict.fromkeys(citation.movie_id for citation in citations)
+    selected_movie_ids = dict.fromkeys(movie_ids)
     cards: list[MovieCard] = []
-    for movie_id in cited_movie_ids:
+    for movie_id in selected_movie_ids:
         movie_passages = [passage for passage in evidence if passage.movie_id == movie_id]
         if not movie_passages:
             raise GroundingError("citation movie record is unavailable")
@@ -2229,56 +2297,173 @@ def _contains_uri_or_path(text: str) -> bool:
     )
 
 
-def _metadata_target_policy(
+def _exact_target_authority(
     question: str,
     evidence: Sequence[EvidencePassage],
     *,
     resolved_target_movie_ids: Sequence[str] = (),
-) -> tuple[tuple[EvidencePassage, ...], tuple[EvidencePassage, ...]]:
-    """Restrict named metadata-only targets to provable canonical-field lookups.
-
-    The policy is intentionally fail closed: it positively recognizes a small metadata query
-    grammar. Any other wording is refused when an exactly named target lacks its own PDF evidence.
-    """
+) -> _ExactTargetAuthority | None:
+    """Partition exact-target evidence without crossing canonical/PDF authority."""
     exact_targets = tuple(resolved_target_movie_ids) or _exact_target_movie_ids(
         question, evidence
     )
     if not exact_targets:
-        return tuple(evidence), ()
-    metadata_only = {
-        movie_id
-        for movie_id in exact_targets
-        if not any(
-            passage.movie_id == movie_id and passage.source_kind == "pdf_page"
-            for passage in evidence
-        )
-    }
-    if not metadata_only:
-        return tuple(evidence), ()
-    blocked_evidence = tuple(
+        return None
+    target_ids = set(exact_targets)
+    metadata = tuple(
         passage
         for passage in evidence
-        if passage.movie_id in metadata_only
-        and passage.source_kind == "movie_metadata"
+        if passage.movie_id in target_ids and passage.source_kind == "movie_metadata"
     )
-    if {passage.movie_id for passage in blocked_evidence} != metadata_only:
-        raise GroundingError("exact metadata target has no metadata passage")
+    qualitative = tuple(
+        passage
+        for passage in evidence
+        if passage.movie_id in target_ids and passage.source_kind == "pdf_page"
+    )
 
     requested_fields = _canonical_metadata_intents(question, exact_targets, evidence)
-    if requested_fields is None or not _metadata_fields_cover_targets(
-        requested_fields, metadata_only, blocked_evidence
-    ):
-        return tuple(evidence), blocked_evidence
+    qualitative_question: str | None = None
+    if requested_fields is None and has_deep_analysis_intent(question):
+        requested_fields, qualitative_question = _split_mixed_target_question(
+            question, exact_targets, evidence
+        )
+    if requested_fields is not None:
+        if {passage.movie_id for passage in metadata} != target_ids:
+            raise GroundingError("exact metadata target has no metadata passage")
+        if not _metadata_fields_cover_targets(
+            requested_fields, target_ids, metadata
+        ):
+            return _ExactTargetAuthority(
+                requested_fields, metadata, (), None, blocked=True
+            )
+        if qualitative_question is not None:
+            if not qualitative:
+                return _ExactTargetAuthority(
+                    requested_fields, metadata, (), None, blocked=True
+                )
+            return _ExactTargetAuthority(
+                requested_fields,
+                metadata,
+                qualitative,
+                qualitative_question,
+            )
+        return _ExactTargetAuthority(requested_fields, metadata, (), None)
 
-    target_metadata = tuple(
-        passage
-        for passage in evidence
-        if passage.movie_id in set(exact_targets)
-        and passage.source_kind == "movie_metadata"
+    if _mentioned_canonical_fields(question):
+        if {passage.movie_id for passage in metadata} != target_ids:
+            raise GroundingError("exact metadata target has no metadata passage")
+        return _ExactTargetAuthority(frozenset(), metadata, (), None, blocked=True)
+    if not qualitative:
+        return _ExactTargetAuthority(frozenset(), metadata, (), None, blocked=True)
+    return _ExactTargetAuthority(
+        frozenset(), metadata, qualitative, question
     )
-    if {passage.movie_id for passage in target_metadata} != set(exact_targets):
-        raise GroundingError("exact target has no metadata passage")
-    return target_metadata, ()
+
+
+def _split_mixed_target_question(
+    question: str,
+    exact_targets: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+) -> tuple[frozenset[str] | None, str | None]:
+    clauses = tuple(
+        clause.strip()
+        for clause in re.split(r"(?:[,，;；。]|並且|并且|並|并)", question)
+        if clause.strip()
+    )
+    canonical_fields: set[str] = set()
+    qualitative_clauses: list[str] = []
+    for clause in clauses:
+        fields = _canonical_metadata_intents(clause, exact_targets, evidence)
+        if fields is not None and not has_deep_analysis_intent(clause):
+            canonical_fields.update(fields)
+            continue
+        conjunction_parts = _safe_authority_conjunction_parts(
+            clause, exact_targets, evidence
+        )
+        if len(conjunction_parts) == 1:
+            qualitative_clauses.append(clause)
+            continue
+        for part in conjunction_parts:
+            part_fields = _canonical_metadata_intents(
+                part, exact_targets, evidence
+            )
+            if part_fields is not None and not has_deep_analysis_intent(part):
+                canonical_fields.update(part_fields)
+            else:
+                qualitative_clauses.append(part)
+    qualitative_question = "；".join(qualitative_clauses).strip()
+    if (
+        not canonical_fields
+        or not qualitative_question
+        or not has_deep_analysis_intent(qualitative_question)
+    ):
+        return None, None
+    return frozenset(canonical_fields), qualitative_question
+
+
+def _safe_authority_conjunction_parts(
+    clause: str,
+    exact_targets: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+) -> tuple[str, ...]:
+    """Split field conjunctions while preserving conjunctions inside exact titles."""
+    folded = clause.casefold()
+    protected_spans: list[tuple[int, int]] = []
+    aliases: set[str] = set()
+    for passage in evidence:
+        if passage.movie_id not in exact_targets:
+            continue
+        aliases.update(
+            {
+                passage.movie_id,
+                _movie_text(passage.movie, "chinese_title"),
+                _movie_text(passage.movie, "english_title"),
+            }
+        )
+    for alias in aliases:
+        normalized_alias = alias.casefold()
+        if not normalized_alias:
+            continue
+        start = folded.find(normalized_alias)
+        while start >= 0:
+            protected_spans.append((start, start + len(normalized_alias)))
+            start = folded.find(normalized_alias, start + len(normalized_alias))
+
+    boundaries = [0]
+    for match in re.finditer(
+        r"(?i)和|及|與|与|(?<![a-z0-9_])and(?![a-z0-9_])", clause
+    ):
+        if any(start <= match.start() < end for start, end in protected_spans):
+            continue
+        boundaries.extend((match.start(), match.end()))
+    boundaries.append(len(clause))
+    if len(boundaries) == 2:
+        return (clause,)
+    return tuple(
+        clause[boundaries[index] : boundaries[index + 1]].strip()
+        for index in range(0, len(boundaries) - 1, 2)
+        if clause[boundaries[index] : boundaries[index + 1]].strip()
+    )
+
+
+def _mentioned_canonical_fields(question: str) -> frozenset[str]:
+    folded = question.casefold()
+    return frozenset(
+        field
+        for field, aliases in _METADATA_INTENT_ALIASES
+        if any(
+            (
+                alias.casefold() in folded
+                if not alias.isascii()
+                else re.search(
+                    rf"(?<![a-z0-9_]){re.escape(alias.casefold())}(?![a-z0-9_])",
+                    folded,
+                )
+                is not None
+            )
+            for alias in aliases
+        )
+    )
 
 
 def _canonical_metadata_intents(
@@ -2354,6 +2539,121 @@ def _metadata_fields_cover_targets(
         if not present or not required.issubset(present):
             return False
     return True
+
+
+_CANONICAL_FIELD_LABELS: Mapping[str, str] = {
+    "movie_id": "電影編號",
+    "chinese_title": "中文片名",
+    "english_title": "英文片名",
+    "release_date": "上映日期",
+    "production_region": "製作地區",
+    "director": "導演",
+    "screenwriter": "編劇",
+    "cast": "主演",
+    "genre": "類型",
+    "runtime_minutes": "片長（分鐘）",
+    "production_company": "製作公司",
+    "data_source": "資料來源",
+    "language": "語言",
+    "rating": "評分",
+}
+_CANONICAL_FIELD_ORDER = tuple(_CANONICAL_FIELD_LABELS)
+_MINUTE_DURATION_PATTERN = re.compile(
+    r"(?i)(?:\d+(?:\.\d+)?|[零〇一二兩两三四五六七八九十百千]+)\s*"
+    r"(?:分鐘|分钟|mins?|minutes?)"
+)
+_CAST_CLAIM_PATTERN = re.compile(
+    r"(?i)(?:主演|演員|演员|卡司|陣容|阵容|領銜|领衔|出演|飾演|饰演|"
+    r"(?<![a-z0-9_])cast(?![a-z0-9_])|(?<![a-z0-9_])stars?(?![a-z0-9_])|"
+    r"(?<![a-z0-9_])actors?(?![a-z0-9_]))"
+)
+
+
+def _canonical_metadata_answer(
+    metadata: Sequence[EvidencePassage],
+    requested_fields: Collection[str],
+) -> tuple[str, tuple[str, ...]]:
+    lines: list[str] = []
+    citation_ids: list[str] = []
+    seen_movies: set[str] = set()
+    for passage in metadata:
+        if passage.movie_id in seen_movies:
+            continue
+        seen_movies.add(passage.movie_id)
+        values = _canonical_metadata_values(passage.body)
+        fields = (
+            tuple(field for field in _CANONICAL_FIELD_ORDER if field in values)
+            if "__overview__" in requested_fields
+            else tuple(
+                field
+                for field in _CANONICAL_FIELD_ORDER
+                if field in requested_fields
+            )
+        )
+        if not fields or any(field not in values for field in fields):
+            raise GroundingError("canonical metadata answer is incomplete")
+        facts = "；".join(
+            f"{_CANONICAL_FIELD_LABELS[field]}：{values[field]}" for field in fields
+        )
+        title = _movie_text(passage.movie, "chinese_title") or passage.movie_id
+        lines.append(f"《{title}》{facts}。[{passage.passage_id}]")
+        citation_ids.append(passage.passage_id)
+    return "\n".join(lines), tuple(citation_ids)
+
+
+def _canonical_metadata_values(body: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in body.splitlines():
+        field, separator, value = line.partition(":")
+        normalized = field.strip()
+        normalized_value = value.strip()
+        if (
+            separator
+            and normalized in _CANONICAL_METADATA_FIELDS
+            and normalized_value
+        ):
+            existing = values.setdefault(normalized, normalized_value)
+            if existing != normalized_value:
+                raise GroundingError("canonical metadata passage is inconsistent")
+    return values
+
+
+def _validate_qualitative_canonical_boundary(
+    answer_markdown: str,
+    requested_fields: Collection[str],
+) -> None:
+    factual_text = _BRACKETED_TOKEN.sub("", answer_markdown).casefold()
+    expanded_fields = (
+        _CANONICAL_METADATA_FIELDS
+        if "__overview__" in requested_fields
+        else requested_fields
+    )
+    for field, aliases in _METADATA_INTENT_ALIASES:
+        if field not in expanded_fields:
+            continue
+        if any(
+            (
+                alias.casefold() in factual_text
+                if not alias.isascii()
+                else re.search(
+                    rf"(?<![a-z0-9_]){re.escape(alias.casefold())}(?![a-z0-9_])",
+                    factual_text,
+                )
+                is not None
+            )
+            for alias in aliases
+        ):
+            raise GroundingError("qualitative answer claims a canonical field")
+    if (
+        "runtime_minutes" in expanded_fields
+        and _MINUTE_DURATION_PATTERN.search(factual_text) is not None
+    ):
+        raise GroundingError("qualitative answer claims a canonical field")
+    if (
+        "cast" in expanded_fields
+        and _CAST_CLAIM_PATTERN.search(factual_text) is not None
+    ):
+        raise GroundingError("qualitative answer claims a canonical field")
 
 
 def _present_metadata_fields(body: str) -> frozenset[str]:

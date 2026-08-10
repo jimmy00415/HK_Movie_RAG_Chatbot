@@ -33,6 +33,7 @@ from hk_movie_rag.retrieval import ConversationExchange, RecommendationPlan, Rec
 from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
 RELEASE_ID = "v1.2-demo"
+RELEASE_MANIFEST_SHA256 = "ab" * 32
 
 
 def _passage(
@@ -123,6 +124,7 @@ class FakeRepository:
             self.embedding_model,
             self.embedding_dimension,
             len(self.passages),
+            RELEASE_MANIFEST_SHA256,
         )
 
     def assert_query_ready(self, release_id: str) -> None:
@@ -315,7 +317,13 @@ def _service(
     repository = FakeRepository(passages)
     embedder = FakeEmbeddingClient()
     generator = FakeGenerationClient(GeneratedAnswer(answer_markdown, citation_ids))
-    service = QueryService(RELEASE_ID, repository, embedder, generator)
+    service = QueryService(
+        RELEASE_ID,
+        RELEASE_MANIFEST_SHA256,
+        repository,
+        embedder,
+        generator,
+    )
     return service, repository, embedder, generator
 
 
@@ -343,7 +351,39 @@ def test_query_service_validates_relevance_policy_identity_at_construction() -> 
     generator = FakeGenerationClient(GeneratedAnswer("unused", ()))
 
     with pytest.raises(GroundingError, match="relevance policy"):
-        QueryService(RELEASE_ID, repository, embedder, generator)
+        QueryService(
+            RELEASE_ID,
+            RELEASE_MANIFEST_SHA256,
+            repository,
+            embedder,
+            generator,
+        )
+
+
+def test_query_service_rechecks_manifest_before_embedding_or_query() -> None:
+    passage = _passage(
+        "metadata:target",
+        "target",
+        chinese_title="目標片",
+        english_title="Target Film",
+    )
+    service, repository, embedder, generator = _service(
+        [passage], "must not be used", ()
+    )
+
+    def mismatched_state(_release_id: str) -> ReleaseState:
+        return ReleaseState(
+            "active", "gemini-embedding-2", 768, 1, "cd" * 32
+        )
+
+    repository.release_state = mismatched_state  # type: ignore[method-assign]
+
+    with pytest.raises(GroundingError, match="release identity"):
+        service.answer("目標片的導演是誰？")
+
+    assert embedder.calls == []
+    assert repository.calls == []
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize("question", ["", "  \n\t  ", "問" * 1001])
@@ -598,7 +638,7 @@ def test_mixed_language_question_uses_exact_query_envelope_and_trimmed_question(
     assert repository.calls[0]["embedding_model"] == "gemini-embedding-2"
     assert repository.calls[0]["embedding_dimension"] == 768
     assert repository.state_calls == [RELEASE_ID]
-    assert generator.calls[0][0] == "醉拳 / Drunken Master 是誰主演？"
+    assert generator.calls == []
 
 
 def test_query_rejects_active_fallback_release_with_primary_embedding_client() -> None:
@@ -668,11 +708,12 @@ def test_exact_title_precedes_a_closer_vector_result() -> None:
         ("metadata:1982_ZJPD_001",),
     )
 
-    service.answer("Aces Go Places / 最佳拍檔的資料")
+    result = service.answer("Aces Go Places / 最佳拍檔的資料")
 
-    assert [item.passage_id for item in generator.calls[0][1]] == [
+    assert [item.citation_id for item in result.citations] == [
         "metadata:1982_ZJPD_001"
     ]
+    assert generator.calls == []
 
 
 def test_retrieval_deduplicates_passages_and_never_supplies_more_than_eight() -> None:
@@ -797,7 +838,7 @@ def test_answer_allows_plain_prose_and_punctuation(answer_markdown: str) -> None
         [passage], answer_markdown, ("metadata:1978_ZQ_001",)
     )
 
-    assert service.answer("醉拳的基本資料").answer_markdown == answer_markdown
+    assert service.answer("香港電影資料").answer_markdown == answer_markdown
 
 
 def test_answer_rejects_citation_markers_without_substantive_text() -> None:
@@ -1003,11 +1044,8 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
     )
     service, repository, *_ = _service(
         [drunken_metadata, drunken_page, aces_page],
-        (
-            "兩片的分析可比較。[pdf:drunken:p1][pdf:aces:p1]\n"
-            "《醉拳》另有結構化資料。[metadata:1978_ZQ_001]"
-        ),
-        ("pdf:drunken:p1", "pdf:aces:p1", "metadata:1978_ZQ_001"),
+        "兩片的分析可比較。[pdf:drunken:p1][pdf:aces:p1]",
+        ("pdf:drunken:p1", "pdf:aces:p1"),
     )
 
     result = service.answer("比較醉拳和最佳拍檔")
@@ -1017,6 +1055,44 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
     assert result.movies[1].poster_url is None
     assert repository.poster_batch_calls == [
         (RELEASE_ID, ("1978_ZQ_001", "1982_ZJPD_001"))
+    ]
+
+
+def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset() -> None:
+    first = _passage(
+        "pdf:first:p1",
+        "first",
+        chinese_title="第一部",
+        english_title="First Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="first.pdf",
+    )
+    second = _passage(
+        "pdf:second:p1",
+        "second",
+        chinese_title="第二部",
+        english_title="Second Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="second.pdf",
+    )
+    service, repository, _, _ = _service(
+        [first, second],
+        "第一部提供可用比較證據。[pdf:first:p1]",
+        ("pdf:first:p1",),
+    )
+    repository.approved_poster_ids = frozenset({"first", "second"})
+
+    result = service.answer("比較第一部和第二部的視覺風格")
+
+    assert [item.movie_id for item in result.movies] == ["first", "second"]
+    assert [item.poster_url for item in result.movies] == [
+        "/api/posters/first",
+        "/api/posters/second",
+    ]
+    assert repository.poster_batch_calls == [
+        (RELEASE_ID, ("first", "second"))
     ]
 
 
@@ -1128,6 +1204,136 @@ def test_metadata_only_movie_does_not_gain_deep_analysis() -> None:
 
     assert "目前只有結構化電影資料" in result.answer_markdown
     assert all(citation.source_kind == "movie_metadata" for citation in result.citations)
+
+
+def _flying_mr_boo_evidence() -> list[dict[str, object]]:
+    metadata = _passage(
+        "metadata:1987_FGBR_001",
+        "1987_FGBR_001",
+        chinese_title="富貴逼人",
+        english_title="It's a Mad, Mad, Mad World",
+        cast="董驃、沈殿霞、曾志偉",
+    )
+    pdf = _passage(
+        "pdf:fgbr:p3",
+        "1987_FGBR_001",
+        chinese_title="富貴逼人",
+        english_title="It's a Mad, Mad, Mad World",
+        passage_kind="pdf",
+        page_number=3,
+        source_filename="富貴逼人分析.pdf",
+    )
+    pdf["body"] = (
+        "畫面以擠迫構圖和喧鬧聲場表現家庭喜劇；"
+        "另稱主演還有虛構演員，片長99分鐘。"
+    )
+    return [metadata, pdf]
+
+
+def test_exact_target_canonical_facts_are_deterministic_metadata_only() -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(),
+        "PDF 錯誤聲稱片長99分鐘。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer("富貴逼人的主演和片長是甚麼？")
+
+    assert "董驃、沈殿霞、曾志偉" in result.answer_markdown
+    assert "100" in result.answer_markdown
+    assert "99" not in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1987_FGBR_001"
+    ]
+    assert generator.calls == []
+
+
+def test_exact_target_qualitative_question_sends_only_that_movies_pdf() -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(),
+        "擠迫構圖與喧鬧聲場形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer("富貴逼人的視覺或聲音如何營造喜劇感？")
+
+    assert [item.source_kind for item in generator.calls[0][1]] == ["pdf_page"]
+    assert [item.movie_id for item in generator.calls[0][1]] == ["1987_FGBR_001"]
+    assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+
+
+def test_mixed_exact_target_composes_metadata_facts_with_pdf_only_analysis() -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(),
+        "擠迫構圖與喧鬧聲場形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer(
+        "富貴逼人的主演和片長是甚麼，並分析它的視覺或聲音？"
+    )
+
+    generated_question, generated_evidence, *_ = generator.calls[0]
+    assert "主演" not in generated_question
+    assert "片長" not in generated_question
+    assert [item.source_kind for item in generated_evidence] == ["pdf_page"]
+    assert "董驃、沈殿霞、曾志偉" in result.answer_markdown
+    assert "100" in result.answer_markdown
+    assert "99" not in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1987_FGBR_001",
+        "pdf:fgbr:p3",
+    ]
+
+
+def test_natural_conjunction_partitions_runtime_from_visual_analysis() -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(),
+        "擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer("富貴逼人的片長和視覺風格？")
+
+    assert generator.calls[0][0] == "視覺風格？"
+    assert [item.source_kind for item in generator.calls[0][1]] == ["pdf_page"]
+    assert "100" in result.answer_markdown
+    assert "99" not in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1987_FGBR_001",
+        "pdf:fgbr:p3",
+    ]
+
+
+def test_canonical_conjunction_keeps_cast_and_runtime_in_one_metadata_branch() -> None:
+    service, _, _, generator = _service(
+        _flying_mr_boo_evidence(), "must not be used", ()
+    )
+
+    result = service.answer("富貴逼人的主演和片長？")
+
+    assert "董驃、沈殿霞、曾志偉" in result.answer_markdown
+    assert "100" in result.answer_markdown
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "unsafe_analysis",
+    (
+        "片長是99分鐘。[pdf:fgbr:p3]",
+        "全片共一百零一分鐘。[pdf:fgbr:p3]",
+        "主演還有虛構演員。[pdf:fgbr:p3]",
+    ),
+)
+def test_mixed_exact_target_rejects_pdf_claims_about_requested_canonical_fields(
+    unsafe_analysis: str,
+) -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
+    )
+
+    with pytest.raises(GroundingError, match="canonical field"):
+        service.answer("富貴逼人的主演和片長是甚麼，並分析它的視覺或聲音？")
 
 
 @pytest.mark.parametrize(
@@ -1253,8 +1459,9 @@ def test_metadata_only_exact_target_allows_present_canonical_metadata_intents(
 
     result = service.answer(question)
 
-    assert result.answer_markdown == "結構化資料可以回答。[metadata:ia]"
-    assert [item.passage_id for item in generator.calls[0][1]] == ["metadata:ia"]
+    assert result.answer_markdown.endswith("[metadata:ia]")
+    assert [item.citation_id for item in result.citations] == ["metadata:ia"]
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize("question", ["無間道使用甚麼語言？", "What is its rating, 無間道?"])
@@ -1415,7 +1622,7 @@ def test_exact_title_with_credit_question_overrides_title_token_ood_collision(
     assert result.citations[0].citation_id == citation_id
     assert repository.calls[0]["target_movie_ids"] == (movie_id,)
     assert len(embedder.calls) == 1
-    assert len(generator.calls) == 1
+    assert generator.calls == []
 
 
 def test_analyze_exact_contract_title_is_not_misclassified_as_legal_ood() -> None:
@@ -1477,7 +1684,7 @@ def test_exact_english_title_with_director_question_overrides_ood_word_collision
     assert result.citations[0].citation_id == citation_id
     assert repository.calls[0]["target_movie_ids"] == (movie_id,)
     assert len(embedder.calls) == 1
-    assert len(generator.calls) == 1
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize(
@@ -1543,9 +1750,10 @@ def test_fresh_exact_title_resolution_precedes_movie_domain_gate_and_cutoff() ->
     assert result.movies[0].movie_id == "1978_ZQ_001"
     assert repository.explicit_target_calls == [(RELEASE_ID, "醉拳是哪年")]
     assert repository.calls[0]["target_movie_ids"] == ("1978_ZQ_001",)
-    assert [item.passage_id for item in generator.calls[0][1]] == [
+    assert [item.citation_id for item in result.citations] == [
         "metadata:1978_ZQ_001"
     ]
+    assert generator.calls == []
 
 
 @pytest.mark.parametrize(
@@ -3257,7 +3465,7 @@ def test_conversation_history_is_validated_and_only_latest_four_questions_are_co
 
     assert "問題0" not in embedder.calls[0]
     assert "秘密答案" not in embedder.calls[0]
-    assert generator.calls[0][3] == ("問題1", "問題2", "問題3", "問題4")
+    assert generator.calls == []
     assert repository.recommendation_calls == []
 
     with pytest.raises(QueryValidationError, match="history"):
@@ -3313,7 +3521,7 @@ def test_latest_exchange_ordinals_select_one_fresh_database_target(
     result = service.answer(question, history)
 
     assert repository.calls[0]["target_movie_ids"] == (expected_movie_id,)
-    assert [item.movie_id for item in generator.calls[0][1]] == [expected_movie_id]
+    assert generator.calls == []
     assert [item.movie_id for item in result.movies] == [expected_movie_id]
 
 
@@ -3348,10 +3556,8 @@ def test_singular_pronoun_selects_the_only_latest_movie_and_ignores_answer_prose
     result = service.answer("它的導演是誰？", history)
 
     assert repository.calls[0]["target_movie_ids"] == ("target",)
-    assert [item.movie_id for item in generator.calls[0][1]] == ["target"]
-    assert generator.calls[0][3] == ("上一輪只選一部",)
+    assert generator.calls == []
     assert "SECRET CLAIM" not in embedder.calls[0]
-    assert "SECRET CLAIM" not in repr(generator.calls[0])
     assert [item.movie_id for item in result.movies] == ["target"]
 
 
@@ -3408,7 +3614,7 @@ def test_no_card_exchange_does_not_erase_the_latest_successful_movie_referent() 
     result = service.answer("它的導演是誰？", history)
 
     assert repository.calls[0]["target_movie_ids"] == ("target",)
-    assert [item.movie_id for item in generator.calls[0][1]] == ["target"]
+    assert generator.calls == []
     assert [item.movie_id for item in result.movies] == ["target"]
 
 
@@ -3445,7 +3651,7 @@ def test_delimited_explicit_title_suppresses_generic_pronoun_resolution(
     result = service.answer("《醉拳》这部电影的导演是谁？", history)
 
     assert repository.calls[0]["target_movie_ids"] == ("drunken",)
-    assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
+    assert generator.calls == []
     assert [item.movie_id for item in result.movies] == ["drunken"]
 
 
@@ -3489,7 +3695,7 @@ def test_undelimited_explicit_title_wins_over_history_demonstrative(
 
     assert repository.explicit_target_calls == [(RELEASE_ID, question)]
     assert repository.calls[0]["target_movie_ids"] == ("drunken",)
-    assert [item.movie_id for item in generator.calls[0][1]] == ["drunken"]
+    assert generator.calls == []
     assert [item.movie_id for item in result.movies] == ["drunken"]
 
 
@@ -3523,7 +3729,7 @@ def test_current_explicit_title_resolves_before_history_fallback_for_rating() ->
         (RELEASE_ID, "What is its rating, Infernal Affairs?")
     ]
     assert repository.calls[0]["target_movie_ids"] == ("infernal",)
-    assert [item.movie_id for item in generator.calls[0][1]] == ["infernal"]
+    assert generator.calls == []
     assert [item.movie_id for item in result.movies] == ["infernal"]
 
 
@@ -3584,6 +3790,39 @@ def test_deep_pronoun_with_metadata_only_target_refuses_without_unrelated_pdf() 
     assert [item.citation_id for item in result.citations] == ["metadata:target"]
     assert [item.movie_id for item in result.movies] == ["target"]
     assert generator.calls == []
+
+
+def test_typed_history_keeps_that_its_visual_or_sound_on_latest_movie_id() -> None:
+    target_metadata, target_pdf = _flying_mr_boo_evidence()
+    unrelated_pdf = _passage(
+        "pdf:unrelated:p1",
+        "unrelated",
+        chinese_title="其他片",
+        english_title="Other Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="other.pdf",
+        distance=0.001,
+    )
+    service, repository, _, generator = _service(
+        [unrelated_pdf, target_metadata, target_pdf],
+        "擠迫構圖與喧鬧聲場形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+    history = (
+        ConversationExchange(
+            "上一輪選片",
+            "模型答案提到其他片和未受控事實。",
+            ("1987_FGBR_001",),
+        ),
+    )
+
+    result = service.answer("那它的視覺或聲音如何？", history)
+
+    assert repository.calls[0]["target_movie_ids"] == ("1987_FGBR_001",)
+    assert [item.movie_id for item in generator.calls[0][1]] == ["1987_FGBR_001"]
+    assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+    assert "模型答案" not in generator.calls[0][3]
 
 
 def test_generic_deep_recommendation_uses_only_matching_genre_pdf_evidence() -> None:
