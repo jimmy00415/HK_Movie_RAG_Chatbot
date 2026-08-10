@@ -25,8 +25,10 @@ from hk_movie_rag.kg_canonical import (
     sha256_hex,
 )
 from hk_movie_rag.kg_db import (
+    GraphBinding,
     GraphConflictError,
     GraphDatabaseError,
+    GraphEntitySnapshot,
     GraphNotReadyError,
     GraphProjectionState,
     GraphProjectionStats,
@@ -66,6 +68,8 @@ class ScriptedConnection:
     transactions: int = 0
     rollbacks: int = 0
     temp_rows: dict[str, list[tuple[object, ...]]] = field(default_factory=dict)
+    query_one: dict[str, tuple[object, ...] | None] = field(default_factory=dict)
+    query_rows: dict[str, list[tuple[object, ...]]] = field(default_factory=dict)
     _snapshot: (
         tuple[
             tuple[object, ...] | None,
@@ -207,6 +211,8 @@ class ScriptedCursor:
         self.connection.temp_rows[self.operation] = values
 
     def fetchone(self) -> tuple[object, ...] | None:
+        if self.operation in self.connection.query_one:
+            return self.connection.query_one[self.operation]
         if self.operation == "schema_status":
             return (
                 self.connection.graph_schema_exists,
@@ -258,6 +264,8 @@ class ScriptedCursor:
         return None
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if self.operation in self.connection.query_rows:
+            return list(self.connection.query_rows[self.operation])
         if self.operation == "lock_movies":
             return list(self.connection.movie_rows)
         if self.operation == "lock_completed_run_for_finish_confirmation":
@@ -1498,3 +1506,450 @@ def test_database_failures_are_redacted_for_direct_and_pool_connections(
     with pytest.raises(GraphDatabaseError, match="database operation failed") as exc_info:
         pooled.ensure_schema()
     assert "secret" not in str(exc_info.value)
+
+
+QUERY_BINDING = GraphBinding("v1.2-kg1", "f" * 64, "v1.2-demo")
+
+
+def _query_binding_row(binding: GraphBinding = QUERY_BINDING) -> tuple[object, ...]:
+    counts = {
+        "entities": {"total": 1, "movie": 1, "person": 0, "genre": 0},
+        "aliases": {"total": 0, "movie": 0, "person": 0, "genre": 0},
+        "edges": {
+            "total": 0,
+            "ACTED_IN": 0,
+            "DIRECTED_BY": 0,
+            "HAS_GENRE": 0,
+            "WRITTEN_BY": 0,
+        },
+    }
+    return (
+        binding.projection_id,
+        binding.projection_digest,
+        binding.rag_release_id,
+        "active",
+        "active",
+        counts,
+        counts,
+    )
+
+
+def _query_movie_row(
+    movie_id: str = "1978_ZQ_001", label: str = "醉拳", *, rank: int = 0
+) -> tuple[object, ...]:
+    payload = build_rag_movie_record({**_movie(), "movie_id": movie_id, "chinese_title": label})
+    return (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.rag_release_id,
+        f"movie:{movie_id}",
+        "movie",
+        label,
+        label.casefold(),
+        "authoritative",
+        rag_movie_payload_sha256(payload),
+        None,
+        {"movie_id": movie_id},
+        [],
+        payload,
+        [],
+        rank,
+        ("exact_source_label", "query_key", "prefix", "contained")[rank],
+        False,
+    )
+
+
+def _query_edge_row(
+    edge_id: str = "e" * 64,
+    *,
+    subject: str = "movie:1978_ZQ_001",
+    predicate: str = "DIRECTED_BY",
+    object_: str = f"person-name:{'1' * 64}",
+) -> tuple[object, ...]:
+    source_field = {
+        "ACTED_IN": "cast",
+        "DIRECTED_BY": "director",
+        "HAS_GENRE": "genre",
+        "WRITTEN_BY": "screenwriter",
+    }[predicate]
+    return (
+        QUERY_BINDING.projection_id,
+        edge_id,
+        QUERY_BINDING.rag_release_id,
+        subject,
+        predicate,
+        object_,
+        (subject if subject.startswith("movie:") else object_).removeprefix("movie:"),
+        source_field,
+        "a" * 64,
+        [0],
+        1,
+        hashlib.sha256(edge_id.encode()).hexdigest(),
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("", "f" * 64, "v1.2-demo"),
+        ("v1.2-kg1", "F" * 64, "v1.2-demo"),
+        ("v1.2-kg1", "f" * 64, ""),
+    ],
+)
+def test_graph_binding_rejects_invalid_fields(values: tuple[str, str, str]) -> None:
+    with pytest.raises(GraphValidationError):
+        GraphBinding(*values)
+
+
+def test_search_read_owns_read_only_timeout_binding_and_parameterized_data_transaction() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_search"] = [_query_movie_row()]
+    repository = GraphRepository(connection)
+    hostile = "%' ; DROP TABLE kg_entities; -- \\ _\r\n"
+
+    page = repository.search_entities(
+        QUERY_BINDING,
+        exact_key=hostile,
+        simplified_key=hostile,
+        entity_types=("movie", "person", "genre"),
+        limit=20,
+        after=None,
+    )
+
+    assert len(page.items) == 1
+    assert page.next_after is None
+    assert connection.transactions == 1
+    query_calls = connection.calls[-4:]
+    assert [call.operation for call in query_calls] == [
+        "query_read_only",
+        "query_timeout",
+        "query_binding",
+        "query_search",
+    ]
+    assert query_calls[1].params == ()
+    assert "2000ms" in query_calls[1].sql
+    assert query_calls[2].params == (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.projection_digest,
+        QUERY_BINDING.rag_release_id,
+    )
+    data_call = query_calls[3]
+    assert hostile not in data_call.sql
+    assert hostile in cast(tuple[object, ...], data_call.params)
+    assert "LIKE" not in data_call.sql.upper()
+    assert "strpos" in data_call.sql
+    assert "entity.projection_id = %s" in data_call.sql
+    assert "convert_to(entity.entity_id, 'UTF8')" in data_call.sql
+    assert data_call.sql.count("%s") == len(data_call.params)
+
+
+def test_search_uses_one_extra_distinct_entity_and_stable_next_after() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    first = _query_movie_row("1978_ZQ_001", "醉拳")
+    duplicate = _query_movie_row("1978_ZQ_001", "醉拳")
+    second = _query_movie_row("1982_ZJPD_001", "最佳拍檔", rank=1)
+    connection.query_rows["query_search"] = [first, duplicate, second]
+    repository = GraphRepository(connection)
+
+    page = repository.search_entities(
+        QUERY_BINDING,
+        exact_key="醉拳",
+        simplified_key="醉拳",
+        entity_types=("movie",),
+        limit=1,
+        after=None,
+    )
+
+    assert [item.entity.record.entity_id for item in page.items] == ["movie:1978_ZQ_001"]
+    assert page.next_after == (0, "movie", "醉拳", "movie:1978_ZQ_001")
+    assert connection.calls[-1].params[-1] == 2
+
+
+def _query_alias_value(label: str, alias_id: str) -> dict[str, object]:
+    return {
+        "projection_id": QUERY_BINDING.projection_id,
+        "alias_id": alias_id,
+        "entity_id": "movie:1978_ZQ_001",
+        "source_label": label,
+        "normalized_exact_key": label.casefold(),
+        "simplified_query_key": label.casefold(),
+        "source_fields": ["english_title"],
+        "occurrence_count": 1,
+        "source_occurrences": [
+            {
+                "source_movie_id": "1978_ZQ_001",
+                "source_field": "english_title",
+                "source_position": 0,
+                "source_label": label,
+                "source_value_sha256": "a" * 64,
+            }
+        ],
+        "evidence_set_sha256": "b" * 64,
+    }
+
+
+def test_search_keeps_all_detail_aliases_but_marks_only_winning_match_aliases() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    row = list(_query_movie_row())
+    first = _query_alias_value("Drunken Master", "1" * 64)
+    second = _query_alias_value("Zui Quan", "2" * 64)
+    row[10] = [first, second]
+    row[12] = [first]
+    connection.query_rows["query_search"] = [tuple(row)]
+
+    page = GraphRepository(connection).search_entities(
+        QUERY_BINDING,
+        source_label="Drunken Master",
+        exact_key="drunken master",
+        simplified_key="drunken master",
+        entity_types=("movie",),
+        limit=20,
+        after=None,
+    )
+
+    assert [item.source_label for item in page.items[0].entity.aliases] == [
+        "Drunken Master",
+        "Zui Quan",
+    ]
+    assert [item.source_label for item in page.items[0].matched_aliases] == ["Drunken Master"]
+    sql = connection.calls[-1].sql
+    assert "winning_alias_rows" in sql
+
+
+def test_neighborhood_continuation_is_applied_in_byte_stable_sql_keyset() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_neighborhood"] = []
+    repository = GraphRepository(connection)
+    after = (1, 0, 0, "Aaron", f"person-name:{'1' * 64}")
+
+    page = repository.neighborhood(
+        QUERY_BINDING,
+        "movie:1978_ZQ_001",
+        predicates=("DIRECTED_BY",),
+        page_size=30,
+        after=after,
+    )
+
+    assert page.groups == ()
+    call = connection.calls[-1]
+    assert call.operation == "query_neighborhood"
+    assert "/* byte-stable keyset */" in call.sql
+    assert "convert_to(grouped.label_sort, 'UTF8')" in call.sql
+    assert "convert_to(grouped.entity_id, 'UTF8')" in call.sql
+    assert after[3] in call.params
+    assert after[4] in call.params
+    assert call.sql.count("%s") == len(call.params)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        (2, 1, -999, "", "movie:1978_ZQ_001"),
+        (0, 0, 0, "", "movie:1978_ZQ_001"),
+        (1, 0, 0, "袁和平", "genre:Action"),
+        (0, 1, 0, "movie label", "movie:1978_ZQ_001"),
+        (2, 0, 0, " Action ", "genre:Action"),
+    ],
+)
+def test_neighborhood_rejects_impossible_continuation_before_transaction(
+    after: tuple[object, ...],
+) -> None:
+    connection = ScriptedConnection()
+    repository = GraphRepository(connection)
+
+    with pytest.raises(GraphValidationError, match="continuation"):
+        repository.neighborhood(
+            QUERY_BINDING,
+            "movie:1978_ZQ_001",
+            predicates=("DIRECTED_BY",),
+            page_size=30,
+            after=after,
+        )
+
+    assert connection.transactions == 0
+    assert connection.calls == []
+
+
+def _query_edge_mapping(row: tuple[object, ...]) -> dict[str, object]:
+    names = (
+        "projection_id",
+        "edge_id",
+        "rag_release_id",
+        "subject_entity_id",
+        "predicate",
+        "object_entity_id",
+        "source_movie_id",
+        "source_field",
+        "source_value_sha256",
+        "source_token_positions",
+        "occurrence_count",
+        "edge_payload_sha256",
+    )
+    return dict(zip(names, row, strict=True))
+
+
+def _parallel_edge_values(count: int, *, movie_id: str, domain: str) -> list[dict[str, object]]:
+    person_id = f"person-name:{'1' * 64}"
+    rows = [
+        _query_edge_mapping(
+            _query_edge_row(
+                hashlib.sha256(f"{domain}:{index}".encode()).hexdigest(),
+                subject=person_id,
+                predicate="ACTED_IN",
+                object_=f"movie:{movie_id}",
+            )
+        )
+        for index in range(count)
+    ]
+    return sorted(rows, key=lambda item: (str(item["predicate"]), str(item["edge_id"])))
+
+
+def test_neighborhood_rejects_an_oversized_first_complete_group() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_neighborhood"] = [
+        (
+            *_query_movie_row()[:12],
+            _parallel_edge_values(121, movie_id="1978_ZQ_001", domain="oversized"),
+        )
+    ]
+    repository = GraphRepository(connection)
+
+    with pytest.raises(GraphValidationError, match="exceeds the edge budget"):
+        repository.neighborhood(
+            QUERY_BINDING,
+            f"person-name:{'1' * 64}",
+            predicates=("ACTED_IN",),
+            page_size=30,
+            after=None,
+        )
+
+
+def test_neighborhood_stops_before_group_that_would_cross_120_edges() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    first = (
+        *_query_movie_row("1978_ZQ_001", "醉拳")[:12],
+        _parallel_edge_values(119, movie_id="1978_ZQ_001", domain="first"),
+    )
+    second = (
+        *_query_movie_row("1982_ZJPD_001", "最佳拍檔")[:12],
+        _parallel_edge_values(2, movie_id="1982_ZJPD_001", domain="second"),
+    )
+    connection.query_rows["query_neighborhood"] = [first, second]
+    repository = GraphRepository(connection)
+
+    page = repository.neighborhood(
+        QUERY_BINDING,
+        f"person-name:{'1' * 64}",
+        predicates=("ACTED_IN",),
+        page_size=30,
+        after=None,
+    )
+
+    assert len(page.groups) == 1
+    assert len(page.groups[0].edges) == 119
+    assert page.groups[0].entity.record.entity_id == "movie:1978_ZQ_001"
+    assert page.has_more is True
+    assert page.next_after == page.groups[0].sort_key
+
+
+def test_query_binding_rejects_equal_but_malformed_count_shapes() -> None:
+    connection = ScriptedConnection()
+    malformed = {"anything": 1}
+    connection.query_one["query_binding"] = (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.projection_digest,
+        QUERY_BINDING.rag_release_id,
+        "active",
+        "active",
+        malformed,
+        malformed,
+    )
+    repository = GraphRepository(connection)
+
+    with pytest.raises(GraphNotReadyError, match="binding"):
+        repository.get_entity(QUERY_BINDING, "movie:1978_ZQ_001")
+
+
+def test_get_entity_pool_path_uses_one_checkout_and_rejects_cross_binding_row() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_entity"] = [_query_movie_row()[:12]]
+    pool = ScriptedPool(connection)
+    repository = GraphRepository.from_pool(pool)
+
+    result = repository.get_entity(QUERY_BINDING, "movie:1978_ZQ_001")
+
+    assert isinstance(result, GraphEntitySnapshot)
+    assert pool.checkout_count == 1
+    assert connection.transactions == 1
+    assert [call.operation for call in connection.calls[-4:]] == [
+        "query_read_only",
+        "query_timeout",
+        "query_binding",
+        "query_entity",
+    ]
+
+    connection.query_rows["query_entity"] = [("other-projection", *_query_movie_row()[1:12])]
+    with pytest.raises(GraphValidationError, match="binding|projection"):
+        repository.get_entity(QUERY_BINDING, "movie:1978_ZQ_001")
+
+
+def test_load_path_reconstructs_exact_input_order_and_accepts_reverse_traversal() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    person_id = f"person-name:{'1' * 64}"
+    person_row: tuple[object, ...] = (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.rag_release_id,
+        person_id,
+        "person",
+        "袁和平",
+        "袁和平",
+        "name_only",
+        None,
+        "b" * 64,
+        {},
+        [],
+        None,
+    )
+    connection.query_rows["query_path_entities"] = [person_row, _query_movie_row()[:12]]
+    connection.query_rows["query_path_edges"] = [_query_edge_row()]
+    repository = GraphRepository(connection)
+
+    path = repository.load_path(
+        QUERY_BINDING,
+        (person_id, "movie:1978_ZQ_001"),
+        ("e" * 64,),
+    )
+
+    assert [item.record.entity_id for item in path.entities] == [
+        person_id,
+        "movie:1978_ZQ_001",
+    ]
+    assert path.edges[0].subject_entity_id == "movie:1978_ZQ_001"
+    assert path.edges[0].object_entity_id == person_id
+
+
+def test_query_database_failure_drops_raw_provider_cause_for_direct_and_pool() -> None:
+    class BrokenReadConnection:
+        @contextmanager
+        def transaction(self) -> Iterator[BrokenReadConnection]:
+            raise RuntimeError(
+                "postgresql://rag:secret@example/db C:\\private gs://private-bucket/object"
+            )
+            yield self
+
+    for repository in (
+        GraphRepository(BrokenReadConnection()),
+        GraphRepository.from_pool(ScriptedPool(cast(ScriptedConnection, BrokenReadConnection()))),
+    ):
+        with pytest.raises(GraphDatabaseError) as captured:
+            repository.get_entity(QUERY_BINDING, "movie:1978_ZQ_001")
+        assert str(captured.value) == "database operation failed"
+        assert captured.value.__cause__ is None
+        assert getattr(captured.value, "__notes__", None) is None

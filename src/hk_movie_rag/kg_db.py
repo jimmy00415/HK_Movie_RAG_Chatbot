@@ -9,21 +9,33 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date
 from importlib.resources import files
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from psycopg_pool import ConnectionPool
 
 from .kg_bundle import GraphBundleError, VerifiedGraphProjection, verify_graph_projection
 from .kg_canonical import canonical_json_bytes, rag_movie_set_sha256
+from .kg_cursor import GraphCursorError, validate_graph_cursor_sort_key
 from .kg_policy import (
     load_graph_normalization_policy_bytes,
     load_graph_recommendation_policy_bytes,
 )
 from .kg_projection import MOVIE_FIELDS, derive_graph_projection
-from .kg_types import GraphNormalizationPolicy, GraphProjectionRecords
+from .kg_types import (
+    GraphAliasRecord,
+    GraphEdgeRecord,
+    GraphEntityRecord,
+    GraphEntityType,
+    GraphNormalizationPolicy,
+    GraphOccurrenceRecord,
+    GraphPredicate,
+    GraphProjectionRecords,
+    _entity_kind,
+)
 from .rag_db import DB_POOL_CHECKOUT_TIMEOUT_SECONDS
 from .rag_payload import canonical_rag_movie_payload_bytes, rag_movie_payload_sha256
 
@@ -104,6 +116,227 @@ class GraphConflictError(GraphError):
 
 class GraphNotReadyError(GraphError):
     """Raised when an exact active projection binding cannot be proven."""
+
+
+GraphSearchMatchKind = Literal["exact_source_label", "query_key", "prefix", "contained"]
+GraphSearchSortKey = tuple[int, str, str, str]
+GraphNeighborhoodSortKey = tuple[int, int, int, str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class GraphBinding:
+    """Exact immutable projection/release identity required by every graph read."""
+
+    projection_id: str
+    projection_digest: str
+    rag_release_id: str
+
+    def __post_init__(self) -> None:
+        try:
+            _require_identifier("projection_id", self.projection_id)
+            _require_sha256("projection_digest", self.projection_digest)
+            _require_identifier("rag_release_id", self.rag_release_id)
+        except (TypeError, ValueError):
+            raise GraphValidationError("graph binding is invalid") from None
+
+
+@dataclass(frozen=True, slots=True)
+class GraphEntitySnapshot:
+    """Validated entity, aliases, and optional complete governed movie payload."""
+
+    record: GraphEntityRecord
+    aliases: tuple[GraphAliasRecord, ...]
+    movie_payload: Mapping[str, object] | None
+    rag_release_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.record, GraphEntityRecord):
+            raise GraphValidationError("graph entity record is invalid")
+        try:
+            _require_identifier("rag_release_id", self.rag_release_id)
+        except (TypeError, ValueError):
+            raise GraphValidationError("graph entity release binding is invalid") from None
+        aliases = tuple(self.aliases)
+        if any(
+            not isinstance(alias, GraphAliasRecord)
+            or alias.projection_id != self.record.projection_id
+            or alias.entity_id != self.record.entity_id
+            for alias in aliases
+        ):
+            raise GraphValidationError("graph entity aliases are invalid")
+        alias_key = lambda item: (item.source_label.encode("utf-8"), item.alias_id)
+        if aliases != tuple(sorted(aliases, key=alias_key)) or len(
+            {item.alias_id for item in aliases}
+        ) != len(aliases):
+            raise GraphValidationError("graph entity aliases are not deterministic")
+        if self.record.entity_type == "movie":
+            if not isinstance(self.movie_payload, Mapping):
+                raise GraphValidationError("graph movie payload is invalid")
+            payload = dict(self.movie_payload)
+            movie_id = self.record.payload.get("movie_id")
+            if (
+                payload.get("record_kind") != "movie"
+                or payload.get("movie_id") != movie_id
+                or rag_movie_payload_sha256(payload) != self.record.movie_payload_sha256
+            ):
+                raise GraphValidationError("graph movie payload binding is invalid")
+            frozen_payload: Mapping[str, object] | None = MappingProxyType(
+                {key: _freeze_json(value) for key, value in payload.items()}
+            )
+        else:
+            if self.movie_payload is not None:
+                raise GraphValidationError("non-movie graph entity has a movie payload")
+            frozen_payload = None
+        object.__setattr__(self, "aliases", aliases)
+        object.__setattr__(self, "movie_payload", frozen_payload)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphSearchRow:
+    entity: GraphEntitySnapshot
+    match_kind: GraphSearchMatchKind
+    matched_aliases: tuple[GraphAliasRecord, ...]
+    simplified_collision: bool
+    sort_key: GraphSearchSortKey
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.entity, GraphEntitySnapshot):
+            raise GraphValidationError("graph search entity is invalid")
+        ranks = {
+            "exact_source_label": 0,
+            "query_key": 1,
+            "prefix": 2,
+            "contained": 3,
+        }
+        if self.match_kind not in ranks or type(self.simplified_collision) is not bool:
+            raise GraphValidationError("graph search match metadata is invalid")
+        aliases = tuple(self.matched_aliases)
+        available = {item.alias_id: item for item in self.entity.aliases}
+        if any(available.get(item.alias_id) != item for item in aliases) or len(
+            {item.alias_id for item in aliases}
+        ) != len(aliases):
+            raise GraphValidationError("graph search matched aliases are invalid")
+        if aliases != tuple(
+            sorted(aliases, key=lambda item: (item.source_label.encode("utf-8"), item.alias_id))
+        ):
+            raise GraphValidationError("graph search matched aliases are not deterministic")
+        expected_key = (
+            ranks[self.match_kind],
+            self.entity.record.entity_type,
+            self.entity.record.canonical_label,
+            self.entity.record.entity_id,
+        )
+        if tuple(self.sort_key) != expected_key:
+            raise GraphValidationError("graph search continuation key is invalid")
+        object.__setattr__(self, "matched_aliases", aliases)
+        object.__setattr__(self, "sort_key", expected_key)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphSearchPage:
+    items: tuple[GraphSearchRow, ...]
+    next_after: GraphSearchSortKey | None
+
+    def __post_init__(self) -> None:
+        items = tuple(self.items)
+        if any(not isinstance(item, GraphSearchRow) for item in items):
+            raise GraphValidationError("graph search page is invalid")
+        keys = [item.sort_key for item in items]
+        if keys != sorted(keys, key=_search_sort_order) or len(
+            {item.entity.record.entity_id for item in items}
+        ) != len(items):
+            raise GraphValidationError("graph search page order is invalid")
+        if self.next_after is not None and (
+            not items or tuple(self.next_after) != items[-1].sort_key
+        ):
+            raise GraphValidationError("graph search continuation is invalid")
+        object.__setattr__(self, "items", items)
+        object.__setattr__(
+            self, "next_after", None if self.next_after is None else tuple(self.next_after)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GraphPathSnapshot:
+    entities: tuple[GraphEntitySnapshot, ...]
+    edges: tuple[GraphEdgeRecord, ...]
+
+    def __post_init__(self) -> None:
+        entities = tuple(self.entities)
+        edges = tuple(self.edges)
+        if not 1 <= len(entities) <= 3 or len(edges) != len(entities) - 1:
+            raise GraphValidationError("graph path cardinality is invalid")
+        entity_ids = tuple(item.record.entity_id for item in entities)
+        edge_ids = tuple(item.edge_id for item in edges)
+        if len(set(entity_ids)) != len(entity_ids) or len(set(edge_ids)) != len(edge_ids):
+            raise GraphValidationError("graph path must be simple")
+        for index, edge in enumerate(edges):
+            if not isinstance(edge, GraphEdgeRecord) or {
+                edge.subject_entity_id,
+                edge.object_entity_id,
+            } != {entity_ids[index], entity_ids[index + 1]}:
+                raise GraphValidationError("graph path is discontinuous")
+        object.__setattr__(self, "entities", entities)
+        object.__setattr__(self, "edges", edges)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphAdjacentGroupSnapshot:
+    entity: GraphEntitySnapshot
+    edges: tuple[GraphEdgeRecord, ...]
+    sort_key: GraphNeighborhoodSortKey
+
+    def __post_init__(self) -> None:
+        edges = tuple(self.edges)
+        if not isinstance(self.entity, GraphEntitySnapshot) or not edges:
+            raise GraphValidationError("graph adjacent group is invalid")
+        if any(
+            not isinstance(edge, GraphEdgeRecord)
+            or self.entity.record.entity_id not in {edge.subject_entity_id, edge.object_entity_id}
+            for edge in edges
+        ):
+            raise GraphValidationError("graph adjacent group edge is invalid")
+        if edges != tuple(sorted(edges, key=lambda item: (item.predicate, item.edge_id))) or len(
+            {item.edge_id for item in edges}
+        ) != len(edges):
+            raise GraphValidationError("graph adjacent group edges are not deterministic")
+        key = _validate_neighborhood_sort_key(self.sort_key, self.entity)
+        object.__setattr__(self, "edges", edges)
+        object.__setattr__(self, "sort_key", key)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphNeighborhoodPage:
+    groups: tuple[GraphAdjacentGroupSnapshot, ...]
+    next_after: GraphNeighborhoodSortKey | None
+    has_more: bool
+
+    def __post_init__(self) -> None:
+        groups = tuple(self.groups)
+        if type(self.has_more) is not bool or len(groups) > 30:
+            raise GraphValidationError("graph neighborhood page is invalid")
+        if any(not isinstance(group, GraphAdjacentGroupSnapshot) for group in groups):
+            raise GraphValidationError("graph neighborhood group is invalid")
+        if sum(len(group.edges) for group in groups) > 120:
+            raise GraphValidationError("graph neighborhood edge budget is invalid")
+        if len({group.entity.record.entity_id for group in groups}) != len(groups):
+            raise GraphValidationError("graph neighborhood contains duplicate groups")
+        keys = [group.sort_key for group in groups]
+        if keys != sorted(keys):
+            raise GraphValidationError("graph neighborhood group order is invalid")
+        if self.has_more:
+            if (
+                not groups
+                or self.next_after is None
+                or tuple(self.next_after) != groups[-1].sort_key
+            ):
+                raise GraphValidationError("graph neighborhood continuation is invalid")
+        elif self.next_after is not None:
+            raise GraphValidationError("graph neighborhood continuation is invalid")
+        object.__setattr__(self, "groups", groups)
+        object.__setattr__(
+            self, "next_after", None if self.next_after is None else tuple(self.next_after)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1953,6 +2186,519 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 raise GraphNotReadyError("graph projection counts are not ready")
             return state
 
+    def search_entities(
+        self,
+        binding: GraphBinding,
+        *,
+        exact_key: str,
+        simplified_key: str,
+        entity_types: Sequence[GraphEntityType],
+        limit: int,
+        after: Sequence[object] | None,
+        source_label: str | None = None,
+    ) -> GraphSearchPage:
+        safe_binding = _graph_binding(binding)
+        safe_exact_key = _query_key("exact query key", exact_key)
+        safe_simplified_key = _query_key("simplified query key", simplified_key)
+        safe_source_label = _query_label(source_label if source_label is not None else exact_key)
+        safe_types = _entity_types(entity_types)
+        safe_limit = _bounded_int("search limit", limit, minimum=1, maximum=20)
+        safe_after = None if after is None else _search_after(after)
+        after_rank, after_type, after_label, after_id = safe_after or (None, "", "", "")
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_search */
+                WITH matched_aliases AS (
+                    SELECT alias.projection_id, alias.entity_id,
+                           MIN(CASE
+                               WHEN alias.source_label = %s THEN 0
+                               WHEN alias.normalized_exact_key = %s
+                                 OR alias.simplified_query_key = %s THEN 1
+                               WHEN strpos(alias.normalized_exact_key, %s) = 1
+                                 OR strpos(alias.simplified_query_key, %s) = 1 THEN 2
+                               WHEN strpos(alias.normalized_exact_key, %s) > 0
+                                 OR strpos(alias.simplified_query_key, %s) > 0 THEN 3
+                           END) AS match_rank
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = %s
+                      AND (
+                          alias.source_label = %s
+                          OR alias.normalized_exact_key = %s
+                          OR alias.simplified_query_key = %s
+                          OR strpos(alias.normalized_exact_key, %s) > 0
+                          OR strpos(alias.simplified_query_key, %s) > 0
+                      )
+                    GROUP BY alias.projection_id, alias.entity_id
+                ), collision_keys AS (
+                    SELECT alias.simplified_query_key
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = %s
+                      AND alias.simplified_query_key = %s
+                    GROUP BY alias.simplified_query_key
+                    HAVING COUNT(DISTINCT alias.entity_id) > 1
+                )
+                SELECT entity.projection_id, entity.rag_release_id, entity.entity_id,
+                       entity.entity_type, entity.canonical_label, entity.canonical_key,
+                       entity.identity_status, entity.movie_payload_sha256,
+                       entity.evidence_set_sha256, entity.payload,
+                       COALESCE(alias_rows.aliases, '[]'::jsonb), movie.payload,
+                       COALESCE(winning_alias_rows.aliases, '[]'::jsonb),
+                       matched.match_rank,
+                       CASE matched.match_rank
+                           WHEN 0 THEN 'exact_source_label'
+                           WHEN 1 THEN 'query_key'
+                           WHEN 2 THEN 'prefix'
+                           ELSE 'contained'
+                       END,
+                       (matched.match_rank = 1 AND EXISTS (SELECT 1 FROM collision_keys))
+                FROM matched_aliases AS matched
+                JOIN kg_entities AS entity
+                  ON entity.projection_id = matched.projection_id
+                 AND entity.entity_id = matched.entity_id
+                LEFT JOIN movies AS movie
+                  ON movie.release_id = entity.rag_release_id
+                 AND movie.movie_id = entity.payload ->> 'movie_id'
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(to_jsonb(alias) ORDER BY
+                                     convert_to(alias.source_label, 'UTF8'), alias.alias_id) AS aliases
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = entity.projection_id
+                      AND alias.entity_id = entity.entity_id
+                ) AS alias_rows ON true
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(to_jsonb(winning_alias) ORDER BY
+                                     convert_to(winning_alias.source_label, 'UTF8'),
+                                     convert_to(winning_alias.alias_id, 'UTF8')) AS aliases
+                    FROM kg_aliases AS winning_alias
+                    WHERE winning_alias.projection_id = entity.projection_id
+                      AND winning_alias.entity_id = entity.entity_id
+                      AND (
+                          (matched.match_rank = 0 AND winning_alias.source_label = %s)
+                          OR (matched.match_rank = 1 AND (
+                              winning_alias.normalized_exact_key = %s
+                              OR winning_alias.simplified_query_key = %s
+                          ))
+                          OR (matched.match_rank = 2 AND (
+                              strpos(winning_alias.normalized_exact_key, %s) = 1
+                              OR strpos(winning_alias.simplified_query_key, %s) = 1
+                          ))
+                          OR (matched.match_rank = 3 AND (
+                              strpos(winning_alias.normalized_exact_key, %s) > 0
+                              OR strpos(winning_alias.simplified_query_key, %s) > 0
+                          ))
+                      )
+                ) AS winning_alias_rows ON true
+                WHERE entity.projection_id = %s
+                  AND entity.rag_release_id = %s
+                  AND entity.entity_type = ANY(%s::text[])
+                  AND (
+                      %s::integer IS NULL
+                      OR matched.match_rank > %s::integer
+                      OR (matched.match_rank = %s::integer AND entity.entity_type > %s)
+                      OR (matched.match_rank = %s::integer AND entity.entity_type = %s
+                          AND convert_to(entity.canonical_label, 'UTF8') > convert_to(%s, 'UTF8'))
+                      OR (matched.match_rank = %s::integer AND entity.entity_type = %s
+                          AND entity.canonical_label = %s
+                          AND convert_to(entity.entity_id, 'UTF8') > convert_to(%s, 'UTF8'))
+                  )
+                ORDER BY matched.match_rank, entity.entity_type,
+                         convert_to(entity.canonical_label, 'UTF8'),
+                         convert_to(entity.entity_id, 'UTF8')
+                LIMIT %s
+                """,
+                (
+                    safe_source_label,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_binding.projection_id,
+                    safe_source_label,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_binding.projection_id,
+                    safe_simplified_key,
+                    safe_source_label,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_exact_key,
+                    safe_simplified_key,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    list(safe_types),
+                    after_rank,
+                    after_rank,
+                    after_rank,
+                    after_type,
+                    after_rank,
+                    after_type,
+                    after_label,
+                    after_rank,
+                    after_type,
+                    after_label,
+                    after_id,
+                    safe_limit + 1,
+                ),
+            )
+            raw_rows = cursor.fetchall()
+        rows: list[GraphSearchRow] = []
+        by_entity: dict[str, GraphSearchRow] = {}
+        for raw in raw_rows:
+            row = _search_row_from_db(raw, safe_binding)
+            existing = by_entity.get(row.entity.record.entity_id)
+            if existing is not None:
+                if existing != row:
+                    raise GraphValidationError("graph search contains conflicting duplicate rows")
+                continue
+            if rows and _search_sort_order(row.sort_key) <= _search_sort_order(rows[-1].sort_key):
+                raise GraphValidationError("graph search rows are not deterministic")
+            by_entity[row.entity.record.entity_id] = row
+            rows.append(row)
+        has_more = len(rows) > safe_limit
+        returned = tuple(rows[:safe_limit])
+        return GraphSearchPage(returned, returned[-1].sort_key if has_more else None)
+
+    def get_entity(self, binding: GraphBinding, entity_id: str) -> GraphEntitySnapshot | None:
+        safe_binding = _graph_binding(binding)
+        safe_entity_id = _graph_entity_id(entity_id)
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_entity */
+                SELECT entity.projection_id, entity.rag_release_id, entity.entity_id,
+                       entity.entity_type, entity.canonical_label, entity.canonical_key,
+                       entity.identity_status, entity.movie_payload_sha256,
+                       entity.evidence_set_sha256, entity.payload,
+                       COALESCE(alias_rows.aliases, '[]'::jsonb), movie.payload
+                FROM kg_entities AS entity
+                LEFT JOIN movies AS movie
+                  ON movie.release_id = entity.rag_release_id
+                 AND movie.movie_id = entity.payload ->> 'movie_id'
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(to_jsonb(alias) ORDER BY
+                                     convert_to(alias.source_label, 'UTF8'), alias.alias_id) AS aliases
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = entity.projection_id
+                      AND alias.entity_id = entity.entity_id
+                ) AS alias_rows ON true
+                WHERE entity.projection_id = %s
+                  AND entity.rag_release_id = %s
+                  AND entity.entity_id = %s
+                """,
+                (safe_binding.projection_id, safe_binding.rag_release_id, safe_entity_id),
+            )
+            rows = cursor.fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise GraphValidationError("graph entity result is ambiguous")
+        return _entity_snapshot_from_db(rows[0], safe_binding)
+
+    def load_path(
+        self,
+        binding: GraphBinding,
+        entity_ids: Sequence[str],
+        edge_ids: Sequence[str],
+    ) -> GraphPathSnapshot:
+        safe_binding = _graph_binding(binding)
+        safe_entity_ids = tuple(_graph_entity_id(item) for item in entity_ids)
+        safe_edge_ids = tuple(_graph_edge_id(item) for item in edge_ids)
+        if (
+            not 1 <= len(safe_entity_ids) <= 3
+            or len(safe_edge_ids) != len(safe_entity_ids) - 1
+            or len(set(safe_entity_ids)) != len(safe_entity_ids)
+            or len(set(safe_edge_ids)) != len(safe_edge_ids)
+        ):
+            raise GraphValidationError("graph path selection is invalid")
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_path_entities */
+                SELECT entity.projection_id, entity.rag_release_id, entity.entity_id,
+                       entity.entity_type, entity.canonical_label, entity.canonical_key,
+                       entity.identity_status, entity.movie_payload_sha256,
+                       entity.evidence_set_sha256, entity.payload,
+                       COALESCE(alias_rows.aliases, '[]'::jsonb), movie.payload
+                FROM kg_entities AS entity
+                LEFT JOIN movies AS movie
+                  ON movie.release_id = entity.rag_release_id
+                 AND movie.movie_id = entity.payload ->> 'movie_id'
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(to_jsonb(alias) ORDER BY
+                                     convert_to(alias.source_label, 'UTF8'), alias.alias_id) AS aliases
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = entity.projection_id
+                      AND alias.entity_id = entity.entity_id
+                ) AS alias_rows ON true
+                WHERE entity.projection_id = %s
+                  AND entity.rag_release_id = %s
+                  AND entity.entity_id = ANY(%s::text[])
+                """,
+                (safe_binding.projection_id, safe_binding.rag_release_id, list(safe_entity_ids)),
+            )
+            raw_entities = cursor.fetchall()
+            cursor.execute(
+                """
+                /* kg:query_path_edges */
+                SELECT edge.projection_id, edge.edge_id, edge.rag_release_id,
+                       edge.subject_entity_id, edge.predicate, edge.object_entity_id,
+                       edge.source_movie_id, edge.source_field, edge.source_value_sha256,
+                       edge.source_token_positions, edge.occurrence_count,
+                       edge.edge_payload_sha256
+                FROM kg_edges AS edge
+                WHERE edge.projection_id = %s
+                  AND edge.rag_release_id = %s
+                  AND edge.edge_id = ANY(%s::text[])
+                """,
+                (safe_binding.projection_id, safe_binding.rag_release_id, list(safe_edge_ids)),
+            )
+            raw_edges = cursor.fetchall()
+        entity_map: dict[str, GraphEntitySnapshot] = {}
+        for raw in raw_entities:
+            entity = _entity_snapshot_from_db(raw, safe_binding)
+            if entity.record.entity_id in entity_map:
+                raise GraphValidationError("graph path contains duplicate entity rows")
+            entity_map[entity.record.entity_id] = entity
+        edge_map: dict[str, GraphEdgeRecord] = {}
+        for raw in raw_edges:
+            edge = _edge_from_db(raw, safe_binding)
+            if edge.edge_id in edge_map:
+                raise GraphValidationError("graph path contains duplicate edge rows")
+            edge_map[edge.edge_id] = edge
+        if set(entity_map) != set(safe_entity_ids) or set(edge_map) != set(safe_edge_ids):
+            raise GraphValidationError("graph path selection cannot be reconstructed")
+        return GraphPathSnapshot(
+            tuple(entity_map[item] for item in safe_entity_ids),
+            tuple(edge_map[item] for item in safe_edge_ids),
+        )
+
+    def neighborhood(
+        self,
+        binding: GraphBinding,
+        expanded_entity_id: str,
+        *,
+        predicates: Sequence[GraphPredicate],
+        page_size: int,
+        after: Sequence[object] | None,
+    ) -> GraphNeighborhoodPage:
+        safe_binding = _graph_binding(binding)
+        safe_expanded_id = _graph_entity_id(expanded_entity_id)
+        safe_predicates = _graph_predicates(predicates)
+        safe_page_size = _bounded_int("neighborhood page size", page_size, minimum=1, maximum=30)
+        safe_after = None if after is None else _neighborhood_after(after)
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_neighborhood */
+                WITH adjacent_edges AS (
+                    SELECT edge.*,
+                           CASE WHEN edge.subject_entity_id = %s
+                                THEN edge.object_entity_id ELSE edge.subject_entity_id END
+                                AS adjacent_entity_id
+                    FROM kg_edges AS edge
+                    WHERE edge.projection_id = %s
+                      AND edge.rag_release_id = %s
+                      AND edge.predicate = ANY(%s::text[])
+                      AND %s IN (edge.subject_entity_id, edge.object_entity_id)
+                ), grouped AS (
+                    SELECT entity.projection_id, entity.rag_release_id, entity.entity_id,
+                           entity.entity_type, entity.canonical_label, entity.canonical_key,
+                           entity.identity_status, entity.movie_payload_sha256,
+                           entity.evidence_set_sha256, entity.payload,
+                           COALESCE(alias_rows.aliases, '[]'::jsonb) AS aliases,
+                           movie.payload AS movie_payload,
+                           jsonb_agg(to_jsonb(adjacent_edges) ORDER BY
+                                     adjacent_edges.predicate,
+                                     convert_to(adjacent_edges.edge_id, 'UTF8')) AS edges,
+                           CASE entity.entity_type WHEN 'movie' THEN 0
+                                                   WHEN 'person' THEN 1 ELSE 2 END AS type_rank,
+                           CASE WHEN entity.entity_type = 'movie'
+                                      AND COALESCE(movie.payload ->> 'release_date', '')
+                                          ~ '^\\d{4}-\\d{2}-\\d{2}$'
+                                THEN 0 WHEN entity.entity_type = 'movie' THEN 1 ELSE 0 END
+                                AS date_null_rank,
+                           CASE WHEN entity.entity_type = 'movie'
+                                      AND COALESCE(movie.payload ->> 'release_date', '')
+                                          ~ '^\\d{4}-\\d{2}-\\d{2}$'
+                                THEN -replace(movie.payload ->> 'release_date', '-', '')::integer
+                                ELSE 0 END AS date_rank,
+                           CASE WHEN entity.entity_type <> 'movie'
+                                THEN entity.canonical_label ELSE '' END AS label_sort
+                    FROM adjacent_edges
+                    JOIN kg_entities AS entity
+                      ON entity.projection_id = adjacent_edges.projection_id
+                     AND entity.entity_id = adjacent_edges.adjacent_entity_id
+                    LEFT JOIN movies AS movie
+                      ON movie.release_id = entity.rag_release_id
+                     AND movie.movie_id = entity.payload ->> 'movie_id'
+                    LEFT JOIN LATERAL (
+                        SELECT jsonb_agg(to_jsonb(alias) ORDER BY
+                                         convert_to(alias.source_label, 'UTF8'),
+                                         convert_to(alias.alias_id, 'UTF8')) AS aliases
+                        FROM kg_aliases AS alias
+                        WHERE alias.projection_id = entity.projection_id
+                          AND alias.entity_id = entity.entity_id
+                    ) AS alias_rows ON true
+                    WHERE entity.projection_id = %s
+                      AND entity.rag_release_id = %s
+                    GROUP BY entity.projection_id, entity.rag_release_id, entity.entity_id,
+                             entity.entity_type, entity.canonical_label, entity.canonical_key,
+                             entity.identity_status, entity.movie_payload_sha256,
+                             entity.evidence_set_sha256, entity.payload, alias_rows.aliases,
+                             movie.payload
+                )
+                SELECT grouped.projection_id, grouped.rag_release_id, grouped.entity_id,
+                       grouped.entity_type, grouped.canonical_label, grouped.canonical_key,
+                       grouped.identity_status, grouped.movie_payload_sha256,
+                       grouped.evidence_set_sha256, grouped.payload, grouped.aliases,
+                       grouped.movie_payload, grouped.edges
+                FROM grouped
+                WHERE /* byte-stable keyset */
+                      %s::integer IS NULL
+                      OR ROW(
+                          grouped.type_rank,
+                          grouped.date_null_rank,
+                          grouped.date_rank,
+                          convert_to(grouped.label_sort, 'UTF8'),
+                          convert_to(grouped.entity_id, 'UTF8')
+                      ) > ROW(
+                          %s::integer,
+                          %s::integer,
+                          %s::integer,
+                          convert_to(%s, 'UTF8'),
+                          convert_to(%s, 'UTF8')
+                      )
+                ORDER BY grouped.type_rank, grouped.date_null_rank, grouped.date_rank,
+                         convert_to(grouped.label_sort, 'UTF8'),
+                         convert_to(grouped.entity_id, 'UTF8')
+                LIMIT %s
+                """,
+                (
+                    safe_expanded_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    list(safe_predicates),
+                    safe_expanded_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    None if safe_after is None else safe_after[0],
+                    *(safe_after or (0, 0, 0, "", "")),
+                    safe_page_size + 1,
+                ),
+            )
+            raw_rows = cursor.fetchall()
+        parsed: list[GraphAdjacentGroupSnapshot] = []
+        seen_edges: set[str] = set()
+        for raw in raw_rows:
+            if len(raw) != 13:
+                raise GraphValidationError("graph neighborhood row is invalid")
+            entity = _entity_snapshot_from_db(raw[:12], safe_binding)
+            edges = _edge_records_from_json(raw[12], safe_binding)
+            if not edges or len(edges) > 120:
+                raise GraphValidationError("graph neighborhood group exceeds the edge budget")
+            for edge in edges:
+                if safe_expanded_id not in {edge.subject_entity_id, edge.object_entity_id}:
+                    raise GraphValidationError("graph neighborhood edge is not adjacent")
+                adjacent = (
+                    edge.object_entity_id
+                    if edge.subject_entity_id == safe_expanded_id
+                    else edge.subject_entity_id
+                )
+                if adjacent != entity.record.entity_id or edge.predicate not in safe_predicates:
+                    raise GraphValidationError("graph neighborhood edge binding is invalid")
+                if edge.edge_id in seen_edges:
+                    raise GraphValidationError("graph neighborhood contains a duplicate edge")
+                seen_edges.add(edge.edge_id)
+            parsed.append(
+                GraphAdjacentGroupSnapshot(
+                    entity,
+                    edges,
+                    _neighborhood_sort_key(entity),
+                )
+            )
+        keys = [group.sort_key for group in parsed]
+        if keys != sorted(keys) or len({group.entity.record.entity_id for group in parsed}) != len(
+            parsed
+        ):
+            raise GraphValidationError("graph neighborhood rows are not deterministic")
+        if safe_after is not None and any(group.sort_key <= safe_after for group in parsed):
+            raise GraphValidationError("graph neighborhood continuation was not applied")
+        returned: list[GraphAdjacentGroupSnapshot] = []
+        edge_count = 0
+        has_more = False
+        for group in parsed:
+            if len(returned) >= safe_page_size or edge_count + len(group.edges) > 120:
+                has_more = True
+                break
+            returned.append(group)
+            edge_count += len(group.edges)
+        if len(returned) < len(parsed):
+            has_more = True
+        groups = tuple(returned)
+        return GraphNeighborhoodPage(
+            groups,
+            groups[-1].sort_key if has_more else None,
+            has_more,
+        )
+
+    def _prove_query_binding(self, cursor: Any, binding: GraphBinding) -> None:
+        cursor.execute(
+            """
+            /* kg:query_binding */
+            SELECT projection.projection_id, projection.projection_digest,
+                   projection.rag_release_id, projection.status, parent.status,
+                   projection.expected_counts, projection.actual_counts
+            FROM kg_projections AS projection
+            JOIN rag_releases AS parent
+              ON parent.release_id = projection.rag_release_id
+            WHERE projection.projection_id = %s
+              AND projection.projection_digest = %s
+              AND projection.rag_release_id = %s
+              AND projection.status = 'active'
+              AND parent.status = 'active'
+            """,
+            (
+                binding.projection_id,
+                binding.projection_digest,
+                binding.rag_release_id,
+            ),
+        )
+        row = cursor.fetchone()
+        if (
+            row is None
+            or len(row) != 7
+            or tuple(row[:5])
+            != (
+                binding.projection_id,
+                binding.projection_digest,
+                binding.rag_release_id,
+                "active",
+                "active",
+            )
+            or not isinstance(row[5], Mapping)
+            or not isinstance(row[6], Mapping)
+            or dict(row[5]) != dict(row[6])
+        ):
+            raise GraphNotReadyError("exact active graph projection binding is not ready")
+        try:
+            expected_stats = _stats_from_counts(cast(Mapping[str, object], row[5]))
+            actual_stats = _stats_from_counts(cast(Mapping[str, object], row[6]))
+        except GraphValidationError:
+            raise GraphNotReadyError("exact active graph projection binding is not ready") from None
+        if expected_stats != actual_stats:
+            raise GraphNotReadyError("exact active graph projection binding is not ready")
+
     def _assert_projection_authority(
         self, projection: VerifiedGraphProjection
     ) -> Mapping[str, object]:
@@ -2343,8 +3089,346 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 yield cursor
         except GraphError:
             raise
-        except Exception as exc:
-            raise GraphDatabaseError("database operation failed") from exc
+        except Exception:  # noqa: BLE001 - database providers cross a redacted boundary
+            raise GraphDatabaseError("database operation failed") from None
+
+    @contextmanager
+    def _read_cursor(self) -> Iterator[Any]:
+        try:
+            if self._pool is not None:
+                with (
+                    self._pool.connection(timeout=DB_POOL_CHECKOUT_TIMEOUT_SECONDS) as connection,
+                    connection.transaction(),
+                    connection.cursor() as cursor,
+                ):
+                    cursor.execute("/* kg:query_read_only */ SET TRANSACTION READ ONLY")
+                    cursor.execute(
+                        """
+                        /* kg:query_timeout */
+                        SELECT set_config('statement_timeout', '2000ms', true)
+                        """
+                    )
+                    yield cursor
+                return
+            with self.connection.transaction(), self.connection.cursor() as cursor:
+                cursor.execute("/* kg:query_read_only */ SET TRANSACTION READ ONLY")
+                cursor.execute(
+                    """
+                    /* kg:query_timeout */
+                    SELECT set_config('statement_timeout', '2000ms', true)
+                    """
+                )
+                yield cursor
+        except GraphError:
+            raise
+        except Exception:  # noqa: BLE001 - database providers cross a redacted boundary
+            raise GraphDatabaseError("database operation failed") from None
+
+
+def _graph_binding(value: object) -> GraphBinding:
+    if not isinstance(value, GraphBinding):
+        raise GraphValidationError("graph binding is invalid")
+    return value
+
+
+def _bounded_int(name: str, value: object, *, minimum: int, maximum: int) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise GraphValidationError(f"{name} is invalid")
+    return value
+
+
+def _query_text(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value or len(value) > 256:
+        raise GraphValidationError(f"{name} is invalid")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise GraphValidationError(f"{name} is invalid") from None
+    return value
+
+
+def _query_key(name: str, value: object) -> str:
+    return _query_text(name, value)
+
+
+def _query_label(value: object) -> str:
+    return _query_text("query source label", value)
+
+
+def _entity_types(value: Sequence[GraphEntityType]) -> tuple[GraphEntityType, ...]:
+    if isinstance(value, (str, bytes)):
+        raise GraphValidationError("graph entity types are invalid")
+    result = tuple(value)
+    allowed = {"movie", "person", "genre"}
+    if not result or len(set(result)) != len(result) or any(item not in allowed for item in result):
+        raise GraphValidationError("graph entity types are invalid")
+    return cast(tuple[GraphEntityType, ...], result)
+
+
+def _graph_predicates(value: Sequence[GraphPredicate]) -> tuple[GraphPredicate, ...]:
+    if isinstance(value, (str, bytes)):
+        raise GraphValidationError("graph predicates are invalid")
+    result = tuple(value)
+    if (
+        not result
+        or len(set(result)) != len(result)
+        or any(item not in _PREDICATES for item in result)
+    ):
+        raise GraphValidationError("graph predicates are invalid")
+    return cast(tuple[GraphPredicate, ...], result)
+
+
+def _graph_entity_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise GraphValidationError("graph entity ID is invalid")
+    try:
+        kind = _entity_kind(value)
+    except (TypeError, ValueError):
+        raise GraphValidationError("graph entity ID is invalid") from None
+    if kind is None:
+        raise GraphValidationError("graph entity ID is invalid")
+    return value
+
+
+def _graph_edge_id(value: object) -> str:
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+        raise GraphValidationError("graph edge ID is invalid")
+    return value
+
+
+def _search_after(value: Sequence[object]) -> GraphSearchSortKey:
+    try:
+        result = validate_graph_cursor_sort_key("search", value)
+    except GraphCursorError:
+        raise GraphValidationError("graph search continuation is invalid") from None
+    return cast(GraphSearchSortKey, result)
+
+
+def _search_sort_order(value: GraphSearchSortKey) -> tuple[int, str, bytes, str]:
+    return value[0], value[1], value[2].encode("utf-8"), value[3]
+
+
+def _mapping(value: object, name: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
+        raise GraphValidationError(f"{name} is invalid")
+    return cast(Mapping[str, object], value)
+
+
+def _occurrence_from_json(value: object) -> GraphOccurrenceRecord:
+    item = _mapping(value, "graph alias occurrence")
+    if set(item) != {
+        "source_movie_id",
+        "source_field",
+        "source_position",
+        "source_label",
+        "source_value_sha256",
+    }:
+        raise GraphValidationError("graph alias occurrence is invalid")
+    try:
+        return GraphOccurrenceRecord(
+            source_movie_id=cast(str, item["source_movie_id"]),
+            source_field=cast(Any, item["source_field"]),
+            source_position=cast(int, item["source_position"]),
+            source_label=cast(str, item["source_label"]),
+            source_value_sha256=cast(str, item["source_value_sha256"]),
+        )
+    except (TypeError, ValueError):
+        raise GraphValidationError("graph alias occurrence is invalid") from None
+
+
+def _alias_from_json(value: object, projection_id: str, entity_id: str) -> GraphAliasRecord:
+    item = _mapping(value, "graph alias")
+    allowed = {
+        "projection_id",
+        "alias_id",
+        "entity_id",
+        "source_label",
+        "normalized_exact_key",
+        "simplified_query_key",
+        "source_fields",
+        "occurrence_count",
+        "source_occurrences",
+        "evidence_set_sha256",
+    }
+    if (
+        set(item) != allowed
+        or item.get("projection_id") != projection_id
+        or item.get("entity_id") != entity_id
+    ):
+        raise GraphValidationError("graph alias binding is invalid")
+    source_fields = item["source_fields"]
+    occurrences = item["source_occurrences"]
+    if isinstance(source_fields, (str, bytes)) or not isinstance(source_fields, Sequence):
+        raise GraphValidationError("graph alias source fields are invalid")
+    if isinstance(occurrences, (str, bytes)) or not isinstance(occurrences, Sequence):
+        raise GraphValidationError("graph alias occurrences are invalid")
+    try:
+        return GraphAliasRecord(
+            projection_id=projection_id,
+            alias_id=cast(str, item["alias_id"]),
+            entity_id=entity_id,
+            source_label=cast(str, item["source_label"]),
+            normalized_exact_key=cast(str, item["normalized_exact_key"]),
+            simplified_query_key=cast(str, item["simplified_query_key"]),
+            source_fields=cast(Any, tuple(source_fields)),
+            occurrence_count=cast(int, item["occurrence_count"]),
+            source_occurrences=tuple(_occurrence_from_json(value) for value in occurrences),
+            evidence_set_sha256=cast(str, item["evidence_set_sha256"]),
+        )
+    except (TypeError, ValueError):
+        raise GraphValidationError("graph alias is invalid") from None
+
+
+def _aliases_from_json(
+    value: object, projection_id: str, entity_id: str
+) -> tuple[GraphAliasRecord, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise GraphValidationError("graph aliases are invalid")
+    return tuple(_alias_from_json(item, projection_id, entity_id) for item in value)
+
+
+def _entity_snapshot_from_db(row: Sequence[object], binding: GraphBinding) -> GraphEntitySnapshot:
+    if len(row) != 12:
+        raise GraphValidationError("graph entity row is invalid")
+    if (row[0], row[1]) != (binding.projection_id, binding.rag_release_id):
+        raise GraphValidationError("graph entity row binding is invalid")
+    try:
+        record = GraphEntityRecord(
+            projection_id=cast(str, row[0]),
+            entity_id=cast(str, row[2]),
+            entity_type=cast(Any, row[3]),
+            canonical_label=cast(str, row[4]),
+            canonical_key=cast(str, row[5]),
+            identity_status=cast(Any, row[6]),
+            movie_payload_sha256=cast(str | None, row[7]),
+            evidence_set_sha256=cast(str | None, row[8]),
+            payload=_mapping(row[9], "graph entity payload"),
+        )
+        aliases = _aliases_from_json(row[10], binding.projection_id, record.entity_id)
+        movie_payload = None if row[11] is None else _mapping(row[11], "graph movie payload")
+        return GraphEntitySnapshot(record, aliases, movie_payload, cast(str, row[1]))
+    except GraphValidationError:
+        raise
+    except (TypeError, ValueError):
+        raise GraphValidationError("graph entity row is invalid") from None
+
+
+def _search_row_from_db(row: Sequence[object], binding: GraphBinding) -> GraphSearchRow:
+    if len(row) != 16:
+        raise GraphValidationError("graph search row is invalid")
+    entity = _entity_snapshot_from_db(row[:12], binding)
+    matched_aliases = _aliases_from_json(row[12], binding.projection_id, entity.record.entity_id)
+    if type(row[13]) is not int:
+        raise GraphValidationError("graph search row is invalid")
+    kind = cast(GraphSearchMatchKind, row[14])
+    return GraphSearchRow(
+        entity=entity,
+        match_kind=kind,
+        matched_aliases=matched_aliases,
+        simplified_collision=cast(bool, row[15]),
+        sort_key=(
+            row[13],
+            entity.record.entity_type,
+            entity.record.canonical_label,
+            entity.record.entity_id,
+        ),
+    )
+
+
+def _edge_from_mapping(value: Mapping[str, object], binding: GraphBinding) -> GraphEdgeRecord:
+    allowed = {
+        "projection_id",
+        "edge_id",
+        "rag_release_id",
+        "subject_entity_id",
+        "predicate",
+        "object_entity_id",
+        "source_movie_id",
+        "source_field",
+        "source_value_sha256",
+        "source_token_positions",
+        "occurrence_count",
+        "edge_payload_sha256",
+        "adjacent_entity_id",
+    }
+    if not set(value).issubset(allowed) or set(value) - {"adjacent_entity_id"} != allowed - {
+        "adjacent_entity_id"
+    }:
+        raise GraphValidationError("graph edge row is invalid")
+    positions = value["source_token_positions"]
+    if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
+        raise GraphValidationError("graph edge positions are invalid")
+    try:
+        edge = GraphEdgeRecord(
+            projection_id=cast(str, value["projection_id"]),
+            edge_id=cast(str, value["edge_id"]),
+            rag_release_id=cast(str, value["rag_release_id"]),
+            subject_entity_id=cast(str, value["subject_entity_id"]),
+            predicate=cast(Any, value["predicate"]),
+            object_entity_id=cast(str, value["object_entity_id"]),
+            source_movie_id=cast(str, value["source_movie_id"]),
+            source_field=cast(Any, value["source_field"]),
+            source_value_sha256=cast(str, value["source_value_sha256"]),
+            source_token_positions=cast(Any, tuple(positions)),
+            occurrence_count=cast(int, value["occurrence_count"]),
+            edge_payload_sha256=cast(str, value["edge_payload_sha256"]),
+        )
+    except (TypeError, ValueError):
+        raise GraphValidationError("graph edge row is invalid") from None
+    if (edge.projection_id, edge.rag_release_id) != (
+        binding.projection_id,
+        binding.rag_release_id,
+    ):
+        raise GraphValidationError("graph edge row binding is invalid")
+    return edge
+
+
+def _edge_from_db(row: Sequence[object], binding: GraphBinding) -> GraphEdgeRecord:
+    if len(row) != 12:
+        raise GraphValidationError("graph edge row is invalid")
+    return _edge_from_mapping(dict(zip(_EDGE_COLUMNS, row, strict=True)), binding)
+
+
+def _edge_records_from_json(value: object, binding: GraphBinding) -> tuple[GraphEdgeRecord, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise GraphValidationError("graph neighborhood edges are invalid")
+    return tuple(_edge_from_mapping(_mapping(item, "graph edge"), binding) for item in value)
+
+
+def _neighborhood_sort_key(entity: GraphEntitySnapshot) -> GraphNeighborhoodSortKey:
+    record = entity.record
+    if record.entity_type == "movie":
+        assert entity.movie_payload is not None
+        raw_date = entity.movie_payload.get("release_date")
+        if raw_date in {None, ""}:
+            return 0, 1, 0, "", record.entity_id
+        if not isinstance(raw_date, str):
+            raise GraphValidationError("graph movie release date is invalid")
+        try:
+            parsed = date.fromisoformat(raw_date)
+        except ValueError:
+            raise GraphValidationError("graph movie release date is invalid") from None
+        date_value = parsed.year * 10_000 + parsed.month * 100 + parsed.day
+        return 0, 0, -date_value, "", record.entity_id
+    rank = 1 if record.entity_type == "person" else 2
+    return rank, 0, 0, record.canonical_label, record.entity_id
+
+
+def _validate_neighborhood_sort_key(
+    value: Sequence[object], entity: GraphEntitySnapshot
+) -> GraphNeighborhoodSortKey:
+    expected = _neighborhood_sort_key(entity)
+    if tuple(value) != expected:
+        raise GraphValidationError("graph neighborhood sort key is invalid")
+    return expected
+
+
+def _neighborhood_after(value: Sequence[object]) -> GraphNeighborhoodSortKey:
+    try:
+        result = validate_graph_cursor_sort_key("neighborhood", value)
+    except GraphCursorError:
+        raise GraphValidationError("graph neighborhood continuation is invalid") from None
+    return cast(GraphNeighborhoodSortKey, result)
 
 
 def _projection_insert_values(
