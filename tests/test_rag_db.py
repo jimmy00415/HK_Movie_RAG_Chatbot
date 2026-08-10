@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from hk_movie_rag import rag_db
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 from hk_movie_rag.rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -39,6 +40,13 @@ POSTER_CEILING_MIGRATION_PATH = (
     / "hk_movie_rag"
     / "migrations"
     / "0003_poster_byte_ceiling.sql"
+)
+RELEASE_IDENTITY_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "hk_movie_rag"
+    / "migrations"
+    / "0004_release_manifest_identity.sql"
 )
 
 
@@ -214,6 +222,31 @@ def test_forward_migration_enforces_the_shared_poster_byte_ceiling() -> None:
     assert migration == packaged
     assert "media_assets_poster_byte_ceiling" in migration
     assert "derived_byte_length <= 16777216" in migration
+
+
+def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> None:
+    """Breaks if new/null identities or a second manifest/profile claim can reach storage."""
+    migration = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+    packaged = files("hk_movie_rag.migrations").joinpath(
+        "0004_release_manifest_identity.sql"
+    ).read_text(encoding="utf-8")
+
+    assert migration == packaged
+    assert "manifest_sha256 text" in migration
+    assert "document_embedding_profile text" in migration
+    assert "manifest_sha256 ~ '^[0-9a-f]{64}$'" in migration
+    assert "document_embedding_profile <> ''" in migration
+    assert "TG_OP = 'INSERT'" in migration
+    assert "OLD.manifest_sha256 IS NULL" in migration
+    assert "OLD.document_embedding_profile IS NULL" in migration
+    assert "NEW.expected_documents IS DISTINCT FROM OLD.expected_documents" in migration
+    assert "NEW.embedding_model IS DISTINCT FROM OLD.embedding_model" in migration
+    assert "NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256" in migration
+    assert (
+        "NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile"
+        in migration
+    )
+    assert "BEFORE INSERT OR UPDATE ON rag_releases" in migration
 
 
 def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
@@ -1279,6 +1312,7 @@ def test_ensure_schema_migrates_only_a_fresh_database(
     repository.ensure_schema()
     assert any("to_regclass" in call.sql for call in connection.calls)
     assert any("CREATE TABLE document_chunks" in call.sql for call in connection.calls)
+    assert any("ADD COLUMN IF NOT EXISTS manifest_sha256" in call.sql for call in connection.calls)
 
     connection.calls.clear()
     connection.schema_exists = True
@@ -1297,7 +1331,22 @@ def test_ensure_schema_migrates_only_a_fresh_database(
     assert len(connection.calls) == 1
 
 
-def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contract(
+def test_ensure_schema_applies_missing_release_identity_forward_migration(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if an existing pre-0004 database never receives manifest identity gates."""
+    connection.release_identity_exists = False
+    connection.release_identity_ready = False
+
+    repository.ensure_schema()
+
+    assert any("ADD COLUMN IF NOT EXISTS manifest_sha256" in call.sql for call in connection.calls)
+    assert connection.release_identity_exists is True
+    assert connection.release_identity_ready is True
+
+
+def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if a caller can create an empty release by supplying zero expected counts."""
@@ -1311,7 +1360,7 @@ def test_begin_release_rejects_bundle_counts_other_than_the_literal_demo_contrac
     )
 
     with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
-        repository.begin_release(empty)
+        repository.begin_release(empty.contract)
     assert connection.calls == []
 
 
@@ -1328,7 +1377,18 @@ def test_begin_release_rejects_bundle_poster_semantics_other_than_v12_contract(
     with pytest.raises(
         RagDatabaseError, match="approved poster objects: expected 4545, got 4658"
     ):
-        repository.begin_release(wrong_split)
+        repository.begin_release(wrong_split.contract)
+    assert connection.calls == []
+
+
+def test_begin_release_rejects_blank_release_id_before_database_access(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a verified contract can create an unaddressable release row."""
+    contract = replace(_bundle(), rag_release_id="").contract
+
+    with pytest.raises(RagDatabaseError, match="release ID"):
+        repository.begin_release(contract)
     assert connection.calls == []
 
 
@@ -1336,7 +1396,7 @@ def test_begin_release_and_upsert_records_use_bound_parameterized_rows(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if bundle records are interpolated, skipped, or written outside their release."""
-    repository.begin_release(_bundle())
+    repository.begin_release(_bundle().contract)
     repository.upsert_bundle_records(
         EXPECTED_RELEASE,
         [
@@ -1456,30 +1516,188 @@ def test_upsert_rejects_partial_or_noncanonical_approved_derivative(
         repository.upsert_bundle_records(EXPECTED_RELEASE, [poster])
 
 
-def test_begin_release_locks_embedding_model_after_first_stored_vector(
+def test_begin_release_inserts_dynamic_document_counts_and_verified_identity(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
-    """Breaks if a fallback model can silently mix vectors into an existing release."""
-    connection.release_embedding_model = "gemini-embedding-2"
-    connection.release_embeddings = 1
+    """Breaks if the DB substitutes legacy 2/6 counts or omits verified identity."""
+    target = replace(_bundle(), rag_release_id="v1.2-demo-r2", document_count=3, pdf_passage_count=12)
+    connection.expected_counts = (4658, 4658, 4658, 3, 12)
+    connection.release_id = target.rag_release_id
+    connection.release_manifest_sha256 = target.manifest_sha256
+    connection.release_embedding_profile = target.document_embedding_profile
 
-    with pytest.raises(RagDatabaseError, match="embedding model is immutable"):
-        repository.begin_release(replace(_bundle(), embedding_model="gemini-embedding-001"))
+    assert repository.begin_release(target.contract) == target.rag_release_id
 
-    assert not any("SET embedding_model" in call.sql for call in connection.calls)
+    insert = next(call for call in connection.calls if "INSERT INTO rag_releases" in call.sql)
+    assert insert.params == (
+        target.rag_release_id,
+        4658,
+        4658,
+        4658,
+        3,
+        12,
+        target.embedding_model,
+        768,
+        target.generation_model,
+        target.access_mode,
+        target.manifest_sha256,
+        target.document_embedding_profile,
+    )
 
 
-def test_begin_release_can_record_fallback_only_before_first_stored_vector(
+def test_begin_release_allows_identical_interrupted_loading_contract(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
-    """Breaks if the explicitly authorized pre-ingestion fallback cannot be recorded safely."""
-    connection.release_embedding_model = "gemini-embedding-2"
-    connection.release_embeddings = 0
+    """Breaks if a retry cannot resume the exact locked loading release."""
+    connection.expected_counts = (4658, 4658, 4658, 3, 12)
+    contract = replace(_bundle(), document_count=3, pdf_passage_count=12).contract
 
-    repository.begin_release(replace(_bundle(), embedding_model="gemini-embedding-001"))
+    assert repository.begin_release(contract) == EXPECTED_RELEASE
+    assert not any("UPDATE rag_releases" in call.sql for call in connection.calls)
 
-    update = next(call for call in connection.calls if "SET embedding_model" in call.sql)
-    assert update.params == ("gemini-embedding-001", EXPECTED_RELEASE)
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("manifest_sha256", "f" * 64),
+        ("document_count", 3),
+        ("embedding_model", "gemini-embedding-001"),
+        ("document_embedding_profile", "other-profile"),
+    ],
+)
+def test_begin_release_rejects_release_id_contract_drift(
+    repository: RagRepository,
+    field: str,
+    value: object,
+) -> None:
+    """Breaks if one release ID can silently acquire a different immutable contract."""
+    changed = replace(_bundle(), **{field: value}).contract
+    with pytest.raises(RagDatabaseError, match="release contract is immutable"):
+        repository.begin_release(changed)
+
+
+def test_active_bundle_check_claims_both_null_legacy_identities_once_under_lock(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if an exact verified legacy row cannot be claimed atomically once."""
+    connection.release_manifest_sha256 = None
+    connection.release_embedding_profile = None
+    connection.release_status = "active"
+    connection.expected_counts = (4658, 4658, 4658, 2, 6)
+    record = {"record_kind": "movie", "movie_id": "1978_ZQ_001", "chinese_title": "醉拳"}
+    payload_json = json.dumps(
+        record, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    connection.active_bundle_rows = [
+        (
+            "movie",
+            "1978_ZQ_001",
+            {
+                "movie_id": "1978_ZQ_001",
+                "payload_sha256": hashlib.sha256(payload_json.encode("utf-8")).hexdigest(),
+                "payload": record,
+            },
+        )
+    ]
+
+    repository.assert_active_bundle_matches(
+        EXPECTED_RELEASE,
+        (record,),
+        contract=_bundle().contract,
+    )
+
+    update = next(call for call in connection.calls if "SET manifest_sha256" in call.sql)
+    assert update.params == (
+        "a" * 64,
+        "vertex-title-text-v1",
+        EXPECTED_RELEASE,
+    )
+
+
+def test_reuse_embeddings_copies_only_exact_null_target_vectors_inside_postgres(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if vectors leave PostgreSQL or any embedding-input identity can differ."""
+    result = repository.reuse_embeddings("v1.2-demo-r2", EXPECTED_RELEASE)
+
+    assert result.source_eligible_total == 4658
+    assert result.copied_this_run == 4658
+
+    update = next(
+        call for call in connection.calls if "UPDATE document_chunks AS target" in call.sql
+    )
+    assert update.params == ("v1.2-demo-r2", EXPECTED_RELEASE)
+    assert "SET embedding = eligible.source_embedding" in update.sql
+    assert "target.embedding IS NULL" in update.sql
+    assert "source.embedding IS NOT NULL" in update.sql
+    for equality in (
+        "source.passage_id = target.passage_id",
+        "source.movie_id = target.movie_id",
+        "source.passage_kind = target.passage_kind",
+        "source.document_id IS NOT DISTINCT FROM target.document_id",
+        "source.page_number = target.page_number",
+        "source.body = target.body",
+        "source.content_sha256 = target.content_sha256",
+        "source_title.embedding_title = target_title.embedding_title",
+    ):
+        assert equality in update.sql
+
+
+@pytest.mark.parametrize(
+    ("target", "source_status", "target_status", "source_profile", "target_profile"),
+    [
+        (EXPECTED_RELEASE, "active", "loading", "vertex-title-text-v1", "vertex-title-text-v1"),
+        ("v1.2-demo-r2", "loading", "loading", "vertex-title-text-v1", "vertex-title-text-v1"),
+        ("v1.2-demo-r2", "active", "active", "vertex-title-text-v1", "vertex-title-text-v1"),
+        ("v1.2-demo-r2", "active", "loading", "historical-title", "vertex-title-text-v1"),
+    ],
+)
+def test_reuse_embeddings_rejects_unsafe_release_contract_before_copy(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    target: str,
+    source_status: str,
+    target_status: str,
+    source_profile: str,
+    target_profile: str,
+) -> None:
+    """Breaks if source/target state, identity, or profile validation can fail open."""
+    connection.reuse_contract_row = (
+        source_status,
+        target_status,
+        "gemini-embedding-2",
+        "gemini-embedding-2",
+        768,
+        768,
+        source_profile,
+        target_profile,
+    )
+
+    with pytest.raises(RagDatabaseError, match="embedding reuse contract"):
+        repository.reuse_embeddings(target, EXPECTED_RELEASE)
+    assert not any("UPDATE document_chunks AS target" in call.sql for call in connection.calls)
+
+
+def test_embedding_reuse_stats_revalidates_source_and_target_release_states(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if final-state acceptance can trust an inactive reuse source."""
+    connection.reuse_contract_row = (
+        "loading",
+        "active",
+        "gemini-embedding-2",
+        "gemini-embedding-2",
+        768,
+        768,
+        "vertex-title-text-v1",
+        "vertex-title-text-v1",
+    )
+
+    with pytest.raises(RagDatabaseError, match="embedding reuse contract"):
+        repository.embedding_reuse_stats("v1.2-demo-r2", EXPECTED_RELEASE)
+
+    assert not any("source_eligible_total" in call.sql for call in connection.calls)
 
 
 def test_activate_release_requires_exact_counts(repository: RagRepository) -> None:
@@ -1622,24 +1840,35 @@ def test_assert_query_ready_rejects_each_poster_semantic_tamper(
 @pytest.mark.parametrize(
     ("field_name", "value"),
     [
-        ("expected_counts", (4658, 4658, 4657, 2, 6)),
-        ("release_embedding_model", "gemini-embedding-001"),
         ("release_embedding_dimension", 1536),
-        ("release_generation_model", "gemini-other"),
-        ("release_access_mode", "public"),
+        ("release_manifest_sha256", None),
+        ("release_embedding_profile", None),
     ],
 )
-def test_assert_query_ready_rejects_persisted_release_contract_drift(
+def test_assert_query_ready_rejects_invalid_selected_release_identity(
     repository: RagRepository,
     connection: RecordingConnection,
     field_name: str,
     value: object,
 ) -> None:
-    """Breaks if a same-count release with a different model or serving scope is accepted."""
+    """Breaks if an unbound manifest/profile or wrong physical dimension is queryable."""
     _configure_query_ready(connection)
     setattr(connection, field_name, value)
 
     with pytest.raises(RagDatabaseError, match="active release contract is unavailable"):
+        repository.assert_query_ready(EXPECTED_RELEASE)
+
+
+def test_assert_query_ready_rejects_selected_release_parent_count_contract_drift(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if a selected release row can redefine the fixed parent census."""
+    _configure_query_ready(connection)
+    connection.expected_counts = (4657, 4658, 4658, 2, 6)
+    connection.actual_counts = (4657, 4658, 4658, 2, 6, 4664)
+
+    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 4657"):
         repository.assert_query_ready(EXPECTED_RELEASE)
 
 
@@ -1717,18 +1946,20 @@ def test_activate_release_uses_one_release_lock_transaction_for_counts_and_trans
     assert any("UPDATE rag_releases" in call.sql for call in statements)
 
 
-def test_activation_uses_literal_counts_even_if_a_persisted_release_is_tampered(
-    repository: RagRepository,
+def test_activation_uses_selected_release_dynamic_document_counts(
+    repository: RagRepository, connection: RecordingConnection
 ) -> None:
-    """Breaks if stored expected-count fields can weaken the activation threshold."""
-    repository.connection.actual_counts = (0, 0, 0, 0, 0, 0)
+    """Breaks if activation substitutes the historical 2/6/4,664 document contract."""
+    connection.expected_counts = (4658, 4658, 4658, 3, 12)
+    connection.actual_counts = (4658, 4658, 4658, 3, 12, 4670)
 
-    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
-        repository.activate_release(
-            EXPECTED_RELEASE,
-            embedding_model="gemini-embedding-2",
-            embedding_dimension=768,
-        )
+    repository.activate_release(
+        EXPECTED_RELEASE,
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+    )
+
+    assert any("SET status = 'active'" in call.sql for call in connection.calls)
 
 
 def test_activate_release_requires_one_embedding_per_passage(repository: RagRepository) -> None:
@@ -1750,7 +1981,7 @@ def test_sql_failure_rolls_back_and_never_exposes_connection_details(
     repository.connection.fail_next_execute = True
 
     with pytest.raises(RagDatabaseError) as raised:
-        repository.begin_release(_bundle())
+        repository.begin_release(_bundle().contract)
 
     assert repository.connection.rolled_back
     assert "postgresql://rag_user:secret@localhost/rag" not in str(raised.value)
@@ -2046,6 +2277,43 @@ class _Bundle:
     embedding_dimension: int = 768
     generation_model: str = "gemini-3.5-flash-lite"
     access_mode: str = "restricted_demo"
+    manifest_sha256: str = "a" * 64
+    bundle_sha256: str = "b" * 64
+    document_embedding_profile: str = "vertex-title-text-v1"
+
+    @property
+    def contract(self) -> RagReleaseContract:
+        return RagReleaseContract(
+            schema_version="1.2",
+            rag_release_id=self.rag_release_id,
+            parent_release_manifest_sha256="c" * 64,
+            manifest_sha256=self.manifest_sha256,
+            bundle_sha256=self.bundle_sha256,
+            counts=RagReleaseCounts(
+                movies=self.movie_count,
+                facet_count=4658,
+                tier_s_count=50,
+                tier_a_count=313,
+                tier_b_count=4295,
+                pilot_count=24,
+                poster_rows=self.poster_row_count,
+                primary_poster_rows=self.primary_poster_row_count,
+                approved_poster_objects=self.approved_poster_object_count,
+                unavailable_poster_rows=self.unavailable_poster_row_count,
+                derived_poster_bytes=1,
+                metadata_passages=self.metadata_passage_count,
+                documents=self.document_count,
+                pdf_passages=self.pdf_passage_count,
+            ),
+            embedding_model=self.embedding_model,
+            embedding_dimension=self.embedding_dimension,
+            generation_model=self.generation_model,
+            text_extraction_profile="cjk-layout-v1",
+            document_embedding_profile=self.document_embedding_profile,
+            relevance_policy_sha256="d" * 64,
+            poster_authority_sha256="e" * 64,
+            access_mode=self.access_mode,
+        )
 
 
 def _bundle() -> _Bundle:
@@ -2063,7 +2331,7 @@ class RecordingConnection:
     """Small psycopg-shaped boundary double; each query receives real SQL and parameters."""
 
     calls: list[SqlCall] = field(default_factory=list)
-    expected_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+    expected_counts: tuple[int, int, int, int, int] = (4658, 4658, 4658, 2, 6)
     actual_counts: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
     poster_semantic_counts: tuple[int, int, int] = (4658, 4545, 113)
     pending_rows: list[tuple[object, ...]] = field(default_factory=list)
@@ -2078,18 +2346,35 @@ class RecordingConnection:
     rolled_back: bool = False
     fail_next_execute: bool = False
     release_status: str = "loading"
+    release_id: str = EXPECTED_RELEASE
     release_embedding_model: str = "gemini-embedding-2"
     release_embedding_dimension: int = 768
     release_generation_model: str = "gemini-3.5-flash-lite"
     release_access_mode: str = "restricted_demo"
+    release_manifest_sha256: str | None = "a" * 64
+    release_embedding_profile: str | None = "vertex-title-text-v1"
     release_embeddings: int = 0
     schema_ready: bool = True
     schema_exists: bool = True
     facets_exists: bool = True
     facets_ready: bool = True
     poster_ceiling_ready: bool = True
+    release_identity_exists: bool = True
+    release_identity_ready: bool = True
     reject_missing_facet_regclass_cast: bool = False
     active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
+    reuse_contract_row: tuple[object, ...] = (
+        "active",
+        "loading",
+        "gemini-embedding-2",
+        "gemini-embedding-2",
+        768,
+        768,
+        "vertex-title-text-v1",
+        "vertex-title-text-v1",
+    )
+    reuse_result_row: tuple[int, int, int] = (4658, 4658, 0)
+    reuse_stats_row: tuple[int, int] = (0, 0)
     transactions: list[list[SqlCall]] = field(default_factory=list)
     _active_transaction: list[SqlCall] | None = None
 
@@ -2144,6 +2429,11 @@ class RecordingCursor:
             self.connection.schema_ready = True
         if "ADD CONSTRAINT media_assets_poster_byte_ceiling" in sql:
             self.connection.poster_ceiling_ready = True
+        if "ADD COLUMN IF NOT EXISTS manifest_sha256" in sql:
+            self.connection.release_identity_exists = True
+            self.connection.release_identity_ready = True
+        if "SET manifest_sha256" in sql:
+            self.rowcount = 1
 
     def fetchone(self) -> tuple[object, ...] | None:
         if "to_regclass" in self.sql:
@@ -2153,7 +2443,15 @@ class RecordingCursor:
                 self.connection.facets_exists,
                 self.connection.facets_ready,
                 self.connection.poster_ceiling_ready,
+                self.connection.release_identity_exists,
+                self.connection.release_identity_ready,
             )
+        if "source_release.status AS source_status" in self.sql:
+            return self.connection.reuse_contract_row
+        if "source_eligible_total" in self.sql:
+            if "copied_this_run" in self.sql:
+                return self.connection.reuse_result_row
+            return self.connection.reuse_stats_row
         if "readiness_movies" in self.sql:
             return (
                 *self.connection.actual_counts,
@@ -2165,21 +2463,48 @@ class RecordingCursor:
         if "status = 'active'" in self.sql and "FOR SHARE" in self.sql:
             return (
                 (
-                    EXPECTED_RELEASE,
+                    self.connection.release_status,
                     *self.connection.expected_counts,
                     self.connection.release_embedding_model,
                     self.connection.release_embedding_dimension,
                     self.connection.release_generation_model,
                     self.connection.release_access_mode,
+                    self.connection.release_manifest_sha256,
+                    self.connection.release_embedding_profile,
+                    self.connection.release_embeddings,
                 )
                 if self.connection.release_status == "active"
                 else None
             )
         if "embedding_model" in self.sql and "COUNT(*)" in self.sql:
+            if "expected_movies" in self.sql:
+                if (
+                    "release.status = 'loading'" in self.sql
+                    and self.connection.release_status != "loading"
+                ):
+                    return None
+                if len(self.params) >= 3 and (
+                    self.connection.release_embedding_model != self.params[1]
+                    or self.connection.release_embedding_dimension != self.params[2]
+                ):
+                    return None
+                return (
+                    self.connection.release_status,
+                    *self.connection.expected_counts,
+                    self.connection.release_embedding_model,
+                    self.connection.release_embedding_dimension,
+                    self.connection.release_generation_model,
+                    self.connection.release_access_mode,
+                    self.connection.release_manifest_sha256,
+                    self.connection.release_embedding_profile,
+                    self.connection.release_embeddings,
+                )
             return (
                 self.connection.release_status,
                 self.connection.release_embedding_model,
                 self.connection.release_embedding_dimension,
+                self.connection.release_manifest_sha256,
+                self.connection.release_embedding_profile,
                 self.connection.release_embeddings,
             )
         if "FROM rag_releases" in self.sql and "FOR UPDATE" in self.sql:
@@ -2208,6 +2533,35 @@ class RecordingCursor:
         return self.connection.poster_row
 
     def fetchall(self) -> list[tuple[object, ...]]:
+        if "ORDER BY release_id" in self.sql and "document_embedding_profile" in self.sql:
+            (
+                source_status,
+                target_status,
+                source_model,
+                target_model,
+                source_dimension,
+                target_dimension,
+                source_profile,
+                target_profile,
+            ) = self.connection.reuse_contract_row
+            target_release_id, source_release_id = self.params
+            rows = [
+                (
+                    source_release_id,
+                    source_status,
+                    source_model,
+                    source_dimension,
+                    source_profile,
+                ),
+                (
+                    target_release_id,
+                    target_status,
+                    target_model,
+                    target_dimension,
+                    target_profile,
+                ),
+            ]
+            return sorted(rows, key=lambda row: str(row[0]))
         if "ORDER BY array_position" in self.sql and "FROM media_assets AS asset" in self.sql:
             if self.connection.poster_rows:
                 return self.connection.poster_rows

@@ -107,6 +107,9 @@ def main() -> None:
     rag_ingest_parser.add_argument("--require-existing-active", action="store_true")
     rag_ingest_parser.add_argument("--require-embedded", type=int)
     rag_ingest_parser.add_argument("--require-skipped", type=int)
+    rag_ingest_parser.add_argument("--reuse-from-release-id")
+    rag_ingest_parser.add_argument("--require-source-eligible-total", type=int)
+    rag_ingest_parser.add_argument("--require-non-reusable-embedded-total", type=int)
     rag_stats_parser = subparsers.add_parser("rag-db-stats")
     rag_stats_parser.add_argument("--release-id", default="v1.2-demo")
     poster_fleet_parser = subparsers.add_parser("verify-poster-fleet")
@@ -242,10 +245,24 @@ def main() -> None:
         )
         return
     if args.command == "ingest-rag-bundle":
+        reuse_acceptance = (
+            args.require_source_eligible_total,
+            args.require_non_reusable_embedded_total,
+        )
+        if args.reuse_from_release_id is not None and any(
+            value is None for value in reuse_acceptance
+        ):
+            parser.error("reuse acceptance counts must be provided together")
+        if args.reuse_from_release_id is None and reuse_acceptance != (None, None):
+            parser.error("reuse acceptance counts require a source release")
+        if any(value is not None and value < 0 for value in reuse_acceptance):
+            parser.error("reuse acceptance counts must be non-negative")
         project_id = os.environ.get("RAG_GCP_PROJECT_ID", "motionexpaiweb")
         location = os.environ.get("RAG_VERTEX_LOCATION", "global")
         try:
             with verified_bundle_source(args.manifest, project_id=project_id) as bundle:
+                if args.reuse_from_release_id == bundle.rag_release_id:
+                    parser.error("reuse source and target releases must be distinct")
                 embedding_client = VertexEmbeddingClient(
                     project_id,
                     location,
@@ -258,6 +275,11 @@ def main() -> None:
                         repository,
                         embedding_client,
                         require_existing_active=args.require_existing_active,
+                        reuse_from_release_id=args.reuse_from_release_id,
+                        require_source_eligible_total=args.require_source_eligible_total,
+                        require_non_reusable_embedded_total=(
+                            args.require_non_reusable_embedded_total
+                        ),
                     )
         except (
             IngestionError,
@@ -279,10 +301,16 @@ def main() -> None:
             json.dumps(
                 {
                     "active": ingestion.active,
-                    "embedded": ingestion.embedded,
+                    "copied_this_run": ingestion.copied_this_run,
+                    "embedded_this_run": ingestion.embedded_this_run,
+                    "non_reusable_embedded_total": (
+                        ingestion.non_reusable_embedded_total
+                    ),
+                    "preexisting": ingestion.preexisting,
                     "release_id": ingestion.release_id,
                     "run_id": ingestion.run_id,
-                    "skipped": ingestion.skipped,
+                    "skipped_this_run": ingestion.skipped_this_run,
+                    "source_eligible_total": ingestion.source_eligible_total,
                 },
                 sort_keys=True,
                 separators=(",", ":"),

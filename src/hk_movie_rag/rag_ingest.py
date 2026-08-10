@@ -15,8 +15,14 @@ from urllib.parse import urlparse
 
 from google.cloud import storage
 
-from .rag_bundle import VerifiedRagBundle, verify_rag_bundle
-from .rag_db import RagDatabaseError, RagReleaseBundle, ReleaseState, ReleaseStats
+from .rag_bundle import RagReleaseContract, VerifiedRagBundle, verify_rag_bundle
+from .rag_db import (
+    EmbeddingReuseResult,
+    EmbeddingReuseStats,
+    RagDatabaseError,
+    ReleaseState,
+    ReleaseStats,
+)
 from .vertex_clients import EmbeddingClient, VertexEmbeddingError
 
 
@@ -24,17 +30,24 @@ class IngestionError(RuntimeError):
     """Raised when a release cannot be safely completed or resumed."""
 
 
-class IngestionBundle(RagReleaseBundle, Protocol):
+class IngestionBundle(Protocol):
+    @property
+    def contract(self) -> RagReleaseContract: ...
+
     def iter_records(self) -> Iterable[dict[str, object]]: ...
 
 
 class IngestionRepository(Protocol):
-    def begin_release(self, bundle: IngestionBundle) -> str: ...
+    def begin_release(self, contract: RagReleaseContract) -> str: ...
 
     def release_state(self, release_id: str) -> ReleaseState: ...
 
     def assert_active_bundle_matches(
-        self, release_id: str, records: Iterable[Mapping[str, object]]
+        self,
+        release_id: str,
+        records: Iterable[Mapping[str, object]],
+        *,
+        contract: RagReleaseContract | None = None,
     ) -> None: ...
 
     def upsert_bundle_records(
@@ -48,6 +61,14 @@ class IngestionRepository(Protocol):
     def start_ingestion_run(self, release_id: str, run_id: str) -> None: ...
 
     def pending_passages(self, release_id: str, limit: int = 100) -> list[dict[str, object]]: ...
+
+    def reuse_embeddings(
+        self, target_release_id: str, source_release_id: str
+    ) -> EmbeddingReuseResult: ...
+
+    def embedding_reuse_stats(
+        self, target_release_id: str, source_release_id: str
+    ) -> EmbeddingReuseStats: ...
 
     def store_embedding(
         self,
@@ -86,10 +107,22 @@ class IngestionRepository(Protocol):
 class IngestionSummary:
     release_id: str
     run_id: str
-    embedded: int
-    skipped: int
+    preexisting: int
+    copied_this_run: int
+    embedded_this_run: int
+    skipped_this_run: int
+    source_eligible_total: int
+    non_reusable_embedded_total: int
     active: bool
     error_summary: str | None = None
+
+    @property
+    def embedded(self) -> int:
+        return self.embedded_this_run
+
+    @property
+    def skipped(self) -> int:
+        return self.skipped_this_run
 
 
 @contextmanager
@@ -145,33 +178,68 @@ def ingest_bundle(
     embedding_client: EmbeddingClient,
     *,
     require_existing_active: bool = False,
+    reuse_from_release_id: str | None = None,
+    require_source_eligible_total: int | None = None,
+    require_non_reusable_embedded_total: int | None = None,
 ) -> IngestionSummary:
     """Load bundle records and immediately persist only missing passage embeddings."""
-    _assert_client_matches_bundle(bundle, embedding_client)
-    expected_passages = bundle.metadata_passage_count + bundle.pdf_passage_count
-    if require_existing_active:
+    contract = bundle.contract
+    _assert_client_matches_contract(contract, embedding_client)
+    _validate_reuse_acceptance(
+        contract.rag_release_id,
+        reuse_from_release_id,
+        require_source_eligible_total,
+        require_non_reusable_embedded_total,
+    )
+    expected_passages = contract.expected_embeddings
+    active_bundle_checked = False
+    try:
+        existing_state = repository.release_state(contract.rag_release_id)
+    except RagDatabaseError:
+        existing_state = None
+    if require_existing_active and (
+        existing_state is None
+        or existing_state.status != "active"
+        or existing_state.embeddings != expected_passages
+    ):
+        raise IngestionError("existing active release precondition failed")
+    if existing_state is not None and existing_state.status == "active":
         try:
-            existing_state = repository.release_state(bundle.rag_release_id)
-            _assert_release_matches_bundle(bundle, existing_state)
-            if (
-                existing_state.status != "active"
-                or existing_state.embeddings != expected_passages
-            ):
-                raise ValueError("active release state does not match bundle")
+            _assert_release_matches_contract(
+                contract,
+                existing_state,
+                allow_legacy_identity=True,
+            )
             repository.assert_active_bundle_matches(
-                bundle.rag_release_id,
+                contract.rag_release_id,
                 bundle.iter_records(),
+                contract=contract,
             )
         except (RagDatabaseError, ValueError) as exc:
-            raise IngestionError("existing active release precondition failed") from exc
+            message = (
+                "existing active release precondition failed"
+                if require_existing_active
+                else str(exc)
+            )
+            raise IngestionError(message) from exc
+        active_bundle_checked = True
     try:
-        release_id = repository.begin_release(bundle)
+        release_id = repository.begin_release(contract)
         state = repository.release_state(release_id)
-        _assert_release_matches_bundle(bundle, state)
+        _assert_release_matches_contract(contract, state)
     except (RagDatabaseError, ValueError) as exc:
         raise IngestionError(str(exc)) from exc
     if state.embeddings > expected_passages:
         raise IngestionError("release contains more embeddings than declared passages")
+    if state.status == "active" and not active_bundle_checked:
+        try:
+            repository.assert_active_bundle_matches(
+                release_id,
+                bundle.iter_records(),
+                contract=contract,
+            )
+        except RagDatabaseError as exc:
+            raise IngestionError(str(exc)) from exc
 
     run_id = uuid.uuid4().hex
     try:
@@ -179,8 +247,11 @@ def ingest_bundle(
     except RagDatabaseError as exc:
         raise IngestionError(str(exc)) from exc
 
-    embedded = 0
-    skipped = state.embeddings
+    preexisting = state.embeddings
+    copied_this_run = 0
+    embedded_this_run = 0
+    source_eligible_total = 0
+    non_reusable_embedded_total = 0
     try:
         if state.status == "loading":
             repository.upsert_bundle_records(
@@ -194,6 +265,17 @@ def ingest_bundle(
         if state.status == "active":
             _assert_active_stats(bundle, repository.release_stats(release_id))
         elif state.status == "loading":
+            if reuse_from_release_id is not None:
+                reuse_result = repository.reuse_embeddings(
+                    release_id,
+                    reuse_from_release_id,
+                )
+                copied_this_run = reuse_result.copied_this_run
+                source_eligible_total = reuse_result.source_eligible_total
+                if source_eligible_total != require_source_eligible_total:
+                    raise IngestionError(
+                        "source-eligible embedding count does not match acceptance"
+                    )
             seen_pending: set[str] = set()
             while pending := repository.pending_passages(release_id, limit=100):
                 for passage in pending:
@@ -209,28 +291,55 @@ def ingest_bundle(
                         release_id,
                         passage_id,
                         _required_text(passage, "content_sha256"),
-                        _validated_embedding(vector, bundle.embedding_dimension),
-                        embedding_model=bundle.embedding_model,
-                        embedding_dimension=bundle.embedding_dimension,
+                        _validated_embedding(vector, contract.embedding_dimension),
+                        embedding_model=contract.embedding_model,
+                        embedding_dimension=contract.embedding_dimension,
                     )
-                    embedded += 1
-            if skipped + embedded != expected_passages:
+                    embedded_this_run += 1
+            if preexisting + copied_this_run + embedded_this_run != expected_passages:
                 raise IngestionError(
                     "embedded passage count does not match the verified bundle"
                 )
+            if reuse_from_release_id is not None:
+                reuse_stats = repository.embedding_reuse_stats(
+                    release_id,
+                    reuse_from_release_id,
+                )
+                source_eligible_total = reuse_stats.source_eligible_total
+                non_reusable_embedded_total = reuse_stats.non_reusable_embedded_total
+                _assert_reuse_stats(
+                    reuse_stats,
+                    require_source_eligible_total,
+                    require_non_reusable_embedded_total,
+                )
             repository.activate_release(
                 release_id,
-                embedding_model=bundle.embedding_model,
-                embedding_dimension=bundle.embedding_dimension,
+                embedding_model=contract.embedding_model,
+                embedding_dimension=contract.embedding_dimension,
             )
         else:
             raise IngestionError("failed release cannot be ingested")
+        if reuse_from_release_id is not None and state.status == "active":
+            reuse_stats = repository.embedding_reuse_stats(
+                release_id,
+                reuse_from_release_id,
+            )
+            source_eligible_total = reuse_stats.source_eligible_total
+            non_reusable_embedded_total = reuse_stats.non_reusable_embedded_total
+            _assert_reuse_stats(
+                reuse_stats,
+                require_source_eligible_total,
+                require_non_reusable_embedded_total,
+            )
+        elif reuse_from_release_id is None:
+            non_reusable_embedded_total = expected_passages
+        skipped_this_run = preexisting + copied_this_run
         repository.finish_ingestion_run(
             release_id,
             run_id,
             status="complete",
-            embedded_count=embedded,
-            skipped_count=skipped,
+            embedded_count=embedded_this_run,
+            skipped_count=skipped_this_run,
             error_summary=None,
         )
     except Exception as exc:
@@ -240,8 +349,8 @@ def ingest_bundle(
                 release_id,
                 run_id,
                 status="failed",
-                embedded_count=embedded,
-                skipped_count=skipped,
+                embedded_count=embedded_this_run,
+                skipped_count=preexisting + copied_this_run,
                 error_summary=summary,
             )
         except RagDatabaseError as recording_error:
@@ -250,30 +359,51 @@ def ingest_bundle(
                 f"{type(recording_error).__name__}"
             )
         raise IngestionError(summary) from exc
-    return IngestionSummary(release_id, run_id, embedded, skipped, True)
+    return IngestionSummary(
+        release_id=release_id,
+        run_id=run_id,
+        preexisting=preexisting,
+        copied_this_run=copied_this_run,
+        embedded_this_run=embedded_this_run,
+        skipped_this_run=skipped_this_run,
+        source_eligible_total=source_eligible_total,
+        non_reusable_embedded_total=non_reusable_embedded_total,
+        active=True,
+    )
 
 
-def _assert_client_matches_bundle(
-    bundle: IngestionBundle, embedding_client: EmbeddingClient
+def _assert_client_matches_contract(
+    contract: RagReleaseContract, embedding_client: EmbeddingClient
 ) -> None:
-    if embedding_client.model != bundle.embedding_model:
+    if embedding_client.model != contract.embedding_model:
         raise IngestionError("embedding client model does not match bundle")
-    if embedding_client.dimension != bundle.embedding_dimension:
+    if embedding_client.dimension != contract.embedding_dimension:
         raise IngestionError("embedding client dimension does not match bundle")
-    if bundle.embedding_dimension != 768:
+    if contract.embedding_dimension != 768:
         raise IngestionError("bundle embedding dimension must be 768")
 
 
-def _assert_release_matches_bundle(bundle: IngestionBundle, state: ReleaseState) -> None:
-    if state.embedding_model != bundle.embedding_model:
+def _assert_release_matches_contract(
+    contract: RagReleaseContract,
+    state: ReleaseState,
+    *,
+    allow_legacy_identity: bool = False,
+) -> None:
+    if state.embedding_model != contract.embedding_model:
         if state.embeddings:
             raise IngestionError("embedding model is immutable after first stored embedding")
         raise IngestionError("release embedding model does not match bundle")
-    if state.embedding_dimension != bundle.embedding_dimension:
+    if state.embedding_dimension != contract.embedding_dimension:
         raise IngestionError("release embedding dimension does not match bundle")
+    identity = (state.manifest_sha256, state.document_embedding_profile)
+    if allow_legacy_identity and identity == (None, None):
+        return
+    if identity != (contract.manifest_sha256, contract.document_embedding_profile):
+        raise IngestionError("release manifest identity does not match bundle")
 
 
 def _assert_active_stats(bundle: IngestionBundle, stats: ReleaseStats) -> None:
+    counts = bundle.contract.counts
     observed = (
         stats.movies,
         stats.assets,
@@ -283,15 +413,48 @@ def _assert_active_stats(bundle: IngestionBundle, stats: ReleaseStats) -> None:
         stats.embeddings,
     )
     expected = (
-        bundle.movie_count,
-        bundle.poster_row_count,
-        bundle.metadata_passage_count,
-        bundle.document_count,
-        bundle.pdf_passage_count,
-        bundle.metadata_passage_count + bundle.pdf_passage_count,
+        counts.movies,
+        counts.poster_rows,
+        counts.metadata_passages,
+        counts.documents,
+        counts.pdf_passages,
+        bundle.contract.expected_embeddings,
     )
     if observed != expected:
         raise IngestionError("active release statistics do not match the verified bundle")
+
+
+def _validate_reuse_acceptance(
+    target_release_id: str,
+    reuse_from_release_id: str | None,
+    required_source_eligible_total: int | None,
+    required_non_reusable_embedded_total: int | None,
+) -> None:
+    values = (required_source_eligible_total, required_non_reusable_embedded_total)
+    if reuse_from_release_id is None:
+        if values != (None, None):
+            raise IngestionError("reuse acceptance counts require a source release")
+        return
+    if not reuse_from_release_id or reuse_from_release_id == target_release_id:
+        raise IngestionError("reuse source and target releases must be distinct")
+    if any(value is None for value in values):
+        raise IngestionError("reuse acceptance counts must be provided together")
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) or value < 0
+        for value in values
+    ):
+        raise IngestionError("reuse acceptance counts must be non-negative integers")
+
+
+def _assert_reuse_stats(
+    stats: EmbeddingReuseStats,
+    required_source_eligible_total: int | None,
+    required_non_reusable_embedded_total: int | None,
+) -> None:
+    if stats.source_eligible_total != required_source_eligible_total:
+        raise IngestionError("source-eligible embedding count does not match acceptance")
+    if stats.non_reusable_embedded_total != required_non_reusable_embedded_total:
+        raise IngestionError("non-reusable embedding count does not match acceptance")
 
 
 def _required_text(value: Mapping[str, object], key: str) -> str:

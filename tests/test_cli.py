@@ -105,3 +105,36 @@ def test_build_rag_bundle_cli_rejects_non_directory_document_root(
         cli.main()
 
     assert exc_info.value.code == 2
+
+
+def test_ingest_cli_requires_final_state_acceptance_with_reuse_before_bundle_access(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if reuse can begin without explicit final-state gates or touch Vertex first."""
+    source_called = False
+
+    def forbidden_source(*_args: object, **_kwargs: object) -> object:
+        nonlocal source_called
+        source_called = True
+        raise AssertionError("bundle source must not be opened")
+
+    monkeypatch.setattr(cli, "verified_bundle_source", forbidden_source)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "ingest-rag-bundle",
+            "unused-manifest.json",
+            "--reuse-from-release-id",
+            "v1.2-demo",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 2
+    assert "reuse acceptance counts must be provided together" in capsys.readouterr().err
+    assert source_called is False
