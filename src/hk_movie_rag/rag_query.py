@@ -1005,8 +1005,10 @@ class QueryService:
                 conversation_context=conversation_context,
                 required_citation_ids=(),
             )
-            selected_qualitative_ids = _validated_selected_pdf_citation_ids(
-                generated, target_authority.qualitative
+            selected_qualitative_ids = _selected_qualitative_citation_ids(
+                generated,
+                target_authority.qualitative_question,
+                target_authority.qualitative,
             )
             qualitative_answer, qualitative_ids = _extractive_qualitative_answer(
                 target_authority.qualitative_question,
@@ -1037,8 +1039,10 @@ class QueryService:
             required_citation_ids=(),
         )
         if target_authority is not None:
-            selected_citation_ids = _validated_selected_pdf_citation_ids(
-                generated, evidence
+            selected_citation_ids = _selected_qualitative_citation_ids(
+                generated,
+                normalized,
+                evidence,
             )
             answer_markdown, citation_ids = _extractive_qualitative_answer(
                 normalized, selected_citation_ids, evidence
@@ -2075,6 +2079,17 @@ def _validated_selected_pdf_citation_ids(
     return citation_ids
 
 
+def _selected_qualitative_citation_ids(
+    generated: GeneratedAnswer,
+    question: str,
+    evidence: Sequence[EvidencePassage],
+) -> tuple[str, ...]:
+    """Use a server-owned lexical fallback only for an empty Vertex page selection."""
+    if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ():
+        return _deterministic_qualitative_citation_ids(question, evidence)
+    return _validated_selected_pdf_citation_ids(generated, evidence)
+
+
 def _validate_recommendation_line_identity(
     lines: Sequence[str],
     evidence: Sequence[EvidencePassage],
@@ -2728,12 +2743,65 @@ _QUALITATIVE_FIELD_ANALYSIS_SUFFIXES = (
 )
 _QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
+        ("動作", "动作", "武打", "功夫"),
+        (
+            "動作",
+            "动作",
+            "武打",
+            "功夫",
+            "武術",
+            "武术",
+            "招式",
+            "拳腳",
+            "拳脚",
+            "雜耍",
+            "杂耍",
+        ),
+    ),
+    (
+        ("喜劇", "喜剧"),
+        (
+            "喜劇",
+            "喜剧",
+            "笑點",
+            "笑点",
+            "詼諧",
+            "诙谐",
+            "諧趣",
+            "谐趣",
+            "喜感",
+            "笑料",
+            "荒誕",
+            "荒诞",
+            "雜耍",
+            "杂耍",
+        ),
+    ),
+    (
         ("視覺", "视觉"),
         ("畫面", "画面", "構圖", "构图", "鏡頭", "镜头", "空間", "空间", "色彩", "光影"),
     ),
     (
         ("聲音", "声音", "聲效", "声效"),
-        ("聲場", "声场", "聲效", "声效", "音樂", "音乐", "音響", "音响", "噪音"),
+        (
+            "聲場",
+            "声场",
+            "聲效",
+            "声效",
+            "音樂",
+            "音乐",
+            "音響",
+            "音响",
+            "配樂",
+            "配乐",
+            "電子琴",
+            "电子琴",
+            "環境聲",
+            "环境声",
+            "樂器",
+            "乐器",
+            "噪音",
+        ),
     ),
     (
         ("節奏", "节奏"),
@@ -2865,6 +2933,54 @@ def _extractive_qualitative_answer(
     title = _movie_text(first_passage.movie, "chinese_title") or first_passage.movie_id
     selected_lines[0] = f"《{title}》提供的分析指出：{selected_lines[0]}"
     return "\n".join(selected_lines), tuple(selected_ids)
+
+
+def _deterministic_qualitative_citation_ids(
+    question: str,
+    evidence: Sequence[EvidencePassage],
+) -> tuple[str, ...]:
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    if (
+        len(evidence_by_id) != len(evidence)
+        or any(passage.source_kind != "pdf_page" for passage in evidence)
+        or len({passage.movie_id for passage in evidence}) != 1
+    ):
+        raise GroundingError("qualitative PDF fallback evidence is invalid")
+
+    query_terms = _qualitative_query_terms(question, evidence)
+    ranked: list[tuple[int, int, str]] = []
+    for passage_index, passage in enumerate(evidence):
+        normalized_source = _normalized_qualitative_source(passage.body)
+        best_score = 0
+        for match in _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source):
+            segment = match.group(0).strip()
+            if not _safe_qualitative_segment(segment, normalized_source):
+                continue
+            normalized_segment = normalize_query_text(segment).casefold()
+            best_score = max(
+                best_score,
+                sum(len(term) for term in query_terms if term in normalized_segment),
+            )
+        if best_score:
+            ranked.append((-best_score, passage_index, passage.passage_id))
+    if not ranked:
+        raise GroundingError("qualitative answer requires a grounded PDF page")
+
+    ordered = sorted(ranked)
+    strongest_score = -ordered[0][0]
+    selected = {
+        passage_id
+        for negative_score, _, passage_id in ordered
+        if (-negative_score * 2) > strongest_score
+    }
+    if len(selected) > _MAX_QUALITATIVE_LINES:
+        selected = {
+            passage_id
+            for _, _, passage_id in ordered[:_MAX_QUALITATIVE_LINES]
+        }
+    return tuple(
+        passage.passage_id for passage in evidence if passage.passage_id in selected
+    )
 
 
 def _normalized_qualitative_source(body: str) -> str:

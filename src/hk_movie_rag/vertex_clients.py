@@ -149,17 +149,6 @@ _RECOMMENDATION_GROUNDING_SYSTEM_PROMPT = (
     _GROUNDING_SYSTEM_PROMPT
     + "\n推薦模式只輸出 items 陣列；每項只含 exact citation_id 與不含身份文字的 reason。"
 )
-_GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "answer_markdown": {"type": "string"},
-        "citation_ids": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["answer_markdown", "citation_ids"],
-    "additionalProperties": False,
-}
-
-
 class VertexGenerationClient:
     """Vertex adapter with a fixed model, JSON schema, and grounding prompt."""
 
@@ -271,7 +260,7 @@ class VertexGenerationClient:
         response_schema = (
             _recommendation_response_schema(required_citation_ids)
             if is_recommendation
-            else _GENERATION_RESPONSE_SCHEMA
+            else _general_response_schema(passage_ids)
         )
         system_prompt = (
             _RECOMMENDATION_GROUNDING_SYSTEM_PROMPT
@@ -321,6 +310,25 @@ class VertexGenerationClient:
                     passages, required_citation_ids
                 )
         raise VertexGenerationError("grounded generation request failed")  # pragma: no cover
+
+
+def _general_response_schema(passage_ids: tuple[str, ...]) -> dict[str, object]:
+    if not passage_ids or len(set(passage_ids)) != len(passage_ids):
+        raise VertexGenerationError("general generation evidence identity is invalid")
+    return {
+        "type": "object",
+        "properties": {
+            "answer_markdown": {"type": "string"},
+            "citation_ids": {
+                "type": "array",
+                "items": {"type": "string", "enum": list(passage_ids)},
+                "minItems": 1,
+                "maxItems": len(passage_ids),
+            },
+        },
+        "required": ["answer_markdown", "citation_ids"],
+        "additionalProperties": False,
+    }
 
 
 def _recommendation_response_schema(

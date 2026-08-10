@@ -472,6 +472,12 @@ def test_general_generation_keeps_the_existing_answer_and_citation_schema(
         "answer_markdown",
         "citation_ids",
     ]
+    citation_schema = models.calls[0]["config"].response_json_schema["properties"][
+        "citation_ids"
+    ]
+    assert citation_schema["minItems"] == 1
+    assert citation_schema["maxItems"] == 1
+    assert citation_schema["items"]["enum"] == ["metadata:first"]
 
 
 def test_generation_client_configures_exact_bounded_sdk_retry_and_timeout(

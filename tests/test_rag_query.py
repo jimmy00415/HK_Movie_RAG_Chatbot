@@ -21,6 +21,7 @@ from hk_movie_rag.rag_query import (
     QueryService,
     QueryValidationError,
     _bounded_analysis_markdown,
+    _deterministic_qualitative_citation_ids,
     _deterministic_scoped_recommendation,
     _evidence_from_record,
     _exact_target_movie_ids,
@@ -1546,6 +1547,17 @@ def test_exact_target_qualitative_handles_real_pdf_line_breaks_and_rhythm() -> N
     assert "鑼鼓" in answer
     assert citation_ids == (page_one.passage_id, page_two.passage_id)
 
+    page_three = replace(
+        page_two,
+        passage_id="pdf:drunken-master-deep-analysis-v1:p3",
+        body="本片奠定動作喜劇化設計的招牌。",
+        page_number=3,
+    )
+    assert _deterministic_qualitative_citation_ids(
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (page_one, page_two, page_three),
+    ) == (page_one.passage_id, page_two.passage_id)
+
 
 def test_exact_target_qualitative_ranks_symbolism_synonyms_and_discloses_analysis() -> None:
     passage = EvidencePassage(
@@ -1577,6 +1589,51 @@ def test_exact_target_qualitative_ranks_symbolism_synonyms_and_discloses_analysi
     assert "送梳" in answer
     assert "隱喻" in answer
     assert citation_ids == (passage.passage_id,)
+
+
+def test_exact_target_qualitative_empty_model_selection_uses_grounded_page_fallback() -> None:
+    metadata = _passage(
+        "metadata:sound-fallback",
+        "sound-fallback",
+        chinese_title="聲音電影",
+        english_title="Sound Film",
+    )
+    visual = _passage(
+        "pdf:sound-fallback:p1",
+        "sound-fallback",
+        chinese_title="聲音電影",
+        english_title="Sound Film",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="sound-film.pdf",
+    )
+    visual["body"] = "視覺設計以固定鏡位呈現狹窄空間。"
+    sound = _passage(
+        "pdf:sound-fallback:p5",
+        "sound-fallback",
+        chinese_title="聲音電影",
+        english_title="Sound Film",
+        passage_kind="pdf",
+        page_number=5,
+        source_filename="sound-film.pdf",
+    )
+    sound["body"] = "聲音美學以輕快電子琴和環境聲建立喜劇節奏。"
+    service, _, _, generator = _service(
+        [metadata, visual, sound],
+        "模型沒有選擇引用。",
+        (),
+    )
+
+    result = service.answer("《聲音電影》的聲音設計如何？")
+
+    assert [citation.citation_id for citation in result.citations] == [
+        "pdf:sound-fallback:p5"
+    ]
+    assert "聲音美學" in result.answer_markdown
+    assert [passage.source_kind for passage in generator.calls[0][1]] == [
+        "pdf_page",
+        "pdf_page",
+    ]
 
 
 @pytest.mark.parametrize(
