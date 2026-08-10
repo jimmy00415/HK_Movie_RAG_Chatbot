@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import hk_movie_rag.kg_bundle as kg_bundle_module
 from hk_movie_rag.cli import main
 from hk_movie_rag.kg_bundle import (
     GRAPH_ARTIFACT_NAMES,
@@ -154,13 +156,14 @@ def test_verifier_rejects_tamper_noncanonical_manifest_and_uncontained_paths(
     result.aliases_path.write_bytes(result.aliases_path.read_bytes() + b" ")
     with pytest.raises(GraphBundleError, match="alias|artifact|canonical|SHA|size"):
         verify_graph_projection(result.manifest_path)
-    build_graph_projection(
+    result = build_graph_projection(
         source_root,
         rag_config,
         NORMALIZATION_POLICY,
         RECOMMENDATION_POLICY,
-        result.output_dir,
+        tmp_path / "restored-bundle",
     )
+    original = result.manifest_path.read_bytes()
 
     for bad_path in ("../kg_edges.jsonl", str((tmp_path / "outside.jsonl").resolve())):
         candidate = json.loads(original)
@@ -236,6 +239,219 @@ def test_verifier_rejects_missing_endpoint_even_when_manifest_is_rebound(tmp_pat
 
     with pytest.raises(GraphBundleError, match="endpoint|edge"):
         verify_graph_projection(result.manifest_path)
+
+
+@pytest.mark.parametrize("operation", ["verify", "bind"])
+def test_semantic_person_label_tamper_is_rejected_after_digest_rebinding(
+    tmp_path: Path, operation: str
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    entities = _jsonl(result.entities_path)
+    person = next(item for item in entities if item["canonical_key"] == "臺")
+    person["canonical_label"] = "台"
+    _rewrite_artifact_and_manifest(result, "kg_entities.jsonl", entities)
+
+    with pytest.raises(GraphBundleError, match="person|semantic|canonical"):
+        if operation == "verify":
+            verify_graph_projection(result.manifest_path)
+        else:
+            bind_graph_projection_authority(
+                result.manifest_path, tmp_path / "forged-authority.json"
+            )
+
+
+def test_semantic_alias_simplified_key_tamper_is_rejected_after_digest_rebinding(
+    tmp_path: Path,
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    aliases = _jsonl(result.aliases_path)
+    alias = next(item for item in aliases if item["source_label"] == "臺")
+    alias["simplified_query_key"] = "wrong"
+    _rewrite_artifact_and_manifest(result, "kg_aliases.jsonl", aliases)
+
+    with pytest.raises(GraphBundleError, match="alias|simplified|semantic"):
+        verify_graph_projection(result.manifest_path)
+
+
+@pytest.mark.parametrize("entity_type", ["movie", "genre"])
+def test_movie_and_genre_semantic_tamper_is_rejected_after_digest_rebinding(
+    tmp_path: Path, entity_type: str
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    entities = _jsonl(result.entities_path)
+    entity = next(item for item in entities if item["entity_type"] == entity_type)
+    entity["canonical_key"] = "wrong"
+    _rewrite_artifact_and_manifest(result, "kg_entities.jsonl", entities)
+
+    with pytest.raises(GraphBundleError, match=f"{entity_type}|semantic|canonical"):
+        verify_graph_projection(result.manifest_path)
+
+
+def test_rag_movie_set_digest_is_recomputed_from_movie_entities(tmp_path: Path) -> None:
+    result = _build_tiny_projection(tmp_path)
+    _rewrite_manifest(result.manifest_path, {"rag_movie_set_sha256": "b" * 64})
+
+    with pytest.raises(GraphBundleError, match="movie-set|movie set|RAG"):
+        verify_graph_projection(result.manifest_path)
+
+
+def test_manifest_policy_hashes_must_match_packaged_policy_bytes(tmp_path: Path) -> None:
+    result = _build_tiny_projection(tmp_path)
+    _rewrite_manifest(result.manifest_path, {"normalization_policy_sha256": "f" * 64})
+
+    with pytest.raises(GraphBundleError, match="normalization policy"):
+        verify_graph_projection(result.manifest_path)
+
+
+def test_build_hashes_and_parses_each_input_from_one_byte_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    input_paths = {
+        (source_root / "data/release/v1.2/release_manifest.json").resolve(),
+        (source_root / "data/release/v1.2/movies.parquet").resolve(),
+        rag_config.resolve(),
+        NORMALIZATION_POLICY.resolve(),
+        RECOMMENDATION_POLICY.resolve(),
+    }
+    calls: Counter[Path] = Counter()
+    original_read_bytes = Path.read_bytes
+
+    def counted_read_bytes(path: Path) -> bytes:
+        resolved = path.resolve()
+        if resolved in input_paths:
+            calls[resolved] += 1
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
+    build_graph_projection(
+        source_root,
+        rag_config,
+        NORMALIZATION_POLICY,
+        RECOMMENDATION_POLICY,
+        tmp_path / "snapshot-build",
+    )
+
+    assert calls == Counter({path: 1 for path in input_paths})
+
+
+def test_movies_parquet_parse_uses_the_exact_hashed_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    movies_path = (source_root / "data/release/v1.2/movies.parquet").resolve()
+    replacement_rows = tiny_movie_rows()
+    replacement_rows[0] = {**replacement_rows[0], "chinese_title": "惡意替換"}
+    replacement_bytes = _parquet_bytes(replacement_rows)
+    original_read_bytes = Path.read_bytes
+    replaced = False
+
+    def replace_after_snapshot(path: Path) -> bytes:
+        nonlocal replaced
+        content = original_read_bytes(path)
+        if path.resolve() == movies_path and not replaced:
+            replaced = True
+            movies_path.write_bytes(replacement_bytes)
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_snapshot)
+    result = build_graph_projection(
+        source_root,
+        rag_config,
+        NORMALIZATION_POLICY,
+        RECOMMENDATION_POLICY,
+        tmp_path / "snapshot-build",
+    )
+    movies = [item for item in _jsonl(result.entities_path) if item["entity_type"] == "movie"]
+
+    assert replaced is True
+    assert (
+        next(item for item in movies if item["entity_id"] == "movie:tiny-001")["canonical_label"]
+        == "龍門"
+    )
+
+
+def test_existing_output_directory_fails_without_partial_publication(tmp_path: Path) -> None:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    output = tmp_path / "existing-output"
+    output.mkdir()
+
+    with pytest.raises(GraphBundleError, match="output.*exists|already exists"):
+        build_graph_projection(
+            source_root,
+            rag_config,
+            NORMALIZATION_POLICY,
+            RECOMMENDATION_POLICY,
+            output,
+        )
+
+    assert list(output.iterdir()) == []
+    assert not any(path.name.startswith(".existing-output.staging-") for path in tmp_path.iterdir())
+
+
+def test_staging_is_removed_when_prepublication_verification_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    output = tmp_path / "unpublished-output"
+
+    def reject_staged_bundle(manifest_path: Path, **_: object) -> Any:
+        assert manifest_path.parent.name.startswith(".unpublished-output.staging-")
+        raise GraphBundleError("injected prepublication rejection")
+
+    monkeypatch.setattr(kg_bundle_module, "verify_graph_projection", reject_staged_bundle)
+    with pytest.raises(GraphBundleError, match="injected prepublication rejection"):
+        build_graph_projection(
+            source_root,
+            rag_config,
+            NORMALIZATION_POLICY,
+            RECOMMENDATION_POLICY,
+            output,
+        )
+
+    assert not output.exists()
+    assert not any(
+        path.name.startswith(".unpublished-output.staging-") for path in tmp_path.iterdir()
+    )
+
+
+def test_existing_artifact_symlink_never_modifies_external_target(tmp_path: Path) -> None:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    output = tmp_path / "symlink-output"
+    output.mkdir()
+    external = tmp_path / "external-sentinel.jsonl"
+    external.write_bytes(b"external-sentinel\n")
+    linked_artifact = output / "kg_entities.jsonl"
+    _symlink_or_hardlink(linked_artifact, external)
+
+    with pytest.raises(GraphBundleError, match="output.*exists|already exists|artifact"):
+        build_graph_projection(
+            source_root,
+            rag_config,
+            NORMALIZATION_POLICY,
+            RECOMMENDATION_POLICY,
+            output,
+        )
+
+    assert external.read_bytes() == b"external-sentinel\n"
+    assert linked_artifact.samefile(external)
+
+
+def test_authority_binding_atomically_replaces_symlink_without_following_it(
+    tmp_path: Path,
+) -> None:
+    result = _build_tiny_projection(tmp_path)
+    external = tmp_path / "external-authority-sentinel.json"
+    external.write_bytes(b"external-sentinel\n")
+    authority = tmp_path / "authority.json"
+    _symlink_or_hardlink(authority, external)
+
+    bind_graph_projection_authority(result.manifest_path, authority)
+
+    assert external.read_bytes() == b"external-sentinel\n"
+    assert authority.is_symlink() is False
+    assert authority.samefile(external) is False
+    assert authority.read_bytes() == result.manifest_bytes
 
 
 def test_source_policy_authority_and_cli_fail_closed(
@@ -415,6 +631,73 @@ def tiny_movie_rows() -> list[dict[str, str]]:
             "data_source": "fixture",
         },
     ]
+
+
+def _build_tiny_projection(tmp_path: Path) -> Any:
+    source_root, rag_config = write_tiny_authorized_release(tmp_path / "source")
+    return build_graph_projection(
+        source_root,
+        rag_config,
+        NORMALIZATION_POLICY,
+        RECOMMENDATION_POLICY,
+        tmp_path / "bundle",
+    )
+
+
+def _rewrite_artifact_and_manifest(
+    result: Any,
+    artifact_name: str,
+    records: list[dict[str, Any]],
+    *,
+    manifest_updates: dict[str, Any] | None = None,
+) -> None:
+    artifact_path = result.output_dir / artifact_name
+    artifact_bytes = b"".join(canonical_json_bytes(record) + b"\n" for record in records)
+    artifact_path.write_bytes(artifact_bytes)
+    manifest = json.loads(result.manifest_path.read_bytes())
+    artifact = next(item for item in manifest["artifacts"] if item["path"] == artifact_name)
+    artifact.update(
+        {
+            "row_count": len(records),
+            "sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+            "size_bytes": len(artifact_bytes),
+        }
+    )
+    if manifest_updates:
+        manifest.update(manifest_updates)
+    _write_rebound_manifest(result.manifest_path, manifest)
+
+
+def _rewrite_manifest(manifest_path: Path, updates: dict[str, Any]) -> None:
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest.update(updates)
+    _write_rebound_manifest(manifest_path, manifest)
+
+
+def _write_rebound_manifest(manifest_path: Path, manifest: dict[str, Any]) -> None:
+    digest_input = {key: value for key, value in manifest.items() if key != "projection_digest"}
+    manifest["projection_digest"] = sha256_hex(
+        "hk-movie-kg/projection/v1", canonical_json_bytes(digest_input)
+    )
+    manifest_path.write_bytes(canonical_json_bytes(manifest) + b"\n")
+
+
+def _parquet_bytes(rows: list[dict[str, str]]) -> bytes:
+    table = pa.Table.from_pylist(
+        rows, schema=pa.schema([(name, pa.string()) for name in MOVIE_FIELDS])
+    )
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
+
+
+def _symlink_or_hardlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        link.hardlink_to(target)
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:

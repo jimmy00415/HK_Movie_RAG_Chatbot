@@ -66,6 +66,22 @@ def test_normalization_policy_loads_runtime_bound_opencc_and_is_frozen() -> None
         policy.policy_id = "changed"  # type: ignore[misc]
 
 
+def test_policy_byte_loaders_match_path_loaders_without_filesystem_adapters() -> None:
+    from hk_movie_rag.kg_policy import (
+        load_graph_normalization_policy,
+        load_graph_normalization_policy_bytes,
+        load_graph_recommendation_policy,
+        load_graph_recommendation_policy_bytes,
+    )
+
+    assert load_graph_normalization_policy_bytes(
+        NORMALIZATION_BYTES
+    ) == load_graph_normalization_policy(ROOT / "config/kg/normalization.v1.json")
+    assert load_graph_recommendation_policy_bytes(
+        RECOMMENDATION_BYTES
+    ) == load_graph_recommendation_policy(ROOT / "config/kg/recommendation.v1.json")
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     (

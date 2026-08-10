@@ -22,8 +22,7 @@ _EQUIVALENCE_CONFIG = "hk2t"
 _SIMPLIFIED_QUERY_CONFIG = "hk2s"
 
 
-def _read_canonical_object(path: Path) -> Mapping[str, Any]:
-    raw = path.read_bytes()
+def _read_canonical_object_bytes(raw: bytes) -> Mapping[str, Any]:
     if raw.startswith(b"\xef\xbb\xbf"):
         raise ValueError("policy must be canonical UTF-8 without BOM")
     try:
@@ -44,7 +43,11 @@ def _require_fields(value: Mapping[str, Any], required: set[str], label: str) ->
 
 
 def load_graph_normalization_policy(path: Path) -> GraphNormalizationPolicy:
-    value = _read_canonical_object(path)
+    return load_graph_normalization_policy_bytes(path.read_bytes())
+
+
+def load_graph_normalization_policy_bytes(raw: bytes) -> GraphNormalizationPolicy:
+    value = _read_canonical_object_bytes(raw)
     _require_fields(
         value,
         {
@@ -127,7 +130,11 @@ def _component_items(
 
 
 def load_graph_recommendation_policy(path: Path) -> GraphRecommendationPolicy:
-    value = _read_canonical_object(path)
+    return load_graph_recommendation_policy_bytes(path.read_bytes())
+
+
+def load_graph_recommendation_policy_bytes(raw: bytes) -> GraphRecommendationPolicy:
+    value = _read_canonical_object_bytes(raw)
     _require_fields(
         value,
         {

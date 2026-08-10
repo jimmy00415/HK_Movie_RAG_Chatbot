@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 from jsonschema import Draft202012Validator
+from opencc import OpenCC
 
 from .kg_canonical import (
     alias_id,
@@ -28,15 +32,22 @@ from .kg_canonical import (
     edge_sort_key,
     entity_sort_key,
     evidence_set_sha256,
+    genre_entity_id,
+    normalize_query_key,
+    person_entity_id,
     rag_movie_set_sha256,
     sha256_hex,
 )
-from .kg_policy import load_graph_normalization_policy, load_graph_recommendation_policy
+from .kg_policy import (
+    load_graph_normalization_policy_bytes,
+    load_graph_recommendation_policy_bytes,
+)
 from .kg_projection import MOVIE_FIELDS, derive_graph_projection
 from .kg_types import (
     GraphAliasRecord,
     GraphEdgeRecord,
     GraphEntityRecord,
+    GraphNormalizationPolicy,
     GraphOccurrenceRecord,
 )
 from .rag_payload import build_rag_movie_record, rag_movie_payload_sha256
@@ -100,16 +111,24 @@ def build_graph_projection(
     output_dir: Path,
 ) -> GraphProjectionResult:
     """Build the exact four-file projection bundle from the five authorized inputs."""
+    output_path = output_dir.absolute()
+    if os.path.lexists(output_path):
+        raise GraphBundleError("projection output already exists")
     try:
         root = source_root.resolve(strict=True)
     except OSError as exc:
         raise GraphBundleError("source root is missing") from exc
     release_manifest_path = _contained_input(root, root / _RELEASE_MANIFEST_RELATIVE_PATH)
+    movies_path = _contained_input(root, root / _MOVIES_RELATIVE_PATH)
     release_manifest_bytes = release_manifest_path.read_bytes()
+    movies_bytes = movies_path.read_bytes()
+    rag_config_bytes = rag_config_path.read_bytes()
+    normalization_policy_bytes = normalization_policy_path.read_bytes()
+    recommendation_policy_bytes = recommendation_policy_path.read_bytes()
+
     release_manifest = _load_strict_object(release_manifest_bytes, "release manifest")
     release_manifest_sha256 = _sha256_bytes(release_manifest_bytes)
 
-    rag_config_bytes = rag_config_path.read_bytes()
     rag_config = _load_yaml_mapping(rag_config_bytes, "RAG config")
     rag_release_id = _required_text(rag_config, "rag_release_id")
     configured_parent = _required_sha256(rag_config, "parent_release_manifest_sha256")
@@ -121,22 +140,20 @@ def build_graph_projection(
     if release_version != "v1.2":
         raise GraphBundleError("release manifest version is not v1.2")
     movies_binding = _declared_movies_binding(release_manifest)
-    movies_path = _contained_input(root, root / _MOVIES_RELATIVE_PATH)
-    movies_bytes = movies_path.read_bytes()
     movies_sha256 = _sha256_bytes(movies_bytes)
     if len(movies_bytes) != _required_int(
         movies_binding, "size_bytes", minimum=0
     ) or movies_sha256 != _required_sha256(movies_binding, "sha256"):
         raise GraphBundleError("movies artifact size or SHA-256 mismatch")
-    rows = _read_movie_rows(movies_path)
+    rows = _read_movie_rows(movies_bytes)
     if len(rows) != _required_int(movies_binding, "row_count", minimum=1):
         raise GraphBundleError("movies artifact row count mismatch")
     expected_counts = _mapping(release_manifest, "expected_counts")
     if len(rows) != _required_int(expected_counts, "release_movies", minimum=1):
         raise GraphBundleError("release manifest movie count mismatch")
 
-    normalization_policy = load_graph_normalization_policy(normalization_policy_path)
-    load_graph_recommendation_policy(recommendation_policy_path)
+    normalization_policy = load_graph_normalization_policy_bytes(normalization_policy_bytes)
+    load_graph_recommendation_policy_bytes(recommendation_policy_bytes)
     records = derive_graph_projection(
         rows,
         projection_id=normalization_policy.projection_id,
@@ -181,8 +198,8 @@ def build_graph_projection(
         "movies_artifact_sha256": movies_sha256,
         "rag_config_sha256": _sha256_bytes(rag_config_bytes),
         "rag_movie_set_sha256": rag_movie_set_sha256(movie_payloads),
-        "normalization_policy_sha256": _sha256_bytes(normalization_policy_path.read_bytes()),
-        "recommendation_policy_sha256": _sha256_bytes(recommendation_policy_path.read_bytes()),
+        "normalization_policy_sha256": _sha256_bytes(normalization_policy_bytes),
+        "recommendation_policy_sha256": _sha256_bytes(recommendation_policy_bytes),
         "expected_counts": counts,
         "artifacts": artifacts,
     }
@@ -191,18 +208,33 @@ def build_graph_projection(
     _validate_schema(manifest, "kg_projection_manifest.schema.json", "projection manifest")
     manifest_bytes = canonical_json_bytes(manifest) + b"\n"
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for name, content in artifact_bytes.items():
-        (output_dir / name).write_bytes(content)
-    manifest_path = output_dir / "kg_projection_manifest.json"
-    manifest_path.write_bytes(manifest_bytes)
-    verified = verify_graph_projection(manifest_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_path = Path(
+        tempfile.mkdtemp(prefix=f".{output_path.name}.staging-", dir=output_path.parent)
+    )
+    try:
+        for name, content in artifact_bytes.items():
+            with (staging_path / name).open("xb") as stream:
+                stream.write(content)
+        staging_manifest_path = staging_path / "kg_projection_manifest.json"
+        with staging_manifest_path.open("xb") as stream:
+            stream.write(manifest_bytes)
+        verified = verify_graph_projection(staging_manifest_path)
+        try:
+            os.rename(staging_path, output_path)
+        except OSError as exc:
+            raise GraphBundleError("projection output publication failed closed") from exc
+    finally:
+        if staging_path.exists():
+            shutil.rmtree(staging_path)
+
+    manifest_path = output_path / "kg_projection_manifest.json"
     return GraphProjectionResult(
-        output_dir=output_dir,
+        output_dir=output_path,
         manifest_path=manifest_path,
-        entities_path=verified.entities_path,
-        aliases_path=verified.aliases_path,
-        edges_path=verified.edges_path,
+        entities_path=output_path / "kg_entities.jsonl",
+        aliases_path=output_path / "kg_aliases.jsonl",
+        edges_path=output_path / "kg_edges.jsonl",
         projection_id=verified.projection_id,
         rag_release_id=verified.rag_release_id,
         projection_digest=verified.projection_digest,
@@ -281,7 +313,22 @@ def verify_graph_projection(
 
     projection_id = _required_text(manifest, "projection_id")
     rag_release_id = _required_text(manifest, "rag_release_id")
-    _verify_record_bindings(entities, aliases, edges, projection_id, rag_release_id)
+    normalization_policy = _verify_packaged_policy_bindings(manifest)
+    _verify_record_bindings(
+        entities,
+        aliases,
+        edges,
+        projection_id,
+        rag_release_id,
+        normalization_policy,
+    )
+    movie_payloads = [
+        (cast(str, entity.payload["movie_id"]), cast(str, entity.movie_payload_sha256))
+        for entity in entities
+        if entity.entity_type == "movie"
+    ]
+    if _required_sha256(manifest, "rag_movie_set_sha256") != rag_movie_set_sha256(movie_payloads):
+        raise GraphBundleError("RAG movie-set digest does not match movie entities")
     observed_counts = _projection_counts(entities, aliases, edges)
     if observed_counts != _mapping(manifest, "expected_counts"):
         raise GraphBundleError("projection record counts do not match the manifest")
@@ -331,7 +378,46 @@ def bind_graph_projection_authority(
             raise GraphBundleError("projection authority drift")
         return
     authority_path.parent.mkdir(parents=True, exist_ok=True)
-    authority_path.write_bytes(verified.manifest_bytes)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{authority_path.name}.binding-", dir=authority_path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(verified.manifest_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, authority_path)
+    except OSError as exc:
+        raise GraphBundleError("projection authority publication failed closed") from exc
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _verify_packaged_policy_bindings(
+    manifest: Mapping[str, object],
+) -> GraphNormalizationPolicy:
+    normalization_bytes = (
+        files("hk_movie_rag.policies").joinpath("kg_normalization_v1.json").read_bytes()
+    )
+    recommendation_bytes = (
+        files("hk_movie_rag.policies").joinpath("kg_recommendation_v1.json").read_bytes()
+    )
+    if _required_sha256(manifest, "normalization_policy_sha256") != _sha256_bytes(
+        normalization_bytes
+    ):
+        raise GraphBundleError("normalization policy hash does not match packaged authority")
+    if _required_sha256(manifest, "recommendation_policy_sha256") != _sha256_bytes(
+        recommendation_bytes
+    ):
+        raise GraphBundleError("recommendation policy hash does not match packaged authority")
+    try:
+        normalization_policy = load_graph_normalization_policy_bytes(normalization_bytes)
+        load_graph_recommendation_policy_bytes(recommendation_bytes)
+    except (TypeError, ValueError) as exc:
+        raise GraphBundleError("packaged graph policy is invalid") from exc
+    return normalization_policy
 
 
 def _verify_record_bindings(
@@ -340,6 +426,7 @@ def _verify_record_bindings(
     edges: Sequence[GraphEdgeRecord],
     projection_id: str,
     rag_release_id: str,
+    normalization_policy: GraphNormalizationPolicy,
 ) -> None:
     entity_by_id: dict[str, GraphEntityRecord] = {}
     for entity in entities:
@@ -349,17 +436,45 @@ def _verify_record_bindings(
 
     occurrences_by_entity: dict[str, list[GraphOccurrenceRecord]] = defaultdict(list)
     occurrence_keys_by_entity: dict[str, set[tuple[str, str, int, str]]] = defaultdict(set)
+    aliases_by_entity: dict[str, list[GraphAliasRecord]] = defaultdict(list)
+    movie_ids = {
+        cast(str, entity.payload["movie_id"])
+        for entity in entities
+        if entity.entity_type == "movie"
+    }
+    simplified_converter = OpenCC(normalization_policy.simplified_query_config)
     seen_alias_ids: set[str] = set()
     for alias in aliases:
+        bound_entity = entity_by_id.get(alias.entity_id)
         if (
             alias.projection_id != projection_id
-            or alias.entity_id not in entity_by_id
+            or bound_entity is None
             or alias.alias_id in seen_alias_ids
             or alias.alias_id != alias_id(projection_id, alias.entity_id, alias.source_label)
             or alias.evidence_set_sha256 != evidence_set_sha256(alias.source_occurrences)
+            or alias.simplified_query_key
+            != normalize_query_key(simplified_converter.convert(alias.source_label))
+            or any(
+                occurrence.source_movie_id not in movie_ids
+                for occurrence in alias.source_occurrences
+            )
         ):
-            raise GraphBundleError("alias identity, endpoint, or evidence is invalid")
+            raise GraphBundleError(
+                "alias identity, endpoint, evidence, or simplified semantics are invalid"
+            )
+        if bound_entity is None:
+            raise AssertionError("alias endpoint validation did not fail closed")
+        allowed_fields = (
+            {"chinese_title", "english_title"}
+            if bound_entity.entity_type == "movie"
+            else {"director", "screenwriter", "cast"}
+            if bound_entity.entity_type == "person"
+            else {"genre"}
+        )
+        if not set(alias.source_fields).issubset(allowed_fields):
+            raise GraphBundleError("alias source-field semantics are invalid")
         seen_alias_ids.add(alias.alias_id)
+        aliases_by_entity[alias.entity_id].append(alias)
         occurrences_by_entity[alias.entity_id].extend(alias.source_occurrences)
         occurrence_keys_by_entity[alias.entity_id].update(
             (
@@ -379,6 +494,8 @@ def _verify_record_bindings(
             labels = {item.source_label for item in occurrences}
             if entity.canonical_label not in labels:
                 raise GraphBundleError("entity canonical label is absent from source evidence")
+
+    _verify_entity_semantics(entities, aliases_by_entity, normalization_policy)
 
     seen_edge_ids: set[str] = set()
     for edge in edges:
@@ -414,10 +531,15 @@ def _verify_record_bindings(
         related_entity_id = (
             edge.subject_entity_id if edge.predicate == "ACTED_IN" else edge.object_entity_id
         )
+        expected_movie_entity_id = f"movie:{edge.source_movie_id}"
+        bound_movie_entity_id = (
+            edge.object_entity_id if edge.predicate == "ACTED_IN" else edge.subject_entity_id
+        )
         evidence_keys = occurrence_keys_by_entity[related_entity_id]
         if (
             edge.edge_id != expected_id
             or edge.edge_payload_sha256 != expected_payload
+            or bound_movie_entity_id != expected_movie_entity_id
             or any(
                 (
                     edge.source_movie_id,
@@ -431,6 +553,71 @@ def _verify_record_bindings(
         ):
             raise GraphBundleError("edge identity or occurrence evidence is invalid")
         seen_edge_ids.add(edge.edge_id)
+
+
+def _verify_entity_semantics(
+    entities: Sequence[GraphEntityRecord],
+    aliases_by_entity: Mapping[str, Sequence[GraphAliasRecord]],
+    normalization_policy: GraphNormalizationPolicy,
+) -> None:
+    equivalence_converter = OpenCC(normalization_policy.equivalence_config)
+    for entity in entities:
+        entity_aliases = aliases_by_entity.get(entity.entity_id, ())
+        if not entity_aliases:
+            raise GraphBundleError(f"{entity.entity_type} semantic aliases are missing")
+        if entity.projection_id != normalization_policy.projection_id:
+            raise GraphBundleError("entity semantic projection policy binding is invalid")
+
+        if entity.entity_type == "movie":
+            movie_id = cast(str, entity.payload["movie_id"])
+            occurrences = [
+                occurrence for alias in entity_aliases for occurrence in alias.source_occurrences
+            ]
+            if any(occurrence.source_movie_id != movie_id for occurrence in occurrences):
+                raise GraphBundleError("movie semantic alias source binding is invalid")
+            chinese_titles = [
+                occurrence.source_label
+                for occurrence in occurrences
+                if occurrence.source_field == "chinese_title"
+            ]
+            if len(chinese_titles) != 1:
+                raise GraphBundleError("movie semantic Chinese-title authority is invalid")
+            canonical_label = chinese_titles[0]
+            if (
+                entity.entity_id != f"movie:{movie_id}"
+                or entity.canonical_label != canonical_label
+                or entity.canonical_key != normalize_query_key(canonical_label)
+            ):
+                raise GraphBundleError("movie semantic canonical identity is invalid")
+            continue
+
+        labels = {alias.source_label for alias in entity_aliases}
+        if entity.entity_type == "genre":
+            if len(labels) != 1:
+                raise GraphBundleError("genre semantic label authority is ambiguous")
+            canonical_label = next(iter(labels))
+            if (
+                entity.entity_id != genre_entity_id(canonical_label)
+                or entity.canonical_label != canonical_label
+                or entity.canonical_key != normalize_query_key(canonical_label)
+            ):
+                raise GraphBundleError("genre semantic canonical identity is invalid")
+            continue
+
+        equivalence_keys = {
+            normalize_query_key(equivalence_converter.convert(label)) for label in labels
+        }
+        if len(equivalence_keys) != 1:
+            raise GraphBundleError("person semantic equivalence keys conflict")
+        equivalence_key = next(iter(equivalence_keys))
+        preferred = [label for label in labels if label == equivalence_key]
+        canonical_label = min(preferred or labels, key=lambda item: item.encode("utf-8"))
+        if (
+            entity.entity_id != person_entity_id(equivalence_key)
+            or entity.canonical_key != equivalence_key
+            or entity.canonical_label != canonical_label
+        ):
+            raise GraphBundleError("person semantic canonical identity is invalid")
 
 
 def _projection_counts(
@@ -471,9 +658,9 @@ def _projection_counts(
     }
 
 
-def _read_movie_rows(path: Path) -> list[dict[str, object]]:
+def _read_movie_rows(content: bytes) -> list[dict[str, object]]:
     try:
-        table = pq.read_table(path)
+        table = pq.read_table(pa.BufferReader(content))
     except Exception as exc:
         raise GraphBundleError("movies artifact is not readable Parquet") from exc
     expected_schema = pa.schema([(name, pa.string()) for name in MOVIE_FIELDS])
