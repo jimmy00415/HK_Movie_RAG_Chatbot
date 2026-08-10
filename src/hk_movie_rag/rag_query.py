@@ -897,11 +897,74 @@ class QueryService:
                 movies=self._authoritative_movie_cards(evidence),
             )
 
-        retrieval_target_movie_ids = (
-            bounded_analysis_plan.movie_ids
-            if bounded_analysis_plan is not None
-            else target_movie_ids
-        )
+        if bounded_analysis_plan is not None:
+            bounded_bindings = _validated_bounded_analysis_bindings(
+                bounded_analysis_plan
+            )
+            bounded_evidence_items: list[EvidencePassage] = []
+            for movie_id, passage_id, _excerpt_terms in bounded_bindings:
+                movie_records = self.repository.search(
+                    self.release_id,
+                    query_embedding,
+                    limit=_MAX_PASSAGES,
+                    question=normalized,
+                    embedding_model=embedding_model,
+                    embedding_dimension=embedding_dimension,
+                    target_movie_ids=(movie_id,),
+                )
+                movie_evidence = _ordered_unique_evidence(
+                    normalized,
+                    movie_records,
+                    distance_cutoff=None,
+                )
+                if any(
+                    passage.movie_id != movie_id for passage in movie_evidence
+                ):
+                    raise GroundingError(
+                        "bounded analysis search returned an unrelated movie"
+                    )
+                selected = tuple(
+                    passage
+                    for passage in movie_evidence
+                    if passage.passage_id == passage_id
+                    and passage.movie_id == movie_id
+                )
+                if len(selected) != 1:
+                    return ChatAnswer(
+                        answer_markdown=_UNSUPPORTED_BROAD_ANALYSIS,
+                        citations=(),
+                        movies=(),
+                    )
+                bounded_evidence_items.append(selected[0])
+            bounded_evidence = _selected_bounded_analysis_evidence(
+                tuple(bounded_evidence_items), bounded_analysis_plan
+            )
+            if not bounded_evidence:
+                return ChatAnswer(
+                    answer_markdown=_UNSUPPORTED_BROAD_ANALYSIS,
+                    citations=(),
+                    movies=(),
+                )
+            citation_ids = tuple(
+                passage.passage_id for passage in bounded_evidence
+            )
+            citations = _build_citations(
+                citation_ids,
+                bounded_evidence,
+                excerpt_terms_by_id={
+                    passage_id: excerpt_terms
+                    for _, passage_id, excerpt_terms in bounded_bindings
+                },
+            )
+            return ChatAnswer(
+                answer_markdown=_bounded_analysis_markdown(
+                    bounded_analysis_plan, bounded_evidence
+                ),
+                citations=citations,
+                movies=self._authoritative_movie_cards(bounded_evidence),
+            )
+
+        retrieval_target_movie_ids = target_movie_ids
         records = self.repository.search(
             self.release_id,
             query_embedding,
@@ -920,39 +983,6 @@ class QueryService:
                 else self.relevance_policy.distance_cutoff
             ),
         )
-        if bounded_analysis_plan is not None:
-            bounded_evidence = _selected_bounded_analysis_evidence(
-                evidence, bounded_analysis_plan
-            )
-            if not bounded_evidence:
-                return ChatAnswer(
-                    answer_markdown=_UNSUPPORTED_BROAD_ANALYSIS,
-                    citations=(),
-                    movies=(),
-                )
-            citation_ids = tuple(
-                passage.passage_id for passage in bounded_evidence
-            )
-            citations = _build_citations(
-                citation_ids,
-                bounded_evidence,
-                excerpt_terms_by_id=dict(
-                    zip(
-                        bounded_analysis_plan.passage_ids,
-                        bounded_analysis_plan.excerpt_terms,
-                        strict=True,
-                    )
-                ),
-            )
-            return ChatAnswer(
-                answer_markdown=_bounded_analysis_markdown(
-                    bounded_analysis_plan, bounded_evidence
-                ),
-                citations=citations,
-                movies=self._authoritative_movie_cards(
-                    bounded_evidence
-                ),
-            )
         if target_movie_ids and any(
             passage.movie_id not in target_movie_ids for passage in evidence
         ):
@@ -1345,9 +1375,9 @@ def _ordered_unique_evidence(
     return tuple(unique)
 
 
-def _selected_bounded_analysis_evidence(
-    evidence: Sequence[EvidencePassage], plan: BoundedAnalysisPlan
-) -> tuple[EvidencePassage, ...]:
+def _validated_bounded_analysis_bindings(
+    plan: BoundedAnalysisPlan,
+) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
     if (
         not plan.movie_ids
         or len(plan.movie_ids) != len(plan.passage_ids)
@@ -1361,11 +1391,25 @@ def _selected_bounded_analysis_evidence(
         )
     ):
         raise GroundingError("bounded analysis plan is invalid")
+    return tuple(
+        zip(
+            plan.movie_ids,
+            plan.passage_ids,
+            plan.excerpt_terms,
+            strict=True,
+        )
+    )
+
+
+def _selected_bounded_analysis_evidence(
+    evidence: Sequence[EvidencePassage], plan: BoundedAnalysisPlan
+) -> tuple[EvidencePassage, ...]:
+    bindings = _validated_bounded_analysis_bindings(plan)
     if any(passage.movie_id not in plan.movie_ids for passage in evidence):
         raise GroundingError("bounded analysis search returned an unrelated movie")
     by_passage_id = {passage.passage_id: passage for passage in evidence}
     selected: list[EvidencePassage] = []
-    for movie_id, passage_id in zip(plan.movie_ids, plan.passage_ids, strict=True):
+    for movie_id, passage_id, _excerpt_terms in bindings:
         passage = by_passage_id.get(passage_id)
         if passage is None:
             return ()
@@ -1378,6 +1422,7 @@ def _selected_bounded_analysis_evidence(
 def _bounded_analysis_markdown(
     plan: BoundedAnalysisPlan, evidence: Sequence[EvidencePassage]
 ) -> str:
+    bindings = _validated_bounded_analysis_bindings(plan)
     if (
         len(evidence) != len(plan.passage_ids)
         or not plan.scope_note.strip()
@@ -1388,8 +1433,8 @@ def _bounded_analysis_markdown(
         raise GroundingError("bounded analysis evidence is incomplete")
     summary_citations = "".join(f"[{passage_id}]" for passage_id in plan.passage_ids)
     lines = [plan.scope_note, f"{plan.answer_summary} {summary_citations}"]
-    for passage, passage_id, excerpt_terms in zip(
-        evidence, plan.passage_ids, plan.excerpt_terms, strict=True
+    for passage, (_movie_id, passage_id, excerpt_terms) in zip(
+        evidence, bindings, strict=True
     ):
         title = _recommendation_evidence_title(passage)
         excerpt = _relevant_excerpt(passage.body, excerpt_terms)

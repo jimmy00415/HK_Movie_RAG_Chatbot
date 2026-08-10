@@ -29,6 +29,7 @@ from hk_movie_rag.rag_query import (
     _relevant_excerpt,
     _selected_deep_recommendation_evidence,
     _selected_recommendation_evidence,
+    _validated_bounded_analysis_bindings,
     _validated_selected_pdf_citation_ids,
 )
 from hk_movie_rag.relevance import has_strong_out_of_domain_signal, load_general_relevance_policy
@@ -490,6 +491,16 @@ def test_broad_unobservable_analysis_returns_stable_capability_boundary(
             ("pdf:aces-go-places-deep-analysis-v1:p1",),
             ("剪輯節奏明快", "每四至五分鐘", "肢體衝突", "交通工具特技"),
         ),
+        (
+            "根據提供的深度分析，這些電影如何運用空間、動作與聲音？",
+            ("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001"),
+            (
+                "pdf:drunken-master-deep-analysis-v1:p1",
+                "pdf:aces-go-places-deep-analysis-v1:p1",
+                "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1",
+            ),
+            ("有限", "長鏡頭", "都市空間", "公屋", "聲音"),
+        ),
     ),
 )
 def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
@@ -532,6 +543,17 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
             poster_available=True,
             genre="動作 / 喜劇",
         ),
+        _passage(
+            "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1",
+            "1987_FGBR_001",
+            chinese_title="富貴逼人",
+            english_title="It's a Mad, Mad, Mad World",
+            passage_kind="pdf",
+            page_number=1,
+            source_filename="S級港片-富貴逼人.pdf",
+            poster_available=True,
+            genre="喜劇 / 家庭 / 奇幻",
+        ),
     ]
     passages[0]["body"] = "醉拳以功夫武打、長鏡頭與動作笑點形成諧趣。"
     passages[1]["body"] = (
@@ -541,6 +563,9 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
     passages[2]["body"] = (
         "最佳拍檔把中環商場、海底隧道與貨櫃場組織為超現實的遊樂場式鬥智舞台；"
         "影片剪輯節奏明快，幾乎每四至五分鐘安排一次肢體衝突或交通工具特技。"
+    )
+    passages[3]["body"] = (
+        "富貴逼人以固定機位呈現公屋單位的狹窄格局，家庭碰撞依賴空間的擠迫感。"
     )
     service, repository, embedder, generator = _service(passages, "unused", ())
 
@@ -557,7 +582,9 @@ def test_bounded_analysis_uses_exact_pdf_passages_without_vertex_generalization(
     if question == "香港電影裡的師徒關係如何表現？":
         assert "訓練" in result.citations[0].excerpt
         assert "師徒關係" in result.citations[0].excerpt
-    assert repository.calls[0]["target_movie_ids"] == expected_movie_ids
+    assert tuple(call["target_movie_ids"] for call in repository.calls) == tuple(
+        (movie_id,) for movie_id in expected_movie_ids
+    )
     assert repository.poster_batch_calls == [(RELEASE_ID, expected_movie_ids)]
     assert len(embedder.calls) == 1
     assert generator.calls == []
@@ -609,6 +636,19 @@ def test_bounded_analysis_rejects_unknown_citation_tokens_inside_pdf_excerpt() -
 
     with pytest.raises(GroundingError, match="bounded analysis excerpt"):
         _bounded_analysis_markdown(plan, evidence)
+
+
+def test_bounded_analysis_validates_plan_before_strict_binding() -> None:
+    plan = retrieval.BoundedAnalysisPlan(
+        movie_ids=("1978_ZQ_001", "1982_ZJPD_001"),
+        passage_ids=("pdf:drunken-master-deep-analysis-v1:p1",),
+        scope_note="只限受控文档。",
+        answer_summary="受控摘要。",
+        excerpt_terms=(("长镜头",),),
+    )
+
+    with pytest.raises(GroundingError, match="bounded analysis plan is invalid"):
+        _validated_bounded_analysis_bindings(plan)
 
 
 def test_relevant_excerpt_preserves_offsets_for_unicode_expansion() -> None:

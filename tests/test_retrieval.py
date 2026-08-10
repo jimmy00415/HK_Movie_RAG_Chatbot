@@ -118,6 +118,22 @@ def test_unobservable_broad_analysis_is_classified_before_vector_search(
             ("剪輯節奏明快", "每四至五分鐘", "肢體衝突", "交通工具特技"),
             (("節奏明快", "每四至五分鐘"),),
         ),
+        (
+            "根據提供的深度分析，這些電影如何運用空間、動作與聲音？",
+            ("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001"),
+            (
+                "pdf:drunken-master-deep-analysis-v1:p1",
+                "pdf:aces-go-places-deep-analysis-v1:p1",
+                "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1",
+            ),
+            ("有限", "不能外推"),
+            ("長鏡頭", "都市空間", "公屋", "聲音"),
+            (
+                ("長鏡頭", "笑點"),
+                ("中環商場", "海底隧道", "貨櫃場"),
+                ("公屋單位", "狹窄格局", "空間的擠迫感"),
+            ),
+        ),
     ),
 )
 def test_bounded_analysis_plans_pin_immutable_pdf_authority(
@@ -147,6 +163,7 @@ def test_bounded_analysis_plans_pin_immutable_pdf_authority(
         "香港電影裡的師徒關係如何表現？",
         "港產片如何呈現都市空間？",
         "想看節奏明快的香港動作片",
+        "根據提供的深度分析，這些電影如何運用空間、動作與聲音？",
     ),
 )
 def test_bounded_scope_describes_answer_evidence_not_corpus_inventory(

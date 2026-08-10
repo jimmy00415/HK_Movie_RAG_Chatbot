@@ -472,6 +472,7 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
     drunken_p1 = "pdf:drunken-master-deep-analysis-v1:p1"
     drunken_p2 = "pdf:drunken-master-deep-analysis-v1:p2"
     aces_p1 = "pdf:aces-go-places-deep-analysis-v1:p1"
+    fgbr_p1 = "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p1"
 
     if signature == "香港動作喜劇有什麼代表特色":
         return BoundedAnalysisPlan(
@@ -544,6 +545,25 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
                 "或交通工具特技，因而是目前證據範圍內可靠的節奏型動作片推薦。"
             ),
             excerpt_terms=(("節奏明快", "每四至五分鐘"),),
+        )
+    if signature == "根據提供的深度分析這些電影如何運用空間動作與聲音":
+        return BoundedAnalysisPlan(
+            movie_ids=("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001"),
+            passage_ids=(drunken_p1, aces_p1, fgbr_p1),
+            scope_note=(
+                "以下只基於《醉拳》《最佳拍檔》《富貴逼人》三份有限的深度文檔，"
+                "不能外推到其他香港電影。"
+            ),
+            answer_summary=(
+                "這些分析顯示：《醉拳》以長鏡頭呈現招式與打鬥空間，"
+                "《最佳拍檔》以多機位動作連接都市空間，《富貴逼人》以固定機位"
+                "凸顯公屋的狹窄關係；這三頁證據不足以完整比較聲音設計。"
+            ),
+            excerpt_terms=(
+                ("長鏡頭", "笑點"),
+                ("中環商場", "海底隧道", "貨櫃場"),
+                ("公屋單位", "狹窄格局", "空間的擠迫感"),
+            ),
         )
     return None
 
