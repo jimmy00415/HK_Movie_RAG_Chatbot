@@ -18,6 +18,50 @@ def test_published_schemas_are_valid_draft_2020_12() -> None:
         Draft202012Validator.check_schema(_load_schema(path.name))
 
 
+def test_rag_manifest_schema_1_1_keeps_exact_two_document_contract() -> None:
+    """Breaks if publishing 1.2 silently weakens historical 1.1 validation."""
+    schema = _load_schema("rag_release_manifest.schema.json")
+    assert schema["properties"]["schema_version"] == {"const": "1.1"}
+    assert schema["properties"]["documents"]["minItems"] == 2
+    assert schema["properties"]["documents"]["maxItems"] == 2
+
+
+def test_rag_manifest_schema_1_2_accepts_any_positive_document_count() -> None:
+    """Breaks if reusable releases remain frozen to the legacy two-document shape."""
+    validator = _validator(_load_schema("rag_release_manifest_v1_2.schema.json"))
+    for count in (1, 3):
+        manifest = _valid_rag_manifest_v1_2()
+        manifest["documents"] = [
+            {**manifest["documents"][0], "document_id": f"doc-{index}", "source_filename": f"doc-{index}.pdf", "source_sha256": f"{index + 1:064x}"}
+            for index in range(count)
+        ]
+        manifest["counts"]["documents"] = count
+        manifest["counts"]["pdf_passages"] = count
+        validator.validate(manifest)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda value: value["documents"][0].update({"rights_status": "public"}), "rights"),
+        (lambda value: value["documents"][0].update({"quality_status": "draft"}), "quality"),
+        (lambda value: value.pop("relevance_policy_sha256"), "relevance hash"),
+        (lambda value: value.pop("poster_authority_sha256"), "poster hash"),
+        (lambda value: value.update({"text_extraction_profile": "unknown"}), "extraction profile"),
+        (lambda value: value.update({"document_embedding_profile": "unknown"}), "embedding profile"),
+    ],
+)
+def test_rag_manifest_schema_1_2_rejects_untrusted_contract_values(
+    mutation: object, message: str
+) -> None:
+    """Breaks if ungoverned policy, profile, rights, or quality values validate."""
+    manifest = _valid_rag_manifest_v1_2()
+    mutation(manifest)
+
+    with pytest.raises(ValidationError):
+        _validator(_load_schema("rag_release_manifest_v1_2.schema.json")).validate(manifest)
+
+
 @pytest.mark.parametrize(
     "required_field",
     ["identity_confidence", "source_url", "created_at", "reviewed_at"],
@@ -313,6 +357,67 @@ def _valid_release_manifest() -> dict[str, object]:
                 "size_bytes": 1,
                 "sha256": "e" * 64,
                 "row_count": 4658,
+            }
+        ],
+    }
+
+
+def _valid_rag_manifest_v1_2() -> dict[str, object]:
+    return {
+        "schema_version": "1.2",
+        "rag_release_id": "vtest-demo-r2",
+        "parent_release_manifest_sha256": "a" * 64,
+        "bundle": {"filename": "rag_bundle.jsonl", "sha256": "b" * 64, "size_bytes": 1},
+        "counts": {
+            "movies": 1,
+            "facet_count": 1,
+            "tier_s_count": 0,
+            "tier_a_count": 0,
+            "tier_b_count": 1,
+            "pilot_count": 0,
+            "poster_rows": 1,
+            "primary_poster_rows": 1,
+            "approved_poster_objects": 0,
+            "unavailable_poster_rows": 1,
+            "derived_poster_bytes": 0,
+            "metadata_passages": 1,
+            "documents": 1,
+            "pdf_passages": 1,
+        },
+        "facet_artifacts": {
+            "movie_tiers": {"relative_path": "movie_tiers.parquet", "sha256": "c" * 64, "row_count": 1},
+            "pilot_movies": {"relative_path": "pilot_movies.parquet", "sha256": "d" * 64, "row_count": 0},
+        },
+        "poster_derivation": {
+            "derived_is_primary": True,
+            "mode": "one_state_row_per_movie",
+            "source_is_primary_field": "source_is_primary",
+            "derived_object_key_template": "assets/posters/derived/{movie_id}.webp",
+            "derived_mime_type": "image/webp",
+            "unavailable_identity": "absent",
+            "expected_approved_poster_objects": 0,
+            "expected_unavailable_poster_rows": 1,
+            "derived_inventory_sha256": "e" * 64,
+        },
+        "models": {
+            "embedding_model": "gemini-embedding-2",
+            "embedding_dimension": 768,
+            "generation_model": "gemini-3.5-flash-lite",
+        },
+        "text_extraction_profile": "cjk-layout-v1",
+        "document_embedding_profile": "vertex-title-text-v1",
+        "relevance_policy_sha256": "f" * 64,
+        "poster_authority_sha256": "1" * 64,
+        "access_mode": "restricted_demo",
+        "documents": [
+            {
+                "movie_id": "movie-1",
+                "document_id": "doc-1",
+                "source_filename": "doc-1.pdf",
+                "source_sha256": "2" * 64,
+                "rights_status": "restricted",
+                "quality_status": "manual_approved",
+                "page_count": 1,
             }
         ],
     }

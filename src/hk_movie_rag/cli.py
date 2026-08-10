@@ -97,6 +97,7 @@ def main() -> None:
     verify_parser.add_argument("path", type=Path)
     rag_build_parser = subparsers.add_parser("build-rag-bundle")
     rag_build_parser.add_argument("--source-root", required=True, type=Path)
+    rag_build_parser.add_argument("--document-source-root", type=Path)
     rag_build_parser.add_argument("--config", required=True, type=Path)
     rag_build_parser.add_argument("--output", required=True, type=Path)
     rag_verify_parser = subparsers.add_parser("verify-rag-bundle")
@@ -157,7 +158,19 @@ def main() -> None:
         return
     if args.command == "build-rag-bundle":
         try:
-            rag_build_result = build_rag_bundle(args.source_root, args.config, args.output)
+            document_source_root = (
+                args.source_root
+                if args.document_source_root is None
+                else args.document_source_root
+            ).resolve()
+            if not document_source_root.is_dir():
+                raise RagBundleError("document source root must resolve to a directory")
+            rag_build_result = build_rag_bundle(
+                args.source_root,
+                args.config,
+                args.output,
+                document_source_root=document_source_root,
+            )
         except (OSError, RagBundleError) as exc:
             parser.error(str(exc))
         print(

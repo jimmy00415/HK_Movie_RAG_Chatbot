@@ -25,7 +25,7 @@ from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag
 class RagSource:
     root: Path
     config: Path
-    pdf_paths: tuple[Path, Path]
+    pdf_paths: tuple[Path, ...]
 
 
 @pytest.fixture
@@ -527,6 +527,18 @@ def test_packaged_rag_manifest_schema_matches_repository_schema() -> None:
     assert packaged == repository
 
 
+def test_packaged_rag_manifest_v1_2_schema_matches_repository_schema() -> None:
+    """Breaks if an installed wheel cannot verify the reusable manifest contract."""
+    packaged = files("hk_movie_rag").joinpath(
+        "schemas", "rag_release_manifest_v1_2.schema.json"
+    ).read_text(encoding="utf-8")
+    repository = (
+        Path(__file__).resolve().parents[1]
+        / "schemas/rag_release_manifest_v1_2.schema.json"
+    ).read_text(encoding="utf-8")
+    assert packaged == repository
+
+
 def test_bundle_rejects_changed_pdf_before_extraction(
     rag_source: RagSource, tmp_path: Path
 ) -> None:
@@ -539,6 +551,239 @@ def test_bundle_never_discovers_a_third_pdf(rag_source: RagSource, tmp_path: Pat
     (rag_source.root / "undeclared.pdf").write_bytes(rag_source.pdf_paths[0].read_bytes())
     result = build_rag_bundle(rag_source.root, rag_source.config, tmp_path / "out")
     assert result.document_count == 2
+
+
+def test_schema_1_2_builds_positive_dynamic_document_contract(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if schema 1.2 remains hard-coded to two documents or omits release identity."""
+    document_root = _configure_v12(rag_source, document_count=1)
+
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    verified = verify_rag_bundle(result.manifest_path)
+
+    assert result.document_count == 1
+    assert result.pdf_passage_count == 1
+    assert verified.contract.counts.documents == 1
+    assert verified.contract.counts.pdf_passages == 1
+    assert verified.contract.expected_embeddings == 4
+    assert verified.contract.manifest_sha256 == _sha256(result.manifest_path)
+    assert verified.contract.bundle_sha256 == result.bundle_sha256
+    assert verified.contract.text_extraction_profile == "cjk-layout-v1"
+    assert verified.contract.document_embedding_profile == "vertex-title-text-v1"
+    assert verified.contract.relevance_policy_sha256 == "a" * 64
+    assert verified.contract.poster_authority_sha256 == "b" * 64
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda docs: docs.__setitem__(1, {**docs[1], "document_id": docs[0]["document_id"]}), "duplicate document_id"),
+        (lambda docs: docs.__setitem__(1, {**docs[1], "source_filename": docs[0]["source_filename"]}), "duplicate source binding"),
+        (lambda docs: docs.__setitem__(0, {**docs[0], "page_count": 2}), "page count mismatch"),
+    ],
+)
+def test_schema_1_2_rejects_invalid_document_declarations(
+    rag_source: RagSource,
+    tmp_path: Path,
+    mutation: object,
+    message: str,
+) -> None:
+    """Breaks if declarations can alias identities/sources or drift from extracted pages."""
+    document_root = _configure_v12(rag_source, document_count=2)
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    mutation(config["deep_documents"])
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    with pytest.raises(RagBundleError, match=message):
+        build_rag_bundle(
+            rag_source.root,
+            rag_source.config,
+            tmp_path / "out",
+            document_source_root=document_root,
+        )
+
+
+@pytest.mark.parametrize("unsafe_name", ["deep/drunken.pdf", "../drunken.pdf"])
+def test_schema_1_2_document_sources_must_be_direct_children(
+    rag_source: RagSource, tmp_path: Path, unsafe_name: str
+) -> None:
+    """Breaks if a declaration can traverse or introduce a nested discovery surface."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["deep_documents"][0]["source_filename"] = unsafe_name
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    with pytest.raises(RagBundleError, match="direct filename"):
+        build_rag_bundle(
+            rag_source.root,
+            rag_source.config,
+            tmp_path / "out",
+            document_source_root=document_root,
+        )
+
+
+def test_schema_1_2_document_source_rejects_symlink_escape(
+    rag_source: RagSource, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Breaks if a direct-looking filename can escape its governed root through a symlink."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    declared_path = rag_source.pdf_paths[0]
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == declared_path or original_is_symlink(path),
+    )
+
+    with pytest.raises(RagBundleError, match="not a regular file"):
+        build_rag_bundle(
+            rag_source.root,
+            rag_source.config,
+            tmp_path / "out",
+            document_source_root=document_root,
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutate_records", "message"),
+    [
+        (
+            lambda records: next(
+                record for record in records if record.get("passage_kind") == "pdf"
+            ).update({"passage_id": "metadata:1978_ZQ_001"}),
+            "duplicate passage_id",
+        ),
+        (
+            lambda records: next(
+                record for record in records if record.get("passage_kind") == "pdf"
+            ).update({"page_number": 0}),
+            "contiguous positive pages",
+        ),
+        (
+            lambda records: next(
+                record for record in records if record.get("passage_kind") == "pdf"
+            ).update({"page_number": 2, "passage_id": "pdf:drunken-master:p2"}),
+            "contiguous positive pages",
+        ),
+        (
+            lambda records: next(
+                record for record in records if record.get("passage_kind") == "pdf"
+            ).update({"body": "", "content_sha256": hashlib.sha256(b"").hexdigest()}),
+            "empty PDF page",
+        ),
+    ],
+)
+def test_schema_1_2_verifier_rejects_invalid_page_contract(
+    rag_source: RagSource,
+    tmp_path: Path,
+    mutate_records: object,
+    message: str,
+) -> None:
+    """Breaks if verified page identity, numbering, or content can drift from the manifest."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    records = list(verify_rag_bundle(result.manifest_path).iter_records())
+    mutate_records(records)
+    _rewrite_bundle_identity(result.manifest_path, result.bundle_path, records)
+
+    with pytest.raises(RagBundleError, match=message):
+        verify_rag_bundle(result.manifest_path)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("counts", "documents", 2, "manifest document count mismatch"),
+        ("counts", "pdf_passages", 2, "PDF passage count"),
+        ("documents", "page_count", 2, "PDF passage count"),
+    ],
+)
+def test_schema_1_2_verifier_rejects_manifest_count_drift(
+    rag_source: RagSource,
+    tmp_path: Path,
+    section: str,
+    field: str,
+    value: int,
+    message: str,
+) -> None:
+    """Breaks if manifest counts can disagree with declarations or expected embeddings."""
+    document_root = _configure_v12(rag_source, document_count=1)
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "out",
+        document_source_root=document_root,
+    )
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    if section == "documents":
+        manifest["documents"][0][field] = value
+    else:
+        manifest[section][field] = value
+    result.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RagBundleError, match=message):
+        verify_rag_bundle(result.manifest_path)
+
+
+def _configure_v12(rag_source: RagSource, *, document_count: int) -> Path:
+    document_root = rag_source.root / "deep"
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config.update(
+        {
+            "schema_version": "1.2",
+            "text_extraction_profile": "cjk-layout-v1",
+            "document_embedding_profile": "vertex-title-text-v1",
+            "relevance_policy_sha256": "a" * 64,
+            "poster_authority_sha256": "b" * 64,
+        }
+    )
+    documents = config["deep_documents"][:document_count]
+    for document in documents:
+        document["source_filename"] = Path(document["source_filename"]).name
+        document["page_count"] = 1
+    config["deep_documents"] = documents
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return document_root
+
+
+def _rewrite_bundle_identity(
+    manifest_path: Path, bundle_path: Path, records: list[dict[str, object]]
+) -> None:
+    bundle_bytes = b"".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        + b"\n"
+        for record in records
+    )
+    bundle_path.write_bytes(bundle_bytes)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["bundle"]["sha256"] = hashlib.sha256(bundle_bytes).hexdigest()
+    manifest["bundle"]["size_bytes"] = len(bundle_bytes)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _document(movie_id: str, document_id: str, path: Path) -> dict[str, str]:

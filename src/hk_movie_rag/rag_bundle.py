@@ -46,6 +46,16 @@ _DERIVED_IDENTITY_FIELDS = (
     "derived_mime_type",
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_DIRECT_FILENAME = re.compile(r"(?!\.{1,2}$)[^/\\:*?\"<>|]+$")
+_HISTORICAL_SCHEMA_VERSION = "1.1"
+_REUSABLE_SCHEMA_VERSION = "1.2"
+_HISTORICAL_TEXT_EXTRACTION_PROFILE = "historical-v1"
+_REUSABLE_TEXT_EXTRACTION_PROFILE = "cjk-layout-v1"
+_REUSABLE_DOCUMENT_EMBEDDING_PROFILE = "vertex-title-text-v1"
+_MANIFEST_SCHEMAS = {
+    _HISTORICAL_SCHEMA_VERSION: "rag_release_manifest.schema.json",
+    _REUSABLE_SCHEMA_VERSION: "rag_release_manifest_v1_2.schema.json",
+}
 _V12_PARENT_MANIFEST_SHA256 = (
     "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
 )
@@ -109,6 +119,46 @@ class RagBundleResult:
 
 
 @dataclass(frozen=True)
+class RagReleaseCounts:
+    movies: int
+    facet_count: int
+    tier_s_count: int
+    tier_a_count: int
+    tier_b_count: int
+    pilot_count: int
+    poster_rows: int
+    primary_poster_rows: int
+    approved_poster_objects: int
+    unavailable_poster_rows: int
+    derived_poster_bytes: int
+    metadata_passages: int
+    documents: int
+    pdf_passages: int
+
+
+@dataclass(frozen=True)
+class RagReleaseContract:
+    schema_version: str
+    rag_release_id: str
+    parent_release_manifest_sha256: str
+    manifest_sha256: str
+    bundle_sha256: str
+    counts: RagReleaseCounts
+    embedding_model: str
+    embedding_dimension: int
+    generation_model: str
+    text_extraction_profile: str
+    document_embedding_profile: str
+    relevance_policy_sha256: str | None
+    poster_authority_sha256: str | None
+    access_mode: str
+
+    @property
+    def expected_embeddings(self) -> int:
+        return self.counts.metadata_passages + self.counts.pdf_passages
+
+
+@dataclass(frozen=True)
 class VerifiedRagBundle:
     manifest_path: Path
     bundle_path: Path
@@ -132,6 +182,7 @@ class VerifiedRagBundle:
     embedding_dimension: int
     generation_model: str
     access_mode: str
+    contract: RagReleaseContract
 
     def iter_records(self) -> Iterator[dict[str, object]]:
         with self.bundle_path.open("r", encoding="utf-8", newline="") as stream:
@@ -141,14 +192,22 @@ class VerifiedRagBundle:
 
 @dataclass(frozen=True)
 class _Document:
-    binding: dict[str, str]
+    binding: dict[str, object]
     pages: tuple[PdfPage, ...]
 
 
-def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> RagBundleResult:
+def build_rag_bundle(
+    source_root: Path,
+    config_path: Path,
+    output_dir: Path,
+    *,
+    document_source_root: Path | None = None,
+) -> RagBundleResult:
     """Build a byte-deterministic JSONL bundle from the declared Release and PDFs only."""
     root = source_root.resolve()
     config = _load_config(config_path)
+    schema_version = _required_text(config, "schema_version")
+    document_root = _resolve_document_root(root, document_source_root)
     _require_v12_binding(
         _required_text(config, "rag_release_id"),
         _required_text(config, "parent_release_manifest_sha256"),
@@ -194,7 +253,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         raise RagBundleError("poster movie membership does not match movies")
     if expected_approved + expected_unavailable != expected_posters:
         raise RagBundleError("configured poster semantic counts do not match poster rows")
-    documents = _declared_documents(root, config, movies)
+    documents = _declared_documents(document_root, config, movies, schema_version)
     records = _records(root, movies, posters, facets, documents)
     _require_poster_derivation(records)
     _require_facet_derivation(records)
@@ -232,7 +291,7 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
     _require_v12_inventory(_required_text(config, "rag_release_id"), derived_inventory_sha256)
     bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
     manifest: dict[str, object] = {
-        "schema_version": _required_text(config, "schema_version"),
+        "schema_version": schema_version,
         "rag_release_id": _required_text(config, "rag_release_id"),
         "parent_release_manifest_sha256": _required_text(config, "parent_release_manifest_sha256"),
         "bundle": {
@@ -256,6 +315,23 @@ def build_rag_bundle(source_root: Path, config_path: Path, output_dir: Path) -> 
         "access_mode": _required_text(config, "access_mode"),
         "documents": [document.binding for document in documents],
     }
+    if schema_version == _REUSABLE_SCHEMA_VERSION:
+        manifest.update(
+            {
+                "text_extraction_profile": _required_text(
+                    config, "text_extraction_profile"
+                ),
+                "document_embedding_profile": _required_text(
+                    config, "document_embedding_profile"
+                ),
+                "relevance_policy_sha256": _required_text(
+                    config, "relevance_policy_sha256"
+                ),
+                "poster_authority_sha256": _required_text(
+                    config, "poster_authority_sha256"
+                ),
+            }
+        )
     _validate_manifest(manifest)
     manifest_bytes = _canonical_json(manifest) + b"\n"
     result_path = output_dir / "rag_release_manifest.json"
@@ -298,6 +374,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         raise RagBundleError("bundle SHA-256 mismatch")
     records = list(_iter_records(bundle_path))
     _require_order(records)
+    _require_document_pages(manifest, records)
     _require_poster_derivation(records)
     _require_facet_derivation(records)
     observed = _record_counts(records)
@@ -330,6 +407,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     _require_v12_facet_semantics(rag_release_id, observed)
     _require_facet_artifacts(_mapping(manifest, "facet_artifacts"), observed, rag_release_id)
     models = _mapping(manifest, "models")
+    contract = _release_contract(manifest_path, manifest)
     return VerifiedRagBundle(
         manifest_path=manifest_path,
         bundle_path=bundle_path,
@@ -353,6 +431,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         embedding_dimension=_required_int(models, "embedding_dimension"),
         generation_model=_required_text(models, "generation_model"),
         access_mode=_required_text(manifest, "access_mode"),
+        contract=contract,
     )
 
 
@@ -440,16 +519,31 @@ def _read_facets(
 
 
 def _declared_documents(
-    root: Path, config: Mapping[str, object], movies: Mapping[str, object]
+    document_root: Path,
+    config: Mapping[str, object],
+    movies: Mapping[str, object],
+    schema_version: str,
 ) -> list[_Document]:
     raw_documents = config.get("deep_documents")
-    if not isinstance(raw_documents, list) or len(raw_documents) != 2:
+    if schema_version == _HISTORICAL_SCHEMA_VERSION and (
+        not isinstance(raw_documents, list) or len(raw_documents) != 2
+    ):
         raise RagBundleError("exactly two deep documents are required")
+    if schema_version == _REUSABLE_SCHEMA_VERSION and (
+        not isinstance(raw_documents, list) or not raw_documents
+    ):
+        raise RagBundleError("one or more deep documents are required")
+    if schema_version not in _MANIFEST_SCHEMAS:
+        raise RagBundleError(f"unsupported RAG manifest schema version: {schema_version}")
+    assert isinstance(raw_documents, list)
     documents: list[_Document] = []
+    document_ids: set[str] = set()
+    source_filenames: set[str] = set()
+    source_hashes: set[str] = set()
     for raw in raw_documents:
         if not isinstance(raw, dict):
             raise RagBundleError("deep document must be an object")
-        binding = {
+        binding: dict[str, object] = {
             key: _required_text(raw, key)
             for key in (
                 "movie_id",
@@ -462,14 +556,43 @@ def _declared_documents(
         }
         if binding["movie_id"] not in movies:
             raise RagBundleError("deep document movie is not in the Release")
-        path = root / binding["source_filename"]
-        _require_under(root, path, "PDF source")
+        document_id = str(binding["document_id"])
+        if document_id in document_ids:
+            raise RagBundleError(f"duplicate document_id: {document_id}")
+        document_ids.add(document_id)
+        source_filename = str(binding["source_filename"])
+        source_hash = str(binding["source_sha256"])
+        if source_filename in source_filenames or source_hash in source_hashes:
+            raise RagBundleError(f"duplicate source binding: {binding['source_filename']}")
+        source_filenames.add(source_filename)
+        source_hashes.add(source_hash)
+        if schema_version == _REUSABLE_SCHEMA_VERSION and not _DIRECT_FILENAME.fullmatch(
+            str(binding["source_filename"])
+        ):
+            raise RagBundleError("schema 1.2 PDF source must be a direct filename")
+        path = document_root / str(binding["source_filename"])
+        _require_under(document_root, path, "PDF source")
+        if path.is_symlink() or not path.is_file():
+            raise RagBundleError(f"PDF source is not a regular file: {binding['source_filename']}")
         if sha256_file(path) != binding["source_sha256"]:
             raise RagBundleError(f"PDF SHA-256 mismatch: {binding['source_filename']}")
         try:
-            pages = extract_pdf_pages(path)
+            profile = (
+                _required_text(config, "text_extraction_profile")
+                if schema_version == _REUSABLE_SCHEMA_VERSION
+                else _HISTORICAL_TEXT_EXTRACTION_PROFILE
+            )
+            pages = extract_pdf_pages(path, profile=profile)
         except PdfExtractError as exc:
             raise RagBundleError(str(exc)) from exc
+        if schema_version == _REUSABLE_SCHEMA_VERSION:
+            page_count = _required_positive_int(raw, "page_count")
+            if len(pages) != page_count:
+                raise RagBundleError(
+                    f"page count mismatch for {binding['document_id']}: "
+                    f"expected {page_count}, got {len(pages)}"
+                )
+            binding["page_count"] = page_count
         documents.append(_Document(binding=binding, pages=pages))
     return sorted(
         documents,
@@ -895,15 +1018,167 @@ def _load_config(path: Path) -> Mapping[str, object]:
 
 
 def _validate_manifest(manifest: Mapping[str, object]) -> None:
+    schema_version = manifest.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version not in _MANIFEST_SCHEMAS:
+        raise RagBundleError(f"unsupported RAG manifest schema version: {schema_version}")
     try:
         schema = json.loads(
             files("hk_movie_rag.schemas")
-            .joinpath("rag_release_manifest.schema.json")
+            .joinpath(_MANIFEST_SCHEMAS[schema_version])
             .read_text(encoding="utf-8")
         )
         Draft202012Validator(schema).validate(manifest)
     except Exception as exc:
         raise RagBundleError(f"RAG release manifest is invalid: {exc}") from exc
+    _require_manifest_cross_fields(manifest)
+
+
+def _require_manifest_cross_fields(manifest: Mapping[str, object]) -> None:
+    documents = manifest.get("documents")
+    if not isinstance(documents, list):
+        raise RagBundleError("RAG release documents must be an array")
+    counts = _mapping(manifest, "counts")
+    if _required_int(counts, "documents") != len(documents):
+        raise RagBundleError("manifest document count mismatch")
+    if manifest["schema_version"] != _REUSABLE_SCHEMA_VERSION:
+        return
+    document_ids: set[str] = set()
+    source_filenames: set[str] = set()
+    source_hashes: set[str] = set()
+    declared_pages = 0
+    for document in documents:
+        if not isinstance(document, dict):
+            raise RagBundleError("manifest document must be an object")
+        document_id = _required_text(document, "document_id")
+        source_filename = _required_text(document, "source_filename")
+        source_hash = _required_text(document, "source_sha256")
+        if document_id in document_ids:
+            raise RagBundleError(f"duplicate document_id: {document_id}")
+        if source_filename in source_filenames or source_hash in source_hashes:
+            raise RagBundleError(f"duplicate source binding: {source_filename}")
+        document_ids.add(document_id)
+        source_filenames.add(source_filename)
+        source_hashes.add(source_hash)
+        declared_pages += _required_positive_int(document, "page_count")
+    if _required_int(counts, "pdf_passages") != declared_pages:
+        raise RagBundleError("manifest PDF passage count does not match document page counts")
+
+
+def _require_document_pages(
+    manifest: Mapping[str, object], records: Sequence[Mapping[str, object]]
+) -> None:
+    if manifest.get("schema_version") != _REUSABLE_SCHEMA_VERSION:
+        return
+    documents = manifest.get("documents")
+    assert isinstance(documents, list)
+    declared = {
+        _required_text(document, "document_id"): _required_positive_int(
+            document, "page_count"
+        )
+        for document in documents
+        if isinstance(document, dict)
+    }
+    passage_ids: set[str] = set()
+    pages: dict[str, list[int]] = {document_id: [] for document_id in declared}
+    for record in records:
+        if record.get("record_kind") != "passage":
+            continue
+        passage_id = _required_text(record, "passage_id")
+        if passage_id in passage_ids:
+            raise RagBundleError(f"duplicate passage_id: {passage_id}")
+        passage_ids.add(passage_id)
+        if record.get("passage_kind") != "pdf":
+            continue
+        document_id = _required_text(record, "document_id")
+        if document_id not in declared:
+            raise RagBundleError(f"PDF passage has undeclared document_id: {document_id}")
+        raw_page_number = record.get("page_number")
+        if (
+            not isinstance(raw_page_number, int)
+            or isinstance(raw_page_number, bool)
+            or raw_page_number <= 0
+        ):
+            raise RagBundleError(
+                f"document must contain contiguous positive pages: {document_id}"
+            )
+        page_number = raw_page_number
+        body = record.get("body")
+        if not isinstance(body, str) or not body.strip():
+            raise RagBundleError(f"empty PDF page: {document_id} page {page_number}")
+        expected_passage_id = f"pdf:{document_id}:p{page_number}"
+        if passage_id != expected_passage_id:
+            raise RagBundleError(f"invalid PDF passage_id: {passage_id}")
+        if _required_text(record, "content_sha256") != hashlib.sha256(
+            body.encode("utf-8")
+        ).hexdigest():
+            raise RagBundleError(f"PDF page content SHA-256 mismatch: {passage_id}")
+        pages[document_id].append(page_number)
+    for document_id, page_count in declared.items():
+        if pages[document_id] != list(range(1, page_count + 1)):
+            raise RagBundleError(
+                f"document must contain contiguous positive pages: {document_id}"
+            )
+
+
+def _release_contract(
+    manifest_path: Path, manifest: Mapping[str, object]
+) -> RagReleaseContract:
+    counts = _mapping(manifest, "counts")
+    models = _mapping(manifest, "models")
+    bundle = _mapping(manifest, "bundle")
+    schema_version = _required_text(manifest, "schema_version")
+    release_counts = RagReleaseCounts(
+        movies=_required_int(counts, "movies"),
+        facet_count=_required_int(counts, "facet_count"),
+        tier_s_count=_required_int(counts, "tier_s_count"),
+        tier_a_count=_required_int(counts, "tier_a_count"),
+        tier_b_count=_required_int(counts, "tier_b_count"),
+        pilot_count=_required_int(counts, "pilot_count"),
+        poster_rows=_required_int(counts, "poster_rows"),
+        primary_poster_rows=_required_int(counts, "primary_poster_rows"),
+        approved_poster_objects=_required_int(counts, "approved_poster_objects"),
+        unavailable_poster_rows=_required_int(counts, "unavailable_poster_rows"),
+        derived_poster_bytes=_required_int(counts, "derived_poster_bytes"),
+        metadata_passages=_required_int(counts, "metadata_passages"),
+        documents=_required_int(counts, "documents"),
+        pdf_passages=_required_int(counts, "pdf_passages"),
+    )
+    reusable = schema_version == _REUSABLE_SCHEMA_VERSION
+    contract = RagReleaseContract(
+        schema_version=schema_version,
+        rag_release_id=_required_text(manifest, "rag_release_id"),
+        parent_release_manifest_sha256=_required_text(
+            manifest, "parent_release_manifest_sha256"
+        ),
+        manifest_sha256=sha256_file(manifest_path),
+        bundle_sha256=_required_text(bundle, "sha256"),
+        counts=release_counts,
+        embedding_model=_required_text(models, "embedding_model"),
+        embedding_dimension=_required_int(models, "embedding_dimension"),
+        generation_model=_required_text(models, "generation_model"),
+        text_extraction_profile=(
+            _required_text(manifest, "text_extraction_profile")
+            if reusable
+            else _HISTORICAL_TEXT_EXTRACTION_PROFILE
+        ),
+        document_embedding_profile=(
+            _required_text(manifest, "document_embedding_profile")
+            if reusable
+            else _REUSABLE_DOCUMENT_EMBEDDING_PROFILE
+        ),
+        relevance_policy_sha256=(
+            _required_text(manifest, "relevance_policy_sha256") if reusable else None
+        ),
+        poster_authority_sha256=(
+            _required_text(manifest, "poster_authority_sha256") if reusable else None
+        ),
+        access_mode=_required_text(manifest, "access_mode"),
+    )
+    if contract.expected_embeddings != (
+        release_counts.metadata_passages + release_counts.pdf_passages
+    ):
+        raise RagBundleError("expected embedding count mismatch")
+    return contract
 
 
 def _iter_records(path: Path) -> Iterator[dict[str, object]]:
@@ -952,6 +1227,21 @@ def _required_int(value: Mapping[str, object], key: str) -> int:
     if not isinstance(item, int) or isinstance(item, bool) or item < 0:
         raise RagBundleError(f"field must be a non-negative integer: {key}")
     return item
+
+
+def _required_positive_int(value: Mapping[str, object], key: str) -> int:
+    item = _required_int(value, key)
+    if item == 0:
+        raise RagBundleError(f"field must be a positive integer: {key}")
+    return item
+
+
+def _resolve_document_root(source_root: Path, document_source_root: Path | None) -> Path:
+    candidate = source_root if document_source_root is None else document_source_root
+    resolved = candidate.resolve()
+    if not resolved.is_dir():
+        raise RagBundleError("document source root must resolve to a directory")
+    return resolved
 
 
 def _require_under(root: Path, path: Path, label: str) -> None:
