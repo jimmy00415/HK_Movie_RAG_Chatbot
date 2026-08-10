@@ -990,6 +990,12 @@ def test_inline_citations_must_exactly_match_declared_citation_ids() -> None:
 
 
 def test_pdf_page_citation_is_preserved_from_repository_record() -> None:
+    metadata = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
     page = _passage(
         "pdf:drunken-master:p2",
         "1978_ZQ_001",
@@ -1001,7 +1007,7 @@ def test_pdf_page_citation_is_preserved_from_repository_record() -> None:
         poster_available=True,
     )
     service, *_ = _service(
-        [page],
+        [metadata, page],
         "分析見第二頁。[pdf:drunken-master:p2]",
         ("pdf:drunken-master:p2",),
     )
@@ -1059,6 +1065,12 @@ def test_cross_film_answer_deduplicates_movie_cards_and_uses_repository_poster_s
 
 
 def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset() -> None:
+    first_metadata = _passage(
+        "metadata:first",
+        "first",
+        chinese_title="第一部",
+        english_title="First Film",
+    )
     first = _passage(
         "pdf:first:p1",
         "first",
@@ -1067,6 +1079,12 @@ def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset
         passage_kind="pdf",
         page_number=1,
         source_filename="first.pdf",
+    )
+    second_metadata = _passage(
+        "metadata:second",
+        "second",
+        chinese_title="第二部",
+        english_title="Second Film",
     )
     second = _passage(
         "pdf:second:p1",
@@ -1078,7 +1096,7 @@ def test_cards_and_poster_authority_follow_selected_evidence_not_citation_subset
         source_filename="second.pdf",
     )
     service, repository, _, _ = _service(
-        [first, second],
+        [first_metadata, first, second_metadata, second],
         "第一部提供可用比較證據。[pdf:first:p1]",
         ("pdf:first:p1",),
     )
@@ -1212,6 +1230,7 @@ def _flying_mr_boo_evidence() -> list[dict[str, object]]:
         "1987_FGBR_001",
         chinese_title="富貴逼人",
         english_title="It's a Mad, Mad, Mad World",
+        director="王晶",
         cast="董驃、沈殿霞、曾志偉",
     )
     pdf = _passage(
@@ -1270,6 +1289,24 @@ def test_exact_target_qualitative_question_sends_only_that_movies_pdf() -> None:
     ),
 )
 def test_qualitative_only_rejects_pdf_claims_about_any_canonical_field(
+    unsafe_analysis: str,
+) -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(), unsafe_analysis, ("pdf:fgbr:p3",)
+    )
+
+    with pytest.raises(GroundingError, match="canonical field"):
+        service.answer("富貴逼人的視覺風格如何？")
+
+
+@pytest.mark.parametrize(
+    "unsafe_analysis",
+    (
+        "董驃、沈殿霞與虛構者共同表演，帶出家庭喜劇。[pdf:fgbr:p3]",
+        "本片於1988年推出，以擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+    ),
+)
+def test_qualitative_only_rejects_unlabelled_credit_or_year_claims(
     unsafe_analysis: str,
 ) -> None:
     service, _, _, _ = _service(
@@ -1365,6 +1402,17 @@ def test_mixed_exact_target_rejects_unrequested_pdf_canonical_claim() -> None:
         service.answer("富貴逼人的導演和視覺風格？")
 
 
+def test_mixed_exact_target_rejects_unlabelled_metadata_credit_value() -> None:
+    service, _, _, _ = _service(
+        _flying_mr_boo_evidence(),
+        "王晶以擠迫構圖形成喜劇張力。[pdf:fgbr:p3]",
+        ("pdf:fgbr:p3",),
+    )
+
+    with pytest.raises(GroundingError, match="canonical field"):
+        service.answer("富貴逼人的片長和視覺風格？")
+
+
 @pytest.mark.parametrize("connector", ("以及", "跟"))
 def test_natural_mixed_connectors_preserve_clean_qualitative_prompt(
     connector: str,
@@ -1417,6 +1465,38 @@ def test_exact_title_canonical_words_do_not_create_false_metadata_intent(
     ]
     assert [item.citation_id for item in result.citations] == [
         "pdf:title-words:p1"
+    ]
+
+
+def test_simplified_query_masks_traditional_exact_title_before_intent_scan() -> None:
+    metadata = _passage(
+        "metadata:temporary-actor",
+        "temporary-actor",
+        chinese_title="臨時演員",
+        english_title="Temporary Actor",
+    )
+    pdf = _passage(
+        "pdf:temporary-actor:p1",
+        "temporary-actor",
+        chinese_title="臨時演員",
+        english_title="Temporary Actor",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="temporary-actor.pdf",
+    )
+    service, _, _, generator = _service(
+        [metadata, pdf],
+        "構圖形成不安感。[pdf:temporary-actor:p1]",
+        ("pdf:temporary-actor:p1",),
+    )
+
+    result = service.answer("临时演员的视觉风格如何？")
+
+    assert [item.passage_id for item in generator.calls[0][1]] == [
+        "pdf:temporary-actor:p1"
+    ]
+    assert [item.citation_id for item in result.citations] == [
+        "pdf:temporary-actor:p1"
     ]
 
 
