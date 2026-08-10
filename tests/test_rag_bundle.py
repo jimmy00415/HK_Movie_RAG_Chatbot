@@ -18,7 +18,12 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from hk_movie_rag import rag_bundle
 from hk_movie_rag.poster_policy import MAX_POSTER_BYTES
-from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
+from hk_movie_rag.rag_bundle import (
+    RagBundleError,
+    build_rag_bundle,
+    prepare_pdf_binding,
+    verify_rag_bundle,
+)
 
 
 def test_checked_in_r2_config_binds_three_governed_documents_without_rewriting_v1() -> None:
@@ -286,6 +291,210 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     assert first.pdf_passage_count == 2
     assert first.bundle_sha256 == second.bundle_sha256
     assert first.manifest_bytes == second.manifest_bytes
+
+
+def test_prepare_pdf_binding_emits_config_ready_identity_without_mutation(
+    rag_source: RagSource,
+) -> None:
+    """Breaks if reusable intake mutates inputs or guesses a governed identity."""
+    _make_reusable_config(rag_source)
+    path = rag_source.root / "deep" / "new-analysis.pdf"
+    _write_pdf_pages(path, ("page one", "page two", None))
+    observed_before = {
+        candidate: candidate.read_bytes()
+        for candidate in (
+            rag_source.config,
+            path,
+            rag_source.root / "data/release/vtest/release_manifest.json",
+            rag_source.root / "data/release/vtest/movies.csv",
+        )
+    }
+
+    prepared = prepare_pdf_binding(
+        rag_source.root,
+        rag_source.config,
+        rag_source.root / "deep",
+        movie_id="1983_TS_001",
+        document_id="test-film-deep-analysis-v1",
+        source_filename=path.name,
+        rights_status="restricted",
+        quality_status="manual_approved",
+    )
+
+    assert prepared.to_dict() == {
+        "binding": {
+            "document_id": "test-film-deep-analysis-v1",
+            "movie_id": "1983_TS_001",
+            "page_count": 2,
+            "quality_status": "manual_approved",
+            "rights_status": "restricted",
+            "source_filename": "new-analysis.pdf",
+            "source_sha256": _sha256(path),
+        },
+        "next_counts": {
+            "documents": 3,
+            "expected_embeddings": 7,
+            "pdf_passages": 4,
+        },
+        "parent_release_manifest_sha256": _sha256(
+            rag_source.root / "data/release/vtest/release_manifest.json"
+        ),
+        "schema_version": "rag-pdf-binding-preflight/v1",
+        "text_extraction_profile": "cjk-layout-v1",
+        "valid": True,
+    }
+    assert {
+        candidate: candidate.read_bytes() for candidate in observed_before
+    } == observed_before
+
+
+@pytest.mark.parametrize(
+    ("movie_id", "document_id", "source_filename", "error"),
+    (
+        ("UNKNOWN", "new-analysis", "new.pdf", "movie is not in the Release"),
+        (
+            "1983_TS_001",
+            "drunken-master",
+            "new.pdf",
+            "duplicate document_id",
+        ),
+        (
+            "1983_TS_001",
+            "new-analysis",
+            "drunken.pdf",
+            "duplicate source binding",
+        ),
+        (
+            "1983_TS_001",
+            "new-analysis",
+            "not-a-pdf.txt",
+            "direct filename",
+        ),
+    ),
+)
+def test_prepare_pdf_binding_rejects_invalid_or_duplicate_identity(
+    rag_source: RagSource,
+    movie_id: str,
+    document_id: str,
+    source_filename: str,
+    error: str,
+) -> None:
+    _make_reusable_config(rag_source)
+    path = rag_source.root / "deep" / source_filename
+    if not path.exists():
+        _write_one_page_pdf(path, "new page")
+
+    with pytest.raises(RagBundleError, match=error):
+        prepare_pdf_binding(
+            rag_source.root,
+            rag_source.config,
+            rag_source.root / "deep",
+            movie_id=movie_id,
+            document_id=document_id,
+            source_filename=source_filename,
+            rights_status="restricted",
+            quality_status="manual_approved",
+        )
+
+
+@pytest.mark.parametrize(
+    "page_texts",
+    ((None,), (None, "page two"), ("page one", None, "page three")),
+)
+def test_prepare_pdf_binding_rejects_non_contiguous_extracted_pages(
+    rag_source: RagSource,
+    page_texts: tuple[str | None, ...],
+) -> None:
+    _make_reusable_config(rag_source)
+    path = rag_source.root / "deep" / "non-contiguous.pdf"
+    _write_pdf_pages(path, page_texts)
+
+    with pytest.raises(RagBundleError, match="contiguous non-empty pages"):
+        prepare_pdf_binding(
+            rag_source.root,
+            rag_source.config,
+            rag_source.root / "deep",
+            movie_id="1983_TS_001",
+            document_id="test-film-deep-analysis-v1",
+            source_filename=path.name,
+            rights_status="restricted",
+            quality_status="manual_approved",
+        )
+
+
+def test_prepare_pdf_binding_rejects_duplicate_pdf_content(
+    rag_source: RagSource,
+) -> None:
+    _make_reusable_config(rag_source)
+    path = rag_source.root / "deep" / "renamed-copy.pdf"
+    path.write_bytes(rag_source.pdf_paths[0].read_bytes())
+
+    with pytest.raises(RagBundleError, match="duplicate source binding"):
+        prepare_pdf_binding(
+            rag_source.root,
+            rag_source.config,
+            rag_source.root / "deep",
+            movie_id="1983_TS_001",
+            document_id="test-film-deep-analysis-v1",
+            source_filename=path.name,
+            rights_status="restricted",
+            quality_status="manual_approved",
+        )
+
+
+def test_prepare_pdf_binding_rejects_pdf_changed_during_extraction(
+    rag_source: RagSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _make_reusable_config(rag_source)
+    path = rag_source.root / "deep" / "changing.pdf"
+    _write_one_page_pdf(path, "stable before extraction")
+    extract = rag_bundle.extract_pdf_pages
+
+    def changing_extract(candidate: Path, *, profile: str):
+        pages = extract(candidate, profile=profile)
+        candidate.write_bytes(candidate.read_bytes() + b"\n")
+        return pages
+
+    monkeypatch.setattr(rag_bundle, "extract_pdf_pages", changing_extract)
+
+    with pytest.raises(RagBundleError, match="changed during extraction"):
+        prepare_pdf_binding(
+            rag_source.root,
+            rag_source.config,
+            rag_source.root / "deep",
+            movie_id="1983_TS_001",
+            document_id="test-film-deep-analysis-v1",
+            source_filename=path.name,
+            rights_status="restricted",
+            quality_status="manual_approved",
+        )
+
+
+def test_prepare_pdf_binding_rejects_schema_1_2_extraction_profile_drift(
+    rag_source: RagSource,
+) -> None:
+    _make_reusable_config(rag_source)
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["text_extraction_profile"] = "historical-v1"
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    path = rag_source.root / "deep" / "wrong-profile.pdf"
+    _write_one_page_pdf(path, "wrong profile")
+
+    with pytest.raises(RagBundleError, match="schema 1.2 extraction profile"):
+        prepare_pdf_binding(
+            rag_source.root,
+            rag_source.config,
+            rag_source.root / "deep",
+            movie_id="1983_TS_001",
+            document_id="test-film-deep-analysis-v1",
+            source_filename=path.name,
+            rights_status="restricted",
+            quality_status="manual_approved",
+        )
 
 
 def test_bundle_includes_one_authoritative_facet_per_movie(
@@ -1119,6 +1328,21 @@ def _write_pdf_pages(path: Path, page_texts: tuple[str | None, ...]) -> None:
         page[NameObject("/Contents")] = writer._add_object(contents)
     with path.open("wb") as stream:
         writer.write(stream)
+
+
+def _make_reusable_config(source: RagSource) -> None:
+    config = yaml.safe_load(source.config.read_text(encoding="utf-8"))
+    config["schema_version"] = "1.2"
+    config["text_extraction_profile"] = "cjk-layout-v1"
+    config["document_embedding_profile"] = "vertex-title-text-v1"
+    config["relevance_policy_sha256"] = "a" * 64
+    config["poster_authority_sha256"] = "b" * 64
+    for document in config["deep_documents"]:
+        document["page_count"] = 1
+    source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
 
 
 def _rewrite_tier_fixture_without_last_movie(source: RagSource) -> None:

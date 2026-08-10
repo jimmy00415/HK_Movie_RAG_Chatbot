@@ -294,28 +294,44 @@ Schema 1.2 already supports one or more explicit deep documents, so a fourth ord
 not require a new parser or database table. It does require a new immutable child release and new
 acceptance bindings; never edit the published R2 manifest, JSONL, or `rag/v1.2-demo-r2/` objects.
 
-1. Put the exact PDF bytes directly under a new operator-controlled `DocumentSourceRoot`. Confirm
-   that its `movie_id` exists in the 4,658-movie parent Release and obtain the lowercase hash without
-   moving the file into Git:
+1. Put the exact PDF bytes directly under a new operator-controlled `DocumentSourceRoot`, then run
+   the read-only binding preflight. The movie and document identities remain explicit operator
+   inputs; rights and quality decisions have no defaults and therefore cannot be silently inferred:
 
    ```powershell
-   $FourthPdf = Join-Path $DocumentSourceRoot 'EXACT-FOURTH-FILENAME.pdf'
-   (Get-FileHash -LiteralPath $FourthPdf -Algorithm SHA256).Hash.ToLowerInvariant()
+   uv run hk-movie-rag preflight-pdf-binding `
+     --source-root $SourceRoot `
+     --document-source-root $DocumentSourceRoot `
+     --config config/rag_demo_r2.yaml `
+     --movie-id YYYY_CODE_001 `
+     --document-id unique-fourth-analysis-v1 `
+     --source-filename 'EXACT-FOURTH-FILENAME.pdf' `
+     --rights-status restricted `
+     --quality-status manual_approved
    ```
 
+   The canonical JSON result checks exact parent movie membership, direct regular `.pdf` input,
+   duplicate document/filename/content identities, streamed SHA-256 before and after extraction,
+   the configured extraction profile, and a contiguous non-empty page range beginning at page 1.
+   It emits the config-ready `binding` plus the next document, PDF-passage, and embedding counts;
+   it does not modify the governed config, PDF, or Release artifacts and includes no local path or
+   extracted text. The existing Release verifier may create/update local `.locks` coordination
+   metadata. `valid:true` proves only that this local binding preflight passed; it does not prove the
+   operator's rights/quality assertions, authorize a child release, or satisfy cloud deployment and
+   live-smoke acceptance.
+
 2. Copy `config/rag_demo_r2.yaml` to a new tracked config such as `config/rag_demo_r3.yaml`, assign a
-   never-published child `rag_release_id`, and append one exact binding. `document_id`, filename, and
-   SHA-256 must each be unique; `source_filename` must be a direct filename; `page_count` must equal
-   the contiguous non-empty extracted range; and rights/quality values require explicit approval:
+   never-published child `rag_release_id`, and append the preflight result's exact `binding` object.
+   Do not edit the generated SHA or page count, and do not reuse a prior release ID:
 
    ```yaml
    - movie_id: YYYY_CODE_001
      document_id: unique-fourth-analysis-v1
      source_filename: EXACT-FOURTH-FILENAME.pdf
-     source_sha256: <lowercase-sha256>
+     source_sha256: <preflight-source-sha256>
      rights_status: restricted
      quality_status: manual_approved
-     page_count: <P>
+     page_count: <preflight-page-count>
    ```
 
 3. Build into a new worktree-local output directory and run `verify-rag-bundle` exactly as above.
@@ -328,8 +344,11 @@ acceptance bindings; never edit the published R2 manifest, JSONL, or `rag/v1.2-d
    totals, and smoke cases. If active R2 is the reuse source and the embedding model, dimension,
    title-text profile, and existing passage bytes are unchanged, the final-state gates should be
    `source_eligible_total=4670` and `non_reusable_embedded_total=P`; the ACTIVE no-op rerun should be
-   `embedded=0, skipped=4670+P`. Derive and lock those values from verified bundle evidence rather
-   than weakening the current R2 assertions.
+   `embedded=0, skipped=4670+P`. The bundle verifier supplies observed evidence, not its own release
+   authority. Freeze the expected target/prefix, parent and poster identities, exact documents,
+   policy/authority digests, models/counts, reuse-source object identity, ingestion deltas, and deep
+   smoke cases in a separate tracked, operator-reviewed acceptance oracle; both deploy and live
+   smoke must compare their observations to it.
 
 5. Publish only under the verifier's new create-only child prefix, run poster fleet verification,
    and use the same tagged-candidate authenticated smoke, ETag-CAS promotion, stable smoke, and

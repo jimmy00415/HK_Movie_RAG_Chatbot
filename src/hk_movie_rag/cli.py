@@ -54,7 +54,12 @@ from .poster_fleet import (
     verify_poster_fleet,
 )
 from .posters import build_posters, load_release_ids
-from .rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
+from .rag_bundle import (
+    RagBundleError,
+    build_rag_bundle,
+    prepare_pdf_binding,
+    verify_rag_bundle,
+)
 from .rag_db import DatabaseSettings, RagDatabaseError, RagRepository, connect_db
 from .rag_ingest import IngestionError, ingest_bundle, verified_bundle_source
 from .release_data import build_release_data
@@ -103,6 +108,21 @@ def main() -> None:
     rag_build_parser.add_argument("--document-source-root", type=Path)
     rag_build_parser.add_argument("--config", required=True, type=Path)
     rag_build_parser.add_argument("--output", required=True, type=Path)
+    pdf_preflight_parser = subparsers.add_parser("preflight-pdf-binding")
+    pdf_preflight_parser.add_argument("--source-root", required=True, type=Path)
+    pdf_preflight_parser.add_argument(
+        "--document-source-root", required=True, type=Path
+    )
+    pdf_preflight_parser.add_argument("--config", required=True, type=Path)
+    pdf_preflight_parser.add_argument("--movie-id", required=True)
+    pdf_preflight_parser.add_argument("--document-id", required=True)
+    pdf_preflight_parser.add_argument("--source-filename", required=True)
+    pdf_preflight_parser.add_argument(
+        "--rights-status", choices=("restricted",), required=True
+    )
+    pdf_preflight_parser.add_argument(
+        "--quality-status", choices=("manual_approved",), required=True
+    )
     rag_verify_parser = subparsers.add_parser("verify-rag-bundle")
     rag_verify_parser.add_argument("path", type=Path)
     rag_ingest_parser = subparsers.add_parser("ingest-rag-bundle")
@@ -157,6 +177,37 @@ def main() -> None:
                     "release_version": result.release_version,
                     "valid": result.valid,
                 },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return
+    if args.command == "preflight-pdf-binding":
+        try:
+            source_root = args.source_root.resolve()
+            document_source_root = args.document_source_root.resolve()
+            if not source_root.is_dir():
+                raise RagBundleError("source root must resolve to a directory")
+            if not document_source_root.is_dir():
+                raise RagBundleError(
+                    "document source root must resolve to a directory"
+                )
+            prepared = prepare_pdf_binding(
+                source_root,
+                args.config,
+                document_source_root,
+                movie_id=args.movie_id,
+                document_id=args.document_id,
+                source_filename=args.source_filename,
+                rights_status=args.rights_status,
+                quality_status=args.quality_status,
+            )
+        except (OSError, RagBundleError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                prepared.to_dict(),
+                ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             )

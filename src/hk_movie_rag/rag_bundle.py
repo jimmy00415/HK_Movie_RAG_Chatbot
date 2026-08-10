@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import re
+import stat
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
@@ -203,6 +204,152 @@ class VerifiedRagBundle:
 class _Document:
     binding: dict[str, object]
     pages: tuple[PdfPage, ...]
+
+
+@dataclass(frozen=True)
+class PreparedPdfBinding:
+    """Read-only, config-ready identity for one governed PDF candidate."""
+
+    movie_id: str
+    document_id: str
+    source_filename: str
+    source_sha256: str
+    rights_status: str
+    quality_status: str
+    page_count: int
+    parent_release_manifest_sha256: str
+    text_extraction_profile: str
+    next_document_count: int
+    next_pdf_passage_count: int
+    next_expected_embedding_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "binding": {
+                "document_id": self.document_id,
+                "movie_id": self.movie_id,
+                "page_count": self.page_count,
+                "quality_status": self.quality_status,
+                "rights_status": self.rights_status,
+                "source_filename": self.source_filename,
+                "source_sha256": self.source_sha256,
+            },
+            "next_counts": {
+                "documents": self.next_document_count,
+                "expected_embeddings": self.next_expected_embedding_count,
+                "pdf_passages": self.next_pdf_passage_count,
+            },
+            "parent_release_manifest_sha256": self.parent_release_manifest_sha256,
+            "schema_version": "rag-pdf-binding-preflight/v1",
+            "text_extraction_profile": self.text_extraction_profile,
+            "valid": True,
+        }
+
+
+def prepare_pdf_binding(
+    source_root: Path,
+    config_path: Path,
+    document_source_root: Path,
+    *,
+    movie_id: str,
+    document_id: str,
+    source_filename: str,
+    rights_status: str,
+    quality_status: str,
+) -> PreparedPdfBinding:
+    """Validate one new PDF and return its exact binding without mutating governed inputs."""
+    root = source_root.resolve()
+    if not root.is_dir():
+        raise RagBundleError("source root must resolve to a directory")
+    document_root = _resolve_document_root(root, document_source_root)
+    config = _load_config(config_path)
+    if _required_text(config, "schema_version") != _REUSABLE_SCHEMA_VERSION:
+        raise RagBundleError("PDF binding preflight requires schema 1.2")
+    if not isinstance(movie_id, str) or not movie_id:
+        raise RagBundleError("deep document movie_id must be non-empty text")
+    if not isinstance(document_id, str) or not document_id:
+        raise RagBundleError("deep document document_id must be non-empty text")
+    if not isinstance(source_filename, str) or not source_filename:
+        raise RagBundleError("deep document source_filename must be non-empty text")
+    if rights_status != "restricted" or quality_status != "manual_approved":
+        raise RagBundleError("deep document governance decisions are invalid")
+
+    parent_manifest_sha256 = _required_text(
+        config, "parent_release_manifest_sha256"
+    )
+    manifest_path = root / str(
+        config.get(
+            "parent_release_manifest_path",
+            "data/release/v1.2/release_manifest.json",
+        )
+    )
+    _require_under(root, manifest_path, "parent release manifest")
+    if not manifest_path.is_file() or sha256_file(manifest_path) != parent_manifest_sha256:
+        raise RagBundleError("parent release manifest SHA-256 mismatch")
+    try:
+        verify_release_manifest(manifest_path)
+    except ManifestError as exc:
+        raise RagBundleError(f"parent release manifest is invalid: {exc}") from exc
+    parent = _load_json(
+        manifest_path.read_text(encoding="utf-8"), "parent release manifest"
+    )
+    movies = _read_movies(root, manifest_path.parent, parent)
+    if movie_id not in movies:
+        raise RagBundleError("deep document movie is not in the Release")
+    expected_movies = _required_int(config, "expected_movies")
+    if len(movies) != expected_movies:
+        raise RagBundleError(
+            f"movie count mismatch: expected {expected_movies}, got {len(movies)}"
+        )
+
+    raw_documents = config.get("deep_documents")
+    if not isinstance(raw_documents, list) or not raw_documents:
+        raise RagBundleError("one or more deep documents are required")
+    existing_document_ids: set[str] = set()
+    existing_source_filenames: set[str] = set()
+    existing_source_hashes: set[str] = set()
+    existing_pdf_passages = 0
+    for raw in raw_documents:
+        if not isinstance(raw, Mapping):
+            raise RagBundleError("deep document must be an object")
+        existing_document_ids.add(_required_text(raw, "document_id"))
+        existing_source_filenames.add(_required_text(raw, "source_filename"))
+        existing_source_hashes.add(_required_text(raw, "source_sha256"))
+        existing_pdf_passages += _required_positive_int(raw, "page_count")
+    if len(existing_document_ids) != len(raw_documents):
+        raise RagBundleError("existing deep document IDs are not unique")
+    if (
+        len(existing_source_filenames) != len(raw_documents)
+        or len(existing_source_hashes) != len(raw_documents)
+    ):
+        raise RagBundleError("existing deep document source bindings are not unique")
+    if document_id in existing_document_ids:
+        raise RagBundleError(f"duplicate document_id: {document_id}")
+    if source_filename in existing_source_filenames:
+        raise RagBundleError(f"duplicate source binding: {source_filename}")
+
+    profile = _required_text(config, "text_extraction_profile")
+    if profile != _REUSABLE_TEXT_EXTRACTION_PROFILE:
+        raise RagBundleError("schema 1.2 extraction profile is invalid")
+    path = _resolve_regular_pdf_source(document_root, source_filename)
+    source_sha256, pages = _extract_stable_pdf_pages(path, profile=profile)
+    if source_sha256 in existing_source_hashes:
+        raise RagBundleError(f"duplicate source binding: {source_filename}")
+    next_pdf_passages = existing_pdf_passages + len(pages)
+    return PreparedPdfBinding(
+        movie_id=movie_id,
+        document_id=document_id,
+        source_filename=source_filename,
+        source_sha256=source_sha256,
+        rights_status=rights_status,
+        quality_status=quality_status,
+        page_count=len(pages),
+        parent_release_manifest_sha256=parent_manifest_sha256,
+        text_extraction_profile=profile,
+        next_document_count=len(raw_documents) + 1,
+        next_pdf_passage_count=next_pdf_passages,
+        next_expected_embedding_count=expected_movies + next_pdf_passages,
+    )
 
 
 def build_rag_bundle(
@@ -582,25 +729,29 @@ def _declared_documents(
             raise RagBundleError(f"duplicate source binding: {binding['source_filename']}")
         source_filenames.add(source_filename)
         source_hashes.add(source_hash)
-        if schema_version == _REUSABLE_SCHEMA_VERSION and not _DIRECT_FILENAME.fullmatch(
-            str(binding["source_filename"])
-        ):
-            raise RagBundleError("schema 1.2 PDF source must be a direct filename")
-        path = document_root / str(binding["source_filename"])
-        _require_under(document_root, path, "PDF source")
-        if path.is_symlink() or not path.is_file():
-            raise RagBundleError(f"PDF source is not a regular file: {binding['source_filename']}")
-        if sha256_file(path) != binding["source_sha256"]:
-            raise RagBundleError(f"PDF SHA-256 mismatch: {binding['source_filename']}")
-        try:
-            profile = (
-                _required_text(config, "text_extraction_profile")
-                if schema_version == _REUSABLE_SCHEMA_VERSION
-                else _HISTORICAL_TEXT_EXTRACTION_PROFILE
-            )
-            pages = extract_pdf_pages(path, profile=profile)
-        except PdfExtractError as exc:
-            raise RagBundleError(str(exc)) from exc
+        profile = (
+            _required_text(config, "text_extraction_profile")
+            if schema_version == _REUSABLE_SCHEMA_VERSION
+            else _HISTORICAL_TEXT_EXTRACTION_PROFILE
+        )
+        if schema_version == _REUSABLE_SCHEMA_VERSION:
+            path = _resolve_regular_pdf_source(document_root, source_filename)
+            observed_sha256, pages = _extract_stable_pdf_pages(path, profile=profile)
+            if observed_sha256 != binding["source_sha256"]:
+                raise RagBundleError(f"PDF SHA-256 mismatch: {binding['source_filename']}")
+        else:
+            path = document_root / source_filename
+            _require_under(document_root, path, "PDF source")
+            if path.is_symlink() or not path.is_file():
+                raise RagBundleError(
+                    f"PDF source is not a regular file: {binding['source_filename']}"
+                )
+            if sha256_file(path) != binding["source_sha256"]:
+                raise RagBundleError(f"PDF SHA-256 mismatch: {binding['source_filename']}")
+            try:
+                pages = extract_pdf_pages(path, profile=profile)
+            except PdfExtractError as exc:
+                raise RagBundleError(str(exc)) from exc
         if schema_version == _REUSABLE_SCHEMA_VERSION:
             page_count = _required_positive_int(raw, "page_count")
             expected_page_numbers = list(range(1, page_count + 1))
@@ -616,6 +767,51 @@ def _declared_documents(
         documents,
         key=lambda item: (item.binding["movie_id"], item.binding["document_id"]),
     )
+
+
+def _resolve_regular_pdf_source(document_root: Path, source_filename: str) -> Path:
+    if (
+        _DIRECT_FILENAME.fullmatch(source_filename) is None
+        or Path(source_filename).suffix.casefold() != ".pdf"
+    ):
+        raise RagBundleError(
+            "schema 1.2 PDF source must be a direct filename ending in .pdf"
+        )
+    path = document_root / source_filename
+    _require_under(document_root, path, "PDF source")
+    try:
+        path_stat = path.lstat()
+    except OSError as exc:
+        raise RagBundleError(f"PDF source is not a regular file: {source_filename}") from exc
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    file_attributes = getattr(path_stat, "st_file_attributes", 0)
+    if (
+        path.is_symlink()
+        or not stat.S_ISREG(path_stat.st_mode)
+        or bool(file_attributes & reparse_flag)
+    ):
+        raise RagBundleError(f"PDF source is not a regular file: {source_filename}")
+    return path
+
+
+def _extract_stable_pdf_pages(
+    path: Path, *, profile: str
+) -> tuple[str, tuple[PdfPage, ...]]:
+    before_sha256 = sha256_file(path)
+    try:
+        pages = extract_pdf_pages(path, profile=profile)
+    except PdfExtractError as exc:
+        raise RagBundleError(str(exc)) from exc
+    after_sha256 = sha256_file(path)
+    if before_sha256 != after_sha256:
+        raise RagBundleError(f"PDF changed during extraction: {path.name}")
+    page_numbers = [page.page_number for page in pages]
+    if not pages or page_numbers != list(range(1, len(pages) + 1)):
+        raise RagBundleError(
+            "PDF pages do not match the exact declared range of contiguous "
+            f"non-empty pages from 1: {path.name}"
+        )
+    return before_sha256, pages
 
 
 def _records(

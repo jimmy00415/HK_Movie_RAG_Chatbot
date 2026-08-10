@@ -275,6 +275,113 @@ def test_build_rag_bundle_cli_rejects_non_directory_document_root(
     assert exc_info.value.code == 2
 
 
+def test_preflight_pdf_binding_cli_emits_canonical_unicode_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_root = tmp_path / "source"
+    document_root = tmp_path / "documents"
+    source_root.mkdir()
+    document_root.mkdir()
+    config_path = tmp_path / "rag.yaml"
+    expected = {
+        "binding": {
+            "movie_id": "1987_FGBR_001",
+            "source_filename": "富貴逼人.pdf",
+        },
+        "schema_version": "rag-pdf-binding-preflight/v1",
+        "valid": True,
+    }
+    captured: list[object] = []
+
+    def fake_prepare(*args: object, **kwargs: object) -> SimpleNamespace:
+        captured.extend((args, kwargs))
+        return SimpleNamespace(to_dict=lambda: expected)
+
+    monkeypatch.setattr(cli, "prepare_pdf_binding", fake_prepare)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "preflight-pdf-binding",
+            "--source-root",
+            str(source_root),
+            "--document-source-root",
+            str(document_root / ".." / "documents"),
+            "--config",
+            str(config_path),
+            "--movie-id",
+            "1987_FGBR_001",
+            "--document-id",
+            "its-a-mad-mad-mad-world-deep-analysis-v1",
+            "--source-filename",
+            "富貴逼人.pdf",
+            "--rights-status",
+            "restricted",
+            "--quality-status",
+            "manual_approved",
+        ],
+    )
+
+    cli.main()
+
+    assert captured == [
+        (source_root, config_path, document_root.resolve()),
+        {
+            "movie_id": "1987_FGBR_001",
+            "document_id": "its-a-mad-mad-mad-world-deep-analysis-v1",
+            "source_filename": "富貴逼人.pdf",
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+        },
+    ]
+    assert capsys.readouterr().out == (
+        json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+    )
+
+
+def test_preflight_pdf_binding_cli_requires_explicit_governance_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_root = tmp_path / "source"
+    document_root = tmp_path / "documents"
+    source_root.mkdir()
+    document_root.mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hk-movie-rag",
+            "preflight-pdf-binding",
+            "--source-root",
+            str(source_root),
+            "--document-source-root",
+            str(document_root),
+            "--config",
+            str(tmp_path / "rag.yaml"),
+            "--movie-id",
+            "1987_FGBR_001",
+            "--document-id",
+            "its-a-mad-mad-mad-world-deep-analysis-v1",
+            "--source-filename",
+            "富貴逼人.pdf",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "--rights-status" in stderr
+    assert "--quality-status" in stderr
+
+
 def test_ingest_cli_requires_final_state_acceptance_with_reuse_before_bundle_access(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
