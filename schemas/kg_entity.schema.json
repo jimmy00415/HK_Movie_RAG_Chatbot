@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motionexp.example/schemas/kg_entity.schema.json",
+  "title": "Governed knowledge-graph entity record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["projection_id", "entity_id", "entity_type", "canonical_label", "canonical_key", "identity_status", "movie_payload_sha256", "evidence_set_sha256", "payload"],
+  "properties": {
+    "projection_id": {"type": "string", "minLength": 1},
+    "entity_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\x20-\\x7E]+$"},
+    "entity_type": {"enum": ["movie", "person", "genre"]},
+    "canonical_label": {"type": "string", "minLength": 1, "maxLength": 256},
+    "canonical_key": {"type": "string", "minLength": 1, "maxLength": 256},
+    "identity_status": {"enum": ["authoritative", "name_only"]},
+    "movie_payload_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "evidence_set_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "payload": {"type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"entity_type": {"const": "movie"}}, "required": ["entity_type"]},
+      "then": {
+        "properties": {
+          "entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"},
+          "identity_status": {"const": "authoritative"},
+          "movie_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "evidence_set_sha256": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"entity_type": {"const": "person"}}, "required": ["entity_type"]},
+      "then": {
+        "properties": {
+          "entity_id": {"pattern": "^person-name:[0-9a-f]{64}$"},
+          "identity_status": {"const": "name_only"},
+          "movie_payload_sha256": {"type": "null"},
+          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"entity_type": {"const": "genre"}}, "required": ["entity_type"]},
+      "then": {
+        "properties": {
+          "entity_id": {"pattern": "^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$"},
+          "identity_status": {"const": "authoritative"},
+          "movie_payload_sha256": {"type": "null"},
+          "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    }
+  ]
+}

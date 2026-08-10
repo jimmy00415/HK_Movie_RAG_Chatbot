@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motionexp.example/schemas/kg_edge.schema.json",
+  "title": "Governed knowledge-graph edge record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["projection_id", "edge_id", "rag_release_id", "subject_entity_id", "predicate", "object_entity_id", "source_movie_id", "source_field", "source_value_sha256", "source_token_positions", "occurrence_count", "edge_payload_sha256"],
+  "properties": {
+    "projection_id": {"type": "string", "minLength": 1},
+    "edge_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "rag_release_id": {"type": "string", "minLength": 1},
+    "subject_entity_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "predicate": {"enum": ["DIRECTED_BY", "WRITTEN_BY", "ACTED_IN", "HAS_GENRE"]},
+    "object_entity_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "source_movie_id": {"type": "string", "minLength": 1},
+    "source_field": {"enum": ["director", "screenwriter", "cast", "genre"]},
+    "source_value_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_token_positions": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "integer", "minimum": 0}
+    },
+    "occurrence_count": {"type": "integer", "minimum": 1},
+    "edge_payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"predicate": {"const": "DIRECTED_BY"}}, "required": ["predicate"]},
+      "then": {"properties": {"subject_entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"}, "object_entity_id": {"pattern": "^person-name:[0-9a-f]{64}$"}, "source_field": {"const": "director"}}}
+    },
+    {
+      "if": {"properties": {"predicate": {"const": "WRITTEN_BY"}}, "required": ["predicate"]},
+      "then": {"properties": {"subject_entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"}, "object_entity_id": {"pattern": "^person-name:[0-9a-f]{64}$"}, "source_field": {"const": "screenwriter"}}}
+    },
+    {
+      "if": {"properties": {"predicate": {"const": "ACTED_IN"}}, "required": ["predicate"]},
+      "then": {"properties": {"subject_entity_id": {"pattern": "^person-name:[0-9a-f]{64}$"}, "object_entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"}, "source_field": {"const": "cast"}}}
+    },
+    {
+      "if": {"properties": {"predicate": {"const": "HAS_GENRE"}}, "required": ["predicate"]},
+      "then": {"properties": {"subject_entity_id": {"pattern": "^movie:[A-Za-z0-9._~-]+$"}, "object_entity_id": {"pattern": "^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$"}, "source_field": {"const": "genre"}}}
+    }
+  ]
+}

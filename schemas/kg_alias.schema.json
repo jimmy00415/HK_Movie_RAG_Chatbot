@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motionexp.example/schemas/kg_alias.schema.json",
+  "title": "Governed knowledge-graph alias record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["projection_id", "alias_id", "entity_id", "source_label", "normalized_exact_key", "simplified_query_key", "source_fields", "occurrence_count", "source_occurrences", "evidence_set_sha256"],
+  "properties": {
+    "projection_id": {"type": "string", "minLength": 1},
+    "alias_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "entity_id": {
+      "type": "string",
+      "maxLength": 256,
+      "anyOf": [
+        {"pattern": "^movie:[A-Za-z0-9._~-]+$"},
+        {"pattern": "^person-name:[0-9a-f]{64}$"},
+        {"pattern": "^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$"}
+      ]
+    },
+    "source_label": {"type": "string", "minLength": 1, "maxLength": 256},
+    "normalized_exact_key": {"type": "string", "minLength": 1, "maxLength": 256},
+    "simplified_query_key": {"type": "string", "minLength": 1, "maxLength": 256},
+    "source_fields": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["chinese_title", "english_title", "director", "screenwriter", "cast", "genre"]}
+    },
+    "occurrence_count": {"type": "integer", "minimum": 1},
+    "source_occurrences": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/occurrence"}
+    },
+    "evidence_set_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_movie_id", "source_field", "source_position", "source_label", "source_value_sha256"],
+      "properties": {
+        "source_movie_id": {"type": "string", "pattern": "^[A-Za-z0-9._~-]+$"},
+        "source_field": {"enum": ["chinese_title", "english_title", "director", "screenwriter", "cast", "genre"]},
+        "source_position": {"type": "integer", "minimum": 0},
+        "source_label": {"type": "string", "minLength": 1, "maxLength": 256},
+        "source_value_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"source_field": {"enum": ["chinese_title", "english_title"]}}, "required": ["source_field"]},
+          "then": {"properties": {"source_position": {"const": 0}}}
+        }
+      ]
+    }
+  }
+}

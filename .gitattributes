@@ -4,3 +4,6 @@ evals/*.json text eol=lf
 src/hk_movie_rag/policies/*.json text eol=lf
 src/hk_movie_rag/policies/*.jsonl text eol=lf
 src/hk_movie_rag/authorities/*.json text eol=lf
+config/kg/*.json text eol=lf
+schemas/kg_*.schema.json text eol=lf
+src/hk_movie_rag/schemas/kg_*.schema.json text eol=lf
