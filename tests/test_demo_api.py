@@ -34,6 +34,7 @@ _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 _ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
 _POSTER_AUTHORITY_SHA256 = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+_RELEASE_MANIFEST_SHA256 = "ab" * 32
 
 
 @dataclass(frozen=True)
@@ -133,12 +134,14 @@ class FakeRepository:
     def release_state(self, release_id: str) -> ReleaseState:
         self.operation_order.append("release_state")
         assert release_id == "v1.2-demo"
-        return ReleaseState("active", "gemini-embedding-2", 768, 4664)
+        return ReleaseState(
+            "active", "gemini-embedding-2", 768, 4670, _RELEASE_MANIFEST_SHA256
+        )
 
     def release_stats(self, release_id: str) -> ReleaseStats:
         self.operation_order.append("release_stats")
         assert release_id == "v1.2-demo"
-        return ReleaseStats(4658, 4658, 4658, 2, 6, 4664)
+        return ReleaseStats(4658, 4658, 4658, 3, 12, 4670)
 
     def facet_stats(self, release_id: str) -> FacetStats:
         self.operation_order.append("facet_stats")
@@ -191,6 +194,7 @@ def settings() -> DemoSettings:
         project_id="motionexpaiweb",
         vertex_location="global",
         release_id="v1.2-demo",
+        release_manifest_sha256=_RELEASE_MANIFEST_SHA256,
         embedding_model="gemini-embedding-2",
         embedding_dimension=768,
         generation_model="gemini-3.5-flash-lite",
@@ -390,6 +394,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
     assert response.json() == {
         "access_mode": "restricted_demo",
         "rag_release_id": "v1.2-demo",
+        "rag_release_manifest_sha256": _RELEASE_MANIFEST_SHA256,
         "status": "active",
         "embedding_model": "gemini-embedding-2",
         "embedding_dimension": 768,
@@ -409,9 +414,9 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
             "movies": 4658,
             "media_assets": 4658,
             "metadata_passages": 4658,
-            "movie_documents": 2,
-            "pdf_passages": 6,
-            "embeddings": 4664,
+            "movie_documents": 3,
+            "pdf_passages": 12,
+            "embeddings": 4670,
         },
     }
     assert _ACCESS_CODE not in response.text
@@ -474,22 +479,24 @@ def test_config_refuses_an_inactive_or_model_mismatched_release(
     assert response.json() == {"detail": "configuration temporarily unavailable"}
 
 
-def test_config_refuses_active_label_with_incomplete_literal_demo_counts(
+def test_config_accepts_dynamic_complete_release_counts_from_database_contract(
     settings: DemoSettings,
     query_service: FakeQueryService,
     repository: FakeRepository,
     storage: FakePosterStorage,
 ) -> None:
-    """Breaks if an incompletely ingested release can be presented as a usable demo."""
+    """Breaks if runtime literals reject a complete immutable selected release."""
 
     class IncompleteRepository(FakeRepository):
         def release_state(self, release_id: str) -> ReleaseState:
             del release_id
-            return ReleaseState("active", "gemini-embedding-2", 768, 4663)
+            return ReleaseState(
+                "active", "gemini-embedding-2", 768, 4670, _RELEASE_MANIFEST_SHA256
+            )
 
         def release_stats(self, release_id: str) -> ReleaseStats:
             del release_id
-            return ReleaseStats(4658, 4658, 4657, 2, 6, 4663)
+            return ReleaseStats(4658, 4658, 4658, 3, 12, 4670)
 
     application = create_app(
         settings=settings,
@@ -501,8 +508,15 @@ def test_config_refuses_active_label_with_incomplete_literal_demo_counts(
         test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/config")
 
-    assert response.status_code == 503
-    assert response.json() == {"detail": "configuration temporarily unavailable"}
+    assert response.status_code == 200
+    assert response.json()["counts"] == {
+        "movies": 4658,
+        "media_assets": 4658,
+        "metadata_passages": 4658,
+        "movie_documents": 3,
+        "pdf_passages": 12,
+        "embeddings": 4670,
+    }
 
 
 def test_authenticated_chat_returns_citations_and_same_origin_poster(
@@ -621,6 +635,7 @@ def _runtime_environ() -> dict[str, str]:
         "GOOGLE_CLOUD_PROJECT": "motionexpaiweb",
         "VERTEX_LOCATION": "global",
         "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_RELEASE_MANIFEST_SHA256": _RELEASE_MANIFEST_SHA256,
         "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
         "RAG_EMBEDDING_DIMENSION": "768",
         "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
@@ -649,6 +664,24 @@ def test_demo_settings_require_exact_packaged_relevance_policy_digest(
         environ["RAG_RELEVANCE_POLICY_SHA256"] = configured
 
     with pytest.raises(DemoConfigurationError, match="relevance policy"):
+        DemoSettings.from_env(environ)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [None, "0" * 63, "A" * 64, "sha256:" + "0" * 64],
+)
+def test_demo_settings_require_exact_lowercase_release_manifest_digest(
+    configured: str | None,
+) -> None:
+    """Breaks if startup can select a release without an exact manifest identity."""
+    environ = _runtime_environ()
+    if configured is None:
+        environ.pop("RAG_RELEASE_MANIFEST_SHA256")
+    else:
+        environ["RAG_RELEASE_MANIFEST_SHA256"] = configured
+
+    with pytest.raises(DemoConfigurationError, match="release manifest"):
         DemoSettings.from_env(environ)
 
 
@@ -809,6 +842,134 @@ def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
         assert pool.close_calls == 0
 
     assert observed == {"repository_class": demo_api.RagRepository, "pool": pool}
+    assert pool.close_calls == 1
+
+
+def test_runtime_verifies_selected_release_before_vertex_or_gcs_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if remote clients exist before the immutable DB release is authenticated."""
+    calls: list[str] = []
+
+    class Pool:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            calls.append("pool_close")
+
+    class OrderedRepository(FakeRepository):
+        def assert_query_ready(self, release_id: str) -> None:
+            calls.append("assert_query_ready")
+            super().assert_query_ready(release_id)
+
+        def release_state(self, release_id: str) -> ReleaseState:
+            calls.append("release_state")
+            return super().release_state(release_id)
+
+    pool = Pool()
+    repository = OrderedRepository()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: calls.append("generation") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "QueryService",
+        lambda *_args: calls.append("query_service") or FakeQueryService(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+
+    services = demo_api._runtime_services(_runtime_environ())
+
+    assert calls == [
+        "assert_query_ready",
+        "release_state",
+        "embedding",
+        "generation",
+        "query_service",
+        "gcs",
+    ]
+    assert pool.close_calls == 0
+    services.closeable.close()
+    assert pool.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("manifest_sha256", "embedding_model", "embedding_dimension"),
+    (
+        ("cd" * 32, "gemini-embedding-2", 768),
+        (_RELEASE_MANIFEST_SHA256, "other-model", 768),
+        (_RELEASE_MANIFEST_SHA256, "gemini-embedding-2", 1024),
+    ),
+)
+def test_runtime_release_identity_mismatch_closes_pool_once_before_remote_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    manifest_sha256: str,
+    embedding_model: str,
+    embedding_dimension: int,
+) -> None:
+    calls: list[str] = []
+
+    class Pool:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    class MismatchedRepository(FakeRepository):
+        def release_state(self, release_id: str) -> ReleaseState:
+            del release_id
+            return ReleaseState(
+                "active",
+                embedding_model,
+                embedding_dimension,
+                4670,
+                manifest_sha256,
+            )
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: MismatchedRepository()),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+
+    with pytest.raises(RagDatabaseError, match="runtime service startup failed"):
+        demo_api._runtime_services(_runtime_environ())
+
+    assert calls == []
     assert pool.close_calls == 1
 
 
