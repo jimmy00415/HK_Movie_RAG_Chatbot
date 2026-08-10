@@ -1162,6 +1162,107 @@ def test_summary_does_not_reread_repository_identity_after_validation(
     }
 
 
+def test_activation_validation_reads_each_returned_count_document_once(
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    counts = projection.manifest["expected_counts"]
+    assert isinstance(counts, Mapping)
+    governed_counts: Mapping[str, object] = counts
+
+    class OneShotCountState:
+        projection_id = projection.projection_id
+        projection_digest = projection.projection_digest
+        rag_release_id = projection.rag_release_id
+        status = "active"
+
+        def __init__(self) -> None:
+            self.reads = {"actual_counts": 0, "expected_counts": 0}
+
+        def _once(self, name: str) -> Mapping[str, object]:
+            self.reads[name] += 1
+            if self.reads[name] != 1:
+                raise RuntimeError("postgresql://user:password@host/db")
+            return governed_counts
+
+        @property
+        def expected_counts(self) -> Mapping[str, object]:
+            return self._once("expected_counts")
+
+        @property
+        def actual_counts(self) -> Mapping[str, object]:
+            return self._once("actual_counts")
+
+    state = OneShotCountState()
+    repository = FakeRepository(
+        projection,
+        returned_state=state,  # type: ignore[arg-type]
+    )
+
+    summary = ingest_graph_projection(
+        projection, repository, packaged_authority=authority, run_id="run-1"
+    )
+
+    assert summary.predicate_counts == {
+        "ACTED_IN": 2,
+        "DIRECTED_BY": 1,
+        "HAS_GENRE": 2,
+        "WRITTEN_BY": 2,
+    }
+    assert state.reads == {"actual_counts": 1, "expected_counts": 1}
+    assert repository.calls[-1] == "finish_projection_run"
+
+
+def test_activation_summary_uses_the_same_count_snapshot_that_was_validated(
+    projection: VerifiedGraphProjection,
+    authority: Path,
+) -> None:
+    counts = projection.manifest["expected_counts"]
+    assert isinstance(counts, Mapping)
+    governed_counts: Mapping[str, object] = counts
+    changed_counts = copy.deepcopy(dict(governed_counts))
+    changed_edges = changed_counts["edges"]
+    assert isinstance(changed_edges, dict)
+    changed_edges["ACTED_IN"] = int(changed_edges["ACTED_IN"]) - 1
+    changed_edges["DIRECTED_BY"] = int(changed_edges["DIRECTED_BY"]) + 1
+
+    class ChangingCountState:
+        projection_id = projection.projection_id
+        projection_digest = projection.projection_digest
+        rag_release_id = projection.rag_release_id
+        status = "active"
+        expected_counts = governed_counts
+
+        def __init__(self) -> None:
+            self.actual_count_reads = 0
+
+        @property
+        def actual_counts(self) -> Mapping[str, object]:
+            self.actual_count_reads += 1
+            if self.actual_count_reads <= 2:
+                return governed_counts
+            return changed_counts
+
+    state = ChangingCountState()
+    repository = FakeRepository(
+        projection,
+        returned_state=state,  # type: ignore[arg-type]
+    )
+
+    summary = ingest_graph_projection(
+        projection, repository, packaged_authority=authority, run_id="run-1"
+    )
+
+    assert summary.predicate_counts == {
+        "ACTED_IN": 2,
+        "DIRECTED_BY": 1,
+        "HAS_GENRE": 2,
+        "WRITTEN_BY": 2,
+    }
+    assert state.actual_count_reads == 1
+    assert repository.calls[-1] == "finish_projection_run"
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

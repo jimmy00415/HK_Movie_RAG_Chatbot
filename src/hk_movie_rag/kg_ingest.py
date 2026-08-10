@@ -435,18 +435,27 @@ def _same_projection_binding(
 def _validated_active_stats(
     projection: VerifiedGraphProjection, state: GraphProjectionState
 ) -> GraphProjectionStats:
+    projection_id = state.projection_id
+    rag_release_id = state.rag_release_id
+    projection_digest = state.projection_digest
+    status = state.status
+    expected_counts = _freeze_mapping(state.expected_counts)
+    returned_actual_counts = state.actual_counts
+    actual_counts = (
+        None if returned_actual_counts is None else _freeze_mapping(returned_actual_counts)
+    )
     if (
-        state.projection_id != projection.projection_id
-        or state.rag_release_id != projection.rag_release_id
-        or state.projection_digest != projection.projection_digest
-        or state.status != "active"
-        or state.actual_counts is None
+        projection_id != projection.projection_id
+        or rag_release_id != projection.rag_release_id
+        or projection_digest != projection.projection_digest
+        or status != "active"
+        or actual_counts is None
     ):
         raise GraphIngestionError("activated graph projection identity is inconsistent")
     expected = _mapping(projection.manifest, "expected_counts")
-    if dict(state.expected_counts) != dict(expected) or dict(state.actual_counts) != dict(expected):
+    if dict(expected_counts) != dict(expected) or dict(actual_counts) != dict(expected):
         raise GraphIngestionError("activated graph projection counts are inconsistent")
-    stats = _stats_from_counts(state.actual_counts)
+    stats = _stats_from_counts(actual_counts)
     if (
         stats.entity_count != projection.entity_count
         or stats.alias_count != projection.alias_count
