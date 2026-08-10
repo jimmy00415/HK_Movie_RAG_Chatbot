@@ -1006,7 +1006,7 @@ class QueryService:
             if not qualitative_ids:
                 raise GroundingError("qualitative answer requires PDF evidence")
             _validate_qualitative_canonical_boundary(
-                qualitative_answer, _CANONICAL_METADATA_FIELDS
+                qualitative_answer, target_authority.metadata
             )
             qualitative_citations = _build_citations(
                 qualitative_ids, target_authority.qualitative
@@ -1036,7 +1036,7 @@ class QueryService:
             if not citation_ids:
                 raise GroundingError("qualitative answer requires PDF evidence")
             _validate_qualitative_canonical_boundary(
-                answer_markdown, _CANONICAL_METADATA_FIELDS
+                answer_markdown, target_authority.metadata
             )
         citations = _build_citations(citation_ids, evidence)
         return ChatAnswer(
@@ -2455,7 +2455,7 @@ def _mentioned_canonical_fields(
     exact_targets: Sequence[str],
     evidence: Sequence[EvidencePassage],
 ) -> frozenset[str]:
-    residual = _without_history_reference(question.casefold())
+    residual = normalize_query_text(_without_history_reference(question)).casefold()
     aliases: set[str] = set()
     for passage in evidence:
         if passage.movie_id not in exact_targets:
@@ -2468,23 +2468,26 @@ def _mentioned_canonical_fields(
             }
         )
     for alias in sorted((item for item in aliases if item), key=len, reverse=True):
-        residual, _ = _remove_intent_phrase(residual, alias.casefold())
+        normalized_alias = normalize_query_text(alias).casefold()
+        residual, _ = _remove_intent_phrase(residual, normalized_alias)
     return frozenset(
         field
         for field, aliases in _METADATA_INTENT_ALIASES
-        if any(
-            (
-                alias.casefold() in residual
-                if not alias.isascii()
-                else re.search(
-                    rf"(?<![a-z0-9_]){re.escape(alias.casefold())}(?![a-z0-9_])",
-                    residual,
-                )
-                is not None
-            )
-            for alias in aliases
-        )
+        if any(_normalized_alias_occurs(residual, alias) for alias in aliases)
     )
+
+
+def _normalized_alias_occurs(normalized_text: str, alias: str) -> bool:
+    normalized_alias = normalize_query_text(alias).casefold()
+    if normalized_alias.isascii():
+        return (
+            re.search(
+                rf"(?<![a-z0-9_]){re.escape(normalized_alias)}(?![a-z0-9_])",
+                normalized_text,
+            )
+            is not None
+        )
+    return normalized_alias in normalized_text
 
 
 def _canonical_metadata_intents(
@@ -2588,6 +2591,30 @@ _CAST_CLAIM_PATTERN = re.compile(
     r"(?<![a-z0-9_])cast(?![a-z0-9_])|(?<![a-z0-9_])stars?(?![a-z0-9_])|"
     r"(?<![a-z0-9_])actors?(?![a-z0-9_]))"
 )
+_FOUR_DIGIT_YEAR_PATTERN = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_CANONICAL_VALUE_SPLIT = re.compile(
+    r"(?i)(?:以及|[、,，/;；|＆&]|與|与|和|跟|及|"
+    r"(?<![a-z0-9_])and(?![a-z0-9_]))"
+)
+_SPLIT_CANONICAL_VALUE_FIELDS = frozenset(
+    {
+        "cast",
+        "director",
+        "screenwriter",
+        "genre",
+        "production_region",
+        "production_company",
+    }
+)
+_SCALAR_CANONICAL_VALUE_FIELDS = frozenset(
+    {
+        "release_date",
+        "runtime_minutes",
+        "data_source",
+        "language",
+        "rating",
+    }
+)
 
 
 def _canonical_metadata_answer(
@@ -2641,40 +2668,65 @@ def _canonical_metadata_values(body: str) -> dict[str, str]:
 
 def _validate_qualitative_canonical_boundary(
     answer_markdown: str,
-    requested_fields: Collection[str],
+    metadata: Sequence[EvidencePassage],
 ) -> None:
-    factual_text = _BRACKETED_TOKEN.sub("", answer_markdown).casefold()
-    expanded_fields = (
-        _CANONICAL_METADATA_FIELDS
-        if "__overview__" in requested_fields
-        else requested_fields
-    )
+    if not metadata or any(
+        passage.source_kind != "movie_metadata" for passage in metadata
+    ):
+        raise GroundingError("canonical metadata boundary is unavailable")
+    factual_text = normalize_query_text(
+        _BRACKETED_TOKEN.sub("", answer_markdown)
+    ).casefold()
     for field, aliases in _METADATA_INTENT_ALIASES:
-        if field not in expanded_fields:
+        if field not in _CANONICAL_METADATA_FIELDS:
             continue
-        if any(
-            (
-                alias.casefold() in factual_text
-                if not alias.isascii()
-                else re.search(
-                    rf"(?<![a-z0-9_]){re.escape(alias.casefold())}(?![a-z0-9_])",
-                    factual_text,
-                )
-                is not None
-            )
-            for alias in aliases
-        ):
+        if any(_normalized_alias_occurs(factual_text, alias) for alias in aliases):
             raise GroundingError("qualitative answer claims a canonical field")
-    if (
-        "runtime_minutes" in expanded_fields
-        and _MINUTE_DURATION_PATTERN.search(factual_text) is not None
+    if _FOUR_DIGIT_YEAR_PATTERN.search(factual_text) is not None:
+        raise GroundingError("qualitative answer claims a canonical field")
+    if _MINUTE_DURATION_PATTERN.search(factual_text) is not None:
+        raise GroundingError("qualitative answer claims a canonical field")
+    if _CAST_CLAIM_PATTERN.search(factual_text) is not None:
+        raise GroundingError("qualitative answer claims a canonical field")
+    if any(
+        _contains_canonical_boundary_value(factual_text, value)
+        for value in _canonical_boundary_values(metadata)
     ):
         raise GroundingError("qualitative answer claims a canonical field")
-    if (
-        "cast" in expanded_fields
-        and _CAST_CLAIM_PATTERN.search(factual_text) is not None
-    ):
-        raise GroundingError("qualitative answer claims a canonical field")
+
+
+def _canonical_boundary_values(
+    metadata: Sequence[EvidencePassage],
+) -> frozenset[str]:
+    values: set[str] = set()
+    for passage in metadata:
+        canonical = _canonical_metadata_values(passage.body)
+        for field in _SPLIT_CANONICAL_VALUE_FIELDS:
+            raw_value = canonical.get(field)
+            if raw_value is None:
+                continue
+            values.update(_CANONICAL_VALUE_SPLIT.split(raw_value))
+        for field in _SCALAR_CANONICAL_VALUE_FIELDS:
+            raw_value = canonical.get(field)
+            if raw_value is not None:
+                values.add(raw_value)
+    return frozenset(
+        normalized
+        for value in values
+        if (normalized := normalize_query_text(value).casefold().strip())
+    )
+
+
+def _contains_canonical_boundary_value(text: str, value: str) -> bool:
+    if value.isascii():
+        return (
+            re.search(
+                rf"(?<![a-z0-9_]){re.escape(value)}(?![a-z0-9_])",
+                text,
+            )
+            is not None
+        )
+    return value in text
 
 
 def _present_metadata_fields(body: str) -> frozenset[str]:
