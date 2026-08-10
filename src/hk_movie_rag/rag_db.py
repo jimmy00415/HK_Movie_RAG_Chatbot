@@ -55,96 +55,39 @@ _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placehol
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
 _RELEASE_IDENTITY_CHECK_DEFINITION = (
-    "CHECK (rag_release_manifest_identity_v2_is_valid(manifest_sha256, "
-    "document_embedding_profile, contract_json))"
+    "CHECK (rag_release_manifest_identity_v3_is_valid(release_id, expected_movies, "
+    "expected_assets, expected_metadata_passages, expected_documents, "
+    "expected_pdf_passages, embedding_model, embedding_dimension, generation_model, "
+    "access_mode, manifest_sha256, document_embedding_profile, contract_json) IS TRUE)"
 )
-_RELEASE_IDENTITY_VALIDATOR_SOURCE = re.sub(
-    r"\s+",
-    " ",
-    """
-    SELECT (
-        manifest_sha256_value IS NULL
-        AND document_embedding_profile_value IS NULL
-        AND contract_json_value IS NULL
-    ) OR (
-        manifest_sha256_value IS NOT NULL
-        AND (manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE
-        AND document_embedding_profile_value IS NOT NULL
-        AND document_embedding_profile_value <> ''
-        AND (
-            contract_json_value IS NULL
-            OR (
-                contract_json_value IS NOT NULL
-                AND jsonb_typeof(contract_json_value) = 'object'
-            )
-        )
-    );
-    """,
-).strip()
-_RELEASE_IDENTITY_TRIGGER_SOURCE = re.sub(
-    r"\s+",
-    " ",
-    """
-    BEGIN
-        IF TG_OP = 'INSERT' THEN
-            IF NOT public.rag_release_manifest_identity_v2_is_valid(
-                NEW.manifest_sha256,
-                NEW.document_embedding_profile,
-                NEW.contract_json
-            ) OR NEW.contract_json IS NULL THEN
-                RAISE EXCEPTION 'new release requires verified manifest identity';
-            END IF;
-            RETURN NEW;
-        END IF;
 
-        IF NEW.expected_movies IS DISTINCT FROM OLD.expected_movies
-           OR NEW.expected_assets IS DISTINCT FROM OLD.expected_assets
-           OR NEW.expected_metadata_passages IS DISTINCT FROM OLD.expected_metadata_passages
-           OR NEW.expected_documents IS DISTINCT FROM OLD.expected_documents
-           OR NEW.expected_pdf_passages IS DISTINCT FROM OLD.expected_pdf_passages
-           OR NEW.embedding_model IS DISTINCT FROM OLD.embedding_model
-           OR NEW.embedding_dimension IS DISTINCT FROM OLD.embedding_dimension
-           OR NEW.generation_model IS DISTINCT FROM OLD.generation_model
-           OR NEW.access_mode IS DISTINCT FROM OLD.access_mode THEN
-            RAISE EXCEPTION 'release contract is immutable';
-        END IF;
 
-        IF OLD.manifest_sha256 IS NULL
-           AND OLD.document_embedding_profile IS NULL
-           AND OLD.contract_json IS NULL THEN
-            IF NOT public.rag_release_manifest_identity_v2_is_valid(
-                NEW.manifest_sha256,
-                NEW.document_embedding_profile,
-                NEW.contract_json
-            ) OR NEW.contract_json IS NULL THEN
-                RAISE EXCEPTION 'legacy release identity claim must be complete';
-            END IF;
-            RETURN NEW;
-        END IF;
+def _packaged_release_identity_function_source(function_name: str) -> str:
+    """Return the exact normalized body shipped in the immutable migration artifact."""
+    migration = files("hk_movie_rag.migrations").joinpath(
+        "0004_release_manifest_identity.sql"
+    ).read_text(encoding="utf-8")
+    signature = f"CREATE OR REPLACE FUNCTION public.{function_name}("
+    function_start = migration.find(signature)
+    if function_start < 0:
+        raise RuntimeError("release identity migration function is unavailable")
+    body_marker = "AS $function$"
+    body_start = migration.find(body_marker, function_start)
+    if body_start < 0:
+        raise RuntimeError("release identity migration function body is unavailable")
+    body_start += len(body_marker)
+    body_end = migration.find("$function$;", body_start)
+    if body_end < 0:
+        raise RuntimeError("release identity migration function terminator is unavailable")
+    return re.sub(r"\s+", " ", migration[body_start:body_end]).strip()
 
-        IF OLD.manifest_sha256 IS NOT NULL
-           AND OLD.document_embedding_profile IS NOT NULL
-           AND OLD.contract_json IS NULL
-           AND NEW.manifest_sha256 IS NOT DISTINCT FROM OLD.manifest_sha256
-           AND NEW.document_embedding_profile IS NOT DISTINCT FROM OLD.document_embedding_profile
-           AND NEW.contract_json IS NOT NULL
-           AND public.rag_release_manifest_identity_v2_is_valid(
-               NEW.manifest_sha256,
-               NEW.document_embedding_profile,
-               NEW.contract_json
-           ) THEN
-            RETURN NEW;
-        END IF;
 
-        IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256
-           OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile
-           OR NEW.contract_json IS DISTINCT FROM OLD.contract_json THEN
-            RAISE EXCEPTION 'release manifest identity is immutable';
-        END IF;
-        RETURN NEW;
-    END;
-    """,
-).strip()
+_RELEASE_IDENTITY_VALIDATOR_SOURCE = _packaged_release_identity_function_source(
+    "rag_release_manifest_identity_v3_is_valid"
+)
+_RELEASE_IDENTITY_TRIGGER_SOURCE = _packaged_release_identity_function_source(
+    "enforce_release_manifest_identity"
+)
 _CREDIT_TOKEN_PREDICATE = """
                       AND (
                           cardinality(%s::text[]) = 0 OR EXISTS (
@@ -595,6 +538,20 @@ class RagRepository:
                           AND identity_constraint.contype = 'c'
                           AND identity_constraint.convalidated
                           AND pg_get_constraintdef(identity_constraint.oid, true) = %s
+                          AND EXISTS (
+                              SELECT 1
+                              FROM pg_depend AS validator_dependency
+                              WHERE validator_dependency.classid =
+                                    'pg_constraint'::regclass
+                                AND validator_dependency.objid =
+                                    identity_constraint.oid
+                                AND validator_dependency.refclassid =
+                                    'pg_proc'::regclass
+                                AND validator_dependency.refobjid = to_regprocedure(
+                                    'public.rag_release_manifest_identity_v3_is_valid(text,integer,integer,integer,integer,integer,text,integer,text,text,text,text,jsonb)'
+                                )
+                                AND validator_dependency.deptype = 'n'
+                          )
                     )
                     AND EXISTS (
                         SELECT 1
@@ -602,18 +559,25 @@ class RagRepository:
                         JOIN pg_language AS validator_language
                           ON validator_language.oid = identity_validator.prolang
                         WHERE identity_validator.proname =
-                              'rag_release_manifest_identity_v2_is_valid'
+                              'rag_release_manifest_identity_v3_is_valid'
                           AND identity_validator.pronamespace =
                               to_regnamespace('public')
-                          AND identity_validator.pronargs = 3
+                          AND identity_validator.pronargs = 13
+                          AND identity_validator.pronargdefaults = 0
                           AND oidvectortypes(identity_validator.proargtypes) =
-                              'text, text, jsonb'
+                              'text, integer, integer, integer, integer, integer, '
+                              'text, integer, text, text, text, text, jsonb'
                           AND identity_validator.prorettype = 'boolean'::regtype
                           AND NOT identity_validator.proretset
                           AND NOT identity_validator.proisstrict
                           AND identity_validator.provolatile = 'i'
                           AND identity_validator.prokind = 'f'
                           AND NOT identity_validator.prosecdef
+                          AND NOT identity_validator.proleakproof
+                          AND identity_validator.proparallel = 'u'
+                          AND identity_validator.prosupport = 0
+                          AND identity_validator.proconfig =
+                              ARRAY['search_path=pg_catalog']::text[]
                           AND validator_language.lanname = 'sql'
                           AND regexp_replace(btrim(identity_validator.prosrc),
                               '[[:space:]]+', ' ', 'g'
@@ -647,11 +611,17 @@ class RagRepository:
                               'enforce_release_manifest_identity'
                           AND trigger_function.pronamespace = to_regnamespace('public')
                           AND trigger_function.pronargs = 0
+                          AND trigger_function.pronargdefaults = 0
                           AND trigger_function.prorettype = 'trigger'::regtype
                           AND NOT trigger_function.proretset
                           AND trigger_function.provolatile = 'v'
                           AND trigger_function.prokind = 'f'
                           AND NOT trigger_function.prosecdef
+                          AND NOT trigger_function.proleakproof
+                          AND trigger_function.proparallel = 'u'
+                          AND trigger_function.prosupport = 0
+                          AND trigger_function.proconfig =
+                              ARRAY['search_path=pg_catalog']::text[]
                           AND trigger_language.lanname = 'plpgsql'
                           AND regexp_replace(btrim(trigger_function.prosrc),
                               '[[:space:]]+', ' ', 'g'

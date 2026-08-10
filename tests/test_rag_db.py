@@ -48,97 +48,6 @@ RELEASE_IDENTITY_MIGRATION_PATH = (
     / "migrations"
     / "0004_release_manifest_identity.sql"
 )
-EXPECTED_IDENTITY_CHECK_DEFINITION = (
-    "CHECK (rag_release_manifest_identity_v2_is_valid(manifest_sha256, "
-    "document_embedding_profile, contract_json))"
-)
-EXPECTED_IDENTITY_VALIDATOR_SOURCE = re.sub(
-    r"\s+",
-    " ",
-    """
-    SELECT (
-        manifest_sha256_value IS NULL
-        AND document_embedding_profile_value IS NULL
-        AND contract_json_value IS NULL
-    ) OR (
-        manifest_sha256_value IS NOT NULL
-        AND (manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE
-        AND document_embedding_profile_value IS NOT NULL
-        AND document_embedding_profile_value <> ''
-        AND (
-            contract_json_value IS NULL
-            OR (
-                contract_json_value IS NOT NULL
-                AND jsonb_typeof(contract_json_value) = 'object'
-            )
-        )
-    );
-    """,
-).strip()
-EXPECTED_IDENTITY_TRIGGER_SOURCE = re.sub(
-    r"\s+",
-    " ",
-    """
-    BEGIN
-        IF TG_OP = 'INSERT' THEN
-            IF NOT public.rag_release_manifest_identity_v2_is_valid(
-                NEW.manifest_sha256,
-                NEW.document_embedding_profile,
-                NEW.contract_json
-            ) OR NEW.contract_json IS NULL THEN
-                RAISE EXCEPTION 'new release requires verified manifest identity';
-            END IF;
-            RETURN NEW;
-        END IF;
-
-        IF NEW.expected_movies IS DISTINCT FROM OLD.expected_movies
-           OR NEW.expected_assets IS DISTINCT FROM OLD.expected_assets
-           OR NEW.expected_metadata_passages IS DISTINCT FROM OLD.expected_metadata_passages
-           OR NEW.expected_documents IS DISTINCT FROM OLD.expected_documents
-           OR NEW.expected_pdf_passages IS DISTINCT FROM OLD.expected_pdf_passages
-           OR NEW.embedding_model IS DISTINCT FROM OLD.embedding_model
-           OR NEW.embedding_dimension IS DISTINCT FROM OLD.embedding_dimension
-           OR NEW.generation_model IS DISTINCT FROM OLD.generation_model
-           OR NEW.access_mode IS DISTINCT FROM OLD.access_mode THEN
-            RAISE EXCEPTION 'release contract is immutable';
-        END IF;
-
-        IF OLD.manifest_sha256 IS NULL
-           AND OLD.document_embedding_profile IS NULL
-           AND OLD.contract_json IS NULL THEN
-            IF NOT public.rag_release_manifest_identity_v2_is_valid(
-                NEW.manifest_sha256,
-                NEW.document_embedding_profile,
-                NEW.contract_json
-            ) OR NEW.contract_json IS NULL THEN
-                RAISE EXCEPTION 'legacy release identity claim must be complete';
-            END IF;
-            RETURN NEW;
-        END IF;
-
-        IF OLD.manifest_sha256 IS NOT NULL
-           AND OLD.document_embedding_profile IS NOT NULL
-           AND OLD.contract_json IS NULL
-           AND NEW.manifest_sha256 IS NOT DISTINCT FROM OLD.manifest_sha256
-           AND NEW.document_embedding_profile IS NOT DISTINCT FROM OLD.document_embedding_profile
-           AND NEW.contract_json IS NOT NULL
-           AND public.rag_release_manifest_identity_v2_is_valid(
-               NEW.manifest_sha256,
-               NEW.document_embedding_profile,
-               NEW.contract_json
-           ) THEN
-            RETURN NEW;
-        END IF;
-
-        IF NEW.manifest_sha256 IS DISTINCT FROM OLD.manifest_sha256
-           OR NEW.document_embedding_profile IS DISTINCT FROM OLD.document_embedding_profile
-           OR NEW.contract_json IS DISTINCT FROM OLD.contract_json THEN
-            RAISE EXCEPTION 'release manifest identity is immutable';
-        END IF;
-        RETURN NEW;
-    END;
-    """,
-).strip()
 
 
 def _normalized_migration_function_source(migration: str, function_name: str) -> str:
@@ -150,6 +59,21 @@ def _normalized_migration_function_source(migration: str, function_name: str) ->
     )
     assert match is not None
     return " ".join(match.group(1).split())
+
+
+_RELEASE_IDENTITY_MIGRATION = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+EXPECTED_IDENTITY_CHECK_DEFINITION = (
+    "CHECK (rag_release_manifest_identity_v3_is_valid(release_id, expected_movies, "
+    "expected_assets, expected_metadata_passages, expected_documents, "
+    "expected_pdf_passages, embedding_model, embedding_dimension, generation_model, "
+    "access_mode, manifest_sha256, document_embedding_profile, contract_json) IS TRUE)"
+)
+EXPECTED_IDENTITY_VALIDATOR_SOURCE = _normalized_migration_function_source(
+    _RELEASE_IDENTITY_MIGRATION, "rag_release_manifest_identity_v3_is_valid"
+)
+EXPECTED_IDENTITY_TRIGGER_SOURCE = _normalized_migration_function_source(
+    _RELEASE_IDENTITY_MIGRATION, "enforce_release_manifest_identity"
+)
 
 
 def _facet_records() -> tuple[dict[str, object], ...]:
@@ -357,7 +281,7 @@ def test_release_identity_migration_allows_only_one_locked_legacy_claim() -> Non
     assert "manifest_sha256 IS NOT NULL" in migration
     assert "(manifest_sha256_value ~ '^[0-9a-f]{64}$') IS TRUE" in migration
     assert "document_embedding_profile_value IS NOT NULL" in migration
-    assert "document_embedding_profile_value <> ''" in migration
+    assert "btrim(document_embedding_profile_value) <> ''" in migration
     assert "contract_json IS NOT NULL" in migration
     assert "TG_OP = 'INSERT'" in migration
     assert "OLD.manifest_sha256 IS NULL" in migration
@@ -380,13 +304,16 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
 
     assert (
         _normalized_migration_function_source(
-            migration, "rag_release_manifest_identity_v2_is_valid"
+            migration, "rag_release_manifest_identity_v3_is_valid"
         )
         == EXPECTED_IDENTITY_VALIDATOR_SOURCE
     )
     assert (
-        "CHECK ( public.rag_release_manifest_identity_v2_is_valid( "
-        "manifest_sha256, document_embedding_profile, contract_json ) )"
+        "CHECK ( public.rag_release_manifest_identity_v3_is_valid( release_id, "
+        "expected_movies, expected_assets, expected_metadata_passages, "
+        "expected_documents, expected_pdf_passages, embedding_model, "
+        "embedding_dimension, generation_model, access_mode, manifest_sha256, "
+        "document_embedding_profile, contract_json ) IS TRUE )"
         in " ".join(migration.split())
     )
     assert (
@@ -395,6 +322,66 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
         )
         == EXPECTED_IDENTITY_TRIGGER_SOURCE
     )
+
+
+def test_release_identity_migration_rejects_empty_or_row_divergent_contracts() -> None:
+    """Breaks if ``{}`` or a structurally valid but differently bound contract can insert."""
+    migration = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+    normalized = " ".join(migration.split())
+
+    assert "contract_json_value ?& ARRAY[" in migration
+    assert "FROM jsonb_object_keys(contract_json_value)" in migration
+    assert "FROM jsonb_object_keys(contract_json_value -> 'counts')" in migration
+    assert "OR CASE" in migration
+    assert "WHEN jsonb_typeof(contract_json_value) IS DISTINCT FROM 'object'" in normalized
+    assert "END ) ) ) IS TRUE;" in normalized
+    assert (
+        "contract_json_value ->> 'manifest_sha256' = manifest_sha256_value"
+        in normalized
+    )
+    assert (
+        "contract_json_value ->> 'document_embedding_profile' = "
+        "document_embedding_profile_value"
+    ) in normalized
+    for binding in (
+        "contract_json_value ->> 'rag_release_id' = release_id_value",
+        "contract_json_value ->> 'embedding_model' = embedding_model_value",
+        "contract_json_value ->> 'generation_model' = generation_model_value",
+        "contract_json_value ->> 'access_mode' = access_mode_value",
+    ):
+        assert binding in normalized
+    for row_binding in (
+        "NEW.release_id",
+        "NEW.expected_movies",
+        "NEW.expected_assets",
+        "NEW.expected_metadata_passages",
+        "NEW.expected_documents",
+        "NEW.expected_pdf_passages",
+        "NEW.embedding_model",
+        "NEW.embedding_dimension",
+        "NEW.generation_model",
+        "NEW.access_mode",
+    ):
+        assert row_binding in normalized
+    assert ") IS NOT TRUE OR NEW.contract_json IS NULL THEN" in normalized
+    for required_key in (
+        "schema_version",
+        "rag_release_id",
+        "parent_release_manifest_sha256",
+        "manifest_sha256",
+        "bundle_sha256",
+        "derived_inventory_sha256",
+        "counts",
+        "embedding_model",
+        "embedding_dimension",
+        "generation_model",
+        "text_extraction_profile",
+        "document_embedding_profile",
+        "relevance_policy_sha256",
+        "poster_authority_sha256",
+        "access_mode",
+    ):
+        assert f"'{required_key}'" in migration
 
 
 def test_active_release_reconciles_facets_idempotently_and_rejects_conflict(
@@ -1556,8 +1543,19 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
     repository.ensure_schema()
 
     status_sql = connection.calls[0].sql
+    normalized_status_sql = " ".join(status_sql.split())
     assert "pg_get_constraintdef" in status_sql
     assert "pg_get_constraintdef(identity_constraint.oid, true) = %s" in status_sql
+    assert "FROM pg_depend AS validator_dependency" in status_sql
+    assert (
+        "validator_dependency.objid = identity_constraint.oid"
+        in normalized_status_sql
+    )
+    assert (
+        "validator_dependency.refclassid = 'pg_proc'::regclass"
+        in normalized_status_sql
+    )
+    assert "validator_dependency.refobjid = to_regprocedure(" in status_sql
     assert "identity_validator.prosrc" in status_sql
     assert "trigger_function.prosrc" in status_sql
     assert "database_trigger.tgtype = 23" in status_sql
@@ -1569,6 +1567,14 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
     assert "database_trigger.tgconstraint = 0" in status_sql
     assert "database_trigger.tgoldtable IS NULL" in status_sql
     assert "database_trigger.tgnewtable IS NULL" in status_sql
+    assert "identity_validator.proconfig =" in status_sql
+    assert "trigger_function.proconfig =" in status_sql
+    assert status_sql.count("ARRAY['search_path=pg_catalog']::text[]") == 2
+    assert "'rag_release_manifest_identity_v3_is_valid'" in status_sql
+    assert "identity_validator.pronargs = 13" in status_sql
+    assert "identity_validator.pronargdefaults = 0" in status_sql
+    assert "identity_validator.prosupport = 0" in status_sql
+    assert "trigger_function.prosupport = 0" in status_sql
     assert "trigger_function.pronamespace = to_regnamespace('public')" in status_sql
 
 
@@ -1649,6 +1655,34 @@ def test_release_identity_schema_readiness_rejects_trigger_when_bypass(
 ) -> None:
     """Breaks if a same-named ``WHEN (false)`` trigger is accepted as ready."""
     connection.release_identity_trigger_has_predicate = True
+
+    assert repository._schema_status()[-1] is False
+
+
+@pytest.mark.parametrize(
+    "catalog_field",
+    (
+        "release_identity_validator_safe_config",
+        "release_identity_trigger_safe_config",
+    ),
+)
+def test_release_identity_schema_readiness_rejects_function_config_drift(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    catalog_field: str,
+) -> None:
+    """Breaks if an altered function search path can retain ready status."""
+    setattr(connection, catalog_field, False)
+
+    assert repository._schema_status()[-1] is False
+
+
+def test_release_identity_schema_readiness_rejects_shadow_validator_constraint(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if the CHECK can call a shadow-schema function with matching deparse."""
+    connection.release_identity_constraint_uses_public_validator = False
 
     assert repository._schema_status()[-1] is False
 
@@ -3017,6 +3051,9 @@ class RecordingConnection:
     release_identity_validator_source: str = EXPECTED_IDENTITY_VALIDATOR_SOURCE
     release_identity_trigger_source: str = EXPECTED_IDENTITY_TRIGGER_SOURCE
     release_identity_trigger_has_predicate: bool = False
+    release_identity_validator_safe_config: bool = True
+    release_identity_trigger_safe_config: bool = True
+    release_identity_constraint_uses_public_validator: bool = True
     reject_missing_facet_regclass_cast: bool = False
     active_bundle_rows: list[tuple[object, ...]] = field(default_factory=list)
     reuse_contract_row: tuple[object, ...] = (
@@ -3101,6 +3138,12 @@ class RecordingCursor:
                 and "database_trigger.tgnargs = 0" in self.sql
                 and "database_trigger.tgattr = ''::int2vector" in self.sql
                 and not self.connection.release_identity_trigger_has_predicate
+                and "identity_validator.proconfig =" in self.sql
+                and "trigger_function.proconfig =" in self.sql
+                and self.connection.release_identity_validator_safe_config
+                and self.connection.release_identity_trigger_safe_config
+                and "FROM pg_depend AS validator_dependency" in self.sql
+                and self.connection.release_identity_constraint_uses_public_validator
                 and self.params
                 == (
                     self.connection.release_identity_constraint_definition,
