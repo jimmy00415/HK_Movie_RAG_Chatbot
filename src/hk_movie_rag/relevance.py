@@ -8,7 +8,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from importlib import resources
 from types import MappingProxyType
 from typing import cast
@@ -22,8 +22,10 @@ from .retrieval import (
 )
 
 _POLICY_PACKAGE = "hk_movie_rag.policies"
-_POLICY_RESOURCE = "general_relevance_policy.json"
+_LEGACY_POLICY_RESOURCE = "general_relevance_policy.json"
+_R2_POLICY_RESOURCE = "general_relevance_v1_2_demo_r2.json"
 _GOLDEN_RESOURCE = "general_relevance_golden.jsonl"
+_R2_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r2.jsonl"
 _POLICY_KEYS = frozenset(
     {
         "schema_version",
@@ -36,7 +38,8 @@ _POLICY_KEYS = frozenset(
         "golden_sha256",
     }
 )
-_EXPECTED_POLICY: Mapping[str, object] = MappingProxyType(
+_R2_POLICY_KEYS = _POLICY_KEYS | {"deep_cases_sha256"}
+_EXPECTED_LEGACY_POLICY: Mapping[str, object] = MappingProxyType(
     {
         "schema_version": "1.0",
         "policy_id": "general-relevance/v1",
@@ -47,6 +50,54 @@ _EXPECTED_POLICY: Mapping[str, object] = MappingProxyType(
         "distance_cutoff": 0.36,
         "golden_sha256": "f56b81c15d8876f1078356913740f6d028a7c13addd84252c01629301ae3c489",
     }
+)
+_EXPECTED_R2_POLICY: Mapping[str, object] = MappingProxyType(
+    {
+        "schema_version": "1.1",
+        "policy_id": "general-relevance/v2",
+        "release_id": "v1.2-demo-r2",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "distance_metric": "pgvector_cosine_distance",
+        "distance_cutoff": 0.36,
+        "golden_sha256": "f56b81c15d8876f1078356913740f6d028a7c13addd84252c01629301ae3c489",
+        "deep_cases_sha256": "41a60422a4afe7bbb3a0f17bfd8f149048d6fb53d44bbd5dfc65985a91b22eb3",
+    }
+)
+_POLICY_SELECTIONS: Mapping[tuple[str, str], tuple[str, Mapping[str, object], str | None]] = (
+    MappingProxyType(
+        {
+            (
+                "v1.2-demo",
+                "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2",
+            ): (_LEGACY_POLICY_RESOURCE, _EXPECTED_LEGACY_POLICY, None),
+            (
+                "v1.2-demo-r2",
+                "e0972969d9652d4e3063183fc5c7b3cc6a2e9e8f71053da62e836ea595612d5f",
+            ): (_R2_POLICY_RESOURCE, _EXPECTED_R2_POLICY, _R2_DEEP_CASES_RESOURCE),
+        }
+    )
+)
+_LEGACY_POLICY_PAIR = next(
+    pair for pair in _POLICY_SELECTIONS if pair[0] == "v1.2-demo"
+)
+_DEEP_CASE_KEYS = frozenset(
+    {
+        "case_id",
+        "expected_movie_ids",
+        "forbidden_answer_terms",
+        "forbidden_source_kinds",
+        "history",
+        "question",
+        "required_answer_terms",
+        "required_any_answer_terms",
+        "required_citation_ids",
+        "requires_limited_evidence_disclosure",
+    }
+)
+_HISTORY_KEYS = frozenset({"answer", "movie_ids", "question"})
+_CITATION_ID = re.compile(
+    r"(?:metadata:[A-Za-z0-9][A-Za-z0-9_-]{0,127}|pdf:[a-z0-9-]+:p[1-9][0-9]*)"
 )
 
 _EXPLICIT_MOVIE_TERMS = (
@@ -160,6 +211,7 @@ class GeneralRelevancePolicy:
     distance_metric: str
     distance_cutoff: float
     golden_sha256: str
+    deep_cases_sha256: str | None
     artifact_sha256: str
     payload: Mapping[str, object]
 
@@ -220,12 +272,36 @@ def _contains_term(text: str, term: str) -> bool:
     return term in text
 
 
-@lru_cache(maxsize=1)
-def load_general_relevance_policy() -> GeneralRelevancePolicy:
-    """Load and validate the packaged policy and its packaged golden bytes once."""
+def _read_policy_resource(name: str) -> bytes:
+    return resources.files(_POLICY_PACKAGE).joinpath(name).read_bytes()
+
+
+@cache
+def load_general_relevance_policy(
+    release_id: str | None = None,
+    expected_artifact_sha256: str | None = None,
+) -> GeneralRelevancePolicy:
+    """Select one packaged policy by its exact release/digest pair, with legacy default."""
     try:
-        policy_bytes = resources.files(_POLICY_PACKAGE).joinpath(_POLICY_RESOURCE).read_bytes()
-        golden_bytes = resources.files(_POLICY_PACKAGE).joinpath(_GOLDEN_RESOURCE).read_bytes()
+        if release_id is None and expected_artifact_sha256 is None:
+            release_id, expected_artifact_sha256 = _LEGACY_POLICY_PAIR
+        elif release_id is None or expected_artifact_sha256 is None:
+            raise RelevancePolicyError("general relevance policy is invalid")
+        if not isinstance(release_id, str) or not isinstance(expected_artifact_sha256, str):
+            raise RelevancePolicyError("general relevance policy is invalid")
+        selection = _POLICY_SELECTIONS.get((release_id, expected_artifact_sha256))
+        if selection is None:
+            raise RelevancePolicyError("general relevance policy is invalid")
+        policy_resource, expected_payload, deep_cases_resource = selection
+        policy_bytes = _read_policy_resource(policy_resource)
+        golden_bytes = _read_policy_resource(_GOLDEN_RESOURCE)
+        if hashlib.sha256(policy_bytes).hexdigest() != expected_artifact_sha256:
+            raise RelevancePolicyError("general relevance policy is invalid")
+        deep_cases_bytes = (
+            None
+            if deep_cases_resource is None
+            else _read_policy_resource(deep_cases_resource)
+        )
         payload = json.loads(policy_bytes.decode("utf-8"))
         if not isinstance(payload, dict):
             raise RelevancePolicyError("general relevance policy is invalid")
@@ -244,6 +320,8 @@ def load_general_relevance_policy() -> GeneralRelevancePolicy:
             payload,
             golden_bytes,
             artifact_sha256=hashlib.sha256(policy_bytes).hexdigest(),
+            deep_cases_bytes=deep_cases_bytes,
+            expected_payload=expected_payload,
         )
     except RelevancePolicyError:
         raise
@@ -256,17 +334,40 @@ def validate_general_relevance_policy(
     golden_bytes: bytes,
     *,
     artifact_sha256: str | None = None,
+    deep_cases_bytes: bytes | None = None,
+    expected_payload: Mapping[str, object] | None = None,
 ) -> GeneralRelevancePolicy:
     """Validate strict policy identity against the immutable golden byte stream."""
     try:
-        if not isinstance(payload, Mapping) or set(payload) != _POLICY_KEYS:
+        if expected_payload is None:
+            expected_payload = (
+                _EXPECTED_R2_POLICY
+                if payload.get("release_id") == "v1.2-demo-r2"
+                else _EXPECTED_LEGACY_POLICY
+            )
+        expected_keys = (
+            _R2_POLICY_KEYS
+            if expected_payload is _EXPECTED_R2_POLICY
+            else _POLICY_KEYS
+        )
+        if not isinstance(payload, Mapping) or set(payload) != expected_keys:
             raise RelevancePolicyError("general relevance policy is invalid")
-        if any(payload.get(key) != value for key, value in _EXPECTED_POLICY.items()):
+        if any(payload.get(key) != value for key, value in expected_payload.items()):
             raise RelevancePolicyError("general relevance policy is invalid")
         if not isinstance(golden_bytes, bytes) or not golden_bytes.endswith(b"\n"):
             raise RelevancePolicyError("general relevance policy is invalid")
         golden_sha256 = hashlib.sha256(golden_bytes).hexdigest()
         if golden_sha256 != payload["golden_sha256"]:
+            raise RelevancePolicyError("general relevance policy is invalid")
+        deep_cases_sha256: str | None = None
+        if expected_payload is _EXPECTED_R2_POLICY:
+            if deep_cases_bytes is None:
+                raise RelevancePolicyError("general relevance policy is invalid")
+            deep_cases_sha256 = hashlib.sha256(deep_cases_bytes).hexdigest()
+            if deep_cases_sha256 != payload["deep_cases_sha256"]:
+                raise RelevancePolicyError("general relevance policy is invalid")
+            _parse_deep_answer_cases(deep_cases_bytes)
+        elif deep_cases_bytes is not None:
             raise RelevancePolicyError("general relevance policy is invalid")
         if artifact_sha256 is None:
             canonical = (
@@ -297,6 +398,7 @@ def validate_general_relevance_policy(
             distance_metric=str(payload["distance_metric"]),
             distance_cutoff=float(cutoff),
             golden_sha256=golden_sha256,
+            deep_cases_sha256=deep_cases_sha256,
             artifact_sha256=artifact_sha256,
             payload=frozen_payload,
         )
@@ -304,6 +406,109 @@ def validate_general_relevance_policy(
         raise
     except Exception:  # noqa: BLE001 - arbitrary Mapping implementations must fail closed
         raise RelevancePolicyError("general relevance policy is invalid") from None
+
+
+def load_deep_answer_cases(
+    release_id: str,
+    expected_policy_sha256: str,
+) -> tuple[dict[str, object], ...]:
+    """Load the exact canonical deep cases bound by the selected release policy."""
+    policy = load_general_relevance_policy(release_id, expected_policy_sha256)
+    selection = _POLICY_SELECTIONS.get((release_id, expected_policy_sha256))
+    if selection is None or selection[2] is None or policy.deep_cases_sha256 is None:
+        raise RelevancePolicyError("general relevance policy is invalid")
+    try:
+        raw = _read_policy_resource(selection[2])
+        if hashlib.sha256(raw).hexdigest() != policy.deep_cases_sha256:
+            raise RelevancePolicyError("general relevance policy is invalid")
+        return _parse_deep_answer_cases(raw)
+    except RelevancePolicyError:
+        raise
+    except Exception:  # noqa: BLE001 - packaged artifact loading must stay redacted
+        raise RelevancePolicyError("general relevance policy is invalid") from None
+
+
+def _parse_deep_answer_cases(raw: bytes) -> tuple[dict[str, object], ...]:
+    try:
+        text = raw.decode("utf-8")
+        if not text.endswith("\n"):
+            raise ValueError
+        cases: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for line in text.splitlines():
+            value = json.loads(line)
+            if not isinstance(value, dict) or set(value) != _DEEP_CASE_KEYS:
+                raise ValueError
+            canonical = json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            if canonical != line:
+                raise ValueError
+            case_id = value["case_id"]
+            question = value["question"]
+            if (
+                not isinstance(case_id, str)
+                or not case_id
+                or case_id in seen
+                or not isinstance(question, str)
+                or not question
+                or type(value["requires_limited_evidence_disclosure"]) is not bool
+            ):
+                raise ValueError
+            seen.add(case_id)
+            for key in (
+                "expected_movie_ids",
+                "forbidden_answer_terms",
+                "forbidden_source_kinds",
+                "required_answer_terms",
+                "required_any_answer_terms",
+                "required_citation_ids",
+            ):
+                if not _is_nonempty_text_list(value[key], allow_empty=key != "expected_movie_ids"):
+                    raise ValueError
+            if not value["required_citation_ids"] or not all(
+                _CITATION_ID.fullmatch(item) is not None
+                for item in cast(list[str], value["required_citation_ids"])
+            ):
+                raise ValueError
+            if any(
+                item not in {"movie_metadata", "pdf_page"}
+                for item in cast(list[str], value["forbidden_source_kinds"])
+            ):
+                raise ValueError
+            history = value["history"]
+            if not isinstance(history, list) or len(history) > 4:
+                raise ValueError
+            for exchange in history:
+                if (
+                    not isinstance(exchange, dict)
+                    or set(exchange) != _HISTORY_KEYS
+                    or not isinstance(exchange["question"], str)
+                    or not exchange["question"]
+                    or not isinstance(exchange["answer"], str)
+                    or not exchange["answer"]
+                    or not _is_nonempty_text_list(exchange["movie_ids"], allow_empty=True)
+                ):
+                    raise ValueError
+            cases.append(value)
+        if len(cases) != 6:
+            raise ValueError
+        return tuple(cases)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise RelevancePolicyError("general relevance policy is invalid") from None
+
+
+def _is_nonempty_text_list(value: object, *, allow_empty: bool) -> bool:
+    return bool(
+        isinstance(value, list)
+        and (allow_empty or value)
+        and all(isinstance(item, str) and item for item in value)
+        and len(set(value)) == len(value)
+    )
 
 
 GENERAL_RELEVANCE_POLICY_SHA256 = load_general_relevance_policy().artifact_sha256

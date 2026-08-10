@@ -9,10 +9,16 @@ from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any
 
+from .rag_bundle import RagReleaseContract
+
 POSTER_SERVING_AUTHORITY_SHA256 = (
     "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
 )
+POSTER_SERVING_AUTHORITY_V2_SHA256 = (
+    "d0379128561fc450e50d2ff38d3a07b79aaf32cdac7a7ace766bf08b20a23212"
+)
 _AUTHORITY_FILENAME = "poster_serving_authority_v1.json"
+_AUTHORITY_V2_FILENAME = "poster_serving_authority_v2.json"
 _INVALID_AUTHORITY = "poster serving authority is invalid"
 _EXPECTED_PAYLOAD: dict[str, object] = {
     "access_mode": "restricted_demo",
@@ -33,6 +39,37 @@ _EXPECTED_PAYLOAD: dict[str, object] = {
     "source_rights_status": "unknown",
     "unavailable_poster_rows": 113,
 }
+_EXPECTED_V2_PAYLOAD: dict[str, object] = {
+    "access_mode": "restricted_demo",
+    "approved_poster_objects": 4545,
+    "dataset_id": "v1.2",
+    "decision": "authorized",
+    "delivery_scope": "authenticated_same_origin_private_proxy",
+    "derived_inventory_sha256": (
+        "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+    ),
+    "operator_permission_confirmed": True,
+    "parent_release_manifest_sha256": (
+        "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+    ),
+    "primary_poster_rows": 4658,
+    "schema_version": "poster-serving-authority/v2",
+    "source_rights_mutation": "forbidden",
+    "source_rights_status": "unknown",
+    "unavailable_poster_rows": 113,
+}
+_AUTHORITY_SELECTIONS: dict[
+    tuple[str, str], tuple[str, dict[str, object]]
+] = {
+    ("v1.2-demo", POSTER_SERVING_AUTHORITY_SHA256): (
+        _AUTHORITY_FILENAME,
+        _EXPECTED_PAYLOAD,
+    ),
+    ("v1.2-demo-r2", POSTER_SERVING_AUTHORITY_V2_SHA256): (
+        _AUTHORITY_V2_FILENAME,
+        _EXPECTED_V2_PAYLOAD,
+    ),
+}
 
 
 class PosterAuthorityError(RuntimeError):
@@ -48,10 +85,11 @@ class PosterServingAuthority:
     decision: str
     delivery_scope: str
     derived_inventory_sha256: str
+    dataset_id: str | None
     operator_permission_confirmed: bool
     parent_release_manifest_sha256: str
     primary_poster_rows: int
-    rag_release_id: str
+    rag_release_id: str | None
     schema_version: str
     source_rights_mutation: str
     source_rights_status: str
@@ -61,6 +99,12 @@ class PosterServingAuthority:
 
 def _read_authority_bytes() -> bytes:
     return files("hk_movie_rag.authorities").joinpath(_AUTHORITY_FILENAME).read_bytes()
+
+
+def _read_selected_authority_bytes(filename: str) -> bytes:
+    if filename == _AUTHORITY_FILENAME:
+        return _read_authority_bytes()
+    return files("hk_movie_rag.authorities").joinpath(filename).read_bytes()
 
 
 def _reject_duplicate_keys(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
@@ -86,16 +130,32 @@ def _canonical_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
-def load_poster_serving_authority() -> PosterServingAuthority:
-    """Load only the exact reviewed v1 authority; coordinated drift still fails closed."""
+def load_poster_serving_authority(
+    release_id: str | None = None,
+    expected_artifact_sha256: str | None = None,
+    *,
+    contract: RagReleaseContract | None = None,
+) -> PosterServingAuthority:
+    """Select one reviewed authority exactly; v2 additionally binds a verified child."""
     try:
-        raw = _read_authority_bytes()
+        if release_id is None and expected_artifact_sha256 is None:
+            release_id = "v1.2-demo"
+            expected_artifact_sha256 = POSTER_SERVING_AUTHORITY_SHA256
+        elif release_id is None or expected_artifact_sha256 is None:
+            raise PosterAuthorityError(_INVALID_AUTHORITY)
+        if not isinstance(release_id, str) or not isinstance(expected_artifact_sha256, str):
+            raise PosterAuthorityError(_INVALID_AUTHORITY)
+        selection = _AUTHORITY_SELECTIONS.get((release_id, expected_artifact_sha256))
+        if selection is None:
+            raise PosterAuthorityError(_INVALID_AUTHORITY)
+        filename, expected_payload = selection
+        raw = _read_selected_authority_bytes(filename)
         parsed = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
         )
-        if not isinstance(parsed, dict) or set(parsed) != set(_EXPECTED_PAYLOAD):
+        if not isinstance(parsed, dict) or set(parsed) != set(expected_payload):
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         count_fields = (
             "approved_poster_objects",
@@ -106,19 +166,51 @@ def load_poster_serving_authority() -> PosterServingAuthority:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         if parsed["operator_permission_confirmed"] is not True:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
-        if any(parsed[key] != expected for key, expected in _EXPECTED_PAYLOAD.items()):
+        if any(parsed[key] != expected for key, expected in expected_payload.items()):
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         canonical = _canonical_bytes(parsed)
         if raw != canonical + b"\n":
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         digest = hashlib.sha256(canonical).hexdigest()
-        if digest != POSTER_SERVING_AUTHORITY_SHA256:
+        if digest != expected_artifact_sha256:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
-        return PosterServingAuthority(
+        if expected_payload is _EXPECTED_V2_PAYLOAD:
+            _assert_v2_contract(contract, release_id, expected_artifact_sha256, parsed)
+        elif contract is not None:
+            raise PosterAuthorityError(_INVALID_AUTHORITY)
+        normalized = {
             **parsed,
+            "dataset_id": parsed.get("dataset_id"),
+            "rag_release_id": parsed.get("rag_release_id"),
+        }
+        return PosterServingAuthority(
+            **normalized,
             artifact_sha256=digest,
         )
     except PosterAuthorityError:
         raise
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         raise PosterAuthorityError(_INVALID_AUTHORITY) from None
+
+
+def _assert_v2_contract(
+    contract: RagReleaseContract | None,
+    release_id: str,
+    expected_artifact_sha256: str,
+    authority: dict[str, Any],
+) -> None:
+    if contract is None:
+        raise PosterAuthorityError(_INVALID_AUTHORITY)
+    counts = contract.counts
+    if (
+        contract.rag_release_id != release_id
+        or contract.poster_authority_sha256 != expected_artifact_sha256
+        or contract.parent_release_manifest_sha256
+        != authority["parent_release_manifest_sha256"]
+        or contract.derived_inventory_sha256 != authority["derived_inventory_sha256"]
+        or contract.access_mode != authority["access_mode"]
+        or counts.primary_poster_rows != authority["primary_poster_rows"]
+        or counts.approved_poster_objects != authority["approved_poster_objects"]
+        or counts.unavailable_poster_rows != authority["unavailable_poster_rows"]
+    ):
+        raise PosterAuthorityError(_INVALID_AUTHORITY)

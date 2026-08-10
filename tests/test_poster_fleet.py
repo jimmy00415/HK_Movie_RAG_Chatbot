@@ -11,11 +11,65 @@ from dataclasses import dataclass, field
 import pytest
 
 from hk_movie_rag import poster_fleet
+from hk_movie_rag.poster_authority import (
+    POSTER_SERVING_AUTHORITY_V2_SHA256,
+    load_poster_serving_authority,
+)
 from hk_movie_rag.poster_fleet import PosterObject, verify_poster_fleet
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 from hk_movie_rag.rag_db import RagRepository
 
 _RELEASE = "v1.2-demo"
 _BUCKET = "private-bucket"
+_R2_RELEASE = "v1.2-demo-r2"
+
+
+def _r2_contract() -> RagReleaseContract:
+    return RagReleaseContract(
+        schema_version="1.2",
+        rag_release_id=_R2_RELEASE,
+        parent_release_manifest_sha256=(
+            "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+        ),
+        manifest_sha256="a" * 64,
+        bundle_sha256="b" * 64,
+        derived_inventory_sha256=(
+            "b754727129bc044b6c9da1e6db22067c8279c5e7f8dd41d0350e365376538154"
+        ),
+        counts=RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=1,
+            metadata_passages=4658,
+            documents=3,
+            pdf_passages=12,
+        ),
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        text_extraction_profile="cjk-layout-v1",
+        document_embedding_profile="vertex-title-text-v1",
+        relevance_policy_sha256="c" * 64,
+        poster_authority_sha256=POSTER_SERVING_AUTHORITY_V2_SHA256,
+        access_mode="restricted_demo",
+    )
+
+
+@dataclass(frozen=True)
+class _VerifiedBundle:
+    contract: RagReleaseContract
+
+    @property
+    def rag_release_id(self) -> str:
+        return self.contract.rag_release_id
 
 
 def _approved_row(index: int) -> tuple[dict[str, object], bytes]:
@@ -173,6 +227,54 @@ def test_fleet_verifies_all_approved_bytes_and_unavailable_states(
     assert len(storage.requested) == 4658
     assert all(bucket == _BUCKET for bucket, _key in storage.requested)
     assert sorted(storage.closed) == sorted(bodies)
+
+
+def test_r2_fleet_consumes_verified_bundle_and_dataset_authority_without_child_literals(
+    fleet_fixture: tuple[list[dict[str, object]], dict[str, bytes]],
+) -> None:
+    """Breaks if R2 fleet selection trusts a release string or old module counts."""
+    rows, bodies = fleet_fixture
+    contract = _r2_contract()
+    bundle = _VerifiedBundle(contract)
+    authority = load_poster_serving_authority(
+        _R2_RELEASE,
+        POSTER_SERVING_AUTHORITY_V2_SHA256,
+        contract=contract,
+    )
+    repository = _Repository(rows)
+
+    report = verify_poster_fleet(
+        repository,
+        _Storage(bodies),
+        bundle,
+        _BUCKET,
+        workers=4,
+        authority=authority,
+    )
+
+    assert report.passed is True
+    assert report.release_id == _R2_RELEASE
+    assert repository.reads == [_R2_RELEASE]
+
+
+def test_r2_fleet_rejects_missing_authority_before_database_or_storage_reads() -> None:
+    """Breaks if a child manifest can inherit poster serving permission by fallback."""
+    repository = _Repository([])
+    storage = _Storage({})
+
+    report = verify_poster_fleet(
+        repository,
+        storage,
+        _VerifiedBundle(_r2_contract()),
+        _BUCKET,
+    )
+
+    assert report.release_id == _R2_RELEASE
+    assert [(failure.movie_id, failure.reason) for failure in report.failures] == [
+        ("[fleet]", "authority_invalid")
+    ]
+    assert repository.reads == []
+    assert storage.requested == []
 
 
 def test_repository_reads_release_primary_poster_rows_in_one_scoped_query() -> None:
@@ -384,13 +486,16 @@ def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
     monkeypatch.setattr(cli, "_repository_from_env", fake_repository)
     monkeypatch.setattr(cli, "GcsPosterFleetStorage", lambda: _Storage({str(row["derived_object_uri"]): body}))
     monkeypatch.setattr(
+        cli, "verify_rag_bundle", lambda _path: _VerifiedBundle(_r2_contract())
+    )
+    monkeypatch.setattr(
         sys,
         "argv",
         [
             "hk-movie-rag",
             "verify-poster-fleet",
-            "--release-id",
-            _RELEASE,
+            "--manifest",
+            "verified-r2-manifest.json",
             "--bucket",
             _BUCKET,
             "--workers",
@@ -406,6 +511,7 @@ def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
     assert captured.err == ""
     assert len(captured.out.splitlines()) == 1
     report = json.loads(captured.out)
+    assert report["release_id"] == _R2_RELEASE
     assert report["passed"] is False
     assert report["failures"] == [
         {"movie_id": "[fleet]", "reason": "primary_row_count_mismatch"}
@@ -417,8 +523,24 @@ def test_verify_poster_fleet_cli_emits_one_redacted_report_and_fails_nonzero(
     "arguments",
     [
         ["verify-poster-fleet"],
-        ["verify-poster-fleet", "--bucket", _BUCKET, "--workers", "not-an-int"],
-        ["verify-poster-fleet", "--bucket", _BUCKET, "--unknown", "token-value"],
+        [
+            "verify-poster-fleet",
+            "--manifest",
+            "manifest.json",
+            "--bucket",
+            _BUCKET,
+            "--workers",
+            "not-an-int",
+        ],
+        [
+            "verify-poster-fleet",
+            "--manifest",
+            "manifest.json",
+            "--bucket",
+            _BUCKET,
+            "--unknown",
+            "token-value",
+        ],
         [
             "verify-poster-fleet",
             "--release-id",
