@@ -1588,8 +1588,10 @@ def test_release_identity_schema_readiness_uses_exact_catalog_definitions(
     assert status[-1] is True
     call = connection.calls[-1]
     assert "pg_get_constraintdef(identity_constraint.oid, true) = %s" in call.sql
-    assert "regexp_replace(btrim(identity_validator.prosrc)" in call.sql
-    assert "regexp_replace(btrim(trigger_function.prosrc)" in call.sql
+    assert "btrim(regexp_replace(identity_validator.prosrc" in call.sql
+    assert "btrim(regexp_replace(trigger_function.prosrc" in call.sql
+    assert "regexp_replace(btrim(identity_validator.prosrc)" not in call.sql
+    assert "regexp_replace(btrim(trigger_function.prosrc)" not in call.sql
     assert "identity_validator.prorettype = 'boolean'::regtype" in call.sql
     assert "identity_validator.provolatile = 'i'" in call.sql
     assert "trigger_function.prorettype = 'trigger'::regtype" in call.sql
@@ -3143,8 +3145,8 @@ class RecordingCursor:
         if "to_regclass" in self.sql:
             exact_identity_catalog = (
                 "pg_get_constraintdef(identity_constraint.oid, true) = %s" in self.sql
-                and "regexp_replace(btrim(identity_validator.prosrc)" in self.sql
-                and "regexp_replace(btrim(trigger_function.prosrc)" in self.sql
+                and "btrim(regexp_replace(identity_validator.prosrc" in self.sql
+                and "btrim(regexp_replace(trigger_function.prosrc" in self.sql
                 and "database_trigger.tgqual IS NULL" in self.sql
                 and "database_trigger.tgnargs = 0" in self.sql
                 and "database_trigger.tgattr = ''::int2vector" in self.sql

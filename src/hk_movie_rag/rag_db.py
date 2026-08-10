@@ -579,9 +579,9 @@ class RagRepository:
                           AND identity_validator.proconfig =
                               ARRAY['search_path=pg_catalog']::text[]
                           AND validator_language.lanname = 'sql'
-                          AND regexp_replace(btrim(identity_validator.prosrc),
+                          AND btrim(regexp_replace(identity_validator.prosrc,
                               '[[:space:]]+', ' ', 'g'
-                          ) = %s
+                          )) = %s
                     )
                     AND EXISTS (
                         SELECT 1
@@ -623,9 +623,9 @@ class RagRepository:
                           AND trigger_function.proconfig =
                               ARRAY['search_path=pg_catalog']::text[]
                           AND trigger_language.lanname = 'plpgsql'
-                          AND regexp_replace(btrim(trigger_function.prosrc),
+                          AND btrim(regexp_replace(trigger_function.prosrc,
                               '[[:space:]]+', ' ', 'g'
-                          ) = %s
+                          )) = %s
                     ) AS release_identity_ready
                 """,
                 (
