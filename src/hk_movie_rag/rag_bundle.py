@@ -940,8 +940,9 @@ def _valid_sha256(value: object) -> bool:
 
 
 def _require_v12_binding(rag_release_id: str, parent_manifest_sha256: str) -> None:
-    if (rag_release_id == _V12_RAG_RELEASE_ID) != (
-        parent_manifest_sha256 == _V12_PARENT_MANIFEST_SHA256
+    if (
+        rag_release_id == _V12_RAG_RELEASE_ID
+        and parent_manifest_sha256 != _V12_PARENT_MANIFEST_SHA256
     ):
         raise RagBundleError("v1.2 RAG release parent binding mismatch")
 
