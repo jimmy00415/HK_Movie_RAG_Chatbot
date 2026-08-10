@@ -173,7 +173,7 @@ def test_r2_deep_cases_are_strict_canonical_and_cover_each_fgbr_answer_authority
     ]
     assert cases[2]["required_citation_ids"] == ["metadata:1987_FGBR_001"]
     assert cases[2]["forbidden_source_kinds"] == ["pdf_page"]
-    assert cases[2]["required_answer_terms"] == ["董驃", "沈殿霞", "100"]
+    assert cases[2]["required_answer_terms"] == ["董驃", "沈殿霞", "曾志偉", "100"]
     assert "99" in cases[2]["forbidden_answer_terms"]
     assert cases[3]["required_citation_ids"] == [
         "metadata:1987_FGBR_001",
