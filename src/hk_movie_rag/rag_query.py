@@ -1000,13 +1000,13 @@ class QueryService:
                 conversation_context=conversation_context,
                 required_citation_ids=(),
             )
-            qualitative_answer, qualitative_ids = _validated_generated_answer(
+            selected_qualitative_ids = _validated_selected_pdf_citation_ids(
                 generated, target_authority.qualitative
             )
-            if not qualitative_ids:
-                raise GroundingError("qualitative answer requires PDF evidence")
-            _validate_qualitative_canonical_boundary(
-                qualitative_answer, target_authority.metadata
+            qualitative_answer, qualitative_ids = _extractive_qualitative_answer(
+                target_authority.qualitative_question,
+                selected_qualitative_ids,
+                target_authority.qualitative,
             )
             qualitative_citations = _build_citations(
                 qualitative_ids, target_authority.qualitative
@@ -1031,12 +1031,22 @@ class QueryService:
             conversation_context=conversation_context,
             required_citation_ids=(),
         )
-        answer_markdown, citation_ids = _validated_generated_answer(generated, evidence)
         if target_authority is not None:
+            selected_citation_ids = _validated_selected_pdf_citation_ids(
+                generated, evidence
+            )
+            answer_markdown, citation_ids = _extractive_qualitative_answer(
+                normalized, selected_citation_ids, evidence
+            )
             if not citation_ids:
-                raise GroundingError("qualitative answer requires PDF evidence")
-            _validate_qualitative_canonical_boundary(
-                answer_markdown, target_authority.metadata
+                return ChatAnswer(
+                    answer_markdown=answer_markdown,
+                    citations=(),
+                    movies=(),
+                )
+        else:
+            answer_markdown, citation_ids = _validated_generated_answer(
+                generated, evidence
             )
         citations = _build_citations(citation_ids, evidence)
         return ChatAnswer(
@@ -2026,6 +2036,40 @@ def _validated_generated_answer(
     return answer_markdown, citation_ids
 
 
+def _validated_selected_pdf_citation_ids(
+    generated: GeneratedAnswer,
+    evidence: Sequence[EvidencePassage],
+) -> tuple[str, ...]:
+    """Validate Vertex's exact-target role as an ordered PDF ID selector only."""
+    if not isinstance(generated, GeneratedAnswer):
+        raise GroundingError("generation response is invalid")
+    if not isinstance(generated.citation_ids, tuple) or not all(
+        isinstance(citation_id, str) and citation_id
+        for citation_id in generated.citation_ids
+    ):
+        raise GroundingError("generation citation list is invalid")
+    citation_ids = generated.citation_ids
+    if len(set(citation_ids)) != len(citation_ids):
+        raise GroundingError("duplicate citation ID")
+    if not citation_ids:
+        raise GroundingError("qualitative answer requires PDF evidence")
+
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    if len(evidence_by_id) != len(evidence) or any(
+        passage.source_kind != "pdf_page" for passage in evidence
+    ):
+        raise GroundingError("qualitative PDF evidence is invalid")
+    if any(citation_id not in evidence_by_id for citation_id in citation_ids):
+        raise GroundingError("unknown citation ID")
+    eligible_movie_ids = {passage.movie_id for passage in evidence}
+    selected_movie_ids = {
+        evidence_by_id[citation_id].movie_id for citation_id in citation_ids
+    }
+    if len(eligible_movie_ids) != 1 or selected_movie_ids != eligible_movie_ids:
+        raise GroundingError("qualitative PDF evidence must bind one exact movie")
+    return citation_ids
+
+
 def _validate_recommendation_line_identity(
     lines: Sequence[str],
     evidence: Sequence[EvidencePassage],
@@ -2313,6 +2357,7 @@ def _exact_target_authority(
     )
     if not exact_targets:
         return None
+    singular_target = len(exact_targets) == 1
     target_ids = set(exact_targets)
     metadata = tuple(
         passage
@@ -2332,6 +2377,10 @@ def _exact_target_authority(
             question, exact_targets, evidence
         )
     if requested_fields is not None:
+        if qualitative_question is not None and not singular_target:
+            return _ExactTargetAuthority(
+                requested_fields, metadata, (), None, blocked=True
+            )
         if {passage.movie_id for passage in metadata} != target_ids:
             raise GroundingError("exact metadata target has no metadata passage")
         if not _metadata_fields_cover_targets(
@@ -2354,9 +2403,15 @@ def _exact_target_authority(
         return _ExactTargetAuthority(requested_fields, metadata, (), None)
 
     if _mentioned_canonical_fields(question, exact_targets, evidence):
+        if not singular_target:
+            return _ExactTargetAuthority(
+                frozenset(), metadata, (), None, blocked=True
+            )
         if {passage.movie_id for passage in metadata} != target_ids:
             raise GroundingError("exact metadata target has no metadata passage")
         return _ExactTargetAuthority(frozenset(), metadata, (), None, blocked=True)
+    if not singular_target:
+        return None
     if not qualitative:
         return _ExactTargetAuthority(frozenset(), metadata, (), None, blocked=True)
     return _ExactTargetAuthority(
@@ -2495,7 +2550,7 @@ def _canonical_metadata_intents(
     exact_targets: Sequence[str],
     evidence: Sequence[EvidencePassage],
 ) -> frozenset[str] | None:
-    residual = _without_history_reference(question.casefold())
+    residual = normalize_query_text(_without_history_reference(question)).casefold()
     aliases: set[str] = set()
     for passage in evidence:
         if passage.movie_id not in exact_targets:
@@ -2507,13 +2562,16 @@ def _canonical_metadata_intents(
                 _movie_text(passage.movie, "english_title"),
             }
         )
-    for alias in sorted((item for item in aliases if item), key=len, reverse=True):
-        residual, _ = _remove_intent_phrase(residual, alias.casefold())
+    normalized_target_aliases = {
+        normalize_query_text(alias).casefold() for alias in aliases if alias
+    }
+    for alias in sorted(normalized_target_aliases, key=len, reverse=True):
+        residual, _ = _remove_intent_phrase(residual, alias)
 
     requested: set[str] = set()
     intent_aliases = sorted(
         (
-            (alias.casefold(), field)
+            (normalize_query_text(alias).casefold(), field)
             for field, field_aliases in _METADATA_INTENT_ALIASES
             for alias in field_aliases
         ),
@@ -2527,7 +2585,10 @@ def _canonical_metadata_intents(
     if not requested:
         return None
 
-    for phrase in sorted(_SAFE_METADATA_CHINESE, key=len, reverse=True):
+    safe_chinese_phrases = {
+        normalize_query_text(phrase).casefold() for phrase in _SAFE_METADATA_CHINESE
+    }
+    for phrase in sorted(safe_chinese_phrases, key=len, reverse=True):
         residual = residual.replace(phrase, " ")
     word_tokens = re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", residual)
     for token in word_tokens:
@@ -2586,34 +2647,89 @@ _MINUTE_DURATION_PATTERN = re.compile(
     r"(?i)(?:\d+(?:\.\d+)?|[零〇一二兩两三四五六七八九十百千]+)\s*"
     r"(?:分鐘|分钟|mins?|minutes?)"
 )
-_CAST_CLAIM_PATTERN = re.compile(
-    r"(?i)(?:主演|演員|演员|卡司|陣容|阵容|領銜|领衔|出演|飾演|饰演|"
-    r"(?<![a-z0-9_])cast(?![a-z0-9_])|(?<![a-z0-9_])stars?(?![a-z0-9_])|"
-    r"(?<![a-z0-9_])actors?(?![a-z0-9_]))"
-)
-_FOUR_DIGIT_YEAR_PATTERN = re.compile(r"(?<!\d)\d{4}(?!\d)")
-_CANONICAL_VALUE_SPLIT = re.compile(
-    r"(?i)(?:以及|[、,，/;；|＆&]|與|与|和|跟|及|"
-    r"(?<![a-z0-9_])and(?![a-z0-9_]))"
-)
-_SPLIT_CANONICAL_VALUE_FIELDS = frozenset(
+_QUALITATIVE_INSUFFICIENCY = "目前沒有可安全抽取的定性分析證據。"
+_MAX_QUALITATIVE_EXCERPT_CHARACTERS = 240
+_MAX_QUALITATIVE_LINES = 2
+_QUALITATIVE_SEGMENT_PATTERN = re.compile(r"[^。！？!?；;]+(?:[。！？!?；;]+|$)")
+_QUALITATIVE_FIELD_PREFIXES = frozenset(
     {
-        "cast",
-        "director",
-        "screenwriter",
-        "genre",
-        "production_region",
-        "production_company",
+        "",
+        "本片",
+        "該片",
+        "该片",
+        "電影",
+        "电影",
+        "影片",
+        "另稱",
+        "另称",
+        "分析稱",
+        "分析称",
+        "文中稱",
+        "文中称",
+        "資料稱",
+        "资料称",
     }
 )
-_SCALAR_CANONICAL_VALUE_FIELDS = frozenset(
-    {
-        "release_date",
-        "runtime_minutes",
-        "data_source",
-        "language",
-        "rating",
-    }
+_QUALITATIVE_FIELD_CLAIM_CUES = (
+    ":",
+    "：",
+    "=",
+    "是",
+    "為",
+    "为",
+    "由",
+    "有",
+    "還有",
+    "还有",
+    "包括",
+    "包含",
+    "共",
+    "約",
+    "约",
+    "達",
+    "达",
+    "在",
+    "於",
+    "于",
+)
+_QUALITATIVE_FIELD_ANALYSIS_SUFFIXES = (
+    "手法",
+    "風格",
+    "风格",
+    "視角",
+    "视角",
+    "調度",
+    "调度",
+    "設計",
+    "设计",
+    "選擇",
+    "选择",
+    "處理",
+    "处理",
+    "語言",
+    "语言",
+    "美學",
+    "美学",
+    "演技",
+    "表演",
+    "作用",
+    "融合",
+    "張力",
+    "张力",
+    "之後",
+    "之后",
+    "後",
+    "后",
+)
+_QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("視覺", "视觉"),
+        ("畫面", "画面", "構圖", "构图", "鏡頭", "镜头", "空間", "空间", "色彩", "光影"),
+    ),
+    (
+        ("聲音", "声音", "聲效", "声效"),
+        ("聲場", "声场", "聲效", "声效", "音樂", "音乐", "音響", "音响", "噪音"),
+    ),
 )
 
 
@@ -2666,67 +2782,157 @@ def _canonical_metadata_values(body: str) -> dict[str, str]:
     return values
 
 
-def _validate_qualitative_canonical_boundary(
-    answer_markdown: str,
-    metadata: Sequence[EvidencePassage],
-) -> None:
-    if not metadata or any(
-        passage.source_kind != "movie_metadata" for passage in metadata
+def _extractive_qualitative_answer(
+    question: str,
+    citation_ids: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+) -> tuple[str, tuple[str, ...]]:
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    eligible_movie_ids = {passage.movie_id for passage in evidence}
+    selected_movie_ids = {
+        evidence_by_id[citation_id].movie_id
+        for citation_id in citation_ids
+        if citation_id in evidence_by_id
+    }
+    if (
+        len(evidence_by_id) != len(evidence)
+        or not citation_ids
+        or len(set(citation_ids)) != len(citation_ids)
+        or any(citation_id not in evidence_by_id for citation_id in citation_ids)
+        or any(
+            evidence_by_id[citation_id].source_kind != "pdf_page"
+            for citation_id in citation_ids
+        )
+        or len(eligible_movie_ids) != 1
+        or selected_movie_ids != eligible_movie_ids
     ):
-        raise GroundingError("canonical metadata boundary is unavailable")
-    factual_text = normalize_query_text(
-        _BRACKETED_TOKEN.sub("", answer_markdown)
-    ).casefold()
-    for field, aliases in _METADATA_INTENT_ALIASES:
-        if field not in _CANONICAL_METADATA_FIELDS:
-            continue
-        if any(_normalized_alias_occurs(factual_text, alias) for alias in aliases):
-            raise GroundingError("qualitative answer claims a canonical field")
-    if _FOUR_DIGIT_YEAR_PATTERN.search(factual_text) is not None:
-        raise GroundingError("qualitative answer claims a canonical field")
-    if _MINUTE_DURATION_PATTERN.search(factual_text) is not None:
-        raise GroundingError("qualitative answer claims a canonical field")
-    if _CAST_CLAIM_PATTERN.search(factual_text) is not None:
-        raise GroundingError("qualitative answer claims a canonical field")
-    if any(
-        _contains_canonical_boundary_value(factual_text, value)
-        for value in _canonical_boundary_values(metadata)
-    ):
-        raise GroundingError("qualitative answer claims a canonical field")
+        raise GroundingError("qualitative PDF selection must bind one exact movie")
 
-
-def _canonical_boundary_values(
-    metadata: Sequence[EvidencePassage],
-) -> frozenset[str]:
-    values: set[str] = set()
-    for passage in metadata:
-        canonical = _canonical_metadata_values(passage.body)
-        for field in _SPLIT_CANONICAL_VALUE_FIELDS:
-            raw_value = canonical.get(field)
-            if raw_value is None:
+    query_terms = _qualitative_query_terms(question, evidence)
+    selected_lines: list[str] = []
+    selected_ids: list[str] = []
+    for citation_id in citation_ids:
+        passage = evidence_by_id[citation_id]
+        normalized_source = _normalized_qualitative_source(passage.body)
+        candidates: list[tuple[int, int, str]] = []
+        for segment_index, match in enumerate(
+            _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source)
+        ):
+            segment = match.group(0).strip()
+            if not _safe_qualitative_segment(segment, normalized_source):
                 continue
-            values.update(_CANONICAL_VALUE_SPLIT.split(raw_value))
-        for field in _SCALAR_CANONICAL_VALUE_FIELDS:
-            raw_value = canonical.get(field)
-            if raw_value is not None:
-                values.add(raw_value)
-    return frozenset(
-        normalized
-        for value in values
-        if (normalized := normalize_query_text(value).casefold().strip())
+            normalized_segment = normalize_query_text(segment).casefold()
+            score = sum(
+                len(term) for term in query_terms if term in normalized_segment
+            )
+            candidates.append((-score, segment_index, segment))
+        if not candidates:
+            continue
+        _, _, selected = min(candidates)
+        selected_lines.append(f"{selected}[{citation_id}]")
+        selected_ids.append(citation_id)
+        if len(selected_lines) == _MAX_QUALITATIVE_LINES:
+            break
+
+    if not selected_lines:
+        return _QUALITATIVE_INSUFFICIENCY, ()
+    return "\n".join(selected_lines), tuple(selected_ids)
+
+
+def _normalized_qualitative_source(body: str) -> str:
+    normalized_newlines = body.replace("\r\n", "\n").replace("\r", "\n")
+    paragraph_bounded = re.sub(r"\n\s*\n+", "。", normalized_newlines)
+    return _normalized_excerpt_text(paragraph_bounded)
+
+
+def _safe_qualitative_segment(segment: str, normalized_source: str) -> bool:
+    return bool(
+        segment
+        and segment in normalized_source
+        and len(segment) <= _MAX_QUALITATIVE_EXCERPT_CHARACTERS
+        and any(character.isalnum() for character in segment)
+        and _BRACKETED_TOKEN.search(segment) is None
+        and _MINUTE_DURATION_PATTERN.search(segment) is None
+        and not _contains_uri_or_path(segment)
+        and not _has_explicit_metadata_field_claim(segment)
     )
 
 
-def _contains_canonical_boundary_value(text: str, value: str) -> bool:
-    if value.isascii():
-        return (
-            re.search(
-                rf"(?<![a-z0-9_]){re.escape(value)}(?![a-z0-9_])",
-                text,
-            )
-            is not None
+def _has_explicit_metadata_field_claim(segment: str) -> bool:
+    normalized = normalize_query_text(segment).casefold().strip(
+        " \t\r\n-*#•·|()（）[]【】"
+    )
+    labels: set[str] = set()
+    for field, aliases in _METADATA_INTENT_ALIASES:
+        if field == "__overview__":
+            continue
+        labels.update((field, field.replace("_", " "), *aliases))
+        display_label = _CANONICAL_FIELD_LABELS.get(field)
+        if display_label is not None:
+            labels.add(display_label)
+
+    for raw_label in sorted(labels, key=len, reverse=True):
+        label = normalize_query_text(raw_label).casefold()
+        pattern = (
+            re.compile(rf"(?<![a-z0-9_]){re.escape(label)}(?![a-z0-9_])")
+            if label.isascii()
+            else re.compile(re.escape(label))
         )
-    return value in text
+        for match in pattern.finditer(normalized):
+            prefix = re.sub(
+                r"[\s\-—–:：,，。;；()（）【】\[\]#*]+",
+                "",
+                normalized[: match.start()],
+            )
+            tail = normalized[match.end() :].lstrip()
+            if tail.startswith(_QUALITATIVE_FIELD_ANALYSIS_SUFFIXES):
+                continue
+            if (
+                not tail
+                or tail.startswith(_QUALITATIVE_FIELD_CLAIM_CUES)
+                or (tail and tail[0].isdigit())
+                or prefix in _QUALITATIVE_FIELD_PREFIXES
+            ):
+                return True
+    return False
+
+
+def _qualitative_query_terms(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[str, ...]:
+    normalized = normalize_query_text(question).casefold()
+    target_aliases = {
+        alias
+        for passage in evidence
+        for alias in (
+            passage.movie_id,
+            _movie_text(passage.movie, "chinese_title"),
+            _movie_text(passage.movie, "english_title"),
+        )
+        if alias
+    }
+    for raw_alias in sorted(target_aliases, key=len, reverse=True):
+        alias = normalize_query_text(raw_alias).casefold()
+        normalized, _ = _remove_intent_phrase(normalized, alias)
+
+    terms: dict[str, None] = {}
+
+    def add_term(raw_term: str) -> None:
+        term = normalize_query_text(raw_term).casefold().strip()
+        if 1 < len(term) <= 24 and len(terms) < 128:
+            terms.setdefault(term, None)
+
+    for triggers, expansions in _QUALITATIVE_TERM_EXPANSIONS:
+        if any(normalize_query_text(trigger).casefold() in normalized for trigger in triggers):
+            for expansion in expansions:
+                add_term(expansion)
+    for token in re.findall(r"[a-z0-9_]+", normalized):
+        add_term(token)
+    for run in re.findall(r"[\u3400-\u9fff]+", normalized):
+        for width in (4, 3, 2):
+            for start in range(len(run) - width + 1):
+                add_term(run[start : start + width])
+    return tuple(terms)
 
 
 def _present_metadata_fields(body: str) -> frozenset[str]:
