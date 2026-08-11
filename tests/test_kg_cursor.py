@@ -315,6 +315,39 @@ def test_codec_rejects_endpoint_specific_sort_key_misuse_on_encode_and_decode(
         )
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "entity_id"),
+    [
+        ("movie", "movie:.."),
+        ("movie", "movie:."),
+        ("movie", "movie:../private"),
+        ("genre", "genre:%41ction"),
+        ("genre", "genre:%2F"),
+        ("genre", "genre:%5C"),
+        ("genre", "genre:%FF"),
+        ("genre", "genre:%EF%BC%8F"),
+    ],
+)
+def test_codec_rejects_noncanonical_or_path_like_entity_ids_before_signing(
+    entity_type: str, entity_id: str
+) -> None:
+    sort_key = (1, entity_type, "candidate", entity_id)
+    codec = _codec()
+
+    with pytest.raises(GraphCursorError, match="sort key"):
+        codec.encode(
+            endpoint="search",
+            projection_digest=PROJECTION_DIGEST,
+            query_fingerprint=QUERY_FINGERPRINT,
+            page_size=20,
+            last_sort_key=sort_key,
+        )
+
+    token = _canonical_token(last_sort_key=list(sort_key))
+    with pytest.raises(GraphCursorError, match="sort key"):
+        _decode(codec, token)
+
+
 def test_clock_conversion_runtime_error_is_redacted_from_rendered_traceback() -> None:
     class ExplodingInt(int):
         def __float__(self) -> float:

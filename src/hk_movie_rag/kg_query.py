@@ -12,11 +12,19 @@ from importlib.resources import files
 from types import MappingProxyType
 from typing import Protocol, cast
 
-from .kg_canonical import canonical_json_bytes, normalize_query_key
+from .kg_canonical import (
+    canonical_json_bytes,
+    genre_entity_id,
+    normalize_query_key,
+    person_entity_id,
+    source_value_sha256,
+    split_source_value,
+)
 from .kg_cursor import (
     GraphCursorCodec,
     GraphCursorError,
     validate_graph_cursor_sort_key,
+    validate_graph_entity_id,
 )
 from .kg_db import (
     GraphAdjacentGroupSnapshot,
@@ -24,20 +32,21 @@ from .kg_db import (
     GraphEntitySnapshot,
     GraphNeighborhoodPage,
     GraphPathSnapshot,
+    GraphSearchMatchKind,
     GraphSearchPage,
     GraphSearchRow,
+    validate_graph_alias_record,
+    validate_graph_binding_values,
+    validate_graph_edge_record,
+    validate_graph_entity_snapshot,
 )
 from .kg_policy import load_graph_normalization_policy_bytes
-from .kg_projection import MOVIE_FIELDS
 from .kg_types import (
     GraphAliasRecord,
     GraphEdgeRecord,
-    GraphEntityRecord,
     GraphEntityType,
     GraphPredicate,
-    _entity_kind,
 )
-from .rag_payload import rag_movie_payload_sha256
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MOVIE_BARE_ID_RE = re.compile(r"[A-Za-z0-9._~-]+\Z")
@@ -53,7 +62,6 @@ _PERSON_IDENTITY_CAVEAT = (
 )
 _POSTER_CHUNK_SIZE = 8
 _MAX_POSTER_BYTES = 16 * 1024 * 1024
-_MOVIE_PAYLOAD_KEYS = {"record_kind", *MOVIE_FIELDS}
 
 
 class GraphQueryError(RuntimeError):
@@ -83,6 +91,9 @@ class GraphSearchRequest:
         if self.entity_types is not None and not isinstance(self.entity_types, (str, bytes)):
             object.__setattr__(self, "entity_types", tuple(self.entity_types))
 
+    def __repr__(self) -> str:
+        return "GraphSearchRequest(<redacted>)"
+
 
 @dataclass(frozen=True, slots=True)
 class GraphPathSelection:
@@ -94,6 +105,9 @@ class GraphPathSelection:
             object.__setattr__(self, "entity_ids", tuple(self.entity_ids))
         if not isinstance(self.edge_ids, (str, bytes)):
             object.__setattr__(self, "edge_ids", tuple(self.edge_ids))
+
+    def __repr__(self) -> str:
+        return "GraphPathSelection(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +122,9 @@ class GraphNeighborhoodRequest:
     def __post_init__(self) -> None:
         if not isinstance(self.predicates, (str, bytes)):
             object.__setattr__(self, "predicates", tuple(self.predicates))
+
+    def __repr__(self) -> str:
+        return "GraphNeighborhoodRequest(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +166,7 @@ class PublicGraphEntity:
     poster_url: str | None
 
     def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
         object.__setattr__(self, "aliases", tuple(self.aliases))
         if self.movie_payload is not None:
             object.__setattr__(self, "movie_payload", _freeze_mapping(self.movie_payload))
@@ -185,6 +203,9 @@ class PublicGraphEdge:
     source_value_sha256: str
     occurrence_count: int
     edge_payload_sha256: str
+
+    def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -247,6 +268,7 @@ class GraphSearchResponse:
     has_more: bool
 
     def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
         object.__setattr__(self, "items", tuple(self.items))
         if type(self.has_more) is not bool or self.has_more != (self.next_cursor is not None):
             raise GraphQueryUnavailableError("graph query is unavailable")
@@ -269,6 +291,9 @@ class GraphEntityDetailResponse:
     rag_release_id: str
     entity: PublicGraphEntity
 
+    def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
+
     def to_dict(self) -> dict[str, object]:
         return {
             "projection_id": self.projection_id,
@@ -290,7 +315,10 @@ class GraphNeighborhoodResponse:
     has_more: bool
 
     def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
         object.__setattr__(self, "groups", tuple(self.groups))
+        if type(self.has_more) is not bool or self.has_more != (self.next_cursor is not None):
+            raise GraphQueryUnavailableError("graph query is unavailable")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -338,7 +366,16 @@ class GraphQueryService:
             raise TypeError("graph binding is required")
         if not isinstance(cursor_codec, GraphCursorCodec):
             raise TypeError("graph cursor codec is required")
-        self._binding = binding
+        try:
+            self._binding = GraphBinding(
+                *validate_graph_binding_values(
+                    binding.projection_id,
+                    binding.projection_digest,
+                    binding.rag_release_id,
+                )
+            )
+        except Exception:  # noqa: BLE001 - compromised bindings stay redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
         self._repository = repository
         self._poster_repository = poster_repository
         self._cursor_codec = cursor_codec
@@ -402,14 +439,20 @@ class GraphQueryService:
             source_label=query_label,
             exact_key=exact_key,
             simplified_key=simplified_key,
+            entity_types=entity_types,
         )
         poster_urls = self._poster_urls(tuple(item.entity for item in page.items))
+        visible_query_key_count = sum(item.match_kind == "query_key" for item in page.items)
         items = tuple(
             GraphSearchItem(
                 entity=self._public_entity(item.entity, poster_urls),
                 match_kind=item.match_kind,
                 matched_aliases=tuple(_public_alias(alias) for alias in item.matched_aliases),
-                simplified_collision=item.simplified_collision,
+                simplified_collision=(
+                    item.collision_witness is not None or visible_query_key_count > 1
+                )
+                if item.match_kind == "query_key"
+                else False,
             )
             for item in page.items
         )
@@ -439,7 +482,7 @@ class GraphQueryService:
             raise GraphQueryUnavailableError("graph query is unavailable") from None
         if snapshot is None:
             raise GraphQueryNotFoundError("graph entity was not found")
-        self._validate_entity(snapshot)
+        snapshot = self._validate_entity(snapshot)
         poster_urls = self._poster_urls((snapshot,))
         return GraphEntityDetailResponse(
             *_binding_values(self._binding), self._public_entity(snapshot, poster_urls)
@@ -474,7 +517,7 @@ class GraphQueryService:
             path = self._repository.load_path(self._binding, entity_ids, edge_ids)
         except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
             raise GraphQueryUnavailableError("graph query is unavailable") from None
-        self._validate_path(path, entity_ids, edge_ids)
+        path = self._validate_path(path, entity_ids, edge_ids)
         try:
             page = self._repository.neighborhood(
                 self._binding,
@@ -485,7 +528,14 @@ class GraphQueryService:
             )
         except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
             raise GraphQueryUnavailableError("graph query is unavailable") from None
-        page = self._validate_neighborhood_page(page, expanded_id, predicates, page_size, after)
+        page = self._validate_neighborhood_page(
+            page,
+            expanded_id,
+            predicates,
+            page_size,
+            after,
+            path.entities,
+        )
         poster_urls = self._poster_urls(tuple(group.entity for group in page.groups))
         groups = tuple(
             PublicGraphAdjacentGroup(
@@ -516,50 +566,17 @@ class GraphQueryService:
 
     def _validate_entity(self, value: object) -> GraphEntitySnapshot:
         try:
-            if not isinstance(value, GraphEntitySnapshot):
-                raise GraphQueryUnavailableError("graph query is unavailable")
-            record = value.record
-            if not isinstance(record, GraphEntityRecord):
-                raise GraphQueryUnavailableError("graph query is unavailable")
+            trusted = validate_graph_entity_snapshot(value, self._normalization_policy)
             if (
-                record.projection_id != self._binding.projection_id
-                or value.rag_release_id != self._binding.rag_release_id
-            ):
-                raise GraphQueryUnavailableError("graph query is unavailable")
-            _entity_id(record.entity_id)
-            if record.entity_type == "movie":
-                if value.movie_payload is None:
-                    raise GraphQueryUnavailableError("graph query is unavailable")
-                payload = dict(value.movie_payload)
-                if (
-                    set(payload) != _MOVIE_PAYLOAD_KEYS
-                    or payload.get("movie_id") != record.payload.get("movie_id")
-                    or rag_movie_payload_sha256(payload) != record.movie_payload_sha256
-                ):
-                    raise GraphQueryUnavailableError("graph query is unavailable")
-            elif value.movie_payload is not None:
-                raise GraphQueryUnavailableError("graph query is unavailable")
-            aliases = tuple(value.aliases)
-            if any(
-                not isinstance(alias, GraphAliasRecord)
-                or alias.projection_id != self._binding.projection_id
-                or alias.entity_id != record.entity_id
-                for alias in aliases
-            ):
-                raise GraphQueryUnavailableError("graph query is unavailable")
-            alias_ids = {alias.alias_id for alias in aliases}
-            if len(alias_ids) != len(aliases) or aliases != tuple(
-                sorted(
-                    aliases,
-                    key=lambda alias: (alias.source_label.encode("utf-8"), alias.alias_id),
-                )
+                trusted.record.projection_id != self._binding.projection_id
+                or trusted.rag_release_id != self._binding.rag_release_id
             ):
                 raise GraphQueryUnavailableError("graph query is unavailable")
         except GraphQueryUnavailableError:
             raise
         except Exception:  # noqa: BLE001 - repository snapshots are an untrusted boundary
             raise GraphQueryUnavailableError("graph query is unavailable") from None
-        return value
+        return trusted
 
     def _validate_search_page(
         self,
@@ -570,18 +587,24 @@ class GraphQueryService:
         source_label: str,
         exact_key: str,
         simplified_key: str,
+        entity_types: tuple[GraphEntityType, ...],
     ) -> GraphSearchPage:
-        if not isinstance(value, GraphSearchPage) or len(value.items) > limit:
+        if type(value) is not GraphSearchPage:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        raw_items = tuple(value.items)
+        raw_next_after = value.next_after
+        if len(raw_items) > limit:
             raise GraphQueryUnavailableError("graph query is unavailable")
         seen: set[str] = set()
         previous: tuple[int, str, bytes, str] | None = None
         after_order = None if after is None else _search_order(_search_cursor_sort_key(after))
-        for item in value.items:
-            if not isinstance(item, GraphSearchRow):
+        trusted_items: list[GraphSearchRow] = []
+        for item in raw_items:
+            if type(item) is not GraphSearchRow or type(item.match_kind) is not str:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-            self._validate_entity(item.entity)
+            entity = self._validate_entity(item.entity)
             winning_rank, winning_aliases = _winning_search_aliases(
-                item.entity.aliases,
+                entity.aliases,
                 source_label=source_label,
                 exact_key=exact_key,
                 simplified_key=simplified_key,
@@ -592,45 +615,97 @@ class GraphQueryService:
                 "prefix",
                 "contained",
             )[winning_rank]
-            if item.match_kind != expected_kind or tuple(item.matched_aliases) != winning_aliases:
+            try:
+                matched_aliases = tuple(
+                    validate_graph_alias_record(
+                        alias,
+                        projection_id=self._binding.projection_id,
+                        entity_id=entity.record.entity_id,
+                        normalization_policy=self._normalization_policy,
+                    )
+                    for alias in tuple(item.matched_aliases)
+                )
+            except Exception:  # noqa: BLE001 - repository aliases are untrusted
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
+            if item.match_kind != expected_kind or matched_aliases != winning_aliases:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-            if item.entity.record.entity_id in seen:
+            if entity.record.entity_id in seen:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-            seen.add(item.entity.record.entity_id)
+            seen.add(entity.record.entity_id)
             expected = (
                 winning_rank,
-                item.entity.record.entity_type,
-                item.entity.record.canonical_label,
-                item.entity.record.entity_id,
+                entity.record.entity_type,
+                entity.record.canonical_label,
+                entity.record.entity_id,
             )
-            if tuple(item.sort_key) != expected or type(item.simplified_collision) is not bool:
+            try:
+                supplied_sort_key = _search_cursor_sort_key(tuple(item.sort_key))
+            except Exception:  # noqa: BLE001 - repository sort keys are untrusted
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
+            if supplied_sort_key != expected:
                 raise GraphQueryUnavailableError("graph query is unavailable")
+            witness = item.collision_witness
+            if winning_rank != 1 and witness is not None:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            trusted_witness: GraphAliasRecord | None = None
+            if witness is not None:
+                try:
+                    witness_entity_id = validate_graph_entity_id(witness.entity_id)[0]
+                    trusted_witness = validate_graph_alias_record(
+                        witness,
+                        projection_id=self._binding.projection_id,
+                        entity_id=witness_entity_id,
+                        normalization_policy=self._normalization_policy,
+                    )
+                    witness_kind = validate_graph_entity_id(witness_entity_id)[1]
+                except Exception:  # noqa: BLE001 - repository witness is untrusted
+                    raise GraphQueryUnavailableError("graph query is unavailable") from None
+                if (
+                    trusted_witness.entity_id == entity.record.entity_id
+                    or witness_kind not in entity_types
+                    or not (
+                        trusted_witness.normalized_exact_key == exact_key
+                        or trusted_witness.simplified_query_key == simplified_key
+                    )
+                ):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
             order = _search_order(expected)
             if (previous is not None and order <= previous) or (
                 after_order is not None and order <= after_order
             ):
                 raise GraphQueryUnavailableError("graph query is unavailable")
             previous = order
-            aliases = tuple(item.matched_aliases)
-            available = {alias.alias_id: alias for alias in item.entity.aliases}
-            if aliases != tuple(
+            available = {alias.alias_id: alias for alias in entity.aliases}
+            if matched_aliases != tuple(
                 sorted(
-                    aliases,
+                    matched_aliases,
                     key=lambda alias: (
                         alias.source_label.encode("utf-8"),
                         alias.alias_id,
                     ),
                 )
-            ) or any(available.get(alias.alias_id) != alias for alias in aliases):
+            ) or any(available.get(alias.alias_id) != alias for alias in matched_aliases):
                 raise GraphQueryUnavailableError("graph query is unavailable")
-        if value.next_after is not None:
+            trusted_items.append(
+                GraphSearchRow(
+                    entity=entity,
+                    match_kind=cast(GraphSearchMatchKind, expected_kind),
+                    matched_aliases=matched_aliases,
+                    collision_witness=trusted_witness,
+                    sort_key=expected,
+                )
+            )
+        trusted_next_after: tuple[int, str, str, str] | None = None
+        if raw_next_after is not None:
+            if len(raw_items) != limit:
+                raise GraphQueryUnavailableError("graph query is unavailable")
             try:
-                next_after = _search_cursor_sort_key(value.next_after)
+                trusted_next_after = _search_cursor_sort_key(raw_next_after)
             except GraphCursorError:
                 raise GraphQueryUnavailableError("graph query is unavailable") from None
-            if not value.items or next_after != value.items[-1].sort_key:
+            if not trusted_items or trusted_next_after != trusted_items[-1].sort_key:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-        return value
+        return GraphSearchPage(tuple(trusted_items), trusted_next_after)
 
     def _validate_path(
         self,
@@ -638,25 +713,31 @@ class GraphQueryService:
         entity_ids: tuple[str, ...],
         edge_ids: tuple[str, ...],
     ) -> GraphPathSnapshot:
-        if not isinstance(value, GraphPathSnapshot):
+        if type(value) is not GraphPathSnapshot:
             raise GraphQueryUnavailableError("graph query is unavailable")
-        if (
-            tuple(item.record.entity_id for item in value.entities) != entity_ids
-            or tuple(item.edge_id for item in value.edges) != edge_ids
-        ):
+        raw_entities = tuple(value.entities)
+        raw_edges = tuple(value.edges)
+        trusted_entities = tuple(self._validate_entity(entity) for entity in raw_entities)
+        if tuple(item.record.entity_id for item in trusted_entities) != entity_ids or len(
+            raw_edges
+        ) != len(edge_ids):
             raise GraphQueryUnavailableError("graph query is unavailable")
-        for entity in value.entities:
-            self._validate_entity(entity)
         if len(set(entity_ids)) != len(entity_ids) or len(set(edge_ids)) != len(edge_ids):
             raise GraphQueryUnavailableError("graph query is unavailable")
-        for index, edge in enumerate(value.edges):
-            self._validate_edge(edge)
-            if {edge.subject_entity_id, edge.object_entity_id} != {
+        context = {entity.record.entity_id: entity for entity in trusted_entities}
+        trusted_edges: list[GraphEdgeRecord] = []
+        for index, raw_edge in enumerate(raw_edges):
+            edge = self._validate_edge(raw_edge, context)
+            if edge.edge_id != edge_ids[index] or {
+                edge.subject_entity_id,
+                edge.object_entity_id,
+            } != {
                 entity_ids[index],
                 entity_ids[index + 1],
             }:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-        return value
+            trusted_edges.append(edge)
+        return GraphPathSnapshot(trusted_entities, tuple(trusted_edges))
 
     def _validate_neighborhood_page(
         self,
@@ -665,37 +746,50 @@ class GraphQueryService:
         predicates: tuple[GraphPredicate, ...],
         page_size: int,
         after: tuple[object, ...] | None,
+        path_entities: Sequence[GraphEntitySnapshot],
     ) -> GraphNeighborhoodPage:
-        if not isinstance(value, GraphNeighborhoodPage) or len(value.groups) > page_size:
+        if type(value) is not GraphNeighborhoodPage:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        raw_groups = tuple(value.groups)
+        raw_next_after = value.next_after
+        raw_has_more = value.has_more
+        if len(raw_groups) > page_size:
             raise GraphQueryUnavailableError("graph query is unavailable")
         seen_entities: set[str] = set()
         seen_edges: set[str] = set()
         total_edges = 0
         previous_key: tuple[int, int, int, str, str] | None = None
         after_key = None if after is None else _neighborhood_cursor_sort_key(after)
-        for group in value.groups:
-            if not isinstance(group, GraphAdjacentGroupSnapshot):
+        path_context = {entity.record.entity_id: entity for entity in tuple(path_entities)}
+        trusted_groups: list[GraphAdjacentGroupSnapshot] = []
+        for raw_group in raw_groups:
+            if type(raw_group) is not GraphAdjacentGroupSnapshot:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-            self._validate_entity(group.entity)
-            adjacent_id = group.entity.record.entity_id
+            entity = self._validate_entity(raw_group.entity)
+            adjacent_id = entity.record.entity_id
             if adjacent_id in seen_entities:
                 raise GraphQueryUnavailableError("graph query is unavailable")
             seen_entities.add(adjacent_id)
-            expected_key = _expected_neighborhood_sort_key(group.entity)
-            if tuple(group.sort_key) != expected_key or (
+            expected_key = _expected_neighborhood_sort_key(entity)
+            try:
+                supplied_key = _neighborhood_cursor_sort_key(tuple(raw_group.sort_key))
+            except Exception:  # noqa: BLE001 - repository sort keys are untrusted
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
+            if supplied_key != expected_key or (
                 previous_key is not None and expected_key <= previous_key
             ):
                 raise GraphQueryUnavailableError("graph query is unavailable")
             if after_key is not None and expected_key <= after_key:
                 raise GraphQueryUnavailableError("graph query is unavailable")
             previous_key = expected_key
-            edges = tuple(group.edges)
-            if not edges or edges != tuple(
-                sorted(edges, key=lambda item: (item.predicate, item.edge_id))
-            ):
+            raw_edges = tuple(raw_group.edges)
+            if not raw_edges:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            context = {**path_context, adjacent_id: entity}
+            edges = tuple(self._validate_edge(edge, context) for edge in raw_edges)
+            if edges != tuple(sorted(edges, key=lambda item: (item.predicate, item.edge_id))):
                 raise GraphQueryUnavailableError("graph query is unavailable")
             for edge in edges:
-                self._validate_edge(edge)
                 if edge.edge_id in seen_edges or edge.predicate not in predicates:
                     raise GraphQueryUnavailableError("graph query is unavailable")
                 if {expanded_id, adjacent_id} != {
@@ -705,31 +799,75 @@ class GraphQueryService:
                     raise GraphQueryUnavailableError("graph query is unavailable")
                 seen_edges.add(edge.edge_id)
             total_edges += len(edges)
+            try:
+                trusted_groups.append(GraphAdjacentGroupSnapshot(entity, edges, expected_key))
+            except Exception:  # noqa: BLE001 - reconstructed pages stay redacted
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
         if total_edges > 120:
             raise GraphQueryUnavailableError("graph query is unavailable")
-        if type(value.has_more) is not bool or value.has_more != (value.next_after is not None):
+        if type(raw_has_more) is not bool or raw_has_more != (raw_next_after is not None):
             raise GraphQueryUnavailableError("graph query is unavailable")
-        if value.next_after is not None:
+        trusted_next_after: tuple[int, int, int, str, str] | None = None
+        if raw_next_after is not None:
             try:
-                next_after = _neighborhood_cursor_sort_key(value.next_after)
+                trusted_next_after = _neighborhood_cursor_sort_key(raw_next_after)
             except GraphCursorError:
                 raise GraphQueryUnavailableError("graph query is unavailable") from None
-            if not value.groups or next_after != value.groups[-1].sort_key:
+            if not trusted_groups or trusted_next_after != trusted_groups[-1].sort_key:
                 raise GraphQueryUnavailableError("graph query is unavailable")
-        return value
+        try:
+            return GraphNeighborhoodPage(tuple(trusted_groups), trusted_next_after, raw_has_more)
+        except Exception:  # noqa: BLE001 - reconstructed pages stay redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
 
-    def _validate_edge(self, edge: object) -> GraphEdgeRecord:
-        if not isinstance(edge, GraphEdgeRecord) or (
-            edge.projection_id,
-            edge.rag_release_id,
-        ) != (self._binding.projection_id, self._binding.rag_release_id):
-            raise GraphQueryUnavailableError("graph query is unavailable")
-        return edge
+    def _validate_edge(
+        self,
+        edge: object,
+        entities: Mapping[str, GraphEntitySnapshot],
+    ) -> GraphEdgeRecord:
+        try:
+            trusted_edge = validate_graph_edge_record(edge, self._binding)
+            movie_entity_id = f"movie:{trusted_edge.source_movie_id}"
+            movie = entities.get(movie_entity_id)
+            if movie is None:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            movie = self._validate_entity(movie)
+            if movie.movie_payload is None:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            raw_source = movie.movie_payload[trusted_edge.source_field]
+            if type(raw_source) is not str:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            related_entity_id = (
+                trusted_edge.object_entity_id
+                if trusted_edge.subject_entity_id == movie_entity_id
+                else trusted_edge.subject_entity_id
+            )
+            positions: list[int] = []
+            for position, label in split_source_value(raw_source):
+                if trusted_edge.source_field == "genre":
+                    candidate = genre_entity_id(label)
+                else:
+                    candidate = person_entity_id(self._normalization_policy.equivalence_key(label))
+                if candidate == related_entity_id:
+                    positions.append(position)
+            expected_positions = tuple(sorted(set(positions)))
+            if (
+                not expected_positions
+                or trusted_edge.source_value_sha256 != source_value_sha256(raw_source)
+                or trusted_edge.source_token_positions != expected_positions
+                or trusted_edge.occurrence_count != len(positions)
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+        except GraphQueryUnavailableError:
+            raise
+        except Exception:  # noqa: BLE001 - repository edges are untrusted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+        return trusted_edge
 
     def _public_entity(
         self, snapshot: GraphEntitySnapshot, poster_urls: Mapping[str, str | None]
     ) -> PublicGraphEntity:
-        self._validate_entity(snapshot)
+        snapshot = self._validate_entity(snapshot)
         record = snapshot.record
         bare_id = _bare_movie_id(snapshot)
         return PublicGraphEntity(
@@ -747,7 +885,10 @@ class GraphQueryService:
         )
 
     def _public_edge(self, edge: GraphEdgeRecord) -> PublicGraphEdge:
-        self._validate_edge(edge)
+        try:
+            edge = validate_graph_edge_record(edge, self._binding)
+        except Exception:  # noqa: BLE001 - public construction stays redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
         return PublicGraphEdge(
             *_binding_values(self._binding),
             edge_id=edge.edge_id,
@@ -764,8 +905,8 @@ class GraphQueryService:
     def _poster_urls(self, snapshots: Sequence[GraphEntitySnapshot]) -> Mapping[str, str | None]:
         ordered: list[str] = []
         seen: set[str] = set()
-        for snapshot in snapshots:
-            self._validate_entity(snapshot)
+        for raw_snapshot in snapshots:
+            snapshot = self._validate_entity(raw_snapshot)
             bare_id = _bare_movie_id(snapshot)
             if bare_id is not None and bare_id not in seen:
                 seen.add(bare_id)
@@ -773,21 +914,35 @@ class GraphQueryService:
         result: dict[str, str | None] = {movie_id: None for movie_id in ordered}
         for start in range(0, len(ordered), _POSTER_CHUNK_SIZE):
             chunk = tuple(ordered[start : start + _POSTER_CHUNK_SIZE])
+            canonical_movie_ids = {movie_id: movie_id for movie_id in chunk}
             try:
                 raw = self._poster_repository.get_approved_poster_assets(
                     self._binding.rag_release_id, chunk
                 )
-            except Exception:  # noqa: BLE001, S112 - poster lookup degrades to unavailable
-                continue
-            if not isinstance(raw, Mapping):
-                continue
-            try:
-                items = list(raw.items())
+                if not isinstance(raw, Mapping):
+                    continue
+                items: list[tuple[str, object]] = []
+                seen_keys: set[str] = set()
+                for index, entry in enumerate(raw.items()):
+                    if index >= len(chunk):
+                        raise ValueError("poster mapping has too many entries")
+                    entry_items = iter(entry)
+                    key = next(entry_items)
+                    asset = next(entry_items)
+                    try:
+                        next(entry_items)
+                    except StopIteration:
+                        pass
+                    else:
+                        raise ValueError("poster mapping entry is invalid")
+                    if type(key) is not str or key in seen_keys:
+                        raise ValueError("poster mapping key is invalid")
+                    canonical_movie_id = canonical_movie_ids.get(key)
+                    if canonical_movie_id is None:
+                        raise ValueError("poster mapping key is invalid")
+                    seen_keys.add(key)
+                    items.append((canonical_movie_id, asset))
             except Exception:  # noqa: BLE001, S112 - arbitrary mappings fail this chunk closed
-                continue
-            if any(not isinstance(key, str) or key not in chunk for key, _ in items):
-                continue
-            if len({key for key, _ in items}) != len(items):
                 continue
             for movie_id, asset in items:
                 try:
@@ -799,8 +954,19 @@ class GraphQueryService:
         return MappingProxyType(result)
 
 
+def _validate_public_binding(
+    projection_id: object, projection_digest: object, rag_release_id: object
+) -> tuple[str, str, str]:
+    try:
+        return validate_graph_binding_values(projection_id, projection_digest, rag_release_id)
+    except Exception:  # noqa: BLE001 - response construction is a redacted boundary
+        raise GraphQueryUnavailableError("graph query is unavailable") from None
+
+
 def _binding_values(binding: GraphBinding) -> tuple[str, str, str]:
-    return binding.projection_id, binding.projection_digest, binding.rag_release_id
+    return _validate_public_binding(
+        binding.projection_id, binding.projection_digest, binding.rag_release_id
+    )
 
 
 def _bounded_int(name: str, value: object, minimum: int, maximum: int) -> int:
@@ -810,7 +976,7 @@ def _bounded_int(name: str, value: object, minimum: int, maximum: int) -> int:
 
 
 def _search_query(value: object) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise GraphQueryValidationError("graph search query is invalid")
     try:
         value.encode("utf-8", errors="strict")
@@ -842,7 +1008,7 @@ def _search_entity_types(
 def _cursor_value(value: object) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or not value or len(value) > 1_024:
+    if type(value) is not str or not value or len(value) > 1_024:
         raise GraphQueryValidationError("graph cursor is invalid")
     try:
         value.encode("ascii", errors="strict")
@@ -852,19 +1018,14 @@ def _cursor_value(value: object) -> str | None:
 
 
 def _entity_id(value: object) -> str:
-    if not isinstance(value, str):
-        raise GraphQueryValidationError("graph entity ID is invalid")
     try:
-        kind = _entity_kind(value)
-    except (TypeError, ValueError):
+        return validate_graph_entity_id(value)[0]
+    except GraphCursorError:
         raise GraphQueryValidationError("graph entity ID is invalid") from None
-    if kind is None:
-        raise GraphQueryValidationError("graph entity ID is invalid")
-    return value
 
 
 def _edge_id(value: object) -> str:
-    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+    if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
         raise GraphQueryValidationError("graph edge ID is invalid")
     return value
 
@@ -1037,7 +1198,7 @@ def _bare_movie_id(snapshot: GraphEntitySnapshot) -> str | None:
 
 
 def _valid_poster_asset(movie_id: str, value: object) -> bool:
-    if not isinstance(value, Mapping) or set(value) != {
+    expected_keys = {
         "asset_id",
         "movie_id",
         "derived_object_uri",
@@ -1047,21 +1208,66 @@ def _valid_poster_asset(movie_id: str, value: object) -> bool:
         "derived_mime_type",
         "quality_status",
         "rights_status",
-    }:
+    }
+    if type(movie_id) is not str or not isinstance(value, Mapping):
+        return False
+    materialized: dict[str, object] = {}
+    for index, entry in enumerate(value.items()):
+        if index >= len(expected_keys):
+            return False
+        entry_items = iter(entry)
+        try:
+            key = next(entry_items)
+            item = next(entry_items)
+        except StopIteration:
+            return False
+        try:
+            next(entry_items)
+        except StopIteration:
+            pass
+        else:
+            return False
+        if type(key) is not str or key in materialized:
+            return False
+        materialized[key] = item
+    if set(materialized) != expected_keys:
+        return False
+    asset_id = materialized["asset_id"]
+    asset_movie_id = materialized["movie_id"]
+    derived_object_uri = materialized["derived_object_uri"]
+    content_digest = materialized["content_sha256"]
+    derived_content_digest = materialized["derived_content_sha256"]
+    derived_byte_length = materialized["derived_byte_length"]
+    derived_mime_type = materialized["derived_mime_type"]
+    quality_status = materialized["quality_status"]
+    rights_status = materialized["rights_status"]
+    if (
+        any(
+            type(item) is not str
+            for item in (
+                asset_id,
+                asset_movie_id,
+                derived_object_uri,
+                content_digest,
+                derived_content_digest,
+                derived_mime_type,
+                quality_status,
+                rights_status,
+            )
+        )
+        or type(derived_byte_length) is not int
+    ):
         return False
     return bool(
-        isinstance(value.get("asset_id"), str)
-        and value.get("movie_id") == movie_id
-        and value.get("derived_object_uri") == f"assets/posters/derived/{movie_id}.webp"
-        and isinstance(value.get("content_sha256"), str)
-        and _SHA256_RE.fullmatch(cast(str, value.get("content_sha256")))
-        and isinstance(value.get("derived_content_sha256"), str)
-        and _SHA256_RE.fullmatch(cast(str, value.get("derived_content_sha256")))
-        and type(value.get("derived_byte_length")) is int
-        and 1 <= cast(int, value.get("derived_byte_length")) <= _MAX_POSTER_BYTES
-        and value.get("derived_mime_type") == "image/webp"
-        and value.get("quality_status") in {"machine_passed", "manual_approved"}
-        and value.get("rights_status") == "unknown"
+        asset_id == f"poster:{movie_id}:v1"
+        and asset_movie_id == movie_id
+        and derived_object_uri == f"assets/posters/derived/{movie_id}.webp"
+        and _SHA256_RE.fullmatch(cast(str, content_digest))
+        and _SHA256_RE.fullmatch(cast(str, derived_content_digest))
+        and 1 <= cast(int, derived_byte_length) <= _MAX_POSTER_BYTES
+        and derived_mime_type == "image/webp"
+        and quality_status in {"machine_passed", "manual_approved"}
+        and rights_status == "unknown"
     )
 
 

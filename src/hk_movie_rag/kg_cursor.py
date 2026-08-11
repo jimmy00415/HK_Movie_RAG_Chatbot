@@ -13,8 +13,9 @@ import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from urllib.parse import unquote_to_bytes
 
-from .kg_canonical import canonical_json_bytes
+from .kg_canonical import canonical_json_bytes, genre_entity_id
 
 _CURSOR_KEY_DOMAIN = b"hk-movie-kg/cursor-key/v1"
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,1024}\Z")
@@ -65,17 +66,13 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _sha256(name: str, value: object) -> str:
-    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+    if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
         raise GraphCursorError(f"cursor {name} is invalid")
     return value
 
 
 def _endpoint(value: object) -> str:
-    if (
-        not isinstance(value, str)
-        or _ENDPOINT_RE.fullmatch(value) is None
-        or value not in _ENDPOINTS
-    ):
+    if type(value) is not str or _ENDPOINT_RE.fullmatch(value) is None or value not in _ENDPOINTS:
         raise GraphCursorError("cursor endpoint is invalid")
     return value
 
@@ -93,26 +90,56 @@ def _timestamp(name: str, value: object) -> int:
     return value
 
 
-def _entity_kind(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
+_PATH_LIKE_GENRE_TOKENS = {"/", "\\", "\uff0f", "\uff3c", "\u2215", "\u2044", "\u29f5"}
+
+
+def validate_graph_entity_id(value: object) -> tuple[str, str]:
+    """Validate a graph entity ID with strict decoding and canonical round trips."""
+
+    if type(value) is not str:
+        raise GraphCursorError("graph entity ID is invalid")
     try:
         encoded = value.encode("ascii", errors="strict")
     except UnicodeEncodeError:
-        return None
+        raise GraphCursorError("graph entity ID is invalid") from None
     if len(encoded) > 256:
-        return None
+        raise GraphCursorError("graph entity ID is invalid")
     if _MOVIE_ID_RE.fullmatch(value):
-        return "movie"
+        movie_id = value.removeprefix("movie:")
+        if movie_id in {".", ".."}:
+            raise GraphCursorError("graph entity ID is invalid")
+        return value, "movie"
     if _PERSON_ID_RE.fullmatch(value):
-        return "person"
+        return value, "person"
     if _GENRE_ID_RE.fullmatch(value):
-        return "genre"
-    return None
+        encoded_token = value.removeprefix("genre:")
+        try:
+            token = unquote_to_bytes(encoded_token).decode("utf-8", errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            raise GraphCursorError("graph entity ID is invalid") from None
+        try:
+            canonical_id = genre_entity_id(token)
+        except (TypeError, ValueError):
+            raise GraphCursorError("graph entity ID is invalid") from None
+        if (
+            token in {".", ".."}
+            or any(separator in token for separator in _PATH_LIKE_GENRE_TOKENS)
+            or canonical_id != value
+        ):
+            raise GraphCursorError("graph entity ID is invalid")
+        return value, "genre"
+    raise GraphCursorError("graph entity ID is invalid")
+
+
+def _entity_kind(value: object) -> str | None:
+    try:
+        return validate_graph_entity_id(value)[1]
+    except GraphCursorError:
+        return None
 
 
 def _canonical_label(value: object, *, allow_empty: bool) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise GraphCursorError("cursor sort key is invalid")
     try:
         encoded = value.encode("utf-8", errors="strict")
