@@ -25,6 +25,7 @@ from .retrieval import (
     BoundedAnalysisPlan,
     ConversationExchange,
     ExplicitMovieResolution,
+    PersonQueryShape,
     PersonRole,
     RecommendationPlan,
     RecommendationSearch,
@@ -40,6 +41,7 @@ from .retrieval import (
     has_explicit_nonmovie_object_term,
     has_unsupported_broad_analysis_intent,
     normalize_query_text,
+    parse_person_query_shape,
     plan_bounded_analysis,
     plan_recommendation,
     resolve_explicit_movie_identities,
@@ -53,6 +55,9 @@ _UNSUPPORTED_BROAD_ANALYSIS = (
     "這個問題需要結構化欄位以外的分析證據；目前 Release "
     "不足以可靠判斷這項條件。請改問具體片名，或使用年代、類型、"
     "導演、演員等已治理欄位。"
+)
+_PERSON_SELECTION_CLARIFICATION = (
+    "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
 )
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
 _CJK_INTERCHAR_WHITESPACE = re.compile(
@@ -633,6 +638,7 @@ class QueryService:
         question: str,
         history: Sequence[ConversationExchange],
         plan: RecommendationPlan,
+        person_query_shape: PersonQueryShape | None,
     ) -> tuple[RecommendationPlan, str | None]:
         """Resolve current person first, then one newest explicit history qualifier."""
         resolved = self.repository.resolve_recommendation_person(
@@ -646,7 +652,14 @@ class QueryService:
                 person_role=resolved.role,
                 person_exact_names=resolved.exact_names or (resolved.name,),
             ), None
-        qualifier = _person_qualifier_label(question, plan)
+        qualifier = (
+            _person_role_label(person_query_shape.role)
+            if person_query_shape is not None
+            and _plausible_person_name(
+                person_query_shape.candidate_names[0], plan
+            )
+            else _person_qualifier_label(question, plan)
+        )
         if qualifier is not None:
             return plan, qualifier
         if not plan.continuation:
@@ -665,8 +678,16 @@ class QueryService:
                     person_role=resolved.role,
                     person_exact_names=resolved.exact_names or (resolved.name,),
                 ), None
-            history_qualifier = _person_qualifier_label(
-                history_question, history_plan
+            history_shape = parse_person_query_shape(history_question)
+            history_qualifier = (
+                _person_role_label(history_shape.role)
+                if history_shape is not None
+                and len(history_shape.candidate_names) == 1
+                and not history_shape.exclusionary
+                and _plausible_person_name(
+                    history_shape.candidate_names[0], history_plan
+                )
+                else _person_qualifier_label(history_question, history_plan)
             )
             if history_qualifier is None:
                 continue
@@ -708,6 +729,18 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        person_query_shape = (
+            None if target_movie_ids else parse_person_query_shape(normalized)
+        )
+        if person_query_shape is not None and (
+            len(person_query_shape.candidate_names) != 1
+            or person_query_shape.exclusionary
+        ):
+            return ChatAnswer(
+                answer_markdown=_PERSON_SELECTION_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
         needs_target_clarification = False
         if not target_movie_ids:
             target_movie_ids, needs_target_clarification = _history_target_movie_ids(
@@ -742,10 +775,20 @@ class QueryService:
             else recommendation_plan
         )
         if active_recommendation_plan is not None:
+            current_person_shape = (
+                person_query_shape
+                if person_query_shape is not None
+                and (
+                    not active_recommendation_plan.continuation
+                    or person_query_shape.transition == "switch"
+                )
+                else None
+            )
             resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
                 normalized,
                 bounded_history,
                 active_recommendation_plan,
+                current_person_shape,
             )
             if unresolved_qualifier is not None:
                 return ChatAnswer(
@@ -1204,11 +1247,7 @@ def _plausible_person_name(
     candidate: str,
     plan: RecommendationPlan,
 ) -> bool:
-    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
-        fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
-    ):
-        return False
-    if candidate[0] not in _COMMON_CHINESE_SURNAME_INITIALS:
+    if not _plausible_person_candidate(candidate):
         return False
     candidate_constraints = _question_constraints(candidate)
     return not (
@@ -1219,6 +1258,14 @@ def _plausible_person_name(
         or candidate_constraints.diversify_decades
         or candidate_constraints.deep_analysis_intent
     )
+
+
+def _plausible_person_candidate(candidate: str) -> bool:
+    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
+        fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
+    ):
+        return False
+    return candidate[0] in _COMMON_CHINESE_SURNAME_INITIALS
 
 
 def _person_role_label(role: PersonRole | None) -> str:

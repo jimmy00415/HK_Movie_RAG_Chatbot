@@ -3461,6 +3461,286 @@ def test_person_genre_year_filter_rejects_an_unrelated_repository_candidate() ->
     assert generator.calls == []
 
 
+@pytest.mark.parametrize("question", ("周星驰的动作喜剧", "周星馳的動作喜劇"))
+def test_bare_person_genre_query_uses_exact_structured_retrieval(
+    question: str,
+) -> None:
+    """Breaks if a complete person/genre request falls into generic vector search."""
+    passages = [
+        _passage(
+            f"metadata:chow-{index}",
+            f"chow-{index}",
+            chinese_title=f"周星馳動作喜劇{index}",
+            english_title=f"Chow Action Comedy {index}",
+            genre="喜劇、動作",
+            cast="周星馳、吳孟達",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《周星馳動作喜劇{index}》：符合人物及雙類型條件。[metadata:chow-{index}]"
+        for index in range(5)
+    )
+    service, repository, _, _ = _service(passages, answer, citation_ids)
+    repository.person_resolutions[question] = ("周星馳", None)
+
+    result = service.answer(question)
+
+    assert len(result.movies) == 5
+    assert repository.calls == []
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", None)
+    assert plan.genres_all == ("喜劇", "動作")
+    assert plan.excluded_movie_ids == ()
+
+
+def test_fresh_bare_person_query_resets_prior_person_context() -> None:
+    """Breaks if a complete current person request consults or inherits prior identity."""
+    current = "周星馳的動作喜劇"
+    previous = "王家衛的電影"
+    passages = [
+        _passage(
+            f"metadata:fresh-chow-{index}",
+            f"fresh-chow-{index}",
+            chinese_title=f"新周星馳電影{index}",
+            english_title=f"Fresh Chow Film {index}",
+            genre="喜劇、動作",
+            cast="周星馳、吳孟達",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《新周星馳電影{index}》：符合新人物條件。[metadata:fresh-chow-{index}]"
+        for index in range(5)
+    )
+    service, repository, _, _ = _service(passages, answer, citation_ids)
+    repository.person_resolutions[current] = ("周星馳", None)
+    repository.person_resolutions[previous] = ("王家衛", "director")
+    history = (ConversationExchange(previous, "上一輪。", ("old-wong",)),)
+
+    result = service.answer(current, history)
+
+    assert len(result.movies) == 5
+    assert repository.calls == []
+    assert repository.person_resolution_calls == [(RELEASE_ID, current)]
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", None)
+    assert plan.genres_all == ("喜劇", "動作")
+    assert plan.excluded_movie_ids == ()
+
+
+def test_bare_person_continuation_inherits_person_genres_and_exclusions() -> None:
+    """Breaks if a true continuation loses a bare-person plan or its prior exclusions."""
+    current = "還有別的嗎？"
+    previous = "周星馳的動作喜劇"
+    passages = [
+        _passage(
+            f"metadata:more-chow-{index}",
+            f"more-chow-{index}",
+            chinese_title=f"另一部周星馳電影{index}",
+            english_title=f"Another Chow Film {index}",
+            genre="喜劇、動作",
+            cast="周星馳、吳孟達",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《另一部周星馳電影{index}》：符合延續條件。[metadata:more-chow-{index}]"
+        for index in range(5)
+    )
+    service, repository, _, _ = _service(passages, answer, citation_ids)
+    repository.person_resolutions[previous] = ("周星馳", None)
+    history = (
+        ConversationExchange(previous, "上一輪。", ("old-chow-a", "old-chow-b")),
+    )
+
+    result = service.answer(current, history)
+
+    assert len(result.movies) == 5
+    assert repository.calls == []
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, previous),
+    ]
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", None)
+    assert plan.genres_all == ("喜劇", "動作")
+    assert plan.excluded_movie_ids == ("old-chow-a", "old-chow-b")
+
+
+@pytest.mark.parametrize(
+    ("question", "resolved_role", "release_date", "genre", "expected_genres", "years"),
+    (
+        ("周星馳主演的喜劇", "actor", "1992-01-01", "喜劇", ("喜劇",), (None, None)),
+        ("周星馳的1990年代電影", None, "1992-01-01", "動作", (), (1990, 1999)),
+    ),
+)
+def test_bare_person_role_and_year_queries_preserve_hard_constraints(
+    question: str,
+    resolved_role: str | None,
+    release_date: str,
+    genre: str,
+    expected_genres: tuple[str, ...],
+    years: tuple[int | None, int | None],
+) -> None:
+    """Breaks if person resolution erases an explicit role, genre, or year predicate."""
+    passages = [
+        _passage(
+            f"metadata:bounded-person-{index}",
+            f"bounded-person-{index}",
+            chinese_title=f"人物約束電影{index}",
+            english_title=f"Bounded Person Film {index}",
+            release_date=release_date,
+            genre=genre,
+            cast="周星馳、吳孟達",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《人物約束電影{index}》：符合人物硬條件。[metadata:bounded-person-{index}]"
+        for index in range(5)
+    )
+    service, repository, _, _ = _service(passages, answer, citation_ids)
+    repository.person_resolutions[question] = ("周星馳", resolved_role)
+
+    result = service.answer(question)
+
+    assert len(result.movies) == 5
+    assert repository.calls == []
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", resolved_role)
+    assert plan.genres == expected_genres
+    assert (plan.year_from, plan.year_to) == years
+    assert plan.excluded_movie_ids == ()
+
+
+@pytest.mark.parametrize(
+    "question", ("推薦周星馳和成龍的電影", "推薦成龍和甄子丹的電影")
+)
+def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
+    question: str,
+) -> None:
+    """Breaks if a multi-person request silently selects the first governed identity."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == (
+        "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
+    )
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_exclusionary_person_clarifies_before_resolution_or_embedding() -> None:
+    """Breaks if a negative person predicate is widened into generic retrieval."""
+    question = "不要周星馳的喜劇"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == (
+        "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
+    )
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_unresolved_bare_person_genres_fail_closed_before_generic_search() -> None:
+    """Breaks if the parsed person shape is discarded when release identity is unknown."""
+    question = "陳假的動作喜劇"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "人物" in result.answer_markdown
+    assert "精確解析" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize("question", ("周星馳的歌曲", "王家衛的書"))
+def test_bare_person_nonmovie_object_keeps_domain_rejection(question: str) -> None:
+    """Breaks if person parsing overrides the stronger non-movie object gate."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == "我目前只能回答这个 Release 内的香港电影问题。"
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_conjunctive_genre_post_validation_rejects_a_partial_candidate() -> None:
+    """Breaks if a two-genre AND plan accepts a row carrying only one genre token."""
+    question = "周星馳的動作喜劇"
+    partial = _passage(
+        "metadata:partial-conjunction",
+        "partial-conjunction",
+        chinese_title="只有喜劇",
+        english_title="Comedy Only",
+        genre="喜劇",
+        cast="周星馳、吳孟達",
+    )
+    service, repository, _, generator = _service([partial], "must not be used", ())
+    repository.person_resolutions[question] = ("周星馳", None)
+
+    with pytest.raises(GroundingError, match="typed constraints"):
+        service.answer(question)
+
+    assert repository.calls == []
+    assert generator.calls == []
+
+
+def test_identity_before_role_returns_constrained_zero_match_for_known_person() -> None:
+    """Breaks if a known person with no requested-role rows is reported as unknown."""
+    question = "周星馳導演的作品"
+    service, repository, _, generator = _service([], "must not be used", ())
+    repository.person_resolutions[question] = ("周星馳", "director")
+
+    result = service.answer(question)
+
+    assert "沒有符合目前條件的結果" in result.answer_markdown
+    assert "導演周星馳" in result.answer_markdown
+    assert "精確解析" not in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert len(repository.recommendation_calls) == 1
+    assert repository.recommendation_calls[0].person_role == "director"
+    assert repository.calls == []
+    assert generator.calls == []
+
+
 def test_person_continuation_inherits_the_newest_resolvable_history_turn() -> None:
     """Breaks if continuation loses its person or scans unrelated answer text."""
     current = "還有別的嗎？"
@@ -3606,6 +3886,41 @@ def test_later_successful_generic_recommendation_resets_an_older_person_chain() 
     assert (RELEASE_ID, old_person_question) not in repository.person_resolution_calls
     plan = repository.recommendation_calls[0]
     assert (plan.person_name, plan.person_role) == (None, None)
+
+
+def test_generic_history_shape_false_positive_does_not_become_a_person() -> None:
+    """Breaks if a quality phrase parsed from history becomes an unresolved identity."""
+    current = "還有別的嗎？"
+    previous = "推薦高評分的好電影"
+    passages = [
+        _passage(
+            f"metadata:generic-more-{index}",
+            f"generic-more-{index}",
+            chinese_title=f"通用後續電影{index}",
+            english_title=f"Generic Follow-up {index}",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《通用後續電影{index}》：符合後續條件。[metadata:generic-more-{index}]"
+        for index in range(5)
+    )
+    service, repository, _, _ = _service(passages, answer, citation_ids)
+    history = (ConversationExchange(previous, "上一輪。", ("old-generic",)),)
+
+    result = service.answer(current, history)
+
+    assert len(result.movies) == 5
+    assert "精確解析" not in result.answer_markdown
+    assert repository.calls == []
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, previous),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == (None, None)
+    assert plan.excluded_movie_ids == ("old-generic",)
 
 
 def test_current_actor_switch_wins_without_resolving_an_older_person() -> None:

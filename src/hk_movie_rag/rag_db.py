@@ -1502,16 +1502,9 @@ class RagRepository:
         lexicon = self._release_credit_lexicon(release_id)
         if not lexicon:
             return None
-        eligible = tuple(
-            entry
-            for entry in lexicon
-            if requested_role is None or entry[1] == requested_role
-        )
-        if not eligible:
-            return None
         direct_matches = tuple(
             (position, canonical_name, simplified_alias, equivalence_key)
-            for canonical_name, _, simplified_alias, equivalence_key in eligible
+            for canonical_name, _, simplified_alias, equivalence_key in lexicon
             if (position := question.find(canonical_name)) >= 0
         )
         if direct_matches:
@@ -1523,7 +1516,7 @@ class RagRepository:
             simplified_question = credit_query_alias(normalized_question)
             alias_positions = {
                 simplified_alias: simplified_question.find(simplified_alias)
-                for _, _, simplified_alias, _ in eligible
+                for _, _, simplified_alias, _ in lexicon
                 if simplified_question.find(simplified_alias) >= 0
             }
             if not alias_positions:
@@ -1542,7 +1535,7 @@ class RagRepository:
             equivalence_key = next(iter(equivalence_keys))
             canonical_name = min(
                 name
-                for name, _, entry_alias, entry_equivalence_key in eligible
+                for name, _, entry_alias, entry_equivalence_key in lexicon
                 if entry_alias == simplified_alias
                 and entry_equivalence_key == equivalence_key
             )

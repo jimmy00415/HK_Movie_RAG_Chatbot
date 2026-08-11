@@ -599,6 +599,21 @@ def test_person_resolution_returns_every_token_in_one_hk2t_equivalence_class(
     assert resolved.exact_names == ("廖啓智", "廖啟智")
 
 
+def test_person_resolution_matches_identity_before_role_filtering(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if requested role filters the lexicon before known identity resolution."""
+    connection.person_rows = [("周星馳", "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "周星馳導演的作品"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == ("周星馳", "director")
+    assert resolved.exact_names == ("周星馳",)
+
+
 @pytest.mark.parametrize(
     ("question", "person_rows"),
     (
