@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -32,9 +33,17 @@ from .kg_db import (
     GraphEntitySnapshot,
     GraphNeighborhoodPage,
     GraphPathSnapshot,
+    GraphRecommendationComponent,
+    GraphRecommendationContributorSnapshot,
+    GraphRecommendationPathSnapshot,
+    GraphRecommendationReasonSnapshot,
+    GraphRecommendationResult,
+    GraphRecommendationRow,
     GraphSearchMatchKind,
     GraphSearchPage,
     GraphSearchRow,
+    GraphShortestPathSnapshot,
+    GraphShortestPathsResult,
     validate_graph_alias_record,
     validate_graph_binding_values,
     validate_graph_edge_record,
@@ -45,8 +54,10 @@ from .kg_types import (
     GraphAliasRecord,
     GraphEdgeRecord,
     GraphEntityType,
+    GraphNormalizationPolicy,
     GraphPredicate,
 )
+from .rag_query import QueryEmbeddingClient
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MOVIE_BARE_ID_RE = re.compile(r"[A-Za-z0-9._~-]+\Z")
@@ -57,6 +68,18 @@ _PREDICATES: tuple[GraphPredicate, ...] = (
     "HAS_GENRE",
     "WRITTEN_BY",
 )
+_RECOMMENDATION_COMPONENT_ORDER = (
+    "shared_director",
+    "shared_screenwriter",
+    "shared_cast",
+    "shared_genre",
+)
+_RECOMMENDATION_COMPONENTS = {
+    "shared_director": ("DIRECTED_BY", "director", 1, 5),
+    "shared_screenwriter": ("WRITTEN_BY", "screenwriter", 1, 4),
+    "shared_cast": ("ACTED_IN", "cast", 3, 2),
+    "shared_genre": ("HAS_GENRE", "genre", 2, 1),
+}
 _PERSON_IDENTITY_CAVEAT = (
     "Matched by exact governed credit name within this Release; same-name people may be combined."
 )
@@ -125,6 +148,45 @@ class GraphNeighborhoodRequest:
 
     def __repr__(self) -> str:
         return "GraphNeighborhoodRequest(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True)
+class GraphPathsRequest:
+    source_entity_id: str
+    target_entity_id: str
+    max_depth: int = 3
+    max_paths: int = 20
+
+    def __repr__(self) -> str:
+        return "GraphPathsRequest(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationRequest:
+    anchor_entity_id: str
+    path: GraphPathSelection | None = None
+    required_entity_ids: tuple[str, ...] = ()
+    release_year_min: int | None = None
+    release_year_max: int | None = None
+    data_tiers: tuple[str, ...] = ()
+    preference: str = ""
+    limit: int = 8
+    excluded_movie_entity_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.required_entity_ids, (str, bytes)):
+            object.__setattr__(self, "required_entity_ids", tuple(self.required_entity_ids))
+        if not isinstance(self.data_tiers, (str, bytes)):
+            object.__setattr__(self, "data_tiers", tuple(self.data_tiers))
+        if not isinstance(self.excluded_movie_entity_ids, (str, bytes)):
+            object.__setattr__(
+                self,
+                "excluded_movie_entity_ids",
+                tuple(self.excluded_movie_entity_ids),
+            )
+
+    def __repr__(self) -> str:
+        return "GraphRecommendationRequest(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +321,72 @@ class PublicGraphAdjacentGroup:
 
 
 @dataclass(frozen=True, slots=True)
+class PublicGraphPath:
+    entities: tuple[PublicGraphEntity, ...]
+    edges: tuple[PublicGraphEdge, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "entities", tuple(self.entities))
+        object.__setattr__(self, "edges", tuple(self.edges))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "entities": [item.to_dict() for item in self.entities],
+            "edges": [item.to_dict() for item in self.edges],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PublicGraphRecommendationContributor:
+    entity: PublicGraphEntity
+    anchor_edge_id: str
+    candidate_edge_id: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "entity": self.entity.to_dict(),
+            "anchor_edge_id": self.anchor_edge_id,
+            "candidate_edge_id": self.candidate_edge_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PublicGraphRecommendationReason:
+    component: GraphRecommendationComponent
+    contributors: tuple[PublicGraphRecommendationContributor, ...]
+    additional_shared_count: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "contributors", tuple(self.contributors))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "component": self.component,
+            "contributors": [item.to_dict() for item in self.contributors],
+            "additional_shared_count": self.additional_shared_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationItem:
+    entity: PublicGraphEntity
+    graph_score: int
+    reasons: tuple[PublicGraphRecommendationReason, ...]
+    semantic_distance: float | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reasons", tuple(self.reasons))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "entity": self.entity.to_dict(),
+            "graph_score": self.graph_score,
+            "reasons": [item.to_dict() for item in self.reasons],
+            "semantic_distance": self.semantic_distance,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class GraphSearchResponse:
     projection_id: str
     projection_digest: str
@@ -333,6 +461,62 @@ class GraphNeighborhoodResponse:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class GraphPathsResponse:
+    projection_id: str
+    projection_digest: str
+    rag_release_id: str
+    source_entity_id: str
+    target_entity_id: str
+    paths: tuple[PublicGraphPath, ...]
+    incomplete: bool
+
+    def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
+        object.__setattr__(self, "paths", tuple(self.paths))
+        if type(self.incomplete) is not bool:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+
+    def __repr__(self) -> str:
+        return "GraphPathsResponse(<redacted>)"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "projection_id": self.projection_id,
+            "projection_digest": self.projection_digest,
+            "rag_release_id": self.rag_release_id,
+            "source_entity_id": self.source_entity_id,
+            "target_entity_id": self.target_entity_id,
+            "paths": [item.to_dict() for item in self.paths],
+            "incomplete": self.incomplete,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationResponse:
+    projection_id: str
+    projection_digest: str
+    rag_release_id: str
+    anchor_entity_id: str
+    items: tuple[GraphRecommendationItem, ...]
+
+    def __post_init__(self) -> None:
+        _validate_public_binding(self.projection_id, self.projection_digest, self.rag_release_id)
+        object.__setattr__(self, "items", tuple(self.items))
+
+    def __repr__(self) -> str:
+        return "GraphRecommendationResponse(<redacted>)"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "projection_id": self.projection_id,
+            "projection_digest": self.projection_digest,
+            "rag_release_id": self.rag_release_id,
+            "anchor_entity_id": self.anchor_entity_id,
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
 class _GraphRepository(Protocol):
     def search_entities(self, binding: GraphBinding, **kwargs: object) -> GraphSearchPage: ...
 
@@ -341,6 +525,22 @@ class _GraphRepository(Protocol):
     def load_path(
         self, binding: GraphBinding, entity_ids: Sequence[str], edge_ids: Sequence[str]
     ) -> GraphPathSnapshot: ...
+
+    def load_recommendation_path(
+        self, binding: GraphBinding, entity_ids: Sequence[str], edge_ids: Sequence[str]
+    ) -> GraphRecommendationPathSnapshot | None: ...
+
+    def shortest_paths(
+        self,
+        binding: GraphBinding,
+        source_entity_id: str,
+        target_entity_id: str,
+        **kwargs: object,
+    ) -> GraphShortestPathsResult: ...
+
+    def recommend_movies(
+        self, binding: GraphBinding, anchor_entity_id: str, **kwargs: object
+    ) -> GraphRecommendationResult: ...
 
     def neighborhood(
         self, binding: GraphBinding, expanded_entity_id: str, **kwargs: object
@@ -361,6 +561,7 @@ class GraphQueryService:
         repository: _GraphRepository,
         poster_repository: _PosterRepository,
         cursor_codec: GraphCursorCodec,
+        embedding_client: QueryEmbeddingClient | None = None,
     ) -> None:
         if not isinstance(binding, GraphBinding):
             raise TypeError("graph binding is required")
@@ -379,6 +580,7 @@ class GraphQueryService:
         self._repository = repository
         self._poster_repository = poster_repository
         self._cursor_codec = cursor_codec
+        self._embedding_client = embedding_client
         try:
             policy_bytes = (
                 files("hk_movie_rag.policies").joinpath("kg_normalization_v1.json").read_bytes()
@@ -563,6 +765,466 @@ class GraphQueryService:
             next_cursor,
             page.has_more,
         )
+
+    def paths(self, request: GraphPathsRequest) -> GraphPathsResponse:
+        source_id, target_id, max_depth, max_paths = _paths_request(request)
+        try:
+            result = self._repository.shortest_paths(
+                self._binding,
+                source_id,
+                target_id,
+                max_depth=max_depth,
+                max_paths=max_paths,
+            )
+        except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+        trusted = self._validate_shortest_paths_result(
+            result,
+            source_id,
+            target_id,
+            max_depth=max_depth,
+            max_paths=max_paths,
+        )
+        if not trusted.source_exists or not trusted.target_exists:
+            raise GraphQueryNotFoundError("graph entity was not found")
+        poster_urls = self._poster_urls(
+            tuple(entity for path in trusted.paths for entity in path.entities)
+        )
+        public_paths = tuple(
+            PublicGraphPath(
+                tuple(self._public_entity(entity, poster_urls) for entity in path.entities),
+                tuple(self._public_edge(edge) for edge in path.edges),
+            )
+            for path in trusted.paths
+        )
+        return GraphPathsResponse(
+            *_binding_values(self._binding),
+            source_id,
+            target_id,
+            public_paths,
+            trusted.incomplete,
+        )
+
+    def recommendations(self, request: GraphRecommendationRequest) -> GraphRecommendationResponse:
+        (
+            anchor_id,
+            path_selection,
+            required_ids,
+            year_min,
+            year_max,
+            data_tiers,
+            preference,
+            limit,
+            explicit_exclusions,
+        ) = _recommendation_request(request)
+        try:
+            raw_anchor = self._repository.get_entity(self._binding, anchor_id)
+        except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+        if raw_anchor is None:
+            raise GraphQueryNotFoundError("graph entity was not found")
+        anchor = self._validate_entity(raw_anchor)
+        if anchor.record.entity_type != "movie":
+            raise GraphQueryUnavailableError("graph query is unavailable")
+
+        selected_path: GraphRecommendationPathSnapshot | None = None
+        if path_selection is not None:
+            try:
+                raw_path = self._repository.load_recommendation_path(
+                    self._binding,
+                    path_selection.entity_ids,
+                    path_selection.edge_ids,
+                )
+            except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
+            if raw_path is None:
+                raise GraphQueryNotFoundError("graph entity was not found")
+            selected_path = self._validate_recommendation_path(
+                raw_path,
+                path_selection.entity_ids,
+                path_selection.edge_ids,
+            )
+
+        effective_exclusions = set(explicit_exclusions)
+        effective_exclusions.add(anchor_id)
+        if selected_path is not None:
+            effective_exclusions.update(
+                entity.record.entity_id
+                for entity in selected_path.entities
+                if entity.record.entity_type == "movie"
+            )
+        normalized_exclusions = tuple(sorted(effective_exclusions))
+        if len(normalized_exclusions) > 36:
+            raise GraphQueryValidationError("recommendation exclusions are invalid")
+        embedding = self._semantic_embedding(preference)
+        try:
+            raw_result = self._repository.recommend_movies(
+                self._binding,
+                anchor_id,
+                required_entity_ids=required_ids,
+                release_year_min=year_min,
+                release_year_max=year_max,
+                data_tiers=data_tiers,
+                excluded_movie_entity_ids=normalized_exclusions,
+                semantic_embedding=embedding,
+                limit=limit,
+            )
+        except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+        trusted = self._validate_recommendation_result(
+            raw_result,
+            anchor,
+            required_entity_ids=required_ids,
+            release_year_min=year_min,
+            release_year_max=year_max,
+            data_tiers=data_tiers,
+            excluded_movie_entity_ids=normalized_exclusions,
+            semantic=embedding is not None,
+            limit=limit,
+        )
+        poster_urls = self._poster_urls(tuple(row.candidate for row in trusted.items))
+        items = tuple(
+            GraphRecommendationItem(
+                self._public_entity(row.candidate, poster_urls),
+                row.graph_score,
+                tuple(
+                    PublicGraphRecommendationReason(
+                        reason.component,
+                        tuple(
+                            PublicGraphRecommendationContributor(
+                                self._public_entity(contributor.shared_entity, poster_urls),
+                                contributor.anchor_edge.edge_id,
+                                contributor.candidate_edge.edge_id,
+                            )
+                            for contributor in reason.contributors
+                        ),
+                        reason.total_shared_count - len(reason.contributors),
+                    )
+                    for reason in row.reasons
+                ),
+                row.semantic_distance,
+            )
+            for row in trusted.items
+        )
+        return GraphRecommendationResponse(*_binding_values(self._binding), anchor_id, items)
+
+    def _semantic_embedding(self, preference: str) -> tuple[float, ...] | None:
+        if not preference:
+            return None
+        client = self._embedding_client
+        if client is None:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        try:
+            if (
+                type(client.model) is not str
+                or not client.model.strip()
+                or type(client.dimension) is not int
+                or client.dimension != 768
+            ):
+                raise ValueError("invalid query embedding contract")
+            raw = client.embed_query(preference)
+            if type(raw) not in {tuple, list}:
+                raise ValueError("invalid query embedding")
+            values = tuple(raw)
+            if len(values) != 768 or any(
+                type(value) is not float or not math.isfinite(value) for value in values
+            ):
+                raise ValueError("invalid query embedding")
+            return cast(tuple[float, ...], values)
+        except Exception:  # noqa: BLE001 - embedding providers cross a redacted boundary
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+
+    def _validate_recommendation_path(
+        self,
+        value: object,
+        entity_ids: tuple[str, ...],
+        edge_ids: tuple[str, ...],
+    ) -> GraphRecommendationPathSnapshot:
+        if type(value) is not GraphRecommendationPathSnapshot:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        if type(value.entities) is not tuple or type(value.edges) is not tuple:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        entities = tuple(self._validate_entity(entity) for entity in value.entities)
+        if tuple(entity.record.entity_id for entity in entities) != entity_ids:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        context = {entity.record.entity_id: entity for entity in entities}
+        edges = tuple(self._validate_edge(edge, context) for edge in value.edges)
+        if tuple(edge.edge_id for edge in edges) != edge_ids:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        try:
+            return GraphRecommendationPathSnapshot(entities, edges)
+        except Exception:  # noqa: BLE001 - provider paths stay redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+
+    def _validate_shortest_paths_result(
+        self,
+        value: object,
+        source_entity_id: str,
+        target_entity_id: str,
+        *,
+        max_depth: int,
+        max_paths: int,
+    ) -> GraphShortestPathsResult:
+        if type(value) is not GraphShortestPathsResult or type(value.paths) is not tuple:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        if (
+            type(value.source_exists) is not bool
+            or type(value.target_exists) is not bool
+            or type(value.incomplete) is not bool
+            or len(value.paths) > max_paths
+            or (value.incomplete and not value.paths)
+            or (value.incomplete and len(value.paths) != max_paths)
+            or ((not value.source_exists or not value.target_exists) and value.paths)
+        ):
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        trusted_paths: list[GraphShortestPathSnapshot] = []
+        seen: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+        previous: tuple[str, ...] | None = None
+        depth: int | None = None
+        for raw_path in value.paths:
+            if (
+                type(raw_path) is not GraphShortestPathSnapshot
+                or type(raw_path.entities) is not tuple
+                or type(raw_path.edges) is not tuple
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            entities = tuple(self._validate_entity(entity) for entity in raw_path.entities)
+            entity_ids = tuple(entity.record.entity_id for entity in entities)
+            if (
+                not 2 <= len(entities) <= max_depth + 1
+                or entity_ids[0] != source_entity_id
+                or entity_ids[-1] != target_entity_id
+                or len(set(entity_ids)) != len(entity_ids)
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            context = {entity.record.entity_id: entity for entity in entities}
+            edges = tuple(self._validate_edge(edge, context) for edge in raw_path.edges)
+            edge_ids = tuple(edge.edge_id for edge in edges)
+            if len(edges) != len(entities) - 1 or len(set(edge_ids)) != len(edge_ids):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            for index, edge in enumerate(edges):
+                if {edge.subject_entity_id, edge.object_entity_id} != {
+                    entity_ids[index],
+                    entity_ids[index + 1],
+                }:
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+            identity = (entity_ids, edge_ids)
+            if identity in seen or (previous is not None and edge_ids <= previous):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            seen.add(identity)
+            previous = edge_ids
+            if depth is None:
+                depth = len(edges)
+            elif len(edges) != depth:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            try:
+                trusted_paths.append(GraphShortestPathSnapshot(entities, edges))
+            except Exception:  # noqa: BLE001 - provider paths stay redacted
+                raise GraphQueryUnavailableError("graph query is unavailable") from None
+        try:
+            return GraphShortestPathsResult(
+                value.source_exists,
+                value.target_exists,
+                tuple(trusted_paths),
+                value.incomplete,
+            )
+        except Exception:  # noqa: BLE001 - provider results stay redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+
+    def _validate_recommendation_result(
+        self,
+        value: object,
+        anchor: GraphEntitySnapshot,
+        *,
+        required_entity_ids: tuple[str, ...],
+        release_year_min: int | None,
+        release_year_max: int | None,
+        data_tiers: tuple[str, ...],
+        excluded_movie_entity_ids: tuple[str, ...],
+        semantic: bool,
+        limit: int,
+    ) -> GraphRecommendationResult:
+        if type(value) is not GraphRecommendationResult or type(value.items) is not tuple:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        if len(value.items) > limit:
+            raise GraphQueryUnavailableError("graph query is unavailable")
+        trusted_rows: list[GraphRecommendationRow] = []
+        seen_candidates: set[str] = set()
+        previous_key: tuple[int, float, bytes] | None = None
+        for raw_row in value.items:
+            if (
+                type(raw_row) is not GraphRecommendationRow
+                or type(raw_row.reasons) is not tuple
+                or type(raw_row.graph_score) is not int
+                or raw_row.graph_score <= 0
+                or type(raw_row.data_tier) is not str
+                or raw_row.data_tier not in {"S", "A", "B"}
+                or (data_tiers and raw_row.data_tier not in data_tiers)
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            candidate = self._validate_entity(raw_row.candidate)
+            candidate_id = candidate.record.entity_id
+            if (
+                candidate.record.entity_type != "movie"
+                or candidate_id in excluded_movie_entity_ids
+                or candidate_id in seen_candidates
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            seen_candidates.add(candidate_id)
+            direct_ids = _snapshot_direct_entity_ids(candidate, self._normalization_policy)
+            if any(required not in direct_ids for required in required_entity_ids):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            release_year = _snapshot_release_year(candidate)
+            if (release_year_min is not None and release_year < release_year_min) or (
+                release_year_max is not None and release_year > release_year_max
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            reasons: list[GraphRecommendationReasonSnapshot] = []
+            components: list[str] = []
+            seen_contributor_edges: set[str] = set()
+            expected_shared = {
+                component: _shared_component_ids(
+                    anchor,
+                    candidate,
+                    source_field,
+                    self._normalization_policy,
+                )
+                for component, (_predicate, source_field, _cap, _weight) in (
+                    (name, _RECOMMENDATION_COMPONENTS[name])
+                    for name in _RECOMMENDATION_COMPONENT_ORDER
+                )
+            }
+            for raw_reason in raw_row.reasons:
+                if (
+                    type(raw_reason) is not GraphRecommendationReasonSnapshot
+                    or type(raw_reason.component) is not str
+                    or type(raw_reason.contributors) is not tuple
+                    or type(raw_reason.total_shared_count) is not int
+                    or type(raw_reason.ordered_shared_entities) is not tuple
+                ):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                component = raw_reason.component
+                if component not in _RECOMMENDATION_COMPONENTS:
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                predicate, _source_field, cap, _weight = _RECOMMENDATION_COMPONENTS[component]
+                if not 1 <= len(raw_reason.contributors) <= cap:
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                shared_ids = expected_shared[component]
+                if raw_reason.total_shared_count != len(shared_ids) or len(
+                    raw_reason.contributors
+                ) != min(len(shared_ids), cap):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                ordered_shared_entities = tuple(
+                    self._validate_entity(entity) for entity in raw_reason.ordered_shared_entities
+                )
+                ordered_ids = tuple(entity.record.entity_id for entity in ordered_shared_entities)
+                ordered_keys = tuple(
+                    (entity.record.canonical_label.encode("utf-8"), entity.record.entity_id)
+                    for entity in ordered_shared_entities
+                )
+                if (
+                    len(ordered_shared_entities) != len(shared_ids)
+                    or len(set(ordered_ids)) != len(ordered_ids)
+                    or set(ordered_ids) != shared_ids
+                    or ordered_keys != tuple(sorted(ordered_keys))
+                ):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                contributors: list[GraphRecommendationContributorSnapshot] = []
+                seen_shared: set[str] = set()
+                for raw_contributor in raw_reason.contributors:
+                    if type(raw_contributor) is not GraphRecommendationContributorSnapshot:
+                        raise GraphQueryUnavailableError("graph query is unavailable")
+                    shared = self._validate_entity(raw_contributor.shared_entity)
+                    shared_id = shared.record.entity_id
+                    context = {
+                        anchor.record.entity_id: anchor,
+                        candidate_id: candidate,
+                        shared_id: shared,
+                    }
+                    anchor_edge = self._validate_edge(raw_contributor.anchor_edge, context)
+                    candidate_edge = self._validate_edge(raw_contributor.candidate_edge, context)
+                    if (
+                        shared_id not in shared_ids
+                        or shared_id in seen_shared
+                        or anchor_edge.predicate != predicate
+                        or candidate_edge.predicate != predicate
+                        or {anchor_edge.subject_entity_id, anchor_edge.object_entity_id}
+                        != {anchor.record.entity_id, shared_id}
+                        or {candidate_edge.subject_entity_id, candidate_edge.object_entity_id}
+                        != {candidate_id, shared_id}
+                        or anchor_edge.edge_id == candidate_edge.edge_id
+                        or anchor_edge.edge_id in seen_contributor_edges
+                        or candidate_edge.edge_id in seen_contributor_edges
+                    ):
+                        raise GraphQueryUnavailableError("graph query is unavailable")
+                    seen_shared.add(shared_id)
+                    seen_contributor_edges.update((anchor_edge.edge_id, candidate_edge.edge_id))
+                    contributors.append(
+                        GraphRecommendationContributorSnapshot(shared, anchor_edge, candidate_edge)
+                    )
+                contributor_order = [
+                    (
+                        item.shared_entity.record.canonical_label.encode("utf-8"),
+                        item.shared_entity.record.entity_id,
+                    )
+                    for item in contributors
+                ]
+                if contributor_order != sorted(contributor_order):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                if (
+                    tuple(item.shared_entity.record.entity_id for item in contributors)
+                    != (ordered_ids[:cap])
+                ):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                components.append(component)
+                reasons.append(
+                    GraphRecommendationReasonSnapshot(
+                        cast(GraphRecommendationComponent, component),
+                        tuple(contributors),
+                        raw_reason.total_shared_count,
+                        ordered_shared_entities,
+                    )
+                )
+            if (
+                not reasons
+                or len(set(components)) != len(components)
+                or components
+                != [name for name in _RECOMMENDATION_COMPONENT_ORDER if expected_shared[name]]
+            ):
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            expected_score = _recommendation_score(reasons)
+            if raw_row.graph_score != expected_score:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            distance = raw_row.semantic_distance
+            if semantic:
+                if (
+                    type(distance) is not float
+                    or not math.isfinite(distance)
+                    or not 0.0 <= distance <= 2.0
+                ):
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                order_distance = distance
+            else:
+                if distance is not None:
+                    raise GraphQueryUnavailableError("graph query is unavailable")
+                order_distance = 0.0
+            order_key = (-raw_row.graph_score, order_distance, candidate_id.encode("utf-8"))
+            if previous_key is not None and order_key <= previous_key:
+                raise GraphQueryUnavailableError("graph query is unavailable")
+            previous_key = order_key
+            trusted_rows.append(
+                GraphRecommendationRow(
+                    candidate,
+                    raw_row.graph_score,
+                    tuple(reasons),
+                    distance,
+                    raw_row.data_tier,
+                )
+            )
+        try:
+            return GraphRecommendationResult(tuple(trusted_rows))
+        except Exception:  # noqa: BLE001 - provider results stay redacted
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
 
     def _validate_entity(self, value: object) -> GraphEntitySnapshot:
         try:
@@ -1018,6 +1680,8 @@ def _cursor_value(value: object) -> str | None:
 
 
 def _entity_id(value: object) -> str:
+    if type(value) is not str:
+        raise GraphQueryValidationError("graph entity ID is invalid")
     try:
         return validate_graph_entity_id(value)[0]
     except GraphCursorError:
@@ -1028,6 +1692,193 @@ def _edge_id(value: object) -> str:
     if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
         raise GraphQueryValidationError("graph edge ID is invalid")
     return value
+
+
+def _paths_request(request: object) -> tuple[str, str, int, int]:
+    if type(request) is not GraphPathsRequest:
+        raise GraphQueryValidationError("graph paths request is invalid")
+    source_id = _entity_id(request.source_entity_id)
+    target_id = _entity_id(request.target_entity_id)
+    if source_id == target_id:
+        raise GraphQueryValidationError("graph path endpoints must be distinct")
+    return (
+        source_id,
+        target_id,
+        _bounded_int("path maximum depth", request.max_depth, 1, 3),
+        _bounded_int("path maximum count", request.max_paths, 1, 20),
+    )
+
+
+def _optional_year(name: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1888 <= value <= 2100:
+        raise GraphQueryValidationError(f"{name} is invalid")
+    return value
+
+
+def _recommendation_request(
+    request: object,
+) -> tuple[
+    str,
+    GraphPathSelection | None,
+    tuple[str, ...],
+    int | None,
+    int | None,
+    tuple[str, ...],
+    str,
+    int,
+    tuple[str, ...],
+]:
+    if type(request) is not GraphRecommendationRequest:
+        raise GraphQueryValidationError("graph recommendation request is invalid")
+    anchor_id = _entity_id(request.anchor_entity_id)
+    if not anchor_id.startswith("movie:"):
+        raise GraphQueryValidationError("recommendation anchor must be a movie")
+    path: GraphPathSelection | None = None
+    if request.path is not None:
+        if type(request.path) is not GraphPathSelection:
+            raise GraphQueryValidationError("graph recommendation path is invalid")
+        if type(request.path.entity_ids) is not tuple or type(request.path.edge_ids) is not tuple:
+            raise GraphQueryValidationError("graph recommendation path is invalid")
+        entity_ids = tuple(_entity_id(item) for item in request.path.entity_ids)
+        edge_ids = tuple(_edge_id(item) for item in request.path.edge_ids)
+        if (
+            not 1 <= len(entity_ids) <= 4
+            or len(edge_ids) != len(entity_ids) - 1
+            or len(set(entity_ids)) != len(entity_ids)
+            or len(set(edge_ids)) != len(edge_ids)
+            or entity_ids[0] != anchor_id
+        ):
+            raise GraphQueryValidationError("graph recommendation path is invalid")
+        path = GraphPathSelection(entity_ids, edge_ids)
+    if type(request.required_entity_ids) is not tuple:
+        raise GraphQueryValidationError("recommendation required entities are invalid")
+    required_ids = tuple(_entity_id(item) for item in request.required_entity_ids)
+    if (
+        len(required_ids) > 8
+        or len(set(required_ids)) != len(required_ids)
+        or any(not item.startswith(("person-name:", "genre:")) for item in required_ids)
+    ):
+        raise GraphQueryValidationError("recommendation required entities are invalid")
+    year_min = _optional_year("minimum release year", request.release_year_min)
+    year_max = _optional_year("maximum release year", request.release_year_max)
+    if year_min is not None and year_max is not None and year_min > year_max:
+        raise GraphQueryValidationError("recommendation year range is invalid")
+    if type(request.data_tiers) is not tuple:
+        raise GraphQueryValidationError("recommendation data tiers are invalid")
+    data_tiers = tuple(request.data_tiers)
+    if (
+        len(data_tiers) > 3
+        or len(set(data_tiers)) != len(data_tiers)
+        or any(type(item) is not str or item not in {"S", "A", "B"} for item in data_tiers)
+    ):
+        raise GraphQueryValidationError("recommendation data tiers are invalid")
+    preference = _preference_text(request.preference)
+    limit = _bounded_int("recommendation limit", request.limit, 1, 8)
+    if type(request.excluded_movie_entity_ids) is not tuple:
+        raise GraphQueryValidationError("recommendation exclusions are invalid")
+    exclusions = tuple(_entity_id(item) for item in request.excluded_movie_entity_ids)
+    if (
+        len(exclusions) > 32
+        or len(set(exclusions)) != len(exclusions)
+        or any(not item.startswith("movie:") for item in exclusions)
+    ):
+        raise GraphQueryValidationError("recommendation exclusions are invalid")
+    return (
+        anchor_id,
+        path,
+        required_ids,
+        year_min,
+        year_max,
+        cast(tuple[str, ...], data_tiers),
+        preference,
+        limit,
+        exclusions,
+    )
+
+
+def _preference_text(value: object) -> str:
+    if type(value) is not str:
+        raise GraphQueryValidationError("recommendation preference is invalid")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise GraphQueryValidationError("recommendation preference is invalid") from None
+    normalized = unicodedata.normalize("NFC", value).strip()
+    if len(normalized) > 500:
+        raise GraphQueryValidationError("recommendation preference is invalid")
+    return normalized
+
+
+def _component_entity_ids(
+    snapshot: GraphEntitySnapshot,
+    source_field: str,
+    policy: GraphNormalizationPolicy,
+) -> set[str]:
+    if snapshot.movie_payload is None:
+        raise GraphQueryUnavailableError("graph query is unavailable")
+    raw = snapshot.movie_payload.get(source_field)
+    if type(raw) is not str:
+        raise GraphQueryUnavailableError("graph query is unavailable")
+    result: set[str] = set()
+    try:
+        for _, label in split_source_value(raw):
+            result.add(
+                genre_entity_id(label)
+                if source_field == "genre"
+                else person_entity_id(policy.equivalence_key(label))
+            )
+    except Exception:  # noqa: BLE001 - governed provider text stays redacted
+        raise GraphQueryUnavailableError("graph query is unavailable") from None
+    return result
+
+
+def _snapshot_direct_entity_ids(
+    snapshot: GraphEntitySnapshot, policy: GraphNormalizationPolicy
+) -> set[str]:
+    return set().union(
+        *(
+            _component_entity_ids(snapshot, field, policy)
+            for field in ("director", "screenwriter", "cast", "genre")
+        )
+    )
+
+
+def _shared_component_ids(
+    anchor: GraphEntitySnapshot,
+    candidate: GraphEntitySnapshot,
+    source_field: str,
+    policy: GraphNormalizationPolicy,
+) -> set[str]:
+    return _component_entity_ids(anchor, source_field, policy) & _component_entity_ids(
+        candidate, source_field, policy
+    )
+
+
+def _snapshot_release_year(snapshot: GraphEntitySnapshot) -> int:
+    if snapshot.movie_payload is None:
+        raise GraphQueryUnavailableError("graph query is unavailable")
+    raw = snapshot.movie_payload.get("release_date")
+    if type(raw) is not str:
+        raise GraphQueryUnavailableError("graph query is unavailable")
+    try:
+        return date.fromisoformat(raw).year
+    except ValueError:
+        raise GraphQueryUnavailableError("graph query is unavailable") from None
+
+
+def _recommendation_score(reasons: Sequence[GraphRecommendationReasonSnapshot]) -> int:
+    score = 0
+    for reason in reasons:
+        _predicate, _source_field, cap, weight = _RECOMMENDATION_COMPONENTS[reason.component]
+        multiplier = (
+            1
+            if reason.component in {"shared_director", "shared_screenwriter"}
+            else min(reason.total_shared_count, cap)
+        )
+        score += weight * multiplier
+    return score
 
 
 def _neighborhood_request(

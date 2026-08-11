@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import hk_movie_rag.kg_db as kg_db_module
 from hk_movie_rag.kg_bundle import (
     VerifiedGraphProjection,
     build_graph_projection,
@@ -27,10 +28,12 @@ from hk_movie_rag.kg_canonical import (
     canonical_jsonl_bytes,
     edge_payload_sha256,
     evidence_set_sha256,
+    genre_entity_id,
     normalize_query_key,
     person_entity_id,
     sha256_hex,
     source_value_sha256,
+    split_source_value,
 )
 from hk_movie_rag.kg_canonical import (
     edge_id as canonical_edge_id,
@@ -41,6 +44,7 @@ from hk_movie_rag.kg_db import (
     GraphDatabaseError,
     GraphEntitySnapshot,
     GraphNotReadyError,
+    GraphPathSnapshot,
     GraphProjectionState,
     GraphProjectionStats,
     GraphRepository,
@@ -1594,9 +1598,20 @@ def _query_binding_row(binding: GraphBinding = QUERY_BINDING) -> tuple[object, .
 
 
 def _query_movie_row(
-    movie_id: str = "1978_ZQ_001", label: str = "醉拳", *, rank: int = 0
+    movie_id: str = "1978_ZQ_001",
+    label: str = "醉拳",
+    *,
+    rank: int = 0,
+    movie_overrides: Mapping[str, str] | None = None,
 ) -> tuple[object, ...]:
-    payload = build_rag_movie_record({**_movie(), "movie_id": movie_id, "chinese_title": label})
+    payload = build_rag_movie_record(
+        {
+            **_movie(),
+            **dict(movie_overrides or {}),
+            "movie_id": movie_id,
+            "chinese_title": label,
+        }
+    )
     aliases = _query_movie_alias_values(payload)
     primary_alias = next(alias for alias in aliases if alias["source_label"] == label)
     return (
@@ -1625,6 +1640,8 @@ def _query_edge_row(
     subject: str = "movie:1978_ZQ_001",
     predicate: str = "DIRECTED_BY",
     object_: str = DIRECTOR_ID,
+    source_value: str | None = None,
+    source_positions: tuple[int, ...] = (0,),
 ) -> tuple[object, ...]:
     del edge_id
     source_field = {
@@ -1634,7 +1651,11 @@ def _query_edge_row(
         "WRITTEN_BY": "screenwriter",
     }[predicate]
     source_movie_id = (subject if subject.startswith("movie:") else object_).removeprefix("movie:")
-    raw_source = {**_movie(), "movie_id": source_movie_id}[source_field]
+    raw_source = (
+        {**_movie(), "movie_id": source_movie_id}[source_field]
+        if source_value is None
+        else source_value
+    )
     digest = source_value_sha256(raw_source)
     identifier = canonical_edge_id(
         QUERY_BINDING.projection_id,
@@ -1655,8 +1676,8 @@ def _query_edge_row(
         source_movie_id,
         source_field,
         digest,
-        [0],
-        1,
+        list(source_positions),
+        len(source_positions),
         edge_payload_sha256(
             identifier,
             QUERY_BINDING.rag_release_id,
@@ -1666,8 +1687,8 @@ def _query_edge_row(
             source_movie_id,
             cast(Any, source_field),
             digest,
-            (0,),
-            1,
+            source_positions,
+            len(source_positions),
         ),
     )
 
@@ -1842,14 +1863,16 @@ def _query_alias_value(
     entity_id: str = "movie:1978_ZQ_001",
     source_movie_id: str = "1978_ZQ_001",
     source_field: str = "english_title",
+    source_value: str | None = None,
+    source_position: int = 0,
 ) -> dict[str, object]:
     del alias_id
     occurrence = GraphOccurrenceRecord(
         source_movie_id=source_movie_id,
         source_field=cast(Any, source_field),
-        source_position=0,
+        source_position=source_position,
         source_label=label,
-        source_value_sha256=source_value_sha256(label),
+        source_value_sha256=source_value_sha256(label if source_value is None else source_value),
     )
     return {
         "projection_id": QUERY_BINDING.projection_id,
@@ -1864,7 +1887,7 @@ def _query_alias_value(
             {
                 "source_movie_id": source_movie_id,
                 "source_field": source_field,
-                "source_position": 0,
+                "source_position": source_position,
                 "source_label": label,
                 "source_value_sha256": occurrence.source_value_sha256,
             }
@@ -1879,6 +1902,8 @@ def _query_person_row(
     entity_id: str = DIRECTOR_ID,
     source_field: str = "director",
     source_movie_id: str = "1978_ZQ_001",
+    source_value: str | None = None,
+    source_position: int = 0,
 ) -> tuple[object, ...]:
     alias = _query_alias_value(
         label,
@@ -1886,6 +1911,8 @@ def _query_person_row(
         entity_id=entity_id,
         source_movie_id=source_movie_id,
         source_field=source_field,
+        source_value=source_value,
+        source_position=source_position,
     )
     return (
         QUERY_BINDING.projection_id,
@@ -2300,3 +2327,2025 @@ def test_query_database_failure_drops_raw_provider_cause_for_direct_and_pool() -
         assert str(captured.value) == "database operation failed"
         assert captured.value.__cause__ is None
         assert getattr(captured.value, "__notes__", None) is None
+
+
+# Task 7 repository contracts deliberately resolve new symbols at test execution time.  This
+# keeps the RED suite collectable before the production dataclasses and methods exist.
+_TASK7_ENTITY_COLUMNS = (
+    "projection_id",
+    "rag_release_id",
+    "entity_id",
+    "entity_type",
+    "canonical_label",
+    "canonical_key",
+    "identity_status",
+    "movie_payload_sha256",
+    "evidence_set_sha256",
+    "payload",
+    "aliases",
+    "movie_payload",
+)
+_TASK7_ANCHOR_MOVIE_ID = "1978_ANCHOR_001"
+_TASK7_CANDIDATE_MOVIE_ID = "1982_CANDIDATE_001"
+_TASK7_ANCHOR_ENTITY_ID = f"movie:{_TASK7_ANCHOR_MOVIE_ID}"
+_TASK7_CANDIDATE_ENTITY_ID = f"movie:{_TASK7_CANDIDATE_MOVIE_ID}"
+_TASK7_GENRE_ID = genre_entity_id("動作")
+_TASK7_CREDIT_VALUES: dict[str, str] = {
+    "director": "Ann Director、Zed Director",
+    "screenwriter": "Bob Writer、Zed Writer",
+    "cast": "A Cast、B Cast、C Cast、D Cast",
+    "genre": "Action、Comedy、Drama",
+}
+_TASK7_COMPONENTS: dict[str, tuple[str, str, tuple[str, ...], int]] = {
+    "shared_director": ("DIRECTED_BY", "director", ("Ann Director",), 5),
+    "shared_screenwriter": ("WRITTEN_BY", "screenwriter", ("Bob Writer",), 4),
+    "shared_cast": ("ACTED_IN", "cast", ("A Cast", "B Cast", "C Cast"), 2),
+    "shared_genre": ("HAS_GENRE", "genre", ("Action", "Comedy"), 1),
+}
+
+
+class _Task7String(str):
+    pass
+
+
+class _Task7List(list[object]):
+    pass
+
+
+def _task7_type(name: str) -> type[Any]:
+    value = getattr(kg_db_module, name, None)
+    assert isinstance(value, type), f"{name} is not implemented"
+    return value
+
+
+def _task7_entity_mapping(row: Sequence[object]) -> dict[str, object]:
+    assert len(row) == 12
+    return dict(zip(_TASK7_ENTITY_COLUMNS, row, strict=True))
+
+
+def _task7_genre_row(
+    label: str = "動作",
+    *,
+    entity_id: str = _TASK7_GENRE_ID,
+    source_movie_id: str = _TASK7_ANCHOR_MOVIE_ID,
+    source_value: str | None = None,
+    source_position: int = 0,
+) -> tuple[object, ...]:
+    alias = _query_alias_value(
+        label,
+        "",
+        entity_id=entity_id,
+        source_movie_id=source_movie_id,
+        source_field="genre",
+        source_value=source_value,
+        source_position=source_position,
+    )
+    return (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.rag_release_id,
+        entity_id,
+        "genre",
+        label,
+        normalize_query_key(label),
+        "authoritative",
+        None,
+        alias["evidence_set_sha256"],
+        {},
+        [alias],
+        None,
+    )
+
+
+def _task7_path_fixture(
+    edge_count: int,
+) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+    anchor = _query_movie_row(_TASK7_ANCHOR_MOVIE_ID, "錨點電影")[:12]
+    director = _query_person_row(
+        source_movie_id=_TASK7_ANCHOR_MOVIE_ID,
+        source_value="袁和平",
+    )
+    candidate = _query_movie_row(_TASK7_CANDIDATE_MOVIE_ID, "候選電影")[:12]
+    genre = _task7_genre_row(
+        source_movie_id=_TASK7_CANDIDATE_MOVIE_ID,
+        source_value="動作",
+    )
+    edges = [
+        _query_edge_row(
+            subject=_TASK7_ANCHOR_ENTITY_ID,
+            predicate="DIRECTED_BY",
+            object_=DIRECTOR_ID,
+            source_value="袁和平",
+        ),
+        _query_edge_row(
+            subject=_TASK7_CANDIDATE_ENTITY_ID,
+            predicate="DIRECTED_BY",
+            object_=DIRECTOR_ID,
+            source_value="袁和平",
+        ),
+        _query_edge_row(
+            subject=_TASK7_CANDIDATE_ENTITY_ID,
+            predicate="HAS_GENRE",
+            object_=_TASK7_GENRE_ID,
+            source_value="動作",
+        ),
+    ]
+    return [anchor, director, candidate, genre][: edge_count + 1], edges[:edge_count]
+
+
+def _task7_shortest_row(
+    entity_rows: Sequence[Sequence[object]] | None,
+    edge_rows: Sequence[Sequence[object]] | None,
+    *,
+    source_exists: bool = True,
+    target_exists: bool = True,
+) -> tuple[object, ...]:
+    return (
+        source_exists,
+        target_exists,
+        None if entity_rows is None else [_task7_entity_mapping(entity) for entity in entity_rows],
+        None if edge_rows is None else [_query_edge_mapping(tuple(edge)) for edge in edge_rows],
+    )
+
+
+def _task7_shortest_paths(
+    repository: GraphRepository,
+    source_entity_id: str,
+    target_entity_id: str,
+    *,
+    max_depth: int = 3,
+    max_paths: int = 20,
+) -> Any:
+    method_name = "shortest_paths"
+    method = getattr(repository, method_name)
+    return method(
+        QUERY_BINDING,
+        source_entity_id,
+        target_entity_id,
+        max_depth=max_depth,
+        max_paths=max_paths,
+    )
+
+
+def _task7_load_recommendation_path(
+    repository: GraphRepository,
+    entity_ids: Sequence[str],
+    edge_ids: Sequence[str],
+) -> Any:
+    method_name = "load_recommendation_path"
+    method = getattr(repository, method_name)
+    return method(QUERY_BINDING, entity_ids, edge_ids)
+
+
+def _task7_recommendation_contributor(
+    component: str,
+    label: str,
+    *,
+    position: int = 0,
+    candidate_movie_id: str = _TASK7_CANDIDATE_MOVIE_ID,
+) -> dict[str, object]:
+    predicate, source_field, _, _ = _TASK7_COMPONENTS[component]
+    raw_source = _TASK7_CREDIT_VALUES[source_field]
+    if source_field == "genre":
+        shared_entity_id = genre_entity_id(normalize_query_key(label))
+        shared_row = _task7_genre_row(
+            label,
+            entity_id=shared_entity_id,
+            source_movie_id=_TASK7_ANCHOR_MOVIE_ID,
+            source_value=raw_source,
+            source_position=position,
+        )
+    else:
+        shared_entity_id = person_entity_id(normalize_query_key(label))
+        shared_row = _query_person_row(
+            label,
+            entity_id=shared_entity_id,
+            source_field=source_field,
+            source_movie_id=_TASK7_ANCHOR_MOVIE_ID,
+            source_value=raw_source,
+            source_position=position,
+        )
+    anchor_entity_id = _TASK7_ANCHOR_ENTITY_ID
+    candidate_entity_id = f"movie:{candidate_movie_id}"
+    if predicate == "ACTED_IN":
+        anchor_subject, anchor_object = shared_entity_id, anchor_entity_id
+        candidate_subject, candidate_object = shared_entity_id, candidate_entity_id
+    else:
+        anchor_subject, anchor_object = anchor_entity_id, shared_entity_id
+        candidate_subject, candidate_object = candidate_entity_id, shared_entity_id
+    anchor_edge = _query_edge_row(
+        subject=anchor_subject,
+        predicate=predicate,
+        object_=anchor_object,
+        source_value=raw_source,
+        source_positions=(position,),
+    )
+    candidate_edge = _query_edge_row(
+        subject=candidate_subject,
+        predicate=predicate,
+        object_=candidate_object,
+        source_value=raw_source,
+        source_positions=(position,),
+    )
+    return {
+        "shared_entity": _task7_entity_mapping(shared_row),
+        "anchor_edge": _query_edge_mapping(anchor_edge),
+        "candidate_edge": _query_edge_mapping(candidate_edge),
+    }
+
+
+def _task7_canonical_cross_role_contributor() -> dict[str, object]:
+    label = "Ann Director"
+    shared_entity_id = person_entity_id(normalize_query_key(label))
+    anchor_source = _TASK7_CREDIT_VALUES["director"]
+    candidate_source = label
+    occurrences = tuple(
+        sorted(
+            (
+                GraphOccurrenceRecord(
+                    source_movie_id=_TASK7_ANCHOR_MOVIE_ID,
+                    source_field="director",
+                    source_position=0,
+                    source_label=label,
+                    source_value_sha256=source_value_sha256(anchor_source),
+                ),
+                GraphOccurrenceRecord(
+                    source_movie_id=_TASK7_CANDIDATE_MOVIE_ID,
+                    source_field="screenwriter",
+                    source_position=0,
+                    source_label=label,
+                    source_value_sha256=source_value_sha256(candidate_source),
+                ),
+            ),
+            key=lambda item: (
+                item.source_movie_id,
+                item.source_field,
+                item.source_position,
+                item.source_label.encode("utf-8"),
+                item.source_value_sha256,
+            ),
+        )
+    )
+    alias = {
+        "projection_id": QUERY_BINDING.projection_id,
+        "alias_id": canonical_alias_id(
+            QUERY_BINDING.projection_id,
+            shared_entity_id,
+            label,
+        ),
+        "entity_id": shared_entity_id,
+        "source_label": label,
+        "normalized_exact_key": normalize_query_key(label),
+        "simplified_query_key": QUERY_NORMALIZATION_POLICY.simplified_query_key(label),
+        "source_fields": sorted({item.source_field for item in occurrences}),
+        "occurrence_count": len(occurrences),
+        "source_occurrences": [
+            {
+                "source_movie_id": item.source_movie_id,
+                "source_field": item.source_field,
+                "source_position": item.source_position,
+                "source_label": item.source_label,
+                "source_value_sha256": item.source_value_sha256,
+            }
+            for item in occurrences
+        ],
+        "evidence_set_sha256": evidence_set_sha256(occurrences),
+    }
+    shared_row: tuple[object, ...] = (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.rag_release_id,
+        shared_entity_id,
+        "person",
+        label,
+        normalize_query_key(label),
+        "name_only",
+        None,
+        evidence_set_sha256(occurrences),
+        {},
+        [alias],
+        None,
+    )
+    return {
+        "shared_entity": _task7_entity_mapping(shared_row),
+        "anchor_edge": _query_edge_mapping(
+            _query_edge_row(
+                subject=_TASK7_ANCHOR_ENTITY_ID,
+                predicate="DIRECTED_BY",
+                object_=shared_entity_id,
+                source_value=anchor_source,
+                source_positions=(0,),
+            )
+        ),
+        "candidate_edge": _query_edge_mapping(
+            _query_edge_row(
+                subject=_TASK7_CANDIDATE_ENTITY_ID,
+                predicate="WRITTEN_BY",
+                object_=shared_entity_id,
+                source_value=candidate_source,
+                source_positions=(0,),
+            )
+        ),
+    }
+
+
+def _task7_recommendation_reason(
+    component: str,
+    *,
+    labels: Sequence[str] | None = None,
+    total_shared_count: int | None = None,
+    candidate_movie_id: str = _TASK7_CANDIDATE_MOVIE_ID,
+) -> dict[str, object]:
+    chosen_labels = _TASK7_COMPONENTS[component][2] if labels is None else tuple(labels)
+    default_totals = {
+        "shared_director": 2,
+        "shared_screenwriter": 2,
+        "shared_cast": 4,
+        "shared_genre": 3,
+    }
+    source_field = _TASK7_COMPONENTS[component][1]
+    ordered_shared_entities = [
+        _task7_recommendation_contributor(
+            component,
+            label,
+            position=position,
+            candidate_movie_id=candidate_movie_id,
+        )["shared_entity"]
+        for position, label in split_source_value(_TASK7_CREDIT_VALUES[source_field])
+    ]
+    ordered_shared_entities.sort(
+        key=lambda item: (
+            cast(str, cast(dict[str, object], item)["canonical_label"]).encode("utf-8"),
+            cast(dict[str, object], item)["entity_id"],
+        )
+    )
+    return {
+        "component": component,
+        "contributors": [
+            _task7_recommendation_contributor(
+                component,
+                label,
+                position=index,
+                candidate_movie_id=candidate_movie_id,
+            )
+            for index, label in enumerate(chosen_labels)
+        ],
+        "total_shared_count": (
+            default_totals[component] if total_shared_count is None else total_shared_count
+        ),
+        "ordered_shared_entities": ordered_shared_entities,
+    }
+
+
+def _task7_default_reasons(
+    *, candidate_movie_id: str = _TASK7_CANDIDATE_MOVIE_ID
+) -> list[dict[str, object]]:
+    return [
+        _task7_recommendation_reason("shared_director", candidate_movie_id=candidate_movie_id),
+        _task7_recommendation_reason("shared_screenwriter", candidate_movie_id=candidate_movie_id),
+        _task7_recommendation_reason(
+            "shared_cast",
+            candidate_movie_id=candidate_movie_id,
+        ),
+        _task7_recommendation_reason(
+            "shared_genre",
+            candidate_movie_id=candidate_movie_id,
+        ),
+    ]
+
+
+def _task7_recommendation_row(
+    candidate_movie_id: str = _TASK7_CANDIDATE_MOVIE_ID,
+    label: str = "候選電影",
+    *,
+    graph_score: int = 17,
+    reasons: Sequence[Mapping[str, object]] | object | None = None,
+    semantic_distance: float | None = None,
+    data_tier: str = "A",
+    metadata_row_count: int | None = None,
+    metadata_embedding_dimension: int | None = None,
+    movie_overrides: Mapping[str, str] | None = None,
+) -> tuple[object, ...]:
+    candidate = _query_movie_row(
+        candidate_movie_id,
+        label,
+        movie_overrides=(_TASK7_CREDIT_VALUES if movie_overrides is None else movie_overrides),
+    )[:12]
+    return (
+        *candidate,
+        data_tier,
+        graph_score,
+        _task7_default_reasons(candidate_movie_id=candidate_movie_id)
+        if reasons is None
+        else reasons,
+        semantic_distance,
+        (1 if semantic_distance is not None else 0)
+        if metadata_row_count is None
+        else metadata_row_count,
+        (768 if semantic_distance is not None else None)
+        if metadata_embedding_dimension is None
+        else metadata_embedding_dimension,
+    )
+
+
+def _task7_recommend_movies(
+    repository: GraphRepository,
+    *,
+    anchor_entity_id: str = _TASK7_ANCHOR_ENTITY_ID,
+    required_entity_ids: Sequence[str] = (),
+    release_year_min: int | None = None,
+    release_year_max: int | None = None,
+    data_tiers: Sequence[str] = (),
+    excluded_movie_entity_ids: Sequence[str] = (),
+    semantic_embedding: Sequence[float] | None = None,
+    limit: int = 8,
+) -> Any:
+    method_name = "recommend_movies"
+    method = getattr(repository, method_name)
+    return method(
+        QUERY_BINDING,
+        anchor_entity_id,
+        required_entity_ids=required_entity_ids,
+        release_year_min=release_year_min,
+        release_year_max=release_year_max,
+        data_tiers=data_tiers,
+        excluded_movie_entity_ids=excluded_movie_entity_ids,
+        semantic_embedding=semantic_embedding,
+        limit=limit,
+    )
+
+
+def test_task7_repository_result_types_have_the_exact_immutable_shapes() -> None:
+    expected_fields = {
+        "GraphRecommendationPathSnapshot": ("entities", "edges"),
+        "GraphShortestPathSnapshot": ("entities", "edges"),
+        "GraphShortestPathsResult": (
+            "source_exists",
+            "target_exists",
+            "paths",
+            "incomplete",
+        ),
+        "GraphRecommendationContributorSnapshot": (
+            "shared_entity",
+            "anchor_edge",
+            "candidate_edge",
+        ),
+        "GraphRecommendationReasonSnapshot": (
+            "component",
+            "contributors",
+            "total_shared_count",
+            "ordered_shared_entities",
+        ),
+        "GraphRecommendationRow": (
+            "candidate",
+            "graph_score",
+            "reasons",
+            "semantic_distance",
+            "data_tier",
+        ),
+        "GraphRecommendationResult": ("items",),
+    }
+
+    for name, expected in expected_fields.items():
+        result_type = _task7_type(name)
+        assert is_dataclass(result_type)
+        assert tuple(item.name for item in fields(result_type)) == expected
+        assert vars(result_type)["__dataclass_params__"].frozen is True
+        assert "__slots__" in vars(result_type)
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_recommendation_path_reload_uses_a_separate_four_entity_shape(
+    use_pool: bool,
+) -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    entities, edges = _task7_path_fixture(3)
+    connection.query_rows["query_recommendation_path_entities"] = list(entities)
+    connection.query_rows["query_recommendation_path_edges"] = list(edges)
+    pool = ScriptedPool(connection)
+    repository = GraphRepository.from_pool(pool) if use_pool else GraphRepository(connection)
+
+    result = _task7_load_recommendation_path(
+        repository,
+        tuple(cast(str, row[2]) for row in entities),
+        tuple(cast(str, row[1]) for row in edges),
+    )
+
+    assert type(result) is _task7_type("GraphRecommendationPathSnapshot")
+    assert type(result.entities) is tuple
+    assert type(result.edges) is tuple
+    assert len(result.entities) == 4
+    assert len(result.edges) == 3
+    assert [call.operation for call in connection.calls] == [
+        "query_read_only",
+        "query_timeout",
+        "query_binding",
+        "query_recommendation_path_entities",
+        "query_recommendation_path_edges",
+    ]
+    assert "2000ms" in connection.calls[1].sql
+    for call in connection.calls[-2:]:
+        assert "projection_id = %s" in call.sql
+        assert "rag_release_id = %s" in call.sql
+        assert QUERY_BINDING.projection_id in call.params
+        assert QUERY_BINDING.rag_release_id in call.params
+    if use_pool:
+        assert pool.checkout_count == 1
+
+
+def test_recommendation_path_reload_does_not_widen_task6_path_snapshot() -> None:
+    task6_fields = tuple(item.name for item in fields(GraphPathSnapshot))
+    assert task6_fields == ("entities", "edges")
+    entities, edges = _task7_path_fixture(3)
+    connection = ScriptedConnection()
+    with pytest.raises(GraphValidationError, match="path"):
+        GraphRepository(connection).load_path(
+            QUERY_BINDING,
+            tuple(cast(str, row[2]) for row in entities),
+            tuple(cast(str, row[1]) for row in edges),
+        )
+    assert connection.calls == []
+
+
+@pytest.mark.parametrize("edge_count", [1, 2, 3])
+def test_shortest_paths_materializes_the_separate_two_to_four_entity_shape(
+    edge_count: int,
+) -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    entity_rows, edge_rows = _task7_path_fixture(edge_count)
+    raw_row = _task7_shortest_row(entity_rows, edge_rows)
+    connection.query_rows["query_shortest_paths"] = [raw_row]
+
+    result = _task7_shortest_paths(
+        GraphRepository(connection),
+        cast(str, entity_rows[0][2]),
+        cast(str, entity_rows[-1][2]),
+    )
+
+    assert type(result) is _task7_type("GraphShortestPathsResult")
+    assert result.source_exists is True
+    assert result.target_exists is True
+    assert result.incomplete is False
+    assert len(result.paths) == 1
+    path = result.paths[0]
+    assert type(path) is _task7_type("GraphShortestPathSnapshot")
+    assert len(path.entities) == edge_count + 1
+    assert len(path.edges) == edge_count
+    assert [entity.record.entity_id for entity in path.entities] == [
+        cast(str, row[2]) for row in entity_rows
+    ]
+    assert [edge.edge_id for edge in path.edges] == [cast(str, row[1]) for row in edge_rows]
+    cast(list[dict[str, object]], raw_row[2])[0]["canonical_label"] = "mutated later"
+    assert path.entities[0].record.canonical_label == "錨點電影"
+
+
+def test_shortest_paths_direct_and_pool_reads_own_exact_query_transactions() -> None:
+    for use_pool in (False, True):
+        connection = ScriptedConnection()
+        connection.query_one["query_binding"] = _query_binding_row()
+        entities, edges = _task7_path_fixture(2)
+        connection.query_rows["query_shortest_paths"] = [_task7_shortest_row(entities, edges)]
+        pool = ScriptedPool(connection)
+        repository = GraphRepository.from_pool(pool) if use_pool else GraphRepository(connection)
+
+        result = _task7_shortest_paths(
+            repository,
+            _TASK7_ANCHOR_ENTITY_ID,
+            _TASK7_CANDIDATE_ENTITY_ID,
+            max_depth=3,
+            max_paths=7,
+        )
+
+        assert len(result.paths) == 1
+        assert connection.transactions == 1
+        assert [call.operation for call in connection.calls] == [
+            "query_read_only",
+            "query_timeout",
+            "query_binding",
+            "query_shortest_paths",
+        ]
+        assert connection.calls[1].params == ()
+        assert "2000ms" in connection.calls[1].sql
+        assert connection.calls[2].params == (
+            QUERY_BINDING.projection_id,
+            QUERY_BINDING.projection_digest,
+            QUERY_BINDING.rag_release_id,
+        )
+        if use_pool:
+            assert pool.checkout_count == 1
+            assert pool.timeouts == [10.0]
+
+
+def test_shortest_paths_sql_is_one_fixed_bounded_parameterized_recursive_read() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [_task7_shortest_row(None, None)]
+
+    result = _task7_shortest_paths(
+        GraphRepository(connection),
+        _TASK7_ANCHOR_ENTITY_ID,
+        _TASK7_GENRE_ID,
+        max_depth=3,
+        max_paths=7,
+    )
+
+    assert result.paths == ()
+    call = connection.calls[-1]
+    sql = call.sql
+    compact = " ".join(sql.split())
+    assert call.operation == "query_shortest_paths"
+    assert "WITH RECURSIVE" in sql.upper()
+    assert "visited_entity_ids" in sql
+    assert re.search(
+        r"(?:NOT\s+[^ ]+\s*=\s*ANY\([^)]*visited_entity_ids[^)]*\)|"
+        r"[^ ]+\s*<>\s*ALL\([^)]*visited_entity_ids[^)]*\))",
+        compact,
+        re.IGNORECASE,
+    )
+    assert re.search(r"cardinality\([^)]*edge_ids[^)]*\)\s*<\s*%s", sql)
+    assert "target_entity_id" in sql
+    assert re.search(r"current_entity_id\s*(?:<>|!=)\s*target_entity_id", compact)
+    assert "global_minimum_depth" in sql
+    assert re.search(r"ORDER BY\s+cardinality\([^)]*edge_ids[^)]*\),\s*edge_ids", compact)
+    assert "LIMIT %s" in sql
+    assert call.params[-1] == 8
+    assert _TASK7_ANCHOR_ENTITY_ID in call.params
+    assert _TASK7_GENRE_ID in call.params
+    assert _TASK7_ANCHOR_ENTITY_ID not in call.sql
+    assert _TASK7_GENRE_ID not in call.sql
+    assert 3 in call.params
+    assert call.sql.count("%s") == len(call.params)
+    assert "edge.projection_id = %s" in compact
+    assert "edge.rag_release_id = %s" in compact
+    assert "entity.projection_id = %s" in compact
+    assert "entity.rag_release_id = %s" in compact
+    for predicate in ("DIRECTED_BY", "WRITTEN_BY", "ACTED_IN", "HAS_GENRE"):
+        assert predicate in sql
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "max_depth": 3,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": "movie:..",
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": "genre:%2F",
+            "max_depth": 3,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _Task7String(_TASK7_ANCHOR_ENTITY_ID),
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": False,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 0,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 4,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 1.0,
+            "max_paths": 20,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": True,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": 0,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": 21,
+        },
+        {
+            "source_entity_id": _TASK7_ANCHOR_ENTITY_ID,
+            "target_entity_id": DIRECTOR_ID,
+            "max_depth": 3,
+            "max_paths": 1.0,
+        },
+    ],
+)
+def test_shortest_paths_rejects_invalid_exact_inputs_before_transaction(
+    values: Mapping[str, object],
+) -> None:
+    connection = ScriptedConnection()
+    repository = GraphRepository(connection)
+
+    with pytest.raises(GraphValidationError, match="path|entity|depth|max|distinct"):
+        method_name = "shortest_paths"
+        getattr(repository, method_name)(QUERY_BINDING, **values)
+
+    assert connection.transactions == 0
+    assert connection.calls == []
+
+
+@pytest.mark.parametrize(
+    ("source_exists", "target_exists"),
+    [(False, True), (True, False), (False, False)],
+)
+def test_shortest_paths_returns_endpoint_sentinel_without_a_second_data_query(
+    source_exists: bool, target_exists: bool
+) -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [
+        _task7_shortest_row(
+            None,
+            None,
+            source_exists=source_exists,
+            target_exists=target_exists,
+        )
+    ]
+
+    result = _task7_shortest_paths(
+        GraphRepository(connection), _TASK7_ANCHOR_ENTITY_ID, DIRECTOR_ID
+    )
+
+    assert (result.source_exists, result.target_exists) == (
+        source_exists,
+        target_exists,
+    )
+    assert result.paths == ()
+    assert result.incomplete is False
+    assert [call.operation for call in connection.calls].count("query_shortest_paths") == 1
+
+
+def test_shortest_paths_accepts_reverse_traversal_without_reorienting_evidence_edges() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    entities, edges = _task7_path_fixture(1)
+    reverse_entities = list(reversed(entities))
+    connection.query_rows["query_shortest_paths"] = [_task7_shortest_row(reverse_entities, edges)]
+
+    result = _task7_shortest_paths(
+        GraphRepository(connection), DIRECTOR_ID, _TASK7_ANCHOR_ENTITY_ID
+    )
+
+    path = result.paths[0]
+    assert [entity.record.entity_id for entity in path.entities] == [
+        DIRECTOR_ID,
+        _TASK7_ANCHOR_ENTITY_ID,
+    ]
+    assert path.edges[0].subject_entity_id == _TASK7_ANCHOR_ENTITY_ID
+    assert path.edges[0].object_entity_id == DIRECTOR_ID
+
+
+def _task7_parallel_direct_path_rows() -> list[tuple[object, ...]]:
+    anchor = _query_movie_row(
+        _TASK7_ANCHOR_MOVIE_ID,
+        "錨點電影",
+        movie_overrides={"screenwriter": "袁和平", "cast": "袁和平"},
+    )[:12]
+    person = _task7_multi_role_person_row()
+    edges = [
+        _query_edge_row(
+            subject=_TASK7_ANCHOR_ENTITY_ID,
+            predicate="DIRECTED_BY",
+            object_=DIRECTOR_ID,
+            source_value="袁和平",
+        ),
+        _query_edge_row(
+            subject=_TASK7_ANCHOR_ENTITY_ID,
+            predicate="WRITTEN_BY",
+            object_=DIRECTOR_ID,
+            source_value="袁和平",
+        ),
+        _query_edge_row(
+            subject=DIRECTOR_ID,
+            predicate="ACTED_IN",
+            object_=_TASK7_ANCHOR_ENTITY_ID,
+            source_value="袁和平",
+        ),
+    ]
+    return sorted(
+        [_task7_shortest_row([anchor, person], [edge]) for edge in edges],
+        key=lambda row: cast(str, cast(list[dict[str, object]], row[3])[0]["edge_id"]),
+    )
+
+
+def _task7_multi_role_person_row() -> tuple[object, ...]:
+    label = "袁和平"
+    occurrences = tuple(
+        sorted(
+            (
+                GraphOccurrenceRecord(
+                    source_movie_id=_TASK7_ANCHOR_MOVIE_ID,
+                    source_field=cast(Any, source_field),
+                    source_position=0,
+                    source_label=label,
+                    source_value_sha256=source_value_sha256(label),
+                )
+                for source_field in ("director", "screenwriter", "cast")
+            ),
+            key=lambda item: (
+                item.source_movie_id,
+                item.source_field,
+                item.source_position,
+                item.source_label.encode("utf-8"),
+                item.source_value_sha256,
+            ),
+        )
+    )
+    alias = {
+        "projection_id": QUERY_BINDING.projection_id,
+        "alias_id": canonical_alias_id(QUERY_BINDING.projection_id, DIRECTOR_ID, label),
+        "entity_id": DIRECTOR_ID,
+        "source_label": label,
+        "normalized_exact_key": normalize_query_key(label),
+        "simplified_query_key": QUERY_NORMALIZATION_POLICY.simplified_query_key(label),
+        "source_fields": sorted({item.source_field for item in occurrences}),
+        "occurrence_count": len(occurrences),
+        "source_occurrences": [
+            {
+                "source_movie_id": item.source_movie_id,
+                "source_field": item.source_field,
+                "source_position": item.source_position,
+                "source_label": item.source_label,
+                "source_value_sha256": item.source_value_sha256,
+            }
+            for item in occurrences
+        ],
+        "evidence_set_sha256": evidence_set_sha256(occurrences),
+    }
+    return (
+        QUERY_BINDING.projection_id,
+        QUERY_BINDING.rag_release_id,
+        DIRECTOR_ID,
+        "person",
+        label,
+        normalize_query_key(label),
+        "name_only",
+        None,
+        evidence_set_sha256(occurrences),
+        {},
+        [alias],
+        None,
+    )
+
+
+def _task7_longer_same_endpoint_row() -> tuple[object, ...]:
+    anchor = _query_movie_row(_TASK7_ANCHOR_MOVIE_ID, "錨點電影")[:12]
+    genre = _task7_genre_row(source_movie_id=_TASK7_ANCHOR_MOVIE_ID)
+    candidate = _query_movie_row(_TASK7_CANDIDATE_MOVIE_ID, "候選電影")[:12]
+    director = _query_person_row(source_movie_id=_TASK7_CANDIDATE_MOVIE_ID)
+    edges = [
+        _query_edge_row(
+            subject=_TASK7_ANCHOR_ENTITY_ID,
+            predicate="HAS_GENRE",
+            object_=_TASK7_GENRE_ID,
+            source_value="動作",
+        ),
+        _query_edge_row(
+            subject=_TASK7_CANDIDATE_ENTITY_ID,
+            predicate="HAS_GENRE",
+            object_=_TASK7_GENRE_ID,
+            source_value="動作",
+        ),
+        _query_edge_row(
+            subject=_TASK7_CANDIDATE_ENTITY_ID,
+            predicate="DIRECTED_BY",
+            object_=DIRECTOR_ID,
+            source_value="袁和平",
+        ),
+    ]
+    return _task7_shortest_row([anchor, genre, candidate, director], edges)
+
+
+def test_shortest_paths_uses_edge_id_sequence_order_and_max_paths_plus_one() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    rows = _task7_parallel_direct_path_rows()
+    connection.query_rows["query_shortest_paths"] = rows
+
+    result = _task7_shortest_paths(
+        GraphRepository(connection),
+        _TASK7_ANCHOR_ENTITY_ID,
+        DIRECTOR_ID,
+        max_paths=2,
+    )
+
+    assert result.incomplete is True
+    assert len(result.paths) == 2
+    expected_edge_ids = [
+        cast(str, cast(list[dict[str, object]], row[3])[0]["edge_id"]) for row in rows[:2]
+    ]
+    assert [path.edges[0].edge_id for path in result.paths] == expected_edge_ids
+    assert connection.calls[-1].params[-1] == 3
+
+
+@pytest.mark.parametrize("raw_count", [0, 2])
+def test_shortest_paths_requires_exactly_one_endpoint_sentinel_when_no_path_exists(
+    raw_count: int,
+) -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [
+        _task7_shortest_row(None, None) for _ in range(raw_count)
+    ]
+
+    with pytest.raises(GraphValidationError, match="endpoint|sentinel|path|row"):
+        _task7_shortest_paths(GraphRepository(connection), _TASK7_ANCHOR_ENTITY_ID, DIRECTOR_ID)
+
+
+def test_shortest_paths_rejects_more_than_the_single_truncation_probe_row() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    rows = _task7_parallel_direct_path_rows()
+    connection.query_rows["query_shortest_paths"] = rows
+
+    with pytest.raises(GraphValidationError, match="path|limit|row|probe"):
+        _task7_shortest_paths(
+            GraphRepository(connection),
+            _TASK7_ANCHOR_ENTITY_ID,
+            DIRECTOR_ID,
+            max_paths=1,
+        )
+
+
+def test_shortest_paths_rejects_an_endpoint_sentinel_mixed_with_a_path() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    path = _task7_parallel_direct_path_rows()[0]
+    connection.query_rows["query_shortest_paths"] = [
+        _task7_shortest_row(None, None),
+        path,
+    ]
+
+    with pytest.raises(GraphValidationError, match="endpoint|sentinel|path|row"):
+        _task7_shortest_paths(
+            GraphRepository(connection),
+            _TASK7_ANCHOR_ENTITY_ID,
+            DIRECTOR_ID,
+        )
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["cross_binding", "row_arity", "duplicate", "non_minimal", "misordered"],
+)
+def test_shortest_paths_validates_the_third_probe_before_truncation(
+    corruption: str,
+) -> None:
+    rows = copy.deepcopy(_task7_parallel_direct_path_rows())
+    if corruption == "cross_binding":
+        cast(list[dict[str, object]], rows[2][2])[0]["projection_id"] = "other-projection"
+    elif corruption == "row_arity":
+        rows[2] = (*rows[2], "extra")
+    elif corruption == "duplicate":
+        rows[2] = copy.deepcopy(rows[0])
+    elif corruption == "non_minimal":
+        rows[2] = _task7_longer_same_endpoint_row()
+    else:
+        rows[1], rows[2] = rows[2], rows[1]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = rows
+
+    with pytest.raises(
+        GraphValidationError,
+        match="path|row|binding|duplicate|shortest|depth|order|probe",
+    ):
+        _task7_shortest_paths(
+            GraphRepository(connection),
+            _TASK7_ANCHOR_ENTITY_ID,
+            DIRECTOR_ID,
+            max_paths=2,
+        )
+
+
+def test_shortest_paths_rejects_nondeterministic_or_duplicate_path_rows() -> None:
+    for rows in (
+        list(reversed(_task7_parallel_direct_path_rows()[:2])),
+        [_task7_parallel_direct_path_rows()[0]] * 2,
+    ):
+        connection = ScriptedConnection()
+        connection.query_one["query_binding"] = _query_binding_row()
+        connection.query_rows["query_shortest_paths"] = rows
+
+        with pytest.raises(GraphValidationError, match="path|order|duplicate"):
+            _task7_shortest_paths(GraphRepository(connection), _TASK7_ANCHOR_ENTITY_ID, DIRECTOR_ID)
+
+
+def test_shortest_paths_rejects_a_non_global_minimum_path() -> None:
+    direct_rows = _task7_parallel_direct_path_rows()
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [
+        direct_rows[0],
+        _task7_longer_same_endpoint_row(),
+    ]
+
+    with pytest.raises(GraphValidationError, match="shortest|depth|path"):
+        _task7_shortest_paths(GraphRepository(connection), _TASK7_ANCHOR_ENTITY_ID, DIRECTOR_ID)
+
+
+@pytest.mark.parametrize("failure", ["cycle", "discontinuous"])
+def test_shortest_paths_rejects_cycles_and_discontinuous_paths(failure: str) -> None:
+    entities, edges = _task7_path_fixture(2)
+    if failure == "cycle":
+        anchor = _query_movie_row(
+            _TASK7_ANCHOR_MOVIE_ID,
+            "錨點電影",
+            movie_overrides={
+                "director": "袁和平",
+                "screenwriter": "袁和平",
+                "cast": "袁和平",
+            },
+        )[:12]
+        person = _task7_multi_role_person_row()
+        bad_entities = [anchor, person, anchor, person]
+        bad_edges = [
+            _query_edge_row(
+                subject=_TASK7_ANCHOR_ENTITY_ID,
+                predicate="DIRECTED_BY",
+                object_=DIRECTOR_ID,
+                source_value="袁和平",
+            ),
+            _query_edge_row(
+                subject=_TASK7_ANCHOR_ENTITY_ID,
+                predicate="WRITTEN_BY",
+                object_=DIRECTOR_ID,
+                source_value="袁和平",
+            ),
+            _query_edge_row(
+                subject=DIRECTOR_ID,
+                predicate="ACTED_IN",
+                object_=_TASK7_ANCHOR_ENTITY_ID,
+                source_value="袁和平",
+            ),
+        ]
+    else:
+        bad_entities = entities
+        bad_edges = [edges[0], _task7_path_fixture(3)[1][2]]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [_task7_shortest_row(bad_entities, bad_edges)]
+
+    with pytest.raises(GraphValidationError, match="simple|continuous|path|duplicate"):
+        _task7_shortest_paths(
+            GraphRepository(connection),
+            cast(str, bad_entities[0][2]),
+            cast(str, bad_entities[-1][2]),
+        )
+
+
+def test_shortest_paths_rejects_a_fourth_edge_even_if_the_row_is_otherwise_continuous() -> None:
+    entities, edges = _task7_path_fixture(3)
+    final_movie_id = "1990_FINAL_001"
+    final_entity_id = f"movie:{final_movie_id}"
+    entities.append(_query_movie_row(final_movie_id, "終點電影")[:12])
+    edges.append(
+        _query_edge_row(
+            subject=final_entity_id,
+            predicate="HAS_GENRE",
+            object_=_TASK7_GENRE_ID,
+            source_value="動作",
+        )
+    )
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [_task7_shortest_row(entities, edges)]
+
+    with pytest.raises(GraphValidationError, match="depth|cardinality|path"):
+        _task7_shortest_paths(GraphRepository(connection), _TASK7_ANCHOR_ENTITY_ID, final_entity_id)
+
+
+@pytest.mark.parametrize(
+    "malformation",
+    [
+        "row_arity",
+        "cross_binding",
+        "false_with_path",
+        "sentinel_int",
+        "entities_string",
+        "edges_list_subclass",
+        "endpoint_mismatch",
+    ],
+)
+def test_shortest_paths_rejects_malformed_or_cross_bound_provider_rows(
+    malformation: str,
+) -> None:
+    entities, edges = _task7_path_fixture(1)
+    if malformation == "row_arity":
+        row: tuple[object, ...] = (True, True, [], [], "extra")
+    elif malformation == "sentinel_int":
+        row = (1, True, None, None)
+    elif malformation == "entities_string":
+        row = (True, True, "not-entities", [])
+    else:
+        row = _task7_shortest_row(
+            entities,
+            edges,
+            source_exists=malformation != "false_with_path",
+        )
+        if malformation == "cross_binding":
+            cast(list[dict[str, object]], row[2])[0]["projection_id"] = "other-projection"
+        elif malformation == "edges_list_subclass":
+            row = (*row[:3], _Task7List(cast(list[object], row[3])))
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_shortest_paths"] = [row]
+
+    with pytest.raises(GraphValidationError, match="path|row|binding|endpoint"):
+        _task7_shortest_paths(
+            GraphRepository(connection),
+            _TASK7_ANCHOR_ENTITY_ID,
+            _TASK7_GENRE_ID if malformation == "endpoint_mismatch" else DIRECTOR_ID,
+        )
+
+
+def test_shortest_paths_redacts_provider_failures_for_direct_and_pool_connections() -> None:
+    class BrokenReadConnection:
+        @contextmanager
+        def transaction(self) -> Iterator[BrokenReadConnection]:
+            raise TimeoutError("postgresql://rag:secret@example/private shortest path")
+            yield self
+
+    for repository in (
+        GraphRepository(BrokenReadConnection()),
+        GraphRepository.from_pool(ScriptedPool(cast(ScriptedConnection, BrokenReadConnection()))),
+    ):
+        with pytest.raises(GraphDatabaseError) as captured:
+            _task7_shortest_paths(repository, _TASK7_ANCHOR_ENTITY_ID, DIRECTOR_ID)
+        assert str(captured.value) == "database operation failed"
+        assert captured.value.__cause__ is None
+        assert "secret" not in repr(captured.value)
+
+
+def test_recommend_movies_materializes_exact_score_reasons_contributors_and_edges() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    raw_row = _task7_recommendation_row()
+    connection.query_rows["query_recommendations"] = [raw_row]
+
+    result = _task7_recommend_movies(GraphRepository(connection))
+
+    assert type(result) is _task7_type("GraphRecommendationResult")
+    assert len(result.items) == 1
+    item = result.items[0]
+    assert type(item) is _task7_type("GraphRecommendationRow")
+    assert item.candidate.record.entity_id == _TASK7_CANDIDATE_ENTITY_ID
+    assert item.graph_score == 5 + 4 + 2 * 3 + 2
+    assert item.semantic_distance is None
+    assert [reason.component for reason in item.reasons] == [
+        "shared_director",
+        "shared_screenwriter",
+        "shared_cast",
+        "shared_genre",
+    ]
+    assert [len(reason.contributors) for reason in item.reasons] == [1, 1, 3, 2]
+    assert [reason.total_shared_count for reason in item.reasons] == [2, 2, 4, 3]
+    assert type(result.items) is tuple
+    assert type(item.reasons) is tuple
+    assert all(type(reason.contributors) is tuple for reason in item.reasons)
+    assert all(
+        type(contributor.shared_entity.aliases) is tuple
+        and type(contributor.anchor_edge.source_token_positions) is tuple
+        and type(contributor.candidate_edge.source_token_positions) is tuple
+        for reason in item.reasons
+        for contributor in reason.contributors
+    )
+    assert all(
+        type(reason) is _task7_type("GraphRecommendationReasonSnapshot") for reason in item.reasons
+    )
+    assert all(
+        type(contributor) is _task7_type("GraphRecommendationContributorSnapshot")
+        and contributor.anchor_edge.edge_id
+        and contributor.candidate_edge.edge_id
+        for reason in item.reasons
+        for contributor in reason.contributors
+    )
+    assert [
+        contributor.shared_entity.record.canonical_label
+        for contributor in item.reasons[2].contributors
+    ] == ["A Cast", "B Cast", "C Cast"]
+    candidate_payload = dict(cast(Mapping[str, object], item.candidate.movie_payload))
+    candidate_alias_state = tuple(
+        (
+            alias.source_label,
+            alias.source_fields,
+            tuple(
+                (occurrence.source_label, occurrence.source_position)
+                for occurrence in alias.source_occurrences
+            ),
+        )
+        for alias in item.candidate.aliases
+    )
+    first_contributor = item.reasons[0].contributors[0]
+    shared_alias_state = tuple(
+        (
+            alias.source_label,
+            alias.source_fields,
+            tuple(
+                (occurrence.source_label, occurrence.source_position)
+                for occurrence in alias.source_occurrences
+            ),
+        )
+        for alias in first_contributor.shared_entity.aliases
+    )
+    anchor_positions = first_contributor.anchor_edge.source_token_positions
+    candidate_positions = first_contributor.candidate_edge.source_token_positions
+
+    cast(dict[str, object], raw_row[11])["chinese_title"] = "mutated later"
+    for raw_alias in cast(list[dict[str, object]], raw_row[10]):
+        cast(list[object], raw_alias["source_fields"]).append("director")
+        cast(list[dict[str, object]], raw_alias["source_occurrences"])[0]["source_label"] = (
+            "mutated later"
+        )
+    raw_reasons = cast(list[dict[str, object]], raw_row[14])
+    raw_reasons[0]["total_shared_count"] = 99
+    raw_contributors = cast(list[dict[str, object]], raw_reasons[0]["contributors"])
+    raw_first = raw_contributors[0]
+    raw_shared = cast(dict[str, object], raw_first["shared_entity"])
+    raw_shared_alias = cast(list[dict[str, object]], raw_shared["aliases"])[0]
+    cast(list[object], raw_shared_alias["source_fields"]).append("cast")
+    cast(list[dict[str, object]], raw_shared_alias["source_occurrences"])[0]["source_label"] = (
+        "mutated later"
+    )
+    cast(
+        list[object], cast(dict[str, object], raw_first["anchor_edge"])["source_token_positions"]
+    ).append(99)
+    cast(
+        list[object], cast(dict[str, object], raw_first["candidate_edge"])["source_token_positions"]
+    ).append(99)
+    raw_contributors.append(copy.deepcopy(raw_first))
+    raw_reasons.append(copy.deepcopy(raw_reasons[0]))
+
+    assert item.reasons[0].total_shared_count == 2
+    assert len(item.reasons) == 4
+    assert len(item.reasons[0].contributors) == 1
+    assert dict(cast(Mapping[str, object], item.candidate.movie_payload)) == candidate_payload
+    assert (
+        tuple(
+            (
+                alias.source_label,
+                alias.source_fields,
+                tuple(
+                    (occurrence.source_label, occurrence.source_position)
+                    for occurrence in alias.source_occurrences
+                ),
+            )
+            for alias in item.candidate.aliases
+        )
+        == candidate_alias_state
+    )
+    assert (
+        tuple(
+            (
+                alias.source_label,
+                alias.source_fields,
+                tuple(
+                    (occurrence.source_label, occurrence.source_position)
+                    for occurrence in alias.source_occurrences
+                ),
+            )
+            for alias in first_contributor.shared_entity.aliases
+        )
+        == shared_alias_state
+    )
+    assert first_contributor.anchor_edge.source_token_positions == anchor_positions
+    assert first_contributor.candidate_edge.source_token_positions == candidate_positions
+
+
+def test_recommend_movies_direct_and_pool_reads_own_exact_query_transactions() -> None:
+    for use_pool in (False, True):
+        connection = ScriptedConnection()
+        connection.query_one["query_binding"] = _query_binding_row()
+        connection.query_rows["query_recommendations"] = [_task7_recommendation_row()]
+        pool = ScriptedPool(connection)
+        repository = GraphRepository.from_pool(pool) if use_pool else GraphRepository(connection)
+
+        result = _task7_recommend_movies(repository, limit=4)
+
+        assert len(result.items) == 1
+        assert connection.transactions == 1
+        assert [call.operation for call in connection.calls] == [
+            "query_read_only",
+            "query_timeout",
+            "query_binding",
+            "query_recommendations",
+        ]
+        assert connection.calls[1].params == ()
+        assert "2000ms" in connection.calls[1].sql
+        assert connection.calls[2].params == (
+            QUERY_BINDING.projection_id,
+            QUERY_BINDING.projection_digest,
+            QUERY_BINDING.rag_release_id,
+        )
+        if use_pool:
+            assert pool.checkout_count == 1
+            assert pool.timeouts == [10.0]
+
+
+def test_recommend_movies_returns_an_empty_bounded_result_when_no_candidate_qualifies() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = []
+
+    result = _task7_recommend_movies(GraphRepository(connection), limit=8)
+
+    assert type(result) is _task7_type("GraphRecommendationResult")
+    assert result.items == ()
+
+
+def test_recommend_movies_accepts_the_normalized_internal_exclusion_cap_of_36() -> None:
+    exclusions = tuple(f"movie:EXCLUDED_{index:03d}" for index in range(36))
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = []
+
+    result = _task7_recommend_movies(
+        GraphRepository(connection),
+        excluded_movie_entity_ids=exclusions,
+    )
+
+    assert result.items == ()
+    call = connection.calls[-1]
+    assert call.operation == "query_recommendations"
+    assert exclusions in call.params or list(exclusions) in call.params
+
+
+def test_recommend_movies_validates_limit_plus_one_before_truncating() -> None:
+    rows = [
+        _task7_recommendation_row(f"1990_RESULT_{index:03d}", f"結果{index}") for index in range(5)
+    ]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = rows
+
+    result = _task7_recommend_movies(GraphRepository(connection), limit=4)
+
+    assert [item.candidate.record.entity_id for item in result.items] == [
+        f"movie:1990_RESULT_{index:03d}" for index in range(4)
+    ]
+    assert connection.calls[-1].params[-1] == 5
+
+
+def test_recommend_movies_rejects_a_corrupt_limit_plus_one_probe() -> None:
+    rows = [
+        _task7_recommendation_row(f"1990_RESULT_{index:03d}", f"結果{index}") for index in range(5)
+    ]
+    corrupt_probe = list(rows[-1])
+    corrupt_probe[0] = "other-projection"
+    rows[-1] = tuple(corrupt_probe)
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = rows
+
+    with pytest.raises(GraphValidationError, match="recommendation|binding|probe|row"):
+        _task7_recommend_movies(GraphRepository(connection), limit=4)
+
+
+def test_recommend_movies_sql_qualifies_graph_before_one_optional_metadata_vector_join() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(semantic_distance=0.25)
+    ]
+    required = (
+        person_entity_id(normalize_query_key("Ann Director")),
+        genre_entity_id(normalize_query_key("Action")),
+    )
+    excluded = ("movie:1990_EXCLUDED_001",)
+    embedding = [0.125] * 768
+
+    result = _task7_recommend_movies(
+        GraphRepository(connection),
+        required_entity_ids=required,
+        release_year_min=1970,
+        release_year_max=1999,
+        data_tiers=("S", "A"),
+        excluded_movie_entity_ids=excluded,
+        semantic_embedding=embedding,
+        limit=4,
+    )
+
+    assert result.items[0].semantic_distance == 0.25
+    call = connection.calls[-1]
+    sql = call.sql
+    compact = " ".join(sql.split())
+    assert call.operation == "query_recommendations"
+    assert "same_role_contributors" in sql
+    assert "anchor_edge.predicate = candidate_edge.predicate" in compact
+    assert "anchor_edge.projection_id = %s" in compact
+    assert "candidate_edge.projection_id = %s" in compact
+    assert "anchor_edge.rag_release_id = %s" in compact
+    assert "candidate_edge.rag_release_id = %s" in compact
+    assert "anchor.projection_id = %s" in compact
+    assert "anchor.rag_release_id = %s" in compact
+    assert "candidate.projection_id = %s" in compact
+    assert "candidate.rag_release_id = %s" in compact
+    assert "shared_entity.projection_id = %s" in compact
+    assert "shared_entity.rag_release_id = %s" in compact
+    assert "required.projection_id = %s" in compact
+    assert "required.rag_release_id = %s" in compact
+    assert "convert_to(shared_entity.canonical_label, 'UTF8')" in compact
+    assert "shared_entity.entity_id" in compact
+    assert "contributor_rank" in compact
+    assert "component_rank" in compact
+    assert "total_shared_count" in compact
+    assert re.search(
+        r"COUNT\s*\(\s*DISTINCT\s+shared_entity\.entity_id\s*\)",
+        compact,
+        re.IGNORECASE,
+    )
+    assert "graph_qualified_candidates" in sql
+    assert "metadata_tiebreak" in sql
+    assert sql.index("graph_qualified_candidates") < sql.index("metadata_tiebreak")
+    assert re.search(
+        r"metadata_tiebreak.*FROM\s+graph_qualified_candidates",
+        compact,
+        re.IGNORECASE,
+    )
+    assert "movie_metadata" in sql
+    assert "metadata.passage_kind = 'metadata'" in compact
+    assert "passage_kind = 'pdf'" not in compact
+    assert "pdf_page" not in sql
+    assert "metadata.release_id = %s" in compact
+    assert re.search(
+        r"metadata\.movie_id\s*=\s*candidate(?:\.movie_id|\.payload\s*->>\s*'movie_id')",
+        compact,
+        re.IGNORECASE,
+    )
+    assert "metadata_row_count" in sql
+    assert "metadata_embedding_dimension" in sql
+    assert "vector_dims" in sql
+    assert re.search(r"5\s*\*\s*[^+]*shared_director", compact)
+    assert re.search(r"4\s*\*\s*[^+]*shared_screenwriter", compact)
+    assert re.search(r"2\s*\*\s*LEAST\([^,]*shared_cast[^,]*,\s*3\)", compact, re.IGNORECASE)
+    assert re.search(r"LEAST\([^,]*shared_genre[^,]*,\s*2\)", compact, re.IGNORECASE)
+    assert "COUNT(DISTINCT required.entity_id) = cardinality(%s::text[])" in compact
+    assert "facet.tier = ANY(%s::text[])" in compact
+    assert "release_year >= %s::integer" in compact
+    assert "release_year <= %s::integer" in compact
+    assert "candidate.entity_id <> %s" in compact
+    assert "candidate.entity_id <> ALL(%s::text[])" in compact
+    assert "graph_score > 0" in compact
+    assert "ORDER BY graph_score DESC, semantic_distance ASC" in compact
+    assert "convert_to(candidate_entity_id, 'UTF8')" in compact
+    assert call.sql.count("%s") == len(call.params)
+    for caller_id in (
+        _TASK7_ANCHOR_ENTITY_ID,
+        *required,
+        *excluded,
+    ):
+        assert caller_id not in sql
+    assert required in call.params or list(required) in call.params
+    assert excluded in call.params or list(excluded) in call.params
+    assert 1970 in call.params
+    assert 1999 in call.params
+    assert ("S", "A") in call.params or ["S", "A"] in call.params
+    assert any(
+        param == embedding
+        or param == tuple(embedding)
+        or (type(param) is str and param.count("0.125") == 768)
+        for param in call.params
+    )
+    assert "0.125" not in sql
+    assert call.params[-1] == 5
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"anchor_entity_id": DIRECTOR_ID},
+        {"anchor_entity_id": "movie:.."},
+        {"anchor_entity_id": _Task7String(_TASK7_ANCHOR_ENTITY_ID)},
+        {"required_entity_ids": DIRECTOR_ID},
+        {"required_entity_ids": (DIRECTOR_ID, DIRECTOR_ID)},
+        {"required_entity_ids": tuple(person_entity_id(str(index)) for index in range(9))},
+        {"required_entity_ids": (_TASK7_CANDIDATE_ENTITY_ID,)},
+        {"required_entity_ids": (_Task7String(DIRECTOR_ID),)},
+        {"release_year_min": True},
+        {"release_year_max": "1999"},
+        {"release_year_min": 2000, "release_year_max": 1999},
+        {"data_tiers": "S"},
+        {"data_tiers": ("S", "S")},
+        {"data_tiers": ("X",)},
+        {"data_tiers": (_Task7String("S"),)},
+        {"excluded_movie_entity_ids": _TASK7_CANDIDATE_ENTITY_ID},
+        {
+            "excluded_movie_entity_ids": (
+                _TASK7_CANDIDATE_ENTITY_ID,
+                _TASK7_CANDIDATE_ENTITY_ID,
+            )
+        },
+        {"excluded_movie_entity_ids": tuple(f"movie:EXCLUDED_{index:03d}" for index in range(37))},
+        {"excluded_movie_entity_ids": (DIRECTOR_ID,)},
+        {"semantic_embedding": [0.0] * 767},
+        {"semantic_embedding": [0.0] * 767 + [float("nan")]},
+        {"semantic_embedding": [0.0] * 767 + [float("inf")]},
+        {"semantic_embedding": [0.0] * 767 + ["0.0"]},
+        {"semantic_embedding": [0] * 768},
+        {"limit": False},
+        {"limit": 0},
+        {"limit": 9},
+    ],
+)
+def test_recommend_movies_rejects_invalid_exact_inputs_before_transaction(
+    overrides: Mapping[str, object],
+) -> None:
+    connection = ScriptedConnection()
+    repository = GraphRepository(connection)
+
+    with pytest.raises(
+        GraphValidationError,
+        match="anchor|required|year|tier|excluded|embedding|limit|movie|entity",
+    ):
+        _task7_recommend_movies(repository, **cast(Any, dict(overrides)))
+
+    assert connection.transactions == 0
+    assert connection.calls == []
+
+
+@pytest.mark.parametrize(
+    "malformation",
+    [
+        "wrong_score",
+        "component_order",
+        "contributor_order",
+        "over_cap",
+        "director_over_cap",
+        "duplicate_contributor",
+        "duplicate_component",
+        "negative_total",
+        "bool_total",
+        "total_below_contributors",
+        "wrong_positive_total_at_cap",
+        "unknown_component",
+        "cross_role",
+        "wrong_candidate_endpoint",
+        "zero_score",
+        "score_bool",
+        "component_subclass",
+    ],
+)
+def test_recommend_movies_rejects_wrong_scores_caps_orders_and_roles(
+    malformation: str,
+) -> None:
+    reasons = _task7_default_reasons()
+    graph_score = 17
+    movie_overrides: Mapping[str, str] | None = None
+    if malformation == "wrong_score":
+        graph_score = 16
+    elif malformation == "component_order":
+        reasons[0], reasons[1] = reasons[1], reasons[0]
+    elif malformation == "contributor_order":
+        contributors = cast(list[dict[str, object]], reasons[2]["contributors"])
+        contributors[0], contributors[1] = contributors[1], contributors[0]
+    elif malformation == "over_cap":
+        cast(list[dict[str, object]], reasons[2]["contributors"]).append(
+            _task7_recommendation_contributor("shared_cast", "D Cast", position=3)
+        )
+    elif malformation == "director_over_cap":
+        cast(list[dict[str, object]], reasons[0]["contributors"]).append(
+            _task7_recommendation_contributor("shared_director", "Zed Director", position=1)
+        )
+    elif malformation == "duplicate_contributor":
+        contributors = cast(list[dict[str, object]], reasons[2]["contributors"])
+        contributors[1] = copy.deepcopy(contributors[0])
+    elif malformation == "duplicate_component":
+        reasons[1] = copy.deepcopy(reasons[0])
+    elif malformation == "negative_total":
+        reasons[2]["total_shared_count"] = -1
+    elif malformation == "bool_total":
+        reasons[2]["total_shared_count"] = True
+    elif malformation == "total_below_contributors":
+        reasons[2]["total_shared_count"] = 2
+    elif malformation == "wrong_positive_total_at_cap":
+        reasons[2]["total_shared_count"] = 5
+    elif malformation == "unknown_component":
+        reasons[0]["component"] = "shared_producer"
+    elif malformation == "cross_role":
+        reasons = [
+            {
+                "component": "shared_director",
+                "contributors": [_task7_canonical_cross_role_contributor()],
+                "total_shared_count": 1,
+            }
+        ]
+        graph_score = 5
+        movie_overrides = {
+            "director": "Unique Candidate Director",
+            "screenwriter": "Ann Director",
+            "cast": "Unique Candidate Cast",
+            "genre": "UniqueCandidateGenre",
+        }
+    elif malformation == "wrong_candidate_endpoint":
+        contributor = cast(list[dict[str, object]], reasons[0]["contributors"])[0]
+        shared_entity = cast(dict[str, object], contributor["shared_entity"])
+        shared_entity_id = cast(str, shared_entity["entity_id"])
+        contributor["candidate_edge"] = _query_edge_mapping(
+            _query_edge_row(
+                subject="movie:1999_OTHER_001",
+                predicate="DIRECTED_BY",
+                object_=shared_entity_id,
+                source_value="Ann Director",
+            )
+        )
+    elif malformation == "score_bool":
+        graph_score = cast(Any, True)
+    elif malformation == "component_subclass":
+        reasons[0]["component"] = _Task7String("shared_director")
+    else:
+        graph_score = 0
+        reasons = []
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(
+            graph_score=graph_score,
+            reasons=reasons,
+            movie_overrides=movie_overrides,
+        )
+    ]
+
+    with pytest.raises(
+        GraphValidationError,
+        match="recommendation|score|reason|component|contributor|order|role|positive",
+    ):
+        _task7_recommend_movies(GraphRepository(connection))
+
+
+def test_recommend_movies_accepts_only_deterministic_final_ranking_order() -> None:
+    rows = [
+        _task7_recommendation_row(
+            "1980_SCORE_001",
+            "最高分",
+            graph_score=17,
+            semantic_distance=0.9,
+        ),
+        _task7_recommendation_row(
+            "1980_DISTANCE_001",
+            "近距離",
+            graph_score=5,
+            reasons=[
+                _task7_recommendation_reason(
+                    "shared_director", candidate_movie_id="1980_DISTANCE_001"
+                )
+            ],
+            semantic_distance=0.1,
+        ),
+        _task7_recommendation_row(
+            "1980_DISTANCE_002",
+            "遠距離",
+            graph_score=5,
+            reasons=[
+                _task7_recommendation_reason(
+                    "shared_director", candidate_movie_id="1980_DISTANCE_002"
+                )
+            ],
+            semantic_distance=0.2,
+        ),
+    ]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = rows
+
+    result = _task7_recommend_movies(GraphRepository(connection), semantic_embedding=[0.125] * 768)
+
+    assert [item.candidate.record.entity_id for item in result.items] == [
+        "movie:1980_SCORE_001",
+        "movie:1980_DISTANCE_001",
+        "movie:1980_DISTANCE_002",
+    ]
+
+
+@pytest.mark.parametrize("ranking", ["graph_score", "semantic_distance", "movie_id"])
+def test_recommend_movies_rejects_each_ranking_failure_independently(
+    ranking: str,
+) -> None:
+    embedding: list[float] | None = None
+    if ranking == "graph_score":
+        rows = [
+            _task7_recommendation_row(
+                "1980_LOW_SCORE_001",
+                "低分",
+                graph_score=5,
+                reasons=[
+                    _task7_recommendation_reason(
+                        "shared_director", candidate_movie_id="1980_LOW_SCORE_001"
+                    )
+                ],
+            ),
+            _task7_recommendation_row("1980_HIGH_SCORE_001", "高分"),
+        ]
+    elif ranking == "semantic_distance":
+        rows = [
+            _task7_recommendation_row(
+                "1980_DISTANCE_002",
+                "遠距離",
+                graph_score=5,
+                reasons=[
+                    _task7_recommendation_reason(
+                        "shared_director", candidate_movie_id="1980_DISTANCE_002"
+                    )
+                ],
+                semantic_distance=0.2,
+            ),
+            _task7_recommendation_row(
+                "1980_DISTANCE_001",
+                "近距離",
+                graph_score=5,
+                reasons=[
+                    _task7_recommendation_reason(
+                        "shared_director", candidate_movie_id="1980_DISTANCE_001"
+                    )
+                ],
+                semantic_distance=0.1,
+            ),
+        ]
+        embedding = [0.125] * 768
+    else:
+        rows = [
+            _task7_recommendation_row("1980_BETA_001", "乙"),
+            _task7_recommendation_row("1980_ALPHA_001", "甲"),
+        ]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = rows
+
+    with pytest.raises(GraphValidationError, match="order|ranking|recommendation"):
+        _task7_recommend_movies(
+            GraphRepository(connection),
+            semantic_embedding=embedding,
+        )
+
+
+@pytest.mark.parametrize("semantic_distance", [None, 0.25])
+def test_recommend_movies_uses_movie_id_order_when_graph_and_distance_tie(
+    semantic_distance: float | None,
+) -> None:
+    first = _task7_recommendation_row("1980_ALPHA_001", "甲", semantic_distance=semantic_distance)
+    second = _task7_recommendation_row("1980_BETA_001", "乙", semantic_distance=semantic_distance)
+    embedding = None if semantic_distance is None else [0.125] * 768
+    for rows, accepted in (([first, second], True), ([second, first], False)):
+        connection = ScriptedConnection()
+        connection.query_one["query_binding"] = _query_binding_row()
+        connection.query_rows["query_recommendations"] = rows
+        if accepted:
+            result = _task7_recommend_movies(
+                GraphRepository(connection), semantic_embedding=embedding
+            )
+            assert len(result.items) == 2
+        else:
+            with pytest.raises(GraphValidationError, match="order|ranking|recommendation"):
+                _task7_recommend_movies(GraphRepository(connection), semantic_embedding=embedding)
+
+
+@pytest.mark.parametrize(
+    ("distance", "metadata_count", "dimension", "semantic"),
+    [
+        (None, 0, None, True),
+        (0.2, 0, 768, True),
+        (0.2, 2, 768, True),
+        (0.2, 1, 767, True),
+        (float("nan"), 1, 768, True),
+        (float("inf"), 1, 768, True),
+        (-0.01, 1, 768, True),
+        (2.01, 1, 768, True),
+        (cast(Any, 1), 1, 768, True),
+    ],
+)
+def test_recommend_movies_rejects_missing_duplicate_or_invalid_semantic_rows(
+    distance: float | None,
+    metadata_count: int,
+    dimension: int | None,
+    semantic: bool,
+) -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(
+            semantic_distance=distance,
+            metadata_row_count=metadata_count,
+            metadata_embedding_dimension=dimension,
+        )
+    ]
+
+    with pytest.raises(
+        GraphValidationError,
+        match="semantic|metadata|distance|dimension|recommendation",
+    ):
+        _task7_recommend_movies(
+            GraphRepository(connection),
+            semantic_embedding=[0.125] * 768 if semantic else None,
+        )
+
+
+def test_recommend_movies_rejects_semantic_distance_without_a_preference() -> None:
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(
+            semantic_distance=0.2,
+            metadata_row_count=1,
+            metadata_embedding_dimension=768,
+        )
+    ]
+
+    with pytest.raises(GraphValidationError, match="semantic|distance|preference"):
+        _task7_recommend_movies(GraphRepository(connection), semantic_embedding=None)
+
+
+@pytest.mark.parametrize(
+    "malformation",
+    [
+        "row_short",
+        "row_long",
+        "candidate_binding",
+        "shared_binding",
+        "edge_binding",
+        "reasons_string",
+        "reasons_list_subclass",
+        "contributors_string",
+        "extra_reason_field",
+        "tier_subclass",
+        "metadata_count_bool",
+        "dimension_bool",
+        "candidate_duplicate",
+        "duplicate_pair_edge",
+        "too_many_rows",
+    ],
+)
+def test_recommend_movies_rejects_malformed_duplicate_or_cross_bound_rows(
+    malformation: str,
+) -> None:
+    row = list(_task7_recommendation_row())
+    rows: list[tuple[object, ...]]
+    if malformation == "row_short":
+        rows = [tuple(row[:-1])]
+    elif malformation == "row_long":
+        rows = [(*row, "extra")]
+    elif malformation == "candidate_binding":
+        row[0] = "other-projection"
+        rows = [tuple(row)]
+    elif malformation == "reasons_string":
+        row[14] = "not-a-reason-sequence"
+        rows = [tuple(row)]
+    elif malformation == "reasons_list_subclass":
+        row[14] = _Task7List(cast(list[object], row[14]))
+        rows = [tuple(row)]
+    elif malformation == "tier_subclass":
+        row[12] = _Task7String("A")
+        rows = [tuple(row)]
+    elif malformation == "metadata_count_bool":
+        row[16] = True
+        rows = [tuple(row)]
+    elif malformation == "dimension_bool":
+        row[17] = True
+        rows = [tuple(row)]
+    elif malformation == "candidate_duplicate":
+        rows = [tuple(row), tuple(copy.deepcopy(row))]
+    elif malformation == "duplicate_pair_edge":
+        reasons = cast(list[dict[str, object]], row[14])
+        contributor = cast(list[dict[str, object]], reasons[0]["contributors"])[0]
+        contributor["candidate_edge"] = copy.deepcopy(contributor["anchor_edge"])
+        rows = [tuple(row)]
+    elif malformation == "too_many_rows":
+        rows = [
+            _task7_recommendation_row(f"1990_RESULT_{index:03d}", f"結果{index}")
+            for index in range(10)
+        ]
+    else:
+        reasons = cast(list[dict[str, object]], row[14])
+        if malformation == "extra_reason_field":
+            reasons[0]["extra"] = "forged"
+        else:
+            contributor = cast(list[dict[str, object]], reasons[0]["contributors"])[0]
+            if malformation == "contributors_string":
+                reasons[0]["contributors"] = "not-contributors"
+            elif malformation == "shared_binding":
+                cast(dict[str, object], contributor["shared_entity"])["projection_id"] = (
+                    "other-projection"
+                )
+            else:
+                cast(dict[str, object], contributor["anchor_edge"])["rag_release_id"] = (
+                    "other-release"
+                )
+        rows = [tuple(row)]
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = rows
+
+    with pytest.raises(
+        GraphValidationError,
+        match=(
+            "recommendation|row|binding|reason|contributor|duplicate|limit|tier|"
+            "metadata|dimension|edge|endpoint"
+        ),
+    ):
+        _task7_recommend_movies(GraphRepository(connection))
+
+
+@pytest.mark.parametrize(
+    "violation",
+    ["anchor", "explicit_exclusion", "year_min", "year_max", "tier", "required"],
+)
+def test_recommend_movies_rechecks_candidate_filters_against_materialized_rows(
+    violation: str,
+) -> None:
+    candidate_id = _TASK7_CANDIDATE_MOVIE_ID
+    label = "候選電影"
+    year_min = 1970
+    year_max = 1999
+    tiers = ("A",)
+    excluded = ("movie:1990_EXCLUDED_001",)
+    required: tuple[str, ...] = ()
+    tier = "A"
+    movie_overrides: Mapping[str, str] | None = None
+    if violation == "anchor":
+        candidate_id = _TASK7_ANCHOR_MOVIE_ID
+    elif violation == "explicit_exclusion":
+        candidate_id = "1990_EXCLUDED_001"
+    elif violation == "year_min":
+        movie_overrides = {"release_date": "1969-12-31"}
+    elif violation == "year_max":
+        movie_overrides = {"release_date": "2000-01-01"}
+    elif violation == "tier":
+        tier = "B"
+    else:
+        required = (person_entity_id(normalize_query_key("Missing Required Person")),)
+    row = list(
+        _task7_recommendation_row(
+            candidate_id,
+            label,
+            data_tier=tier,
+        )
+    )
+    if movie_overrides is not None:
+        replacement = _query_movie_row(
+            candidate_id,
+            label,
+            movie_overrides={**_TASK7_CREDIT_VALUES, **movie_overrides},
+        )[:12]
+        row[:12] = replacement
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [tuple(row)]
+
+    with pytest.raises(
+        GraphValidationError,
+        match="candidate|filter|year|tier|excluded|anchor|required",
+    ):
+        _task7_recommend_movies(
+            GraphRepository(connection),
+            required_entity_ids=required,
+            release_year_min=year_min,
+            release_year_max=year_max,
+            data_tiers=tiers,
+            excluded_movie_entity_ids=excluded,
+        )
+
+
+def test_recommend_movies_redacts_provider_failures_for_direct_and_pool_connections() -> None:
+    class BrokenReadConnection:
+        @contextmanager
+        def transaction(self) -> Iterator[BrokenReadConnection]:
+            raise TimeoutError("postgresql://rag:secret@example/private recommendations")
+            yield self
+
+    for repository in (
+        GraphRepository(BrokenReadConnection()),
+        GraphRepository.from_pool(ScriptedPool(cast(ScriptedConnection, BrokenReadConnection()))),
+    ):
+        with pytest.raises(GraphDatabaseError) as captured:
+            _task7_recommend_movies(repository)
+        assert str(captured.value) == "database operation failed"
+        assert captured.value.__cause__ is None
+        assert "secret" not in repr(captured.value)

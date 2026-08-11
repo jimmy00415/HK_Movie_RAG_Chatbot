@@ -5,15 +5,18 @@ import base64
 import hashlib
 import hmac
 import inspect
+import json
+import math
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import FrozenInstanceError, dataclass, field
+from dataclasses import FrozenInstanceError, dataclass, field, fields
 from importlib.resources import files
 from pathlib import Path
-from typing import cast
+from typing import Any, cast, overload
 
 import pytest
 
 import hk_movie_rag.kg_cursor as kg_cursor_module
+import hk_movie_rag.kg_db as kg_db_module
 import hk_movie_rag.kg_query as kg_query_module
 from hk_movie_rag.kg_canonical import (
     alias_id,
@@ -26,6 +29,7 @@ from hk_movie_rag.kg_canonical import (
     occurrence_sort_key,
     person_entity_id,
     source_value_sha256,
+    split_source_value,
 )
 from hk_movie_rag.kg_canonical import (
     edge_id as canonical_edge_id,
@@ -54,6 +58,8 @@ from hk_movie_rag.kg_query import (
     GraphSearchRequest,
     GraphSearchResponse,
     PublicGraphAlias,
+    PublicGraphEdge,
+    PublicGraphEntity,
     _expected_neighborhood_sort_key,
     _fingerprint,
 )
@@ -80,8 +86,18 @@ OTHER_PERSON_ID = person_entity_id(NORMALIZATION_POLICY.equivalence_key("成龍"
 GENRE_ID = genre_entity_id("動作")
 MOVIE_ID = "movie:1978_ZQ_001"
 OTHER_MOVIE_ID = "movie:1982_ZJPD_001"
+TASK7_CANDIDATE_ID = "movie:1985_TASK7_CANDIDATE"
+TASK7_PATH_MOVIE_ID = "movie:1988_TASK7_PATH"
 PREDICATES = ("ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY")
 CURSOR_KEY = bytes.fromhex("22" * 32)
+
+
+class _Task7String(str):
+    pass
+
+
+class _Task7Int(int):
+    pass
 
 
 def _movie_payload(
@@ -398,11 +414,18 @@ class FakeGraphRepository:
     neighborhood_page: GraphNeighborhoodPage = field(
         default_factory=lambda: GraphNeighborhoodPage((), None, False)
     )
+    recommendation_path_snapshot: object | None = None
+    shortest_paths_result: object | None = None
+    recommendation_result: object | None = None
+    entities_by_id: Mapping[str, GraphEntitySnapshot | None] | None = None
     calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = field(default_factory=list)
     failure: Exception | None = None
+    failures: Mapping[str, Exception] = field(default_factory=dict)
 
     def _record(self, name: str, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
         self.calls.append((name, args, kwargs))
+        if name in self.failures:
+            raise self.failures[name]
         if self.failure is not None:
             raise self.failure
 
@@ -412,6 +435,8 @@ class FakeGraphRepository:
 
     def get_entity(self, *args: object, **kwargs: object) -> GraphEntitySnapshot | None:
         self._record("get_entity", args, dict(kwargs))
+        if self.entities_by_id is not None and len(args) >= 2 and type(args[1]) is str:
+            return self.entities_by_id.get(args[1])
         return self.entity_snapshot
 
     def load_path(self, *args: object, **kwargs: object) -> GraphPathSnapshot:
@@ -419,9 +444,23 @@ class FakeGraphRepository:
         assert self.path_snapshot is not None
         return self.path_snapshot
 
+    def load_recommendation_path(self, *args: object, **kwargs: object) -> object | None:
+        self._record("load_recommendation_path", args, dict(kwargs))
+        return self.recommendation_path_snapshot
+
     def neighborhood(self, *args: object, **kwargs: object) -> GraphNeighborhoodPage:
         self._record("neighborhood", args, dict(kwargs))
         return self.neighborhood_page
+
+    def shortest_paths(self, *args: object, **kwargs: object) -> object:
+        self._record("shortest_paths", args, dict(kwargs))
+        assert self.shortest_paths_result is not None
+        return self.shortest_paths_result
+
+    def recommend_movies(self, *args: object, **kwargs: object) -> object:
+        self._record("recommend_movies", args, dict(kwargs))
+        assert self.recommendation_result is not None
+        return self.recommendation_result
 
 
 @dataclass
@@ -450,10 +489,461 @@ def _service(
 ) -> GraphQueryService:
     return GraphQueryService(
         binding=BINDING,
-        repository=repository,
+        repository=cast(Any, repository),
         poster_repository=posters or FakePosterRepository(),
         cursor_codec=GraphCursorCodec(CURSOR_KEY, clock=lambda: now),
     )
+
+
+@dataclass
+class FakeQueryEmbeddingClient:
+    model: str = "gemini-embedding-2"
+    dimension: int = 768
+    vector: object = field(default_factory=lambda: [0.125] * 768)
+    calls: list[str] = field(default_factory=list)
+    failure: Exception | None = None
+
+    def embed_query(self, text: str) -> object:
+        self.calls.append(text)
+        if self.failure is not None:
+            raise self.failure
+        return self.vector
+
+
+def _task7_type(module: object, name: str) -> type[Any]:
+    value = getattr(module, name, None)
+    assert isinstance(value, type), f"{name} is not implemented"
+    return cast(type[Any], value)
+
+
+def _task7_service(
+    repository: FakeGraphRepository,
+    *,
+    embedding_client: object | None = None,
+    posters: FakePosterRepository | None = None,
+) -> GraphQueryService:
+    kwargs: dict[str, object] = {
+        "binding": BINDING,
+        "repository": repository,
+        "poster_repository": posters or FakePosterRepository(),
+        "cursor_codec": GraphCursorCodec(CURSOR_KEY, clock=lambda: 1_000.0),
+    }
+    if "embedding_client" in inspect.signature(GraphQueryService).parameters:
+        kwargs["embedding_client"] = embedding_client
+    return GraphQueryService(**kwargs)  # type: ignore[arg-type]
+
+
+def _task7_call(service: GraphQueryService, name: str, request: object) -> Any:
+    method = getattr(service, name, None)
+    assert callable(method), f"GraphQueryService.{name} is not implemented"
+    return method(request)
+
+
+def _task7_paths_request(**overrides: object) -> Any:
+    values: dict[str, object] = {
+        "source_entity_id": MOVIE_ID,
+        "target_entity_id": PERSON_ID,
+        "max_depth": 3,
+        "max_paths": 20,
+    }
+    values.update(overrides)
+    return _task7_type(kg_query_module, "GraphPathsRequest")(**values)
+
+
+def _task7_recommendation_request(**overrides: object) -> Any:
+    values: dict[str, object] = {
+        "anchor_entity_id": MOVIE_ID,
+        "path": None,
+        "required_entity_ids": (),
+        "release_year_min": None,
+        "release_year_max": None,
+        "data_tiers": (),
+        "preference": "",
+        "limit": 8,
+        "excluded_movie_entity_ids": (),
+    }
+    values.update(overrides)
+    return _task7_type(kg_query_module, "GraphRecommendationRequest")(**values)
+
+
+def _task7_movie_entity(
+    entity_id: str,
+    label: str,
+    *,
+    release_date: str = "1985-01-01",
+    director: str = "袁和平",
+    screenwriter: str = "黃炳耀",
+    cast_value: str = "成龍、元彪、洪金寶、林正英",
+    genre: str = "動作、喜劇、犯罪",
+) -> GraphEntitySnapshot:
+    bare_id = entity_id.removeprefix("movie:")
+    payload = _movie_payload(bare_id, label, release_date, f"{label} English")
+    payload.update(
+        {
+            "director": director,
+            "screenwriter": screenwriter,
+            "cast": cast_value,
+            "genre": genre,
+        }
+    )
+    record = GraphEntityRecord(
+        projection_id=BINDING.projection_id,
+        entity_id=entity_id,
+        entity_type="movie",
+        canonical_label=label,
+        canonical_key=label.casefold(),
+        identity_status="authoritative",
+        movie_payload_sha256=rag_movie_payload_sha256(payload),
+        evidence_set_sha256=None,
+        payload={"movie_id": bare_id},
+    )
+    aliases = _movie_title_aliases(
+        entity_id=entity_id,
+        movie_id=bare_id,
+        chinese_title=label,
+        english_title=f"{label} English",
+    )
+    return GraphEntitySnapshot(record, aliases, payload, BINDING.rag_release_id)
+
+
+def _task7_related_entity(label: str, *, genre: bool = False) -> GraphEntitySnapshot:
+    if genre:
+        return _entity(genre_entity_id(label), label=label)
+    return _entity(
+        person_entity_id(NORMALIZATION_POLICY.equivalence_key(label)),
+        label=label,
+    )
+
+
+def _task7_edge(
+    movie: GraphEntitySnapshot,
+    related: GraphEntitySnapshot,
+    predicate: GraphPredicate,
+) -> GraphEdgeRecord:
+    assert movie.record.entity_type == "movie"
+    assert movie.movie_payload is not None
+    source_fields: dict[GraphPredicate, GraphSourceField] = {
+        "DIRECTED_BY": "director",
+        "WRITTEN_BY": "screenwriter",
+        "ACTED_IN": "cast",
+        "HAS_GENRE": "genre",
+    }
+    source_field = source_fields[predicate]
+    raw_source = movie.movie_payload[source_field]
+    assert type(raw_source) is str
+    positions: list[int] = []
+    for position, value in split_source_value(raw_source):
+        candidate_id = (
+            genre_entity_id(value)
+            if source_field == "genre"
+            else person_entity_id(NORMALIZATION_POLICY.equivalence_key(value))
+        )
+        if candidate_id == related.record.entity_id:
+            positions.append(position)
+    assert positions
+    movie_id = cast(str, movie.record.payload["movie_id"])
+    if predicate == "ACTED_IN":
+        subject = related.record.entity_id
+        object_ = movie.record.entity_id
+    else:
+        subject = movie.record.entity_id
+        object_ = related.record.entity_id
+    identifier = canonical_edge_id(
+        BINDING.projection_id,
+        BINDING.rag_release_id,
+        subject,
+        predicate,
+        object_,
+        movie_id,
+        source_field,
+    )
+    digest = source_value_sha256(raw_source)
+    unique_positions = tuple(sorted(set(positions)))
+    return GraphEdgeRecord(
+        projection_id=BINDING.projection_id,
+        edge_id=identifier,
+        rag_release_id=BINDING.rag_release_id,
+        subject_entity_id=subject,
+        predicate=predicate,
+        object_entity_id=object_,
+        source_movie_id=movie_id,
+        source_field=source_field,
+        source_value_sha256=digest,
+        source_token_positions=unique_positions,
+        occurrence_count=len(positions),
+        edge_payload_sha256=edge_payload_sha256(
+            identifier,
+            BINDING.rag_release_id,
+            subject,
+            predicate,
+            object_,
+            movie_id,
+            source_field,
+            digest,
+            unique_positions,
+            len(positions),
+        ),
+    )
+
+
+def _task7_shortest_path(
+    entities: Sequence[GraphEntitySnapshot], edges: Sequence[GraphEdgeRecord]
+) -> Any:
+    return _task7_type(kg_db_module, "GraphShortestPathSnapshot")(tuple(entities), tuple(edges))
+
+
+def _task7_recommendation_path(
+    entities: Sequence[GraphEntitySnapshot], edges: Sequence[GraphEdgeRecord]
+) -> Any:
+    return _task7_type(kg_db_module, "GraphRecommendationPathSnapshot")(
+        tuple(entities), tuple(edges)
+    )
+
+
+def _task7_shortest_paths_result(
+    paths: Sequence[object] = (),
+    *,
+    source_exists: bool = True,
+    target_exists: bool = True,
+    incomplete: bool = False,
+) -> Any:
+    return _task7_type(kg_db_module, "GraphShortestPathsResult")(
+        source_exists, target_exists, tuple(paths), incomplete
+    )
+
+
+def _task7_path_chain(
+    edge_count: int,
+) -> tuple[tuple[GraphEntitySnapshot, ...], tuple[GraphEdgeRecord, ...]]:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    director = _task7_related_entity("袁和平")
+    candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+    genre = _task7_related_entity("動作", genre=True)
+    entities = (anchor, director, candidate, genre)[: edge_count + 1]
+    edges = (
+        _task7_edge(anchor, director, "DIRECTED_BY"),
+        _task7_edge(candidate, director, "DIRECTED_BY"),
+        _task7_edge(candidate, genre, "HAS_GENRE"),
+    )[:edge_count]
+    return entities, edges
+
+
+def _task7_empty_recommendation_result() -> Any:
+    return _task7_type(kg_db_module, "GraphRecommendationResult")(())
+
+
+def _task7_full_recommendation_result(
+    *, semantic_distance: float | None = None
+) -> tuple[Any, GraphEntitySnapshot, dict[str, tuple[GraphEntitySnapshot, ...]]]:
+    anchor = _task7_movie_entity(
+        MOVIE_ID,
+        "醉拳",
+        release_date="1978-10-05",
+        director="袁和平、洪金寶",
+        screenwriter="黃炳耀、鄧景生",
+    )
+    candidate = _task7_movie_entity(
+        TASK7_CANDIDATE_ID,
+        "候選電影",
+        director="袁和平、洪金寶",
+        screenwriter="黃炳耀、鄧景生",
+    )
+    component_specs: tuple[tuple[str, GraphPredicate, tuple[str, ...], int], ...] = (
+        ("shared_director", "DIRECTED_BY", ("袁和平", "洪金寶"), 1),
+        ("shared_screenwriter", "WRITTEN_BY", ("黃炳耀", "鄧景生"), 1),
+        ("shared_cast", "ACTED_IN", ("成龍", "元彪", "洪金寶", "林正英"), 3),
+        ("shared_genre", "HAS_GENRE", ("動作", "喜劇", "犯罪"), 2),
+    )
+    selected: dict[str, tuple[GraphEntitySnapshot, ...]] = {}
+    reasons: list[object] = []
+    contributor_type = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")
+    reason_type = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")
+    for component, predicate, labels, cap in component_specs:
+        shared = tuple(
+            sorted(
+                (_task7_related_entity(label, genre=predicate == "HAS_GENRE") for label in labels),
+                key=lambda item: (
+                    item.record.canonical_label.encode("utf-8"),
+                    item.record.entity_id,
+                ),
+            )
+        )
+        winners = shared[:cap]
+        selected[component] = winners
+        contributors = tuple(
+            contributor_type(
+                entity,
+                _task7_edge(anchor, entity, predicate),
+                _task7_edge(candidate, entity, predicate),
+            )
+            for entity in winners
+        )
+        reasons.append(reason_type(component, contributors, len(shared), shared))
+    row = _task7_type(kg_db_module, "GraphRecommendationRow")(
+        candidate, 17, tuple(reasons), semantic_distance
+    )
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((row,))
+    return result, anchor, selected
+
+
+def _task7_single_reason_row(
+    candidate_id: str,
+    label: str,
+    *,
+    component: str = "shared_director",
+    semantic_distance: float | None = None,
+) -> tuple[Any, GraphEntitySnapshot]:
+    predicate_by_component: dict[str, GraphPredicate] = {
+        "shared_director": "DIRECTED_BY",
+        "shared_screenwriter": "WRITTEN_BY",
+        "shared_cast": "ACTED_IN",
+        "shared_genre": "HAS_GENRE",
+    }
+    score_by_component = {
+        "shared_director": 5,
+        "shared_screenwriter": 4,
+        "shared_cast": 2,
+        "shared_genre": 1,
+    }
+    predicate = predicate_by_component[component]
+    shared_label = (
+        "動作"
+        if predicate == "HAS_GENRE"
+        else ("黃炳耀" if predicate == "WRITTEN_BY" else "袁和平")
+    )
+    shared = _task7_related_entity(shared_label, genre=predicate == "HAS_GENRE")
+    anchor_fields = {
+        "director": "袁和平",
+        "screenwriter": "黃炳耀",
+        "cast_value": "成龍",
+        "genre": "動作",
+    }
+    candidate_fields = {
+        "director": f"{candidate_id} Director",
+        "screenwriter": f"{candidate_id} Writer",
+        "cast_value": f"{candidate_id} Cast",
+        "genre": f"{candidate_id}Genre",
+    }
+    argument_by_predicate = {
+        "DIRECTED_BY": "director",
+        "WRITTEN_BY": "screenwriter",
+        "ACTED_IN": "cast_value",
+        "HAS_GENRE": "genre",
+    }
+    shared_argument = argument_by_predicate[predicate]
+    candidate_fields[shared_argument] = shared_label
+    anchor = _task7_movie_entity(
+        MOVIE_ID,
+        "醉拳",
+        release_date="1978-10-05",
+        **anchor_fields,
+    )
+    candidate = _task7_movie_entity(candidate_id, label, **candidate_fields)
+    contributor = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")(
+        shared,
+        _task7_edge(anchor, shared, predicate),
+        _task7_edge(candidate, shared, predicate),
+    )
+    reason = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")(
+        component, (contributor,), 1, (shared,)
+    )
+    row = _task7_type(kg_db_module, "GraphRecommendationRow")(
+        candidate,
+        score_by_component[component],
+        (reason,),
+        semantic_distance,
+    )
+    return row, anchor
+
+
+def _task7_public_entity(
+    snapshot: GraphEntitySnapshot, *, poster_available: bool = False
+) -> PublicGraphEntity:
+    assets: dict[str, Mapping[str, object]] = {}
+    movie_id = snapshot.record.payload.get("movie_id")
+    if poster_available:
+        assert type(movie_id) is str
+        assets[movie_id] = _asset(movie_id)
+    return (
+        _service(
+            FakeGraphRepository(entity_snapshot=snapshot),
+            FakePosterRepository(assets),
+        )
+        .entity(snapshot.record.entity_id)
+        .entity
+    )
+
+
+def _task7_public_edge(edge: GraphEdgeRecord) -> PublicGraphEdge:
+    return PublicGraphEdge(
+        BINDING.projection_id,
+        BINDING.projection_digest,
+        BINDING.rag_release_id,
+        edge.edge_id,
+        edge.predicate,
+        edge.subject_entity_id,
+        edge.object_entity_id,
+        edge.source_movie_id,
+        edge.source_field,
+        edge.source_value_sha256,
+        edge.occurrence_count,
+        edge.edge_payload_sha256,
+    )
+
+
+def _expected_public_entity_dict(
+    snapshot: GraphEntitySnapshot, *, poster_url: str | None = None
+) -> dict[str, object]:
+    return {
+        "projection_id": BINDING.projection_id,
+        "projection_digest": BINDING.projection_digest,
+        "rag_release_id": BINDING.rag_release_id,
+        "entity_id": snapshot.record.entity_id,
+        "entity_type": snapshot.record.entity_type,
+        "canonical_label": snapshot.record.canonical_label,
+        "identity_status": snapshot.record.identity_status,
+        "identity_caveat": (
+            "Matched by exact governed credit name within this Release; "
+            "same-name people may be combined."
+            if snapshot.record.entity_type == "person"
+            else None
+        ),
+        "movie_payload_sha256": snapshot.record.movie_payload_sha256,
+        "evidence_set_sha256": snapshot.record.evidence_set_sha256,
+        "aliases": [
+            {
+                "source_label": alias.source_label,
+                "source_fields": list(alias.source_fields),
+                "occurrence_count": alias.occurrence_count,
+                "source_movie_ids": list(
+                    dict.fromkeys(
+                        occurrence.source_movie_id for occurrence in alias.source_occurrences
+                    )
+                ),
+                "evidence_set_sha256": alias.evidence_set_sha256,
+            }
+            for alias in snapshot.aliases
+        ],
+        "movie_payload": None if snapshot.movie_payload is None else dict(snapshot.movie_payload),
+        "poster_url": poster_url,
+    }
+
+
+def _expected_public_edge_dict(edge: GraphEdgeRecord) -> dict[str, object]:
+    return {
+        "projection_id": BINDING.projection_id,
+        "projection_digest": BINDING.projection_digest,
+        "rag_release_id": BINDING.rag_release_id,
+        "edge_id": edge.edge_id,
+        "predicate": edge.predicate,
+        "subject_entity_id": edge.subject_entity_id,
+        "object_entity_id": edge.object_entity_id,
+        "source_movie_id": edge.source_movie_id,
+        "source_field": edge.source_field,
+        "source_value_sha256": edge.source_value_sha256,
+        "occurrence_count": edge.occurrence_count,
+        "edge_payload_sha256": edge.edge_payload_sha256,
+    }
 
 
 def _signed_cursor(
@@ -615,7 +1105,7 @@ def test_service_revalidates_a_compromised_binding_before_repository_access() ->
     with pytest.raises((GraphQueryUnavailableError, TypeError, ValueError)) as captured:
         GraphQueryService(
             binding=compromised,
-            repository=repository,
+            repository=cast(Any, repository),
             poster_repository=FakePosterRepository(),
             cursor_codec=GraphCursorCodec(CURSOR_KEY, clock=lambda: 1_000.0),
         )
@@ -649,7 +1139,7 @@ def test_service_and_public_response_reject_equal_binding_lookalikes_without_tou
             object.__setattr__(compromised, "projection_id", hostile)
             GraphQueryService(
                 binding=compromised,
-                repository=repository,
+                repository=cast(Any, repository),
                 poster_repository=FakePosterRepository(),
                 cursor_codec=GraphCursorCodec(CURSOR_KEY, clock=lambda: 1_000.0),
             )
@@ -2226,13 +2716,16 @@ def test_exploding_individual_poster_mapping_degrades_only_that_movie() -> None:
     assert "gs://" not in str(response.to_dict())
 
 
-def test_task6_modules_have_no_ai_vector_or_fuzzy_import_reachability() -> None:
-    imported: set[str] = set()
-    for path in (
+def test_graph_modules_have_only_the_approved_query_embedding_import_reachability() -> None:
+    imports_by_path: dict[Path, set[str]] = {}
+    query_embedding_imports: set[tuple[str, str]] = set()
+    paths = (
         Path("src/hk_movie_rag/kg_cursor.py"),
         Path("src/hk_movie_rag/kg_query.py"),
         Path("src/hk_movie_rag/kg_db.py"),
-    ):
+    )
+    for path in paths:
+        imported: set[str] = set()
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -2241,18 +2734,36 @@ def test_task6_modules_have_no_ai_vector_or_fuzzy_import_reachability() -> None:
                 if node.module is not None:
                     imported.add(node.module.casefold())
                 imported.update(alias.name.casefold() for alias in node.names)
-    forbidden = (
+                if path == paths[1]:
+                    query_embedding_imports.update(
+                        (node.module or "", alias.name)
+                        for alias in node.names
+                        if "embed" in alias.name.casefold()
+                    )
+        imports_by_path[path] = imported
+
+    always_forbidden = (
         "vertex",
         "gemini",
-        "embed",
-        "embedding",
         "generate",
         "generation",
-        "vector",
         "fuzzy",
     )
-
-    assert all(not any(word in name for word in forbidden) for name in imported)
+    assert all(
+        not any(word in name for word in always_forbidden)
+        for imported in imports_by_path.values()
+        for name in imported
+    )
+    assert all(
+        not any(word in name for word in ("embed", "embedding", "vector"))
+        for name in imports_by_path[paths[0]]
+    )
+    assert all(
+        not any(word in name for word in ("embed", "embedding"))
+        for name in imports_by_path[paths[2]]
+    )
+    assert all("vector" not in name for name in imports_by_path[paths[1]])
+    assert query_embedding_imports == {("rag_query", "QueryEmbeddingClient")}
 
 
 def test_all_service_paths_and_cursor_roundtrip_never_touch_exploding_ai_spies(
@@ -2281,12 +2792,15 @@ def test_all_service_paths_and_cursor_roundtrip_never_touch_exploding_ai_spies(
         ):
             monkeypatch.setattr(module, name, spy, raising=False)
 
-    assert tuple(inspect.signature(GraphQueryService).parameters) == (
+    signature = inspect.signature(GraphQueryService)
+    assert tuple(signature.parameters) == (
         "binding",
         "repository",
         "poster_repository",
         "cursor_codec",
+        "embedding_client",
     )
+    assert signature.parameters["embedding_client"].default is None
 
     repository = FakeGraphRepository(
         search_page=GraphSearchPage((_search_row(),), None),
@@ -2337,6 +2851,59 @@ def test_all_service_paths_and_cursor_roundtrip_never_touch_exploding_ai_spies(
         page_size=20,
     ) == (0, "movie", "醉拳", MOVIE_ID)
     assert ExplodingAISpy.touches == 0
+
+
+def test_search_entity_neighborhood_and_paths_never_call_an_injected_embedder() -> None:
+    class ExplodingEmbeddingClient:
+        model = "gemini-embedding-2"
+        dimension = 768
+        touches = 0
+
+        def embed_query(self, _text: str) -> object:
+            type(self).touches += 1
+            raise AssertionError("QUERY_EMBEDDER_TOUCHED")
+
+    anchor, person = _task7_path_chain(1)[0]
+    edge = _task7_edge(anchor, person, "DIRECTED_BY")
+    repository = FakeGraphRepository(
+        search_page=GraphSearchPage((_search_row(anchor),), None),
+        entity_snapshot=anchor,
+        path_snapshot=GraphPathSnapshot((anchor,), ()),
+        neighborhood_page=GraphNeighborhoodPage(
+            (
+                GraphAdjacentGroupSnapshot(
+                    person,
+                    (edge,),
+                    (1, 0, 0, "袁和平", PERSON_ID),
+                ),
+            ),
+            None,
+            False,
+        ),
+        shortest_paths_result=_task7_shortest_paths_result(
+            (_task7_shortest_path((anchor, person), (edge,)),)
+        ),
+    )
+    service = _task7_service(repository, embedding_client=ExplodingEmbeddingClient())
+
+    service.search(GraphSearchRequest("醉拳"))
+    service.entity(MOVIE_ID)
+    service.neighborhood(
+        GraphNeighborhoodRequest(
+            MOVIE_ID,
+            MOVIE_ID,
+            GraphPathSelection((MOVIE_ID,), ()),
+            ("DIRECTED_BY",),
+            30,
+        )
+    )
+    _task7_call(
+        service,
+        "paths",
+        _task7_paths_request(target_entity_id=PERSON_ID, max_depth=1),
+    )
+
+    assert ExplodingEmbeddingClient.touches == 0
 
 
 def test_neighborhood_sort_keys_cover_full_movie_person_genre_order() -> None:
@@ -2405,3 +2972,2046 @@ def test_movie_neighborhood_returns_graph_valid_people_before_genres() -> None:
     )
 
     assert [group.entity.entity_type for group in response.groups] == ["person", "genre"]
+
+
+def test_task7_public_model_surface_has_exact_frozen_slotted_fields() -> None:
+    expected_fields = {
+        "GraphPathsRequest": (
+            "source_entity_id",
+            "target_entity_id",
+            "max_depth",
+            "max_paths",
+        ),
+        "PublicGraphPath": ("entities", "edges"),
+        "GraphPathsResponse": (
+            "projection_id",
+            "projection_digest",
+            "rag_release_id",
+            "source_entity_id",
+            "target_entity_id",
+            "paths",
+            "incomplete",
+        ),
+        "GraphRecommendationRequest": (
+            "anchor_entity_id",
+            "path",
+            "required_entity_ids",
+            "release_year_min",
+            "release_year_max",
+            "data_tiers",
+            "preference",
+            "limit",
+            "excluded_movie_entity_ids",
+        ),
+        "PublicGraphRecommendationContributor": (
+            "entity",
+            "anchor_edge_id",
+            "candidate_edge_id",
+        ),
+        "PublicGraphRecommendationReason": (
+            "component",
+            "contributors",
+            "additional_shared_count",
+        ),
+        "GraphRecommendationItem": (
+            "entity",
+            "graph_score",
+            "reasons",
+            "semantic_distance",
+        ),
+        "GraphRecommendationResponse": (
+            "projection_id",
+            "projection_digest",
+            "rag_release_id",
+            "anchor_entity_id",
+            "items",
+        ),
+    }
+
+    for name, expected in expected_fields.items():
+        model = _task7_type(kg_query_module, name)
+        assert tuple(item.name for item in fields(model)) == expected
+        assert model.__dataclass_params__.frozen is True
+        assert tuple(model.__slots__) == expected
+
+    paths_fields = {
+        item.name: item for item in fields(_task7_type(kg_query_module, "GraphPathsRequest"))
+    }
+    assert paths_fields["max_depth"].default == 3
+    assert paths_fields["max_paths"].default == 20
+    recommendation_fields = {
+        item.name: item
+        for item in fields(_task7_type(kg_query_module, "GraphRecommendationRequest"))
+    }
+    assert recommendation_fields["path"].default is None
+    assert recommendation_fields["required_entity_ids"].default == ()
+    assert recommendation_fields["release_year_min"].default is None
+    assert recommendation_fields["release_year_max"].default is None
+    assert recommendation_fields["data_tiers"].default == ()
+    assert recommendation_fields["preference"].default == ""
+    assert recommendation_fields["limit"].default == 8
+    assert recommendation_fields["excluded_movie_entity_ids"].default == ()
+
+
+def test_recommendation_path_uses_a_separate_four_entity_internal_snapshot() -> None:
+    snapshot_type = _task7_type(kg_db_module, "GraphRecommendationPathSnapshot")
+    assert snapshot_type is not GraphPathSnapshot
+    assert snapshot_type is not _task7_type(kg_db_module, "GraphShortestPathSnapshot")
+    assert tuple(item.name for item in fields(snapshot_type)) == ("entities", "edges")
+    assert snapshot_type.__dataclass_params__.frozen is True
+    assert tuple(snapshot_type.__slots__) == ("entities", "edges")
+    entities, edges = _task7_path_chain(3)
+    mutable_entities = list(entities)
+    mutable_edges = list(edges)
+
+    snapshot = snapshot_type(
+        cast(tuple[GraphEntitySnapshot, ...], mutable_entities),
+        cast(tuple[GraphEdgeRecord, ...], mutable_edges),
+    )
+    mutable_entities.clear()
+    mutable_edges.clear()
+
+    assert snapshot.entities == entities
+    assert snapshot.edges == edges
+    assert len(snapshot.entities) == 4
+    assert len(snapshot.edges) == 3
+
+
+def test_task7_requests_are_frozen_redacted_and_copy_nested_collections() -> None:
+    required = [PERSON_ID, GENRE_ID]
+    tiers = ["S", "A"]
+    excluded = [OTHER_MOVIE_ID]
+    path_entities = [MOVIE_ID, PERSON_ID]
+    path = GraphPathSelection(cast(tuple[str, ...], path_entities), (SHA_B,))
+    paths_request = _task7_paths_request()
+    recommendation_request = _task7_recommendation_request(
+        path=path,
+        required_entity_ids=cast(tuple[str, ...], required),
+        data_tiers=cast(tuple[str, ...], tiers),
+        excluded_movie_entity_ids=cast(tuple[str, ...], excluded),
+        preference="LEAK_SENTINEL postgresql://admin:secret@host/db gs://private/object",
+    )
+    required.append(OTHER_PERSON_ID)
+    tiers.append("B")
+    excluded.append(TASK7_PATH_MOVIE_ID)
+    path_entities.append(OTHER_MOVIE_ID)
+
+    assert recommendation_request.required_entity_ids == (PERSON_ID, GENRE_ID)
+    assert recommendation_request.data_tiers == ("S", "A")
+    assert recommendation_request.excluded_movie_entity_ids == (OTHER_MOVIE_ID,)
+    assert recommendation_request.path.entity_ids == (MOVIE_ID, PERSON_ID)
+    for request in (paths_request, recommendation_request):
+        rendered = repr(request)
+        assert len(rendered) <= 80
+        assert "LEAK_SENTINEL" not in rendered
+        assert "postgresql" not in rendered
+        assert "gs://" not in rendered
+    with pytest.raises(FrozenInstanceError):
+        paths_request.max_paths = 7  # type: ignore[attr-defined,misc]
+    with pytest.raises(FrozenInstanceError):
+        recommendation_request.limit = 7  # type: ignore[attr-defined,misc]
+
+
+def test_task7_request_reprs_do_not_touch_hostile_values() -> None:
+    class Hostile:
+        touches = 0
+
+        def __repr__(self) -> str:
+            type(self).touches += 1
+            raise RuntimeError("LEAK_SENTINEL postgresql://admin:secret@host/db")
+
+    hostile = Hostile()
+    requests = (
+        _task7_paths_request(source_entity_id=hostile),
+        _task7_recommendation_request(
+            preference=hostile,
+            required_entity_ids=cast(tuple[str, ...], (hostile,)),
+        ),
+    )
+    for request in requests:
+        assert len(repr(request)) <= 80
+    assert Hostile.touches == 0
+
+
+def test_task7_public_responses_are_redacted_frozen_and_deeply_copy_nested_sequences() -> None:
+    anchor, person = _task7_path_chain(1)[0]
+    edge = _task7_edge(anchor, person, "DIRECTED_BY")
+    candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+    candidate_edge = _task7_edge(candidate, person, "DIRECTED_BY")
+    public_anchor = _task7_public_entity(anchor)
+    public_person = _task7_public_entity(person)
+    public_candidate = _task7_public_entity(candidate)
+    public_edge = _task7_public_edge(edge)
+
+    path_entities = [public_anchor, public_person]
+    path_edges = [public_edge]
+    public_path = _task7_type(kg_query_module, "PublicGraphPath")(
+        cast(tuple[PublicGraphEntity, ...], path_entities),
+        cast(tuple[PublicGraphEdge, ...], path_edges),
+    )
+    path_values = [public_path]
+    paths_response = _task7_type(kg_query_module, "GraphPathsResponse")(
+        BINDING.projection_id,
+        BINDING.projection_digest,
+        BINDING.rag_release_id,
+        MOVIE_ID,
+        PERSON_ID,
+        cast(tuple[object, ...], path_values),
+        False,
+    )
+
+    contributor = _task7_type(kg_query_module, "PublicGraphRecommendationContributor")(
+        public_person,
+        edge.edge_id,
+        candidate_edge.edge_id,
+    )
+    contributors = [contributor]
+    reason = _task7_type(kg_query_module, "PublicGraphRecommendationReason")(
+        "shared_director",
+        cast(tuple[object, ...], contributors),
+        0,
+    )
+    reasons = [reason]
+    item = _task7_type(kg_query_module, "GraphRecommendationItem")(
+        public_candidate,
+        5,
+        cast(tuple[object, ...], reasons),
+        None,
+    )
+    items = [item]
+    recommendation_response = _task7_type(kg_query_module, "GraphRecommendationResponse")(
+        BINDING.projection_id,
+        BINDING.projection_digest,
+        BINDING.rag_release_id,
+        MOVIE_ID,
+        cast(tuple[object, ...], items),
+    )
+
+    path_entities.clear()
+    path_edges.clear()
+    path_values.clear()
+    contributors.clear()
+    reasons.clear()
+    items.clear()
+
+    assert paths_response.paths == (public_path,)
+    assert paths_response.paths[0].entities == (public_anchor, public_person)
+    assert paths_response.paths[0].edges == (public_edge,)
+    assert recommendation_response.items == (item,)
+    assert recommendation_response.items[0].reasons == (reason,)
+    assert recommendation_response.items[0].reasons[0].contributors == (contributor,)
+    for response in (paths_response, recommendation_response):
+        assert not hasattr(response, "__dict__")
+        rendered = repr(response)
+        assert len(rendered) <= 80
+        assert MOVIE_ID not in rendered
+        assert "醉拳" not in rendered
+        with pytest.raises(FrozenInstanceError):
+            response.projection_id = "v1.2-forged"  # type: ignore[attr-defined,misc]
+
+    first = paths_response.to_dict()
+    cast(list[object], first["paths"]).clear()
+    assert len(paths_response.paths) == 1
+    assert len(paths_response.to_dict()["paths"]) == 1
+
+
+@pytest.mark.parametrize("response_name", ["GraphPathsResponse", "GraphRecommendationResponse"])
+def test_task7_public_responses_reject_hostile_or_cross_bound_bindings(
+    response_name: str,
+) -> None:
+    class HostileString(str):
+        equality_touches = 0
+        repr_touches = 0
+
+        def __eq__(self, other: object) -> bool:
+            type(self).equality_touches += 1
+            return super().__eq__(other)
+
+        __hash__ = str.__hash__
+
+        def __repr__(self) -> str:
+            type(self).repr_touches += 1
+            raise RuntimeError("LEAK_SENTINEL postgresql://admin:secret@host/db")
+
+    hostile = HostileString(BINDING.projection_id)
+    response_type = _task7_type(kg_query_module, response_name)
+    tail: tuple[object, ...]
+    if response_name == "GraphPathsResponse":
+        tail = (MOVIE_ID, PERSON_ID, (), False)
+    else:
+        tail = (MOVIE_ID, ())
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        response_type(
+            cast(str, hostile),
+            BINDING.projection_digest,
+            BINDING.rag_release_id,
+            *tail,
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert HostileString.equality_touches == 0
+    assert HostileString.repr_touches == 0
+
+    anchor, person = _task7_path_chain(1)[0]
+    public_path = _task7_type(kg_query_module, "PublicGraphPath")(
+        (_task7_public_entity(anchor), _task7_public_entity(person)),
+        (_task7_public_edge(_task7_edge(anchor, person, "DIRECTED_BY")),),
+    )
+    if response_name == "GraphPathsResponse":
+        foreign_tail: tuple[object, ...] = (MOVIE_ID, PERSON_ID, (public_path,), False)
+    else:
+        candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+        contributor = _task7_type(kg_query_module, "PublicGraphRecommendationContributor")(
+            _task7_public_entity(person),
+            _task7_edge(anchor, person, "DIRECTED_BY").edge_id,
+            _task7_edge(candidate, person, "DIRECTED_BY").edge_id,
+        )
+        reason = _task7_type(kg_query_module, "PublicGraphRecommendationReason")(
+            "shared_director", (contributor,), 0
+        )
+        item = _task7_type(kg_query_module, "GraphRecommendationItem")(
+            _task7_public_entity(candidate), 5, (reason,), None
+        )
+        foreign_tail = (MOVIE_ID, (item,))
+    with pytest.raises(GraphQueryUnavailableError):
+        response_type("v1.2-foreign", SHA_C, "foreign-release", *foreign_tail)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_entity_id": None},
+        {"source_entity_id": b"movie:source"},
+        {"source_entity_id": _Task7String(MOVIE_ID)},
+        {"source_entity_id": "movie:"},
+        {"target_entity_id": "person-name:"},
+        {"target_entity_id": MOVIE_ID},
+        {"max_depth": 0},
+        {"max_depth": 4},
+        {"max_depth": True},
+        {"max_depth": 1.0},
+        {"max_depth": _Task7Int(1)},
+        {"max_paths": 0},
+        {"max_paths": 21},
+        {"max_paths": False},
+        {"max_paths": 2.0},
+        {"max_paths": _Task7Int(1)},
+    ],
+)
+def test_invalid_task7_path_requests_fail_before_repository(overrides: dict[str, object]) -> None:
+    repository = FakeGraphRepository()
+
+    with pytest.raises(GraphQueryValidationError):
+        request = _task7_paths_request(**overrides)
+        _task7_call(_task7_service(repository), "paths", request)
+
+    assert repository.calls == []
+
+
+def test_task7_paths_rejects_non_request_before_repository() -> None:
+    repository = FakeGraphRepository()
+    with pytest.raises(GraphQueryValidationError):
+        _task7_call(_task7_service(repository), "paths", object())
+    assert repository.calls == []
+
+
+@pytest.mark.parametrize("edge_count", [1, 2, 3])
+def test_paths_return_full_validated_public_payloads_for_one_to_three_edges(
+    edge_count: int,
+) -> None:
+    entities, edges = _task7_path_chain(edge_count)
+    path = _task7_shortest_path(entities, edges)
+    repository = FakeGraphRepository(shortest_paths_result=_task7_shortest_paths_result((path,)))
+
+    response = _task7_call(
+        _task7_service(repository),
+        "paths",
+        _task7_paths_request(
+            target_entity_id=entities[-1].record.entity_id,
+            max_depth=edge_count,
+        ),
+    )
+
+    assert response.source_entity_id == MOVIE_ID
+    assert response.target_entity_id == entities[-1].record.entity_id
+    assert response.incomplete is False
+    assert len(response.paths) == 1
+    public_path = response.paths[0]
+    assert [item.entity_id for item in public_path.entities] == [
+        item.record.entity_id for item in entities
+    ]
+    assert [item.edge_id for item in public_path.edges] == [item.edge_id for item in edges]
+    assert all(item.projection_id == BINDING.projection_id for item in public_path.entities)
+    assert all(item.projection_digest == BINDING.projection_digest for item in public_path.edges)
+    assert response.to_dict()["paths"][0]["entities"][0]["canonical_label"] == "醉拳"
+    name, args, kwargs = repository.calls[-1]
+    assert name == "shortest_paths"
+    assert args == (BINDING, MOVIE_ID, entities[-1].record.entity_id)
+    assert kwargs == {"max_depth": edge_count, "max_paths": 20}
+
+
+def test_paths_to_dict_is_the_complete_json_safe_ui_contract() -> None:
+    entities, edges = _task7_path_chain(1)
+    path = _task7_shortest_path(entities, edges)
+    repository = FakeGraphRepository(shortest_paths_result=_task7_shortest_paths_result((path,)))
+    movie_id = MOVIE_ID.removeprefix("movie:")
+    posters = FakePosterRepository({movie_id: _asset(movie_id)})
+
+    response = _task7_call(
+        _task7_service(repository, posters=posters),
+        "paths",
+        _task7_paths_request(target_entity_id=PERSON_ID, max_depth=1, max_paths=1),
+    )
+
+    expected = {
+        "projection_id": BINDING.projection_id,
+        "projection_digest": BINDING.projection_digest,
+        "rag_release_id": BINDING.rag_release_id,
+        "source_entity_id": MOVIE_ID,
+        "target_entity_id": PERSON_ID,
+        "paths": [
+            {
+                "entities": [
+                    _expected_public_entity_dict(
+                        entities[0], poster_url=f"/api/posters/{movie_id}"
+                    ),
+                    _expected_public_entity_dict(entities[1]),
+                ],
+                "edges": [_expected_public_edge_dict(edges[0])],
+            }
+        ],
+        "incomplete": False,
+    }
+    serialized = response.to_dict()
+
+    assert serialized == expected
+    assert json.loads(json.dumps(serialized, ensure_ascii=False)) == expected
+    serialized_path = cast(dict[str, object], cast(list[object], serialized["paths"])[0])
+    serialized_movie = cast(dict[str, object], cast(list[object], serialized_path["entities"])[0])
+    cast(dict[str, object], serialized_movie["movie_payload"])["chinese_title"] = "forged"
+    cast(list[object], serialized_movie["aliases"]).clear()
+    serialized_path["entities"] = []
+    assert response.to_dict() == expected
+
+
+def test_paths_support_reverse_traversal_without_reversing_canonical_edge_evidence() -> None:
+    movie, person = _task7_path_chain(1)[0]
+    edge = _task7_edge(movie, person, "DIRECTED_BY")
+    path = _task7_shortest_path((person, movie), (edge,))
+    repository = FakeGraphRepository(shortest_paths_result=_task7_shortest_paths_result((path,)))
+
+    response = _task7_call(
+        _task7_service(repository),
+        "paths",
+        _task7_paths_request(
+            source_entity_id=person.record.entity_id,
+            target_entity_id=movie.record.entity_id,
+            max_depth=1,
+        ),
+    )
+
+    returned = response.paths[0]
+    assert [entity.entity_id for entity in returned.entities] == [PERSON_ID, MOVIE_ID]
+    assert returned.edges[0].subject_entity_id == MOVIE_ID
+    assert returned.edges[0].object_entity_id == PERSON_ID
+
+
+@pytest.mark.parametrize(
+    ("source_exists", "target_exists"), [(False, True), (True, False), (False, False)]
+)
+def test_paths_distinguish_missing_bound_endpoints_from_no_path(
+    source_exists: bool, target_exists: bool
+) -> None:
+    repository = FakeGraphRepository(
+        shortest_paths_result=_task7_shortest_paths_result(
+            source_exists=source_exists, target_exists=target_exists
+        )
+    )
+
+    with pytest.raises(GraphQueryNotFoundError) as captured:
+        _task7_call(_task7_service(repository), "paths", _task7_paths_request())
+
+    assert str(captured.value) == "graph entity was not found"
+    assert captured.value.__cause__ is None
+
+
+def test_paths_return_bounded_empty_no_path_state() -> None:
+    repository = FakeGraphRepository(shortest_paths_result=_task7_shortest_paths_result())
+
+    response = _task7_call(_task7_service(repository), "paths", _task7_paths_request())
+
+    assert response.paths == ()
+    assert response.incomplete is False
+    assert response.to_dict()["paths"] == []
+
+
+def test_paths_preserve_deterministic_edge_sequence_order_and_incomplete_flag() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+    people = tuple(_task7_related_entity(label) for label in ("袁和平", "黃炳耀"))
+    paths = tuple(
+        _task7_shortest_path(
+            (anchor, person, candidate),
+            (
+                _task7_edge(
+                    anchor,
+                    person,
+                    "DIRECTED_BY" if person.record.canonical_label == "袁和平" else "WRITTEN_BY",
+                ),
+                _task7_edge(
+                    candidate,
+                    person,
+                    "DIRECTED_BY" if person.record.canonical_label == "袁和平" else "WRITTEN_BY",
+                ),
+            ),
+        )
+        for person in people
+    )
+    ordered = tuple(sorted(paths, key=lambda item: tuple(edge.edge_id for edge in item.edges)))
+    repository = FakeGraphRepository(
+        shortest_paths_result=_task7_shortest_paths_result(ordered[:1], incomplete=True)
+    )
+
+    response = _task7_call(
+        _task7_service(repository),
+        "paths",
+        _task7_paths_request(target_entity_id=TASK7_CANDIDATE_ID, max_depth=2, max_paths=1),
+    )
+
+    assert response.incomplete is True
+    assert len(response.paths) == 1
+    assert tuple(edge.edge_id for edge in response.paths[0].edges) == tuple(
+        edge.edge_id for edge in ordered[0].edges
+    )
+
+
+def test_paths_reject_a_non_global_path_with_the_same_requested_endpoints() -> None:
+    source = _task7_movie_entity(
+        MOVIE_ID,
+        "醉拳",
+        release_date="1978-10-05",
+        director="袁和平、黃炳耀",
+    )
+    bridge = _task7_related_entity("袁和平")
+    target = _task7_related_entity("黃炳耀")
+    middle = _task7_movie_entity(
+        TASK7_CANDIDATE_ID,
+        "候選電影",
+        director="袁和平、黃炳耀",
+    )
+    direct = _task7_shortest_path(
+        (source, target),
+        (_task7_edge(source, target, "DIRECTED_BY"),),
+    )
+    longer = _task7_shortest_path(
+        (source, bridge, middle, target),
+        (
+            _task7_edge(source, bridge, "DIRECTED_BY"),
+            _task7_edge(middle, bridge, "DIRECTED_BY"),
+            _task7_edge(middle, target, "DIRECTED_BY"),
+        ),
+    )
+    result = _task7_shortest_paths_result((direct,))
+    object.__setattr__(result, "paths", (direct, longer))
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(target_entity_id=target.record.entity_id),
+        )
+
+
+def test_paths_reject_reversed_equal_depth_edge_sequence_order() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+    people = (_task7_related_entity("袁和平"), _task7_related_entity("黃炳耀"))
+    paths = tuple(
+        _task7_shortest_path(
+            (anchor, person, candidate),
+            (
+                _task7_edge(
+                    anchor,
+                    person,
+                    "DIRECTED_BY" if person.record.entity_id == PERSON_ID else "WRITTEN_BY",
+                ),
+                _task7_edge(
+                    candidate,
+                    person,
+                    "DIRECTED_BY" if person.record.entity_id == PERSON_ID else "WRITTEN_BY",
+                ),
+            ),
+        )
+        for person in people
+    )
+    ordered = tuple(sorted(paths, key=lambda path: tuple(edge.edge_id for edge in path.edges)))
+    result = _task7_shortest_paths_result(ordered)
+    object.__setattr__(result, "paths", tuple(reversed(ordered)))
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(target_entity_id=TASK7_CANDIDATE_ID, max_depth=2),
+        )
+
+
+def test_paths_reject_a_duplicate_provider_path() -> None:
+    entities, edges = _task7_path_chain(2)
+    path = _task7_shortest_path(entities, edges)
+    result = _task7_shortest_paths_result((path,))
+    object.__setattr__(result, "paths", (path, path))
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(target_entity_id=TASK7_CANDIDATE_ID, max_depth=2),
+        )
+
+
+def test_paths_reject_an_endpoint_missing_sentinel_combined_with_a_path() -> None:
+    entities, edges = _task7_path_chain(1)
+    path = _task7_shortest_path(entities, edges)
+    result = _task7_shortest_paths_result((path,))
+    object.__setattr__(result, "source_exists", False)
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(target_entity_id=PERSON_ID, max_depth=1),
+        )
+
+
+def test_paths_reject_more_provider_paths_than_the_request_limit() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    candidate = _task7_movie_entity(TASK7_CANDIDATE_ID, "候選電影")
+    people = (_task7_related_entity("袁和平"), _task7_related_entity("黃炳耀"))
+    paths = tuple(
+        _task7_shortest_path(
+            (anchor, person, candidate),
+            (
+                _task7_edge(
+                    anchor,
+                    person,
+                    "DIRECTED_BY" if person.record.entity_id == PERSON_ID else "WRITTEN_BY",
+                ),
+                _task7_edge(
+                    candidate,
+                    person,
+                    "DIRECTED_BY" if person.record.entity_id == PERSON_ID else "WRITTEN_BY",
+                ),
+            ),
+        )
+        for person in people
+    )
+    ordered = tuple(sorted(paths, key=lambda path: tuple(edge.edge_id for edge in path.edges)))
+    result = _task7_shortest_paths_result((ordered[0],), incomplete=True)
+    object.__setattr__(result, "paths", ordered)
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(
+                target_entity_id=TASK7_CANDIDATE_ID,
+                max_depth=2,
+                max_paths=1,
+            ),
+        )
+
+
+def test_paths_reject_incomplete_true_with_no_returned_path() -> None:
+    result = _task7_shortest_paths_result()
+    object.__setattr__(result, "incomplete", True)
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(_task7_service(repository), "paths", _task7_paths_request())
+
+
+def test_paths_reject_an_underfilled_incomplete_provider_result() -> None:
+    entities, edges = _task7_path_chain(2)
+    path = _task7_shortest_path(entities, edges)
+    result = _task7_shortest_paths_result((path,), incomplete=True)
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(
+                target_entity_id=TASK7_CANDIDATE_ID,
+                max_depth=2,
+                max_paths=2,
+            ),
+        )
+
+
+@pytest.mark.parametrize("defect", ["cycle", "discontinuity", "fourth_edge", "foreign_release"])
+def test_paths_reject_one_canonical_provider_path_defect_at_a_time(defect: str) -> None:
+    if defect == "cycle":
+        source = _task7_movie_entity(
+            MOVIE_ID,
+            "醉拳",
+            release_date="1978-10-05",
+            director="袁和平、黃炳耀",
+            screenwriter="袁和平",
+        )
+        bridge = _task7_related_entity("袁和平")
+        target = _task7_related_entity("黃炳耀")
+        path = _task7_shortest_path(*_task7_path_chain(3))
+        result = _task7_shortest_paths_result((path,))
+        object.__setattr__(path, "entities", (source, bridge, source, target))
+        object.__setattr__(
+            path,
+            "edges",
+            (
+                _task7_edge(source, bridge, "DIRECTED_BY"),
+                _task7_edge(source, bridge, "WRITTEN_BY"),
+                _task7_edge(source, target, "DIRECTED_BY"),
+            ),
+        )
+        target_id = target.record.entity_id
+    else:
+        entities, edges = _task7_path_chain(3)
+        path = _task7_shortest_path(entities, edges)
+        result = _task7_shortest_paths_result((path,))
+        target_id = entities[-1].record.entity_id
+        if defect == "discontinuity":
+            object.__setattr__(path, "edges", (edges[0], edges[2], edges[1]))
+        elif defect == "fourth_edge":
+            extra_movie = _task7_movie_entity(TASK7_PATH_MOVIE_ID, "第四跳電影")
+            object.__setattr__(path, "entities", (*entities, extra_movie))
+            object.__setattr__(
+                path,
+                "edges",
+                (*edges, _task7_edge(extra_movie, entities[-1], "HAS_GENRE")),
+            )
+            target_id = extra_movie.record.entity_id
+        else:
+            object.__setattr__(entities[1], "rag_release_id", "foreign-release")
+    repository = FakeGraphRepository(shortest_paths_result=result)
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository),
+            "paths",
+            _task7_paths_request(target_entity_id=target_id),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "layer"),
+    [
+        ("paths", "result"),
+        ("paths", "path"),
+        ("recommendations", "result"),
+        ("recommendations", "row"),
+        ("recommendations", "reason"),
+        ("recommendations", "contributor"),
+    ],
+)
+def test_task7_service_rejects_internal_dataclass_subclasses(
+    endpoint: str,
+    layer: str,
+) -> None:
+    if endpoint == "paths":
+        entities, edges = _task7_path_chain(1)
+        path = _task7_shortest_path(entities, edges)
+        result = _task7_shortest_paths_result((path,))
+        if layer == "result":
+            result_type = _task7_type(kg_db_module, "GraphShortestPathsResult")
+            result = type("GraphShortestPathsResultSubclass", (result_type,), {})(
+                True, True, (path,), False
+            )
+        else:
+            path_type = _task7_type(kg_db_module, "GraphShortestPathSnapshot")
+            path_subclass = type("GraphShortestPathSnapshotSubclass", (path_type,), {})(
+                tuple(entities), tuple(edges)
+            )
+            object.__setattr__(result, "paths", (path_subclass,))
+        repository = FakeGraphRepository(shortest_paths_result=result)
+        request = _task7_paths_request(target_entity_id=PERSON_ID, max_depth=1)
+    else:
+        result, anchor, _ = _task7_full_recommendation_result()
+        row = result.items[0]
+        if layer == "result":
+            result_type = _task7_type(kg_db_module, "GraphRecommendationResult")
+            result = type("GraphRecommendationResultSubclass", (result_type,), {})((row,))
+        elif layer == "row":
+            row_type = _task7_type(kg_db_module, "GraphRecommendationRow")
+            row_subclass = type("GraphRecommendationRowSubclass", (row_type,), {})(
+                row.candidate,
+                row.graph_score,
+                row.reasons,
+                row.semantic_distance,
+            )
+            object.__setattr__(result, "items", (row_subclass,))
+        elif layer == "reason":
+            reason = row.reasons[0]
+            reason_type = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")
+            reason_subclass = type("GraphRecommendationReasonSnapshotSubclass", (reason_type,), {})(
+                reason.component,
+                reason.contributors,
+                reason.total_shared_count,
+                reason.ordered_shared_entities,
+            )
+            object.__setattr__(row, "reasons", (reason_subclass, *row.reasons[1:]))
+        else:
+            reason = row.reasons[0]
+            contributor = reason.contributors[0]
+            contributor_type = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")
+            contributor_subclass = type(
+                "GraphRecommendationContributorSnapshotSubclass", (contributor_type,), {}
+            )(
+                contributor.shared_entity,
+                contributor.anchor_edge,
+                contributor.candidate_edge,
+            )
+            object.__setattr__(
+                reason,
+                "contributors",
+                (contributor_subclass, *reason.contributors[1:]),
+            )
+        repository = FakeGraphRepository(
+            recommendation_result=result,
+            entities_by_id={MOVIE_ID: anchor},
+        )
+        request = _task7_recommendation_request()
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(_task7_service(repository), endpoint, request)
+
+
+@pytest.mark.parametrize("endpoint", ["paths", "recommendations"])
+def test_task7_service_rejects_structural_result_lookalikes(endpoint: str) -> None:
+    class StructuralLookalike:
+        pass
+
+    lookalike = StructuralLookalike()
+    if endpoint == "paths":
+        object.__setattr__(lookalike, "source_exists", True)
+        object.__setattr__(lookalike, "target_exists", True)
+        object.__setattr__(lookalike, "paths", ())
+        object.__setattr__(lookalike, "incomplete", False)
+        repository = FakeGraphRepository(shortest_paths_result=lookalike)
+        request = _task7_paths_request()
+    else:
+        object.__setattr__(lookalike, "items", ())
+        anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+        repository = FakeGraphRepository(
+            recommendation_result=lookalike,
+            entities_by_id={MOVIE_ID: anchor},
+        )
+        request = _task7_recommendation_request()
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(_task7_service(repository), endpoint, request)
+
+
+@pytest.mark.parametrize("endpoint", ["paths", "recommendations"])
+@pytest.mark.parametrize("collection_kind", ["list", "hostile"])
+def test_task7_service_requires_exact_provider_tuples_without_touching_hostile_collections(
+    endpoint: str,
+    collection_kind: str,
+) -> None:
+    class HostileSequence(Sequence[object]):
+        touches = 0
+
+        @overload
+        def __getitem__(self, _index: int) -> object: ...
+
+        @overload
+        def __getitem__(self, _index: slice) -> Sequence[object]: ...
+
+        def __getitem__(self, _index: int | slice) -> object:
+            type(self).touches += 1
+            raise AssertionError("HOSTILE_PROVIDER_COLLECTION_TOUCHED")
+
+        def __len__(self) -> int:
+            type(self).touches += 1
+            raise AssertionError("HOSTILE_PROVIDER_COLLECTION_TOUCHED")
+
+        def __iter__(self) -> Iterator[object]:
+            type(self).touches += 1
+            raise AssertionError("HOSTILE_PROVIDER_COLLECTION_TOUCHED")
+
+    replacement: object = [] if collection_kind == "list" else HostileSequence()
+    if endpoint == "paths":
+        result = _task7_shortest_paths_result()
+        object.__setattr__(result, "paths", replacement)
+        repository = FakeGraphRepository(shortest_paths_result=result)
+        request = _task7_paths_request()
+    else:
+        result = _task7_empty_recommendation_result()
+        object.__setattr__(result, "items", replacement)
+        anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+        repository = FakeGraphRepository(
+            recommendation_result=result,
+            entities_by_id={MOVIE_ID: anchor},
+        )
+        request = _task7_recommendation_request()
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(_task7_service(repository), endpoint, request)
+    assert HostileSequence.touches == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"anchor_entity_id": PERSON_ID},
+        {"anchor_entity_id": "movie:"},
+        {"anchor_entity_id": None},
+        {"anchor_entity_id": _Task7String(MOVIE_ID)},
+        {"required_entity_ids": "person-name:x"},
+        {"required_entity_ids": (PERSON_ID, PERSON_ID)},
+        {"required_entity_ids": (MOVIE_ID,)},
+        {"required_entity_ids": tuple(f"genre:g{index}" for index in range(9))},
+        {"required_entity_ids": (True,)},
+        {"required_entity_ids": (_Task7String(PERSON_ID),)},
+        {"release_year_min": 1887},
+        {"release_year_max": 2101},
+        {"release_year_min": True},
+        {"release_year_max": 2000.0},
+        {"release_year_min": _Task7Int(1970)},
+        {"release_year_min": 2001, "release_year_max": 2000},
+        {"data_tiers": "S"},
+        {"data_tiers": ("S", "S")},
+        {"data_tiers": ("S", "C")},
+        {"data_tiers": (_Task7String("S"),)},
+        {"preference": None},
+        {"preference": "x" * 501},
+        {"preference": "\ud800"},
+        {"preference": _Task7String("動作")},
+        {"limit": 0},
+        {"limit": 9},
+        {"limit": True},
+        {"limit": _Task7Int(1)},
+        {"excluded_movie_entity_ids": OTHER_MOVIE_ID},
+        {"excluded_movie_entity_ids": (PERSON_ID,)},
+        {"excluded_movie_entity_ids": (OTHER_MOVIE_ID, OTHER_MOVIE_ID)},
+        {"excluded_movie_entity_ids": (_Task7String(OTHER_MOVIE_ID),)},
+        {
+            "excluded_movie_entity_ids": tuple(
+                f"movie:task7_excluded_{index}" for index in range(33)
+            )
+        },
+        {"path": object()},
+        {"path": GraphPathSelection((), ())},
+        {"path": GraphPathSelection((MOVIE_ID,), (SHA_B,))},
+        {"path": GraphPathSelection((MOVIE_ID, PERSON_ID, MOVIE_ID), (SHA_B, SHA_C))},
+        {"path": GraphPathSelection((MOVIE_ID, PERSON_ID, OTHER_MOVIE_ID), (SHA_B, SHA_B))},
+        {
+            "path": GraphPathSelection(
+                (MOVIE_ID, PERSON_ID, OTHER_MOVIE_ID, GENRE_ID, TASK7_PATH_MOVIE_ID),
+                (SHA_A, SHA_B, SHA_C, "d" * 64),
+            )
+        },
+        {"path": GraphPathSelection((OTHER_MOVIE_ID,), ())},
+    ],
+)
+def test_invalid_task7_recommendation_requests_fail_before_repository_or_embedding(
+    overrides: dict[str, object],
+) -> None:
+    repository = FakeGraphRepository()
+    embedder = FakeQueryEmbeddingClient()
+
+    with pytest.raises(GraphQueryValidationError):
+        request = _task7_recommendation_request(**overrides)
+        _task7_call(
+            _task7_service(repository, embedding_client=embedder),
+            "recommendations",
+            request,
+        )
+
+    assert repository.calls == []
+    assert embedder.calls == []
+
+
+def test_recommendations_reject_non_request_before_repository_or_embedding() -> None:
+    repository = FakeGraphRepository()
+    embedder = FakeQueryEmbeddingClient()
+    with pytest.raises(GraphQueryValidationError):
+        _task7_call(
+            _task7_service(repository, embedding_client=embedder),
+            "recommendations",
+            object(),
+        )
+    assert repository.calls == []
+    assert embedder.calls == []
+
+
+def test_recommendations_report_missing_anchor_as_bounded_not_found() -> None:
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: None},
+    )
+
+    with pytest.raises(GraphQueryNotFoundError) as captured:
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(),
+        )
+
+    assert str(captured.value) == "graph entity was not found"
+    assert captured.value.__cause__ is None
+    assert [call[0] for call in repository.calls] == ["get_entity"]
+
+
+def test_blank_preference_succeeds_without_an_embedder_and_passes_none_to_graph_query() -> None:
+    result, anchor, _ = _task7_full_recommendation_result()
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    response = _task7_call(
+        _task7_service(repository),
+        "recommendations",
+        _task7_recommendation_request(preference=" \t\n "),
+    )
+
+    assert len(response.items) == 1
+    name, args, kwargs = repository.calls[-1]
+    assert name == "recommend_movies"
+    assert args == (BINDING, MOVIE_ID)
+    assert kwargs["semantic_embedding"] is None
+    assert "preference" not in kwargs
+
+
+def test_nonblank_preference_without_an_embedder_fails_redacted_before_recommend_movies() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(entities_by_id={MOVIE_ID: anchor})
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(preference="動作"),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+    assert [call[0] for call in repository.calls] == ["get_entity"]
+
+
+def test_nonblank_preference_is_normalized_embedded_once_and_forwarded_as_finite_tuple() -> None:
+    result, anchor, _ = _task7_full_recommendation_result(semantic_distance=0.25)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    embedder = FakeQueryEmbeddingClient(vector=[0.25] * 768)
+
+    response = _task7_call(
+        _task7_service(repository, embedding_client=embedder),
+        "recommendations",
+        _task7_recommendation_request(preference="  輕鬆的動作喜劇  "),
+    )
+
+    assert embedder.calls == ["輕鬆的動作喜劇"]
+    embedding = repository.calls[-1][2]["semantic_embedding"]
+    assert type(embedding) is tuple
+    assert len(embedding) == 768
+    assert all(type(value) is float and math.isfinite(value) for value in embedding)
+    assert response.items[0].semantic_distance == 0.25
+
+
+def test_nonblank_preference_is_nfc_normalized_before_the_single_embedding_call() -> None:
+    result, anchor, _ = _task7_full_recommendation_result(semantic_distance=0.25)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    embedder = FakeQueryEmbeddingClient()
+
+    _task7_call(
+        _task7_service(repository, embedding_client=embedder),
+        "recommendations",
+        _task7_recommendation_request(preference="  Cafe\u0301  "),
+    )
+
+    assert embedder.calls == ["Café"]
+
+
+def test_recommendation_inclusive_maximum_bounds_are_accepted_exactly() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    embedder = FakeQueryEmbeddingClient()
+    required = tuple(f"genre:g{index}" for index in range(8))
+    excluded = tuple(f"movie:task7_max_{index}" for index in range(32))
+    preference = "界" * 500
+
+    response = _task7_call(
+        _task7_service(repository, embedding_client=embedder),
+        "recommendations",
+        _task7_recommendation_request(
+            required_entity_ids=required,
+            release_year_min=1888,
+            release_year_max=2100,
+            data_tiers=("S", "A", "B"),
+            preference=preference,
+            excluded_movie_entity_ids=excluded,
+            limit=8,
+        ),
+    )
+
+    assert response.items == ()
+    assert embedder.calls == [preference]
+    kwargs = repository.calls[-1][2]
+    assert kwargs["required_entity_ids"] == required
+    assert kwargs["release_year_min"] == 1888
+    assert kwargs["release_year_max"] == 2100
+    assert kwargs["data_tiers"] == ("S", "A", "B")
+    assert kwargs["excluded_movie_entity_ids"] == tuple(sorted((MOVIE_ID, *excluded)))
+    assert len(kwargs["excluded_movie_entity_ids"]) == 33
+    assert kwargs["limit"] == 8
+
+
+def test_recommendation_service_forwards_the_exact_public_minimum_limit() -> None:
+    first, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A")
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((first,))
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    response = _task7_call(
+        _task7_service(repository),
+        "recommendations",
+        _task7_recommendation_request(limit=1),
+    )
+
+    assert [item.entity.entity_id for item in response.items] == ["movie:1985_TASK7_A"]
+    assert repository.calls[-1][2]["limit"] == 1
+
+
+def test_recommendation_service_rejects_more_final_items_than_the_public_limit() -> None:
+    first, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A")
+    second, _ = _task7_single_reason_row("movie:1985_TASK7_B", "B")
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((first, second))
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(limit=1),
+        )
+
+    assert repository.calls[-1][2]["limit"] == 1
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        [0.1] * 767,
+        [0.1] * 769,
+        [0.1] * 767 + [float("nan")],
+        [0.1] * 767 + [float("inf")],
+        [0.1] * 767 + [True],
+        [0.1] * 767 + [1],
+        "0.1," * 768,
+        object(),
+    ],
+)
+def test_invalid_embedding_results_fail_redacted_before_recommendation_query(
+    vector: object,
+) -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    embedder = FakeQueryEmbeddingClient(vector=vector)
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository, embedding_client=embedder),
+            "recommendations",
+            _task7_recommendation_request(preference="動作"),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+    assert embedder.calls == ["動作"]
+    assert [call[0] for call in repository.calls] == ["get_entity"]
+
+
+def test_embedding_provider_failure_is_redacted_without_retained_cause() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(entities_by_id={MOVIE_ID: anchor})
+    embedder = FakeQueryEmbeddingClient(
+        failure=RuntimeError("postgresql://admin:secret@host/db gs://private/object")
+    )
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository, embedding_client=embedder),
+            "recommendations",
+            _task7_recommendation_request(preference="動作"),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+    assert getattr(captured.value, "__notes__", None) is None
+
+
+@pytest.mark.parametrize(
+    "distance",
+    [float("nan"), float("inf"), -0.01, 2.01, True, 1, _Task7Int(1)],
+)
+def test_invalid_provider_semantic_distances_fail_redacted(
+    distance: object,
+) -> None:
+    result, anchor, _ = _task7_full_recommendation_result(semantic_distance=0.2)
+    object.__setattr__(result.items[0], "semantic_distance", distance)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository, embedding_client=FakeQueryEmbeddingClient()),
+            "recommendations",
+            _task7_recommendation_request(preference="動作"),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+
+
+def test_same_role_score_reason_caps_additional_counts_and_edge_pairs_are_exact() -> None:
+    result, anchor, selected = _task7_full_recommendation_result()
+    posters = FakePosterRepository(
+        {
+            TASK7_CANDIDATE_ID.removeprefix("movie:"): _asset(
+                TASK7_CANDIDATE_ID.removeprefix("movie:")
+            )
+        }
+    )
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    response = _task7_call(
+        _task7_service(repository, posters=posters),
+        "recommendations",
+        _task7_recommendation_request(),
+    )
+
+    winner = response.items[0]
+    assert winner.entity.entity_id == TASK7_CANDIDATE_ID
+    assert winner.entity.poster_url == f"/api/posters/{TASK7_CANDIDATE_ID.removeprefix('movie:')}"
+    assert winner.graph_score == 5 + 4 + 2 * 3 + 2
+    assert winner.semantic_distance is None
+    assert [reason.component for reason in winner.reasons] == [
+        "shared_director",
+        "shared_screenwriter",
+        "shared_cast",
+        "shared_genre",
+    ]
+    assert [reason.additional_shared_count for reason in winner.reasons] == [1, 1, 1, 1]
+    internal_reasons = {reason.component: reason for reason in result.items[0].reasons}
+    for reason in winner.reasons:
+        expected = selected[reason.component]
+        internal = internal_reasons[reason.component]
+        assert [item.entity.entity_id for item in reason.contributors] == [
+            item.record.entity_id for item in expected
+        ]
+        assert [item.entity.canonical_label for item in reason.contributors] == [
+            item.record.canonical_label for item in expected
+        ]
+        assert [item.anchor_edge_id for item in reason.contributors] == [
+            item.anchor_edge.edge_id for item in internal.contributors
+        ]
+        assert [item.candidate_edge_id for item in reason.contributors] == [
+            item.candidate_edge.edge_id for item in internal.contributors
+        ]
+    serialized = response.to_dict()
+    assert (
+        serialized["items"][0]["reasons"][0]["contributors"][0]["entity"]["canonical_label"]
+        == "洪金寶"
+    )
+    assert "sql" not in str(serialized).casefold()
+
+
+def test_recommendations_to_dict_is_the_complete_json_safe_ui_contract() -> None:
+    result, anchor, _ = _task7_full_recommendation_result()
+    candidate = result.items[0].candidate
+    movie_id = candidate.record.entity_id.removeprefix("movie:")
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    response = _task7_call(
+        _task7_service(
+            repository,
+            posters=FakePosterRepository({movie_id: _asset(movie_id)}),
+        ),
+        "recommendations",
+        _task7_recommendation_request(limit=1),
+    )
+
+    expected_reasons: list[dict[str, object]] = []
+    for reason in result.items[0].reasons:
+        expected_reasons.append(
+            {
+                "component": reason.component,
+                "contributors": [
+                    {
+                        "entity": _expected_public_entity_dict(contributor.shared_entity),
+                        "anchor_edge_id": contributor.anchor_edge.edge_id,
+                        "candidate_edge_id": contributor.candidate_edge.edge_id,
+                    }
+                    for contributor in reason.contributors
+                ],
+                "additional_shared_count": reason.total_shared_count - len(reason.contributors),
+            }
+        )
+    expected = {
+        "projection_id": BINDING.projection_id,
+        "projection_digest": BINDING.projection_digest,
+        "rag_release_id": BINDING.rag_release_id,
+        "anchor_entity_id": MOVIE_ID,
+        "items": [
+            {
+                "entity": _expected_public_entity_dict(
+                    candidate, poster_url=f"/api/posters/{movie_id}"
+                ),
+                "graph_score": 17,
+                "reasons": expected_reasons,
+                "semantic_distance": None,
+            }
+        ],
+    }
+    serialized = response.to_dict()
+
+    assert serialized == expected
+    assert "total_shared_count" not in str(serialized)
+    assert json.loads(json.dumps(serialized, ensure_ascii=False)) == expected
+    serialized_item = cast(dict[str, object], cast(list[object], serialized["items"])[0])
+    serialized_reason = cast(dict[str, object], cast(list[object], serialized_item["reasons"])[0])
+    serialized_contributor = cast(
+        dict[str, object], cast(list[object], serialized_reason["contributors"])[0]
+    )
+    cast(dict[str, object], serialized_contributor["entity"])["canonical_label"] = "forged"
+    serialized_item["reasons"] = []
+    assert response.to_dict() == expected
+
+
+def test_recommendation_filters_and_verified_path_are_forwarded_without_implicit_path_filters() -> (
+    None
+):
+    entities, edges = _task7_path_chain(3)
+    anchor, _person, _path_movie, path_genre = entities
+    required_filter = genre_entity_id("犯罪")
+    required_ids = (required_filter, OTHER_PERSON_ID)
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: anchor},
+        recommendation_path_snapshot=_task7_recommendation_path(entities, edges),
+    )
+    path = GraphPathSelection(
+        tuple(entity.record.entity_id for entity in entities),
+        tuple(edge.edge_id for edge in edges),
+    )
+
+    response = _task7_call(
+        _task7_service(repository),
+        "recommendations",
+        _task7_recommendation_request(
+            path=path,
+            required_entity_ids=required_ids,
+            release_year_min=1970,
+            release_year_max=1990,
+            data_tiers=("S", "B"),
+            excluded_movie_entity_ids=(OTHER_MOVIE_ID,),
+            limit=3,
+        ),
+    )
+
+    assert response.items == ()
+    names = [call[0] for call in repository.calls]
+    assert "load_recommendation_path" in names
+    assert "load_path" not in names
+    assert names[-1] == "recommend_movies"
+    _, path_args, path_kwargs = next(
+        call for call in repository.calls if call[0] == "load_recommendation_path"
+    )
+    assert path_args == (BINDING, path.entity_ids, path.edge_ids)
+    assert path_kwargs == {}
+    _, args, kwargs = repository.calls[-1]
+    assert args == (BINDING, MOVIE_ID)
+    assert kwargs["required_entity_ids"] == required_ids
+    assert PERSON_ID not in kwargs["required_entity_ids"]
+    assert path_genre.record.entity_id not in kwargs["required_entity_ids"]
+    assert kwargs["release_year_min"] == 1970
+    assert kwargs["release_year_max"] == 1990
+    assert kwargs["data_tiers"] == ("S", "B")
+    assert kwargs["excluded_movie_entity_ids"] == tuple(
+        sorted((MOVIE_ID, OTHER_MOVIE_ID, TASK7_CANDIDATE_ID))
+    )
+    assert kwargs["limit"] == 3
+
+
+def test_public_cap_32_plus_four_entity_path_stays_within_effective_cap_36() -> None:
+    entities, edges = _task7_path_chain(3)
+    explicit = tuple(f"movie:task7_explicit_{index}" for index in range(32))
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: entities[0]},
+        recommendation_path_snapshot=_task7_recommendation_path(entities, edges),
+    )
+    selection = GraphPathSelection(
+        tuple(entity.record.entity_id for entity in entities),
+        tuple(edge.edge_id for edge in edges),
+    )
+
+    response = _task7_call(
+        _task7_service(repository),
+        "recommendations",
+        _task7_recommendation_request(
+            path=selection,
+            excluded_movie_entity_ids=explicit,
+            limit=8,
+        ),
+    )
+
+    assert response.items == ()
+    effective = repository.calls[-1][2]["excluded_movie_entity_ids"]
+    assert type(effective) is tuple
+    assert len(effective) == 34
+    assert set(effective) == {*explicit, MOVIE_ID, TASK7_CANDIDATE_ID}
+    assert repository.calls[-1][2]["limit"] == 8
+
+
+def test_recommendation_path_with_missing_canonical_entity_is_not_found() -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: anchor},
+        recommendation_path_snapshot=None,
+    )
+    path = GraphPathSelection((MOVIE_ID, PERSON_ID), (SHA_B,))
+
+    with pytest.raises(GraphQueryNotFoundError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(path=path),
+        )
+
+    assert "recommend_movies" not in [call[0] for call in repository.calls]
+    assert [call[0] for call in repository.calls] == [
+        "get_entity",
+        "load_recommendation_path",
+    ]
+
+
+@pytest.mark.parametrize("defect", ["subclass", "lookalike", "mutable_entities"])
+def test_recommendation_path_reload_requires_the_exact_immutable_task7_shape(
+    defect: str,
+) -> None:
+    entities, edges = _task7_path_chain(3)
+    snapshot = _task7_recommendation_path(entities, edges)
+    if defect == "subclass":
+        snapshot_type = _task7_type(kg_db_module, "GraphRecommendationPathSnapshot")
+        snapshot = type("GraphRecommendationPathSnapshotSubclass", (snapshot_type,), {})(
+            entities, edges
+        )
+    elif defect == "lookalike":
+
+        class PathLookalike:
+            pass
+
+        snapshot = PathLookalike()
+        object.__setattr__(snapshot, "entities", entities)
+        object.__setattr__(snapshot, "edges", edges)
+    else:
+        object.__setattr__(snapshot, "entities", list(entities))
+    selection = GraphPathSelection(
+        tuple(entity.record.entity_id for entity in entities),
+        tuple(edge.edge_id for edge in edges),
+    )
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: entities[0]},
+        recommendation_path_snapshot=snapshot,
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(path=selection),
+        )
+
+    assert "recommend_movies" not in [call[0] for call in repository.calls]
+
+
+@pytest.mark.parametrize("violation", ["anchor", "path", "explicit", "year_min"])
+def test_recommendations_reject_one_request_relative_output_violation(
+    violation: str,
+) -> None:
+    request_overrides: dict[str, object] = {}
+    recommendation_path: object | None = None
+    if violation == "path":
+        entities, edges = _task7_path_chain(3)
+        anchor, shared, candidate, _genre = entities
+        contributor = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")(
+            shared, edges[0], edges[1]
+        )
+        reason = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")(
+            "shared_director", (contributor,), 1, (shared,)
+        )
+        row = _task7_type(kg_db_module, "GraphRecommendationRow")(candidate, 5, (reason,), None)
+        recommendation_path = _task7_recommendation_path(entities, edges)
+        request_overrides["path"] = GraphPathSelection(
+            tuple(entity.record.entity_id for entity in entities),
+            tuple(edge.edge_id for edge in edges),
+        )
+    elif violation == "anchor":
+        anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+        shared = _task7_related_entity("袁和平")
+        edge = _task7_edge(anchor, shared, "DIRECTED_BY")
+        contributor = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")(
+            shared, edge, edge
+        )
+        reason = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")(
+            "shared_director", (contributor,), 1, (shared,)
+        )
+        row = _task7_type(kg_db_module, "GraphRecommendationRow")(anchor, 5, (reason,), None)
+    else:
+        row, anchor = _task7_single_reason_row(TASK7_CANDIDATE_ID, "候選電影")
+        if violation == "explicit":
+            request_overrides["excluded_movie_entity_ids"] = (TASK7_CANDIDATE_ID,)
+        else:
+            request_overrides["release_year_min"] = 1990
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((row,))
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+        recommendation_path_snapshot=recommendation_path,
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(**request_overrides),
+        )
+
+
+def test_recommendation_final_order_is_score_then_distance_then_movie_id() -> None:
+    row_a, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A", semantic_distance=0.25)
+    row_b, _ = _task7_single_reason_row("movie:1985_TASK7_B", "B", semantic_distance=0.10)
+    row_c, _ = _task7_single_reason_row(
+        "movie:1985_TASK7_C",
+        "C",
+        component="shared_screenwriter",
+        semantic_distance=0.01,
+    )
+    ordered = (row_b, row_a, row_c)
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")(ordered)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    response = _task7_call(
+        _task7_service(repository, embedding_client=FakeQueryEmbeddingClient()),
+        "recommendations",
+        _task7_recommendation_request(preference="喜劇"),
+    )
+
+    assert [item.entity.entity_id for item in response.items] == [
+        "movie:1985_TASK7_B",
+        "movie:1985_TASK7_A",
+        "movie:1985_TASK7_C",
+    ]
+    assert [item.graph_score for item in response.items] == [5, 5, 4]
+    assert [item.semantic_distance for item in response.items] == [0.10, 0.25, 0.01]
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "wrong_score",
+        "zero_score",
+        "score_bool",
+        "score_subclass",
+        "reason_order",
+        "unknown_component",
+        "contributor_cap",
+        "contributor_order",
+        "omitted_component",
+        "underfilled_cap",
+        "noncanonical_prefix",
+        "duplicate_contributor",
+        "wrong_paired_edge",
+        "total_below_contributors",
+        "total_bool",
+        "total_subclass",
+        "cross_role",
+        "duplicate_candidate",
+    ],
+)
+def test_recommendations_reject_one_provider_evidence_defect_at_a_time(defect: str) -> None:
+    result, anchor, _ = _task7_full_recommendation_result()
+    row = result.items[0]
+
+    if defect == "wrong_score":
+        object.__setattr__(row, "graph_score", 18)
+    elif defect == "zero_score":
+        object.__setattr__(row, "graph_score", 0)
+    elif defect == "score_bool":
+        object.__setattr__(row, "graph_score", True)
+    elif defect == "score_subclass":
+        object.__setattr__(row, "graph_score", _Task7Int(17))
+    elif defect == "reason_order":
+        object.__setattr__(row, "reasons", tuple(reversed(row.reasons)))
+    elif defect == "unknown_component":
+        object.__setattr__(row.reasons[0], "component", "shared_actor")
+    elif defect == "contributor_cap":
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        candidate = row.candidate
+        shared = tuple(
+            sorted(
+                (_task7_related_entity(label) for label in ("成龍", "元彪", "洪金寶", "林正英")),
+                key=lambda entity: (
+                    entity.record.canonical_label.encode("utf-8"),
+                    entity.record.entity_id,
+                ),
+            )
+        )
+        contributor_type = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")
+        object.__setattr__(
+            reason,
+            "contributors",
+            tuple(
+                contributor_type(
+                    entity,
+                    _task7_edge(anchor, entity, "ACTED_IN"),
+                    _task7_edge(candidate, entity, "ACTED_IN"),
+                )
+                for entity in shared
+            ),
+        )
+    elif defect == "contributor_order":
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        object.__setattr__(reason, "contributors", tuple(reversed(reason.contributors)))
+    elif defect == "omitted_component":
+        object.__setattr__(row, "reasons", row.reasons[:-1])
+        object.__setattr__(row, "graph_score", row.graph_score - 2)
+    elif defect == "underfilled_cap":
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        object.__setattr__(reason, "contributors", reason.contributors[:2])
+    elif defect == "noncanonical_prefix":
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        first, second, _third = reason.contributors
+        omitted = reason.ordered_shared_entities[-1]
+        contributor_type = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")
+        replacement = contributor_type(
+            omitted,
+            _task7_edge(anchor, omitted, "ACTED_IN"),
+            _task7_edge(row.candidate, omitted, "ACTED_IN"),
+        )
+        object.__setattr__(reason, "contributors", (first, second, replacement))
+    elif defect == "duplicate_contributor":
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        first, second, _third = reason.contributors
+        object.__setattr__(reason, "contributors", (first, first, second))
+    elif defect == "wrong_paired_edge":
+        reason = row.reasons[0]
+        contributor = reason.contributors[0]
+        other_candidate = _task7_movie_entity(
+            "movie:1986_OTHER_CANDIDATE",
+            "另一候選",
+            director=contributor.shared_entity.record.canonical_label,
+        )
+        object.__setattr__(
+            contributor,
+            "candidate_edge",
+            _task7_edge(other_candidate, contributor.shared_entity, "DIRECTED_BY"),
+        )
+    elif defect in {"total_below_contributors", "total_bool", "total_subclass"}:
+        reason = next(item for item in row.reasons if item.component == "shared_cast")
+        invalid_total: object
+        if defect == "total_below_contributors":
+            invalid_total = 2
+        elif defect == "total_bool":
+            invalid_total = True
+        else:
+            invalid_total = _Task7Int(4)
+        object.__setattr__(reason, "total_shared_count", invalid_total)
+    elif defect == "cross_role":
+        anchor = _task7_movie_entity(
+            MOVIE_ID,
+            "醉拳",
+            release_date="1978-10-05",
+            director="袁和平",
+            screenwriter="黃炳耀",
+        )
+        candidate = _task7_movie_entity(
+            TASK7_CANDIDATE_ID,
+            "候選電影",
+            director="袁和平",
+            screenwriter="袁和平",
+        )
+        shared_entity = _task7_related_entity("袁和平")
+        contributor = _task7_type(kg_db_module, "GraphRecommendationContributorSnapshot")(
+            shared_entity,
+            _task7_edge(anchor, shared_entity, "DIRECTED_BY"),
+            _task7_edge(candidate, shared_entity, "DIRECTED_BY"),
+        )
+        reason = _task7_type(kg_db_module, "GraphRecommendationReasonSnapshot")(
+            "shared_director", (contributor,), 1, (shared_entity,)
+        )
+        cross_role_row = _task7_type(kg_db_module, "GraphRecommendationRow")(
+            candidate, 5, (reason,), None
+        )
+        result = _task7_type(kg_db_module, "GraphRecommendationResult")((cross_role_row,))
+        object.__setattr__(
+            contributor,
+            "candidate_edge",
+            _task7_edge(candidate, shared_entity, "WRITTEN_BY"),
+        )
+    else:
+        object.__setattr__(result, "items", (row, row))
+
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(),
+        )
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+
+
+def test_recommendations_recheck_requested_tier_against_provider_rows() -> None:
+    row, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A")
+    object.__setattr__(row, "data_tier", "A")
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((row,))
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(data_tiers=("S",)),
+        )
+
+
+def test_recommendations_reject_semantic_distance_when_preference_is_blank() -> None:
+    row, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A", semantic_distance=0.25)
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")((row,))
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository),
+            "recommendations",
+            _task7_recommendation_request(),
+        )
+
+
+@pytest.mark.parametrize("ordering_defect", ["score", "distance", "movie_id"])
+def test_recommendations_reject_each_final_ordering_defect_separately(
+    ordering_defect: str,
+) -> None:
+    preference = ""
+    embedder: object | None = None
+    if ordering_defect == "score":
+        higher, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A")
+        lower, _ = _task7_single_reason_row(
+            "movie:1985_TASK7_B", "B", component="shared_screenwriter"
+        )
+        correct_rows = (higher, lower)
+        rows = (lower, higher)
+    elif ordering_defect == "distance":
+        farther, anchor = _task7_single_reason_row(
+            "movie:1985_TASK7_A", "A", semantic_distance=0.25
+        )
+        nearer, _ = _task7_single_reason_row("movie:1985_TASK7_B", "B", semantic_distance=0.10)
+        correct_rows = (nearer, farther)
+        rows = (farther, nearer)
+        preference = "喜劇"
+        embedder = FakeQueryEmbeddingClient()
+    else:
+        first, anchor = _task7_single_reason_row("movie:1985_TASK7_A", "A")
+        second, _ = _task7_single_reason_row("movie:1985_TASK7_B", "B")
+        correct_rows = (first, second)
+        rows = (second, first)
+    result = _task7_type(kg_db_module, "GraphRecommendationResult")(correct_rows)
+    object.__setattr__(result, "items", rows)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+
+    with pytest.raises(GraphQueryUnavailableError):
+        _task7_call(
+            _task7_service(repository, embedding_client=embedder),
+            "recommendations",
+            _task7_recommendation_request(preference=preference),
+        )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "operation"),
+    [
+        ("paths", "shortest_paths"),
+        ("recommendations", "get_entity"),
+        ("recommendations", "recommend_movies"),
+    ],
+)
+def test_task7_each_repository_timeout_boundary_is_redacted(
+    endpoint: str,
+    operation: str,
+) -> None:
+    anchor = _task7_movie_entity(MOVIE_ID, "醉拳", release_date="1978-10-05")
+    repository = FakeGraphRepository(
+        recommendation_result=_task7_empty_recommendation_result(),
+        entities_by_id={MOVIE_ID: anchor},
+        failures={
+            operation: TimeoutError(
+                "postgresql://admin:secret@host/db C:\\private\\file gs://private/object"
+            )
+        },
+    )
+    request = _task7_paths_request() if endpoint == "paths" else _task7_recommendation_request()
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(_task7_service(repository), endpoint, request)
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert captured.value.__cause__ is None
+    assert getattr(captured.value, "__notes__", None) is None
+    assert repository.calls[-1][0] == operation
+
+
+@pytest.mark.parametrize("endpoint", ["paths", "recommendations"])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "foreign_release",
+        "movie_payload_digest",
+        "hostile_public_text",
+        "alias_evidence",
+        "edge_evidence",
+        "provider_mutation",
+    ],
+)
+def test_task7_endpoints_reuse_task6_entity_alias_edge_and_public_text_validation(
+    endpoint: str,
+    defect: str,
+) -> None:
+    if endpoint == "paths":
+        entities, edges = _task7_path_chain(2)
+        movie = entities[0]
+        related = entities[1]
+        edge = edges[0]
+        path = _task7_shortest_path(entities, edges)
+        repository = FakeGraphRepository(
+            shortest_paths_result=_task7_shortest_paths_result((path,))
+        )
+        request = _task7_paths_request(
+            target_entity_id=TASK7_CANDIDATE_ID,
+            max_depth=2,
+        )
+    else:
+        result, anchor, _ = _task7_full_recommendation_result()
+        movie = result.items[0].candidate
+        contributor = result.items[0].reasons[0].contributors[0]
+        related = contributor.shared_entity
+        edge = contributor.anchor_edge
+        repository = FakeGraphRepository(
+            recommendation_result=result,
+            entities_by_id={MOVIE_ID: anchor},
+        )
+        request = _task7_recommendation_request()
+
+    if defect == "foreign_release":
+        object.__setattr__(related, "rag_release_id", "foreign-release")
+    elif defect == "movie_payload_digest":
+        payload = dict(cast(Mapping[str, object], movie.movie_payload))
+        payload["chinese_title"] = "LEAK_SENTINEL"
+        object.__setattr__(movie, "movie_payload", payload)
+    elif defect == "hostile_public_text":
+        payload = dict(cast(Mapping[str, object], movie.movie_payload))
+        payload["data_source"] = "gs://private-bucket/LEAK_SENTINEL"
+        object.__setattr__(movie, "movie_payload", payload)
+        object.__setattr__(movie.record, "movie_payload_sha256", rag_movie_payload_sha256(payload))
+    elif defect == "alias_evidence":
+        object.__setattr__(related.aliases[0], "evidence_set_sha256", SHA_C)
+    elif defect == "edge_evidence":
+        object.__setattr__(edge, "edge_payload_sha256", SHA_C)
+    else:
+
+        class SplitItemsMapping(Mapping[str, object]):
+            def __init__(self, safe: Mapping[str, object]) -> None:
+                self._safe = dict(safe)
+
+            def __getitem__(self, key: str) -> object:
+                return self._safe[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._safe)
+
+            def __len__(self) -> int:
+                return len(self._safe)
+
+            def items(self):  # type: ignore[no-untyped-def,override]
+                return (
+                    (
+                        key,
+                        "gs://private-bucket/LEAK_SENTINEL" if key == "data_source" else value,
+                    )
+                    for key, value in self._safe.items()
+                )
+
+        object.__setattr__(
+            movie,
+            "movie_payload",
+            SplitItemsMapping(cast(Mapping[str, object], movie.movie_payload)),
+        )
+
+    with pytest.raises(GraphQueryUnavailableError) as captured:
+        _task7_call(_task7_service(repository), endpoint, request)
+
+    assert str(captured.value) == "graph query is unavailable"
+    assert "LEAK_SENTINEL" not in str(captured.value)
+    assert "gs://" not in str(captured.value)
+    assert captured.value.__cause__ is None
+
+
+@pytest.mark.parametrize("endpoint", ["paths", "recommendations"])
+def test_task7_poster_provider_corruption_degrades_without_hiding_graph_results(
+    endpoint: str,
+) -> None:
+    class ExplodingPosterAsset(Mapping[str, object]):
+        def __getitem__(self, key: str) -> object:
+            raise RuntimeError(f"LEAK_SENTINEL gs://private/{key}")
+
+        def __iter__(self) -> Iterator[str]:
+            raise RuntimeError("LEAK_SENTINEL gs://private/object")
+
+        def __len__(self) -> int:
+            return 9
+
+    if endpoint == "paths":
+        entities, edges = _task7_path_chain(2)
+        result = _task7_shortest_paths_result((_task7_shortest_path(entities, edges),))
+        anchor_id = entities[0].record.entity_id.removeprefix("movie:")
+        candidate_id = entities[2].record.entity_id.removeprefix("movie:")
+        posters = FakePosterRepository(
+            {
+                anchor_id: ExplodingPosterAsset(),
+                candidate_id: _asset(candidate_id),
+            }
+        )
+        repository = FakeGraphRepository(shortest_paths_result=result)
+        response = _task7_call(
+            _task7_service(repository, posters=posters),
+            endpoint,
+            _task7_paths_request(
+                target_entity_id=entities[-1].record.entity_id,
+                max_depth=2,
+            ),
+        )
+        by_id = {entity.entity_id: entity.poster_url for entity in response.paths[0].entities}
+        assert by_id[entities[0].record.entity_id] is None
+        assert by_id[entities[2].record.entity_id] == f"/api/posters/{candidate_id}"
+    else:
+        result, anchor, _ = _task7_full_recommendation_result()
+        candidate_id = result.items[0].candidate.record.entity_id.removeprefix("movie:")
+        posters = FakePosterRepository({candidate_id: ExplodingPosterAsset()})
+        repository = FakeGraphRepository(
+            recommendation_result=result,
+            entities_by_id={MOVIE_ID: anchor},
+        )
+        response = _task7_call(
+            _task7_service(repository, posters=posters),
+            endpoint,
+            _task7_recommendation_request(),
+        )
+        assert response.items[0].entity.poster_url is None
+
+    serialized = response.to_dict()
+    assert "LEAK_SENTINEL" not in str(serialized)
+    assert "gs://" not in str(serialized)
+
+
+def test_recommendations_never_touch_generation_or_pdf_spies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ExplodingGenerationSpy:
+        touches = 0
+
+        def __call__(self, *_args: object, **_kwargs: object) -> object:
+            type(self).touches += 1
+            raise AssertionError("GENERATION_OR_PDF_TOUCHED")
+
+        generate = __call__
+        generate_grounded = __call__
+
+    spy = ExplodingGenerationSpy()
+    for name in (
+        "VertexGenerationClient",
+        "GenerationClient",
+        "generate",
+        "generate_grounded",
+        "search_pdf_passages",
+        "pdf_passages",
+    ):
+        monkeypatch.setattr(kg_query_module, name, spy, raising=False)
+    result, anchor, _ = _task7_full_recommendation_result(semantic_distance=0.2)
+    repository = FakeGraphRepository(
+        recommendation_result=result,
+        entities_by_id={MOVIE_ID: anchor},
+    )
+    embedder = FakeQueryEmbeddingClient()
+
+    response = _task7_call(
+        _task7_service(repository, embedding_client=embedder),
+        "recommendations",
+        _task7_recommendation_request(preference="動作"),
+    )
+
+    assert len(response.items) == 1
+    assert embedder.calls == ["動作"]
+    assert ExplodingGenerationSpy.touches == 0

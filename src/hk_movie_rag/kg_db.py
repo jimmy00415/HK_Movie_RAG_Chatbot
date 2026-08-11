@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
@@ -31,6 +32,7 @@ from .kg_canonical import (
     person_entity_id,
     rag_movie_set_sha256,
     source_value_sha256,
+    split_source_value,
 )
 from .kg_canonical import (
     edge_id as canonical_edge_id,
@@ -67,6 +69,18 @@ from .rag_payload import canonical_rag_movie_payload_bytes, rag_movie_payload_sh
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 _PREDICATES = ("ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY")
+_RECOMMENDATION_COMPONENT_ORDER = (
+    "shared_director",
+    "shared_screenwriter",
+    "shared_cast",
+    "shared_genre",
+)
+_RECOMMENDATION_COMPONENTS = {
+    "shared_director": ("DIRECTED_BY", "director", 1, 5),
+    "shared_screenwriter": ("WRITTEN_BY", "screenwriter", 1, 4),
+    "shared_cast": ("ACTED_IN", "cast", 3, 2),
+    "shared_genre": ("HAS_GENRE", "genre", 2, 1),
+}
 _GRAPH_PROJECTION_ID = "v1.2-kg1"
 _GRAPH_RELEASE_ID = "v1.2-demo"
 _UNSAFE_PUBLIC_SCHEME_RE = re.compile(r"(?i)(?:postgres(?:ql)?|gcs|gs|s3a?|abfss?|wasbs?|file)://")
@@ -162,6 +176,12 @@ class GraphNotReadyError(GraphError):
 GraphSearchMatchKind = Literal["exact_source_label", "query_key", "prefix", "contained"]
 GraphSearchSortKey = tuple[int, str, str, str]
 GraphNeighborhoodSortKey = tuple[int, int, int, str, str]
+GraphRecommendationComponent = Literal[
+    "shared_director",
+    "shared_screenwriter",
+    "shared_cast",
+    "shared_genre",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +348,145 @@ class GraphPathSnapshot:
                 raise GraphValidationError("graph path is discontinuous")
         object.__setattr__(self, "entities", entities)
         object.__setattr__(self, "edges", edges)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationPathSnapshot:
+    """A separately bounded recommendation breadcrumb of up to three edges."""
+
+    entities: tuple[GraphEntitySnapshot, ...]
+    edges: tuple[GraphEdgeRecord, ...]
+
+    def __post_init__(self) -> None:
+        entities = tuple(self.entities)
+        edges = tuple(self.edges)
+        if not 1 <= len(entities) <= 4 or len(edges) != len(entities) - 1:
+            raise GraphValidationError("graph recommendation path cardinality is invalid")
+        _validate_path_continuity(entities, edges, "graph recommendation path")
+        object.__setattr__(self, "entities", entities)
+        object.__setattr__(self, "edges", edges)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphShortestPathSnapshot:
+    """One globally shortest simple path with one through three edges."""
+
+    entities: tuple[GraphEntitySnapshot, ...]
+    edges: tuple[GraphEdgeRecord, ...]
+
+    def __post_init__(self) -> None:
+        entities = tuple(self.entities)
+        edges = tuple(self.edges)
+        if not 2 <= len(entities) <= 4 or len(edges) != len(entities) - 1:
+            raise GraphValidationError("graph shortest path cardinality is invalid")
+        _validate_path_continuity(entities, edges, "graph shortest path")
+        object.__setattr__(self, "entities", entities)
+        object.__setattr__(self, "edges", edges)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphShortestPathsResult:
+    source_exists: bool
+    target_exists: bool
+    paths: tuple[GraphShortestPathSnapshot, ...]
+    incomplete: bool
+
+    def __post_init__(self) -> None:
+        paths = tuple(self.paths)
+        if (
+            type(self.source_exists) is not bool
+            or type(self.target_exists) is not bool
+            or type(self.incomplete) is not bool
+            or any(type(path) is not GraphShortestPathSnapshot for path in paths)
+            or ((not self.source_exists or not self.target_exists) and paths)
+            or (self.incomplete and not paths)
+        ):
+            raise GraphValidationError("graph shortest-path result is invalid")
+        object.__setattr__(self, "paths", paths)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationContributorSnapshot:
+    shared_entity: GraphEntitySnapshot
+    anchor_edge: GraphEdgeRecord
+    candidate_edge: GraphEdgeRecord
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.shared_entity) is not GraphEntitySnapshot
+            or type(self.anchor_edge) is not GraphEdgeRecord
+            or type(self.candidate_edge) is not GraphEdgeRecord
+        ):
+            raise GraphValidationError("graph recommendation contributor is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationReasonSnapshot:
+    component: GraphRecommendationComponent
+    contributors: tuple[GraphRecommendationContributorSnapshot, ...]
+    total_shared_count: int
+    ordered_shared_entities: tuple[GraphEntitySnapshot, ...]
+
+    def __post_init__(self) -> None:
+        contributors = tuple(self.contributors)
+        ordered_shared_entities = tuple(self.ordered_shared_entities)
+        if (
+            type(self.component) is not str
+            or self.component not in _RECOMMENDATION_COMPONENT_ORDER
+            or not contributors
+            or any(
+                type(item) is not GraphRecommendationContributorSnapshot for item in contributors
+            )
+            or type(self.total_shared_count) is not int
+            or self.total_shared_count < len(contributors)
+            or len(ordered_shared_entities) != self.total_shared_count
+            or any(type(item) is not GraphEntitySnapshot for item in ordered_shared_entities)
+        ):
+            raise GraphValidationError("graph recommendation reason is invalid")
+        object.__setattr__(self, "contributors", contributors)
+        object.__setattr__(self, "ordered_shared_entities", ordered_shared_entities)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationRow:
+    candidate: GraphEntitySnapshot
+    graph_score: int
+    reasons: tuple[GraphRecommendationReasonSnapshot, ...]
+    semantic_distance: float | None
+    data_tier: str = "S"
+
+    def __post_init__(self) -> None:
+        reasons = tuple(self.reasons)
+        if (
+            type(self.candidate) is not GraphEntitySnapshot
+            or type(self.graph_score) is not int
+            or self.graph_score <= 0
+            or not reasons
+            or any(type(item) is not GraphRecommendationReasonSnapshot for item in reasons)
+            or type(self.data_tier) is not str
+            or self.data_tier not in {"S", "A", "B"}
+            or (
+                self.semantic_distance is not None
+                and (
+                    type(self.semantic_distance) is not float
+                    or not math.isfinite(self.semantic_distance)
+                    or not 0.0 <= self.semantic_distance <= 2.0
+                )
+            )
+        ):
+            raise GraphValidationError("graph recommendation row is invalid")
+        object.__setattr__(self, "reasons", reasons)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphRecommendationResult:
+    items: tuple[GraphRecommendationRow, ...]
+
+    def __post_init__(self) -> None:
+        items = tuple(self.items)
+        if any(type(item) is not GraphRecommendationRow for item in items):
+            raise GraphValidationError("graph recommendation result is invalid")
+        object.__setattr__(self, "items", items)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2546,6 +2705,620 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
             tuple(edge_map[item] for item in safe_edge_ids),
         )
 
+    def load_recommendation_path(
+        self,
+        binding: GraphBinding,
+        entity_ids: Sequence[str],
+        edge_ids: Sequence[str],
+    ) -> GraphRecommendationPathSnapshot | None:
+        """Reload a Task 7 breadcrumb without widening the Task 6 path type."""
+
+        safe_binding = _graph_binding(binding)
+        safe_entity_ids = _task7_entity_id_sequence(
+            "recommendation path entities",
+            entity_ids,
+            minimum=1,
+            maximum=4,
+        )
+        safe_edge_ids = _task7_edge_id_sequence(edge_ids, maximum=3)
+        if (
+            len(safe_edge_ids) != len(safe_entity_ids) - 1
+            or len(set(safe_entity_ids)) != len(safe_entity_ids)
+            or len(set(safe_edge_ids)) != len(safe_edge_ids)
+        ):
+            raise GraphValidationError("graph recommendation path is invalid")
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_recommendation_path_entities */
+                SELECT entity.projection_id, entity.rag_release_id, entity.entity_id,
+                       entity.entity_type, entity.canonical_label, entity.canonical_key,
+                       entity.identity_status, entity.movie_payload_sha256,
+                       entity.evidence_set_sha256, entity.payload,
+                       COALESCE(alias_rows.aliases, '[]'::jsonb), movie.payload
+                FROM kg_entities AS entity
+                LEFT JOIN movies AS movie
+                  ON movie.release_id = %s
+                 AND movie.movie_id = entity.payload ->> 'movie_id'
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_agg(to_jsonb(alias) ORDER BY
+                                     convert_to(alias.source_label, 'UTF8'),
+                                     convert_to(alias.alias_id, 'UTF8')) AS aliases
+                    FROM kg_aliases AS alias
+                    WHERE alias.projection_id = entity.projection_id
+                      AND alias.entity_id = entity.entity_id
+                ) AS alias_rows ON true
+                WHERE entity.projection_id = %s
+                  AND entity.rag_release_id = %s
+                  AND entity.entity_id = ANY(%s::text[])
+                """,
+                (
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    list(safe_entity_ids),
+                ),
+            )
+            raw_entities = cursor.fetchall()
+            cursor.execute(
+                """
+                /* kg:query_recommendation_path_edges */
+                SELECT edge.projection_id, edge.edge_id, edge.rag_release_id,
+                       edge.subject_entity_id, edge.predicate, edge.object_entity_id,
+                       edge.source_movie_id, edge.source_field, edge.source_value_sha256,
+                       edge.source_token_positions, edge.occurrence_count,
+                       edge.edge_payload_sha256
+                FROM kg_edges AS edge
+                WHERE edge.projection_id = %s
+                  AND edge.rag_release_id = %s
+                  AND edge.edge_id = ANY(%s::text[])
+                """,
+                (
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    list(safe_edge_ids),
+                ),
+            )
+            raw_edges = cursor.fetchall()
+        entity_map = _unique_entities_from_rows(raw_entities, safe_binding, "recommendation path")
+        edge_map = _unique_edges_from_rows(raw_edges, safe_binding, "recommendation path")
+        if set(entity_map) != set(safe_entity_ids) or set(edge_map) != set(safe_edge_ids):
+            return None
+        return GraphRecommendationPathSnapshot(
+            tuple(entity_map[item] for item in safe_entity_ids),
+            tuple(edge_map[item] for item in safe_edge_ids),
+        )
+
+    def shortest_paths(
+        self,
+        binding: GraphBinding,
+        source_entity_id: str,
+        target_entity_id: str,
+        *,
+        max_depth: int = 3,
+        max_paths: int = 20,
+    ) -> GraphShortestPathsResult:
+        safe_binding = _graph_binding(binding)
+        safe_source_id = _task7_graph_entity_id(source_entity_id)
+        safe_target_id = _task7_graph_entity_id(target_entity_id)
+        if safe_source_id == safe_target_id:
+            raise GraphValidationError("graph path endpoints must be distinct")
+        safe_depth = _bounded_int("path maximum depth", max_depth, minimum=1, maximum=3)
+        safe_max_paths = _bounded_int("path maximum count", max_paths, minimum=1, maximum=20)
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_shortest_paths */
+                WITH RECURSIVE endpoint_state AS (
+                    SELECT
+                        EXISTS (
+                            SELECT 1
+                            FROM kg_entities AS source_endpoint
+                            WHERE source_endpoint.projection_id = %s
+                              AND source_endpoint.rag_release_id = %s
+                              AND source_endpoint.entity_id = %s
+                        ) AS source_exists,
+                        EXISTS (
+                            SELECT 1
+                            FROM kg_entities AS target_endpoint
+                            WHERE target_endpoint.projection_id = %s
+                              AND target_endpoint.rag_release_id = %s
+                              AND target_endpoint.entity_id = %s
+                        ) AS target_exists,
+                        %s::text AS source_entity_id,
+                        %s::text AS target_entity_id
+                ), walk(
+                    current_entity_id, target_entity_id,
+                    visited_entity_ids, entity_ids, edge_ids
+                ) AS (
+                    SELECT source_entity_id, target_entity_id,
+                           ARRAY[source_entity_id]::text[],
+                           ARRAY[source_entity_id]::text[], ARRAY[]::text[]
+                    FROM endpoint_state
+                    WHERE source_exists AND target_exists
+                    UNION ALL
+                    SELECT adjacent.adjacent_entity_id, walk.target_entity_id,
+                           walk.visited_entity_ids || adjacent.adjacent_entity_id,
+                           walk.entity_ids || adjacent.adjacent_entity_id,
+                           walk.edge_ids || edge.edge_id
+                    FROM walk
+                    JOIN kg_edges AS edge
+                      ON edge.projection_id = %s
+                     AND edge.rag_release_id = %s
+                     AND edge.predicate IN (
+                         'DIRECTED_BY', 'WRITTEN_BY', 'ACTED_IN', 'HAS_GENRE'
+                     )
+                     AND walk.current_entity_id IN (
+                         edge.subject_entity_id, edge.object_entity_id
+                     )
+                    CROSS JOIN LATERAL (
+                        SELECT CASE
+                            WHEN edge.subject_entity_id = walk.current_entity_id
+                            THEN edge.object_entity_id
+                            ELSE edge.subject_entity_id
+                        END AS adjacent_entity_id
+                    ) AS adjacent
+                    WHERE cardinality(walk.edge_ids) < %s::integer
+                      AND current_entity_id <> target_entity_id
+                      AND adjacent.adjacent_entity_id <> ALL(walk.visited_entity_ids)
+                ), global_minimum_depth AS (
+                    SELECT MIN(cardinality(edge_ids)) AS edge_count
+                    FROM walk
+                    WHERE current_entity_id = target_entity_id
+                      AND cardinality(edge_ids) > 0
+                ), selected_paths AS (
+                    SELECT walk.entity_ids, walk.edge_ids
+                    FROM walk
+                    CROSS JOIN global_minimum_depth
+                    WHERE walk.current_entity_id = walk.target_entity_id
+                      AND cardinality(walk.edge_ids) = global_minimum_depth.edge_count
+                    ORDER BY cardinality(edge_ids), edge_ids
+                )
+                SELECT endpoint_state.source_exists, endpoint_state.target_exists,
+                       CASE WHEN selected_paths.entity_ids IS NULL THEN NULL ELSE (
+                           SELECT jsonb_agg(
+                               to_jsonb(entity) || jsonb_build_object(
+                                   'aliases', COALESCE(entity_alias_rows.aliases, '[]'::jsonb),
+                                   'movie_payload', entity_movie.payload
+                               ) ORDER BY entity_position.ordinality
+                           )
+                           FROM unnest(selected_paths.entity_ids) WITH ORDINALITY
+                               AS entity_position(entity_id, ordinality)
+                           JOIN kg_entities AS entity
+                             ON entity.projection_id = %s
+                            AND entity.rag_release_id = %s
+                            AND entity.entity_id = entity_position.entity_id
+                           LEFT JOIN movies AS entity_movie
+                             ON entity_movie.release_id = %s
+                            AND entity_movie.movie_id = entity.payload ->> 'movie_id'
+                           LEFT JOIN LATERAL (
+                               SELECT jsonb_agg(to_jsonb(entity_alias) ORDER BY
+                                                convert_to(entity_alias.source_label, 'UTF8'),
+                                                convert_to(entity_alias.alias_id, 'UTF8'))
+                                      AS aliases
+                               FROM kg_aliases AS entity_alias
+                               WHERE entity_alias.projection_id = entity.projection_id
+                                 AND entity_alias.entity_id = entity.entity_id
+                           ) AS entity_alias_rows ON true
+                       ) END AS entities,
+                       CASE WHEN selected_paths.edge_ids IS NULL THEN NULL ELSE (
+                           SELECT jsonb_agg(to_jsonb(path_edge) ORDER BY edge_position.ordinality)
+                           FROM unnest(selected_paths.edge_ids) WITH ORDINALITY
+                               AS edge_position(edge_id, ordinality)
+                           JOIN kg_edges AS path_edge
+                             ON path_edge.projection_id = %s
+                            AND path_edge.rag_release_id = %s
+                            AND path_edge.edge_id = edge_position.edge_id
+                       ) END AS edges
+                FROM endpoint_state
+                LEFT JOIN selected_paths ON true
+                ORDER BY cardinality(selected_paths.edge_ids) NULLS LAST,
+                         selected_paths.edge_ids
+                LIMIT %s
+                """,
+                (
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_source_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_target_id,
+                    safe_source_id,
+                    safe_target_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_depth,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_max_paths + 1,
+                ),
+            )
+            raw_rows = cursor.fetchall()
+        return _shortest_paths_from_rows(
+            raw_rows,
+            safe_binding,
+            safe_source_id,
+            safe_target_id,
+            max_depth=safe_depth,
+            max_paths=safe_max_paths,
+        )
+
+    def recommend_movies(
+        self,
+        binding: GraphBinding,
+        anchor_entity_id: str,
+        *,
+        required_entity_ids: Sequence[str] = (),
+        release_year_min: int | None = None,
+        release_year_max: int | None = None,
+        data_tiers: Sequence[str] = (),
+        excluded_movie_entity_ids: Sequence[str] = (),
+        semantic_embedding: Sequence[float] | None = None,
+        limit: int = 8,
+    ) -> GraphRecommendationResult:
+        safe_binding = _graph_binding(binding)
+        safe_anchor_id = _task7_movie_entity_id(anchor_entity_id, "recommendation anchor")
+        safe_required = _recommendation_required_ids(required_entity_ids)
+        safe_year_min = _recommendation_year("minimum release year", release_year_min)
+        safe_year_max = _recommendation_year("maximum release year", release_year_max)
+        if (
+            safe_year_min is not None
+            and safe_year_max is not None
+            and safe_year_min > safe_year_max
+        ):
+            raise GraphValidationError("recommendation year range is invalid")
+        safe_tiers = _recommendation_tiers(data_tiers)
+        safe_excluded = _recommendation_exclusions(excluded_movie_entity_ids)
+        safe_embedding = _recommendation_embedding(semantic_embedding)
+        safe_limit = _bounded_int("recommendation limit", limit, minimum=1, maximum=8)
+        vector_parameter = (
+            None
+            if safe_embedding is None
+            else "[" + ",".join(str(value) for value in safe_embedding) + "]"
+        )
+        with self._read_cursor() as cursor:
+            self._prove_query_binding(cursor, safe_binding)
+            cursor.execute(
+                """
+                /* kg:query_recommendations */
+                WITH same_role_contributors AS (
+                    SELECT candidate.entity_id AS candidate_entity_id,
+                           candidate.payload ->> 'movie_id' AS candidate_movie_id,
+                           shared_entity.entity_id,
+                           shared_entity.canonical_label,
+                           CASE anchor_edge.predicate
+                               WHEN 'DIRECTED_BY' THEN 'shared_director'
+                               WHEN 'WRITTEN_BY' THEN 'shared_screenwriter'
+                               WHEN 'ACTED_IN' THEN 'shared_cast'
+                               ELSE 'shared_genre'
+                           END AS component,
+                           CASE anchor_edge.predicate
+                               WHEN 'DIRECTED_BY' THEN 0
+                               WHEN 'WRITTEN_BY' THEN 1
+                               WHEN 'ACTED_IN' THEN 2 ELSE 3
+                           END AS component_rank,
+                           to_jsonb(shared_entity) || jsonb_build_object(
+                               'aliases', COALESCE(shared_alias_rows.aliases, '[]'::jsonb),
+                               'movie_payload', NULL
+                           ) AS shared_entity,
+                           to_jsonb(anchor_edge) AS anchor_edge,
+                           to_jsonb(candidate_edge) AS candidate_edge
+                    FROM kg_entities AS anchor
+                    JOIN kg_edges AS anchor_edge
+                      ON anchor_edge.projection_id = %s
+                     AND anchor_edge.rag_release_id = %s
+                     AND anchor.entity_id = ANY(ARRAY[
+                         anchor_edge.subject_entity_id, anchor_edge.object_entity_id
+                     ])
+                    JOIN kg_edges AS candidate_edge
+                      ON candidate_edge.projection_id = %s
+                     AND candidate_edge.rag_release_id = %s
+                     AND anchor_edge.predicate = candidate_edge.predicate
+                     AND anchor_edge.edge_id <> candidate_edge.edge_id
+                     AND CASE
+                             WHEN anchor_edge.subject_entity_id = anchor.entity_id
+                             THEN anchor_edge.object_entity_id
+                             ELSE anchor_edge.subject_entity_id
+                         END = CASE
+                             WHEN candidate_edge.subject_entity_id =
+                                  'movie:' || candidate_edge.source_movie_id
+                             THEN candidate_edge.object_entity_id
+                             ELSE candidate_edge.subject_entity_id
+                         END
+                    JOIN kg_entities AS candidate
+                      ON candidate.projection_id = %s
+                     AND candidate.rag_release_id = %s
+                     AND candidate.entity_id = 'movie:' || candidate_edge.source_movie_id
+                     AND candidate.entity_id = ANY(ARRAY[
+                         candidate_edge.subject_entity_id, candidate_edge.object_entity_id
+                     ])
+                    JOIN kg_entities AS shared_entity
+                      ON shared_entity.projection_id = %s
+                     AND shared_entity.rag_release_id = %s
+                     AND shared_entity.entity_id = CASE
+                         WHEN anchor_edge.subject_entity_id = anchor.entity_id
+                         THEN anchor_edge.object_entity_id
+                         ELSE anchor_edge.subject_entity_id
+                     END
+                    LEFT JOIN LATERAL (
+                        SELECT jsonb_agg(to_jsonb(shared_alias) ORDER BY
+                                         convert_to(shared_alias.source_label, 'UTF8'),
+                                         convert_to(shared_alias.alias_id, 'UTF8')) AS aliases
+                        FROM kg_aliases AS shared_alias
+                        WHERE shared_alias.projection_id = shared_entity.projection_id
+                          AND shared_alias.entity_id = shared_entity.entity_id
+                    ) AS shared_alias_rows ON true
+                    WHERE anchor.projection_id = %s
+                      AND anchor.rag_release_id = %s
+                      AND anchor.entity_id = %s
+                      AND anchor.entity_type = 'movie'
+                      AND anchor_edge.source_movie_id = anchor.payload ->> 'movie_id'
+                      AND candidate_edge.source_movie_id = candidate.payload ->> 'movie_id'
+                      AND anchor_edge.predicate IN (
+                          'DIRECTED_BY', 'WRITTEN_BY', 'ACTED_IN', 'HAS_GENRE'
+                      )
+                ), component_totals AS (
+                    SELECT shared_entity.candidate_entity_id,
+                           shared_entity.component,
+                           MAX(shared_entity.component_rank) AS component_rank,
+                           COUNT(DISTINCT shared_entity.entity_id) AS total_shared_count
+                    FROM same_role_contributors AS shared_entity
+                    GROUP BY shared_entity.candidate_entity_id, shared_entity.component
+                ), ranked_contributors AS (
+                    SELECT shared_entity.*,
+                           component_totals.total_shared_count,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY shared_entity.candidate_entity_id,
+                                            shared_entity.component
+                               ORDER BY convert_to(shared_entity.canonical_label, 'UTF8'),
+                                        shared_entity.entity_id
+                           ) AS contributor_rank
+                    FROM same_role_contributors AS shared_entity
+                    JOIN component_totals
+                      ON component_totals.candidate_entity_id =
+                         shared_entity.candidate_entity_id
+                     AND component_totals.component = shared_entity.component
+                ), reason_rows AS (
+                    SELECT candidate_entity_id, component, component_rank,
+                           total_shared_count,
+                           jsonb_agg(
+                               jsonb_build_object(
+                                   'shared_entity', shared_entity,
+                                   'anchor_edge', anchor_edge,
+                                   'candidate_edge', candidate_edge
+                               ) ORDER BY convert_to(canonical_label, 'UTF8'), entity_id
+                           ) FILTER (
+                               WHERE contributor_rank <= CASE component
+                                   WHEN 'shared_director' THEN 1
+                                   WHEN 'shared_screenwriter' THEN 1
+                                   WHEN 'shared_cast' THEN 3 ELSE 2
+                               END
+                           ) AS contributors,
+                           jsonb_agg(
+                               shared_entity
+                               ORDER BY convert_to(canonical_label, 'UTF8'), entity_id
+                           ) AS ordered_shared_entities
+                    FROM ranked_contributors
+                    GROUP BY candidate_entity_id, component, component_rank,
+                             total_shared_count
+                ), recommendation_reasons AS (
+                    SELECT candidate_entity_id,
+                           jsonb_agg(
+                               jsonb_build_object(
+                                   'component', component,
+                                   'contributors', contributors,
+                                   'total_shared_count', total_shared_count,
+                                   'ordered_shared_entities', ordered_shared_entities
+                               ) ORDER BY component_rank
+                           ) AS reasons,
+                           MAX(CASE WHEN component = 'shared_director'
+                                    THEN total_shared_count ELSE 0 END)
+                               AS shared_director,
+                           MAX(CASE WHEN component = 'shared_screenwriter'
+                                    THEN total_shared_count ELSE 0 END)
+                               AS shared_screenwriter,
+                           MAX(CASE WHEN component = 'shared_cast'
+                                    THEN total_shared_count ELSE 0 END)
+                               AS shared_cast,
+                           MAX(CASE WHEN component = 'shared_genre'
+                                    THEN total_shared_count ELSE 0 END)
+                               AS shared_genre
+                    FROM reason_rows
+                    GROUP BY candidate_entity_id
+                ), graph_scored_candidates AS (
+                    SELECT recommendation_reasons.*,
+                           5 * LEAST(shared_director, 1)
+                         + 4 * LEAST(shared_screenwriter, 1)
+                         + 2 * LEAST(shared_cast, 3)
+                         + LEAST(shared_genre, 2) AS graph_score
+                    FROM recommendation_reasons
+                ), candidate_materialized AS (
+                    SELECT scored.candidate_entity_id,
+                           candidate.projection_id, candidate.rag_release_id,
+                           candidate.entity_id, candidate.entity_type,
+                           candidate.canonical_label, candidate.canonical_key,
+                           candidate.identity_status, candidate.movie_payload_sha256,
+                           candidate.evidence_set_sha256, candidate.payload,
+                           COALESCE(candidate_alias_rows.aliases, '[]'::jsonb) AS aliases,
+                           candidate_movie.payload AS movie_payload,
+                           candidate.payload ->> 'movie_id' AS movie_id,
+                           facet.tier AS data_tier,
+                           CASE
+                               WHEN candidate_movie.payload ->> 'release_date'
+                                    ~ '^\\d{4}-\\d{2}-\\d{2}$'
+                               THEN substring(
+                                   candidate_movie.payload ->> 'release_date' FROM 1 FOR 4
+                               )::integer
+                               ELSE NULL
+                           END AS release_year,
+                           scored.graph_score, scored.reasons
+                    FROM graph_scored_candidates AS scored
+                    JOIN kg_entities AS candidate
+                      ON candidate.projection_id = %s
+                     AND candidate.rag_release_id = %s
+                     AND candidate.entity_id = scored.candidate_entity_id
+                    JOIN movies AS candidate_movie
+                      ON candidate_movie.release_id = %s
+                     AND candidate_movie.movie_id = candidate.payload ->> 'movie_id'
+                    JOIN movie_facets AS facet
+                      ON facet.release_id = %s
+                     AND facet.movie_id = candidate.payload ->> 'movie_id'
+                    LEFT JOIN LATERAL (
+                        SELECT jsonb_agg(to_jsonb(candidate_alias) ORDER BY
+                                         convert_to(candidate_alias.source_label, 'UTF8'),
+                                         convert_to(candidate_alias.alias_id, 'UTF8')) AS aliases
+                        FROM kg_aliases AS candidate_alias
+                        WHERE candidate_alias.projection_id = candidate.projection_id
+                          AND candidate_alias.entity_id = candidate.entity_id
+                    ) AS candidate_alias_rows ON true
+                    WHERE candidate.entity_id <> %s
+                      AND candidate.entity_id <> ALL(%s::text[])
+                      AND scored.graph_score > 0
+                      AND (
+                          cardinality(%s::text[]) = 0
+                          OR facet.tier = ANY(%s::text[])
+                      )
+                ), candidate_details AS (
+                    SELECT *
+                    FROM candidate_materialized
+                    WHERE (%s::integer IS NULL OR release_year >= %s::integer)
+                      AND (%s::integer IS NULL OR release_year <= %s::integer)
+                ), graph_qualified_candidates AS (
+                    SELECT candidate_details.*
+                    FROM candidate_details
+                    WHERE cardinality(%s::text[]) = 0
+                       OR EXISTS (
+                        SELECT 1
+                        FROM kg_edges AS required_edge
+                        JOIN kg_entities AS required
+                          ON required.projection_id = %s
+                         AND required.rag_release_id = %s
+                         AND required.entity_id = CASE
+                             WHEN required_edge.subject_entity_id =
+                                  candidate_details.entity_id
+                             THEN required_edge.object_entity_id
+                             ELSE required_edge.subject_entity_id
+                         END
+                        WHERE required_edge.projection_id = %s
+                          AND required_edge.rag_release_id = %s
+                          AND candidate_details.entity_id = ANY(ARRAY[
+                              required_edge.subject_entity_id,
+                              required_edge.object_entity_id
+                          ])
+                          AND required.entity_id = ANY(%s::text[])
+                        HAVING COUNT(DISTINCT required.entity_id) = cardinality(%s::text[])
+                    )
+                ), metadata_tiebreak AS (
+                    SELECT candidate.*,
+                           movie_metadata.semantic_distance,
+                           movie_metadata.metadata_row_count,
+                           movie_metadata.metadata_embedding_dimension,
+                           %s::vector IS NOT NULL AS semantic_requested
+                    FROM graph_qualified_candidates AS candidate
+                    LEFT JOIN LATERAL (
+                        SELECT CASE WHEN %s::vector IS NULL THEN NULL
+                                    ELSE MIN(metadata.embedding <=> %s::vector)::double precision
+                               END AS semantic_distance,
+                               COUNT(metadata.passage_id)::integer AS metadata_row_count,
+                               MAX(vector_dims(metadata.embedding))::integer
+                                   AS metadata_embedding_dimension
+                        FROM document_chunks AS metadata
+                        WHERE %s::vector IS NOT NULL
+                          AND metadata.release_id = %s
+                          AND metadata.movie_id = candidate.movie_id
+                          AND metadata.passage_kind = 'metadata'
+                    ) AS movie_metadata ON true
+                ), metadata_contract AS (
+                    SELECT COALESCE(
+                        bool_and(
+                            CASE WHEN semantic_requested THEN
+                                metadata_row_count = 1
+                                AND metadata_embedding_dimension = 768
+                                AND semantic_distance IS NOT NULL
+                                AND semantic_distance BETWEEN 0.0 AND 2.0
+                            ELSE
+                                metadata_row_count = 0
+                                AND metadata_embedding_dimension IS NULL
+                                AND semantic_distance IS NULL
+                            END
+                        ),
+                        true
+                    ) AS valid
+                    FROM metadata_tiebreak
+                )
+                SELECT projection_id, rag_release_id, entity_id, entity_type,
+                       canonical_label, canonical_key, identity_status,
+                       movie_payload_sha256, evidence_set_sha256, payload,
+                       aliases, movie_payload, data_tier, graph_score, reasons,
+                       semantic_distance,
+                       CASE WHEN metadata_contract.valid THEN metadata_row_count
+                            ELSE -1 END AS metadata_row_count,
+                       CASE WHEN metadata_contract.valid THEN metadata_embedding_dimension
+                            ELSE -1 END AS metadata_embedding_dimension
+                FROM metadata_tiebreak
+                CROSS JOIN metadata_contract
+                ORDER BY graph_score DESC, semantic_distance ASC NULLS LAST,
+                         convert_to(candidate_entity_id, 'UTF8')
+                LIMIT %s
+                """,
+                (
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_anchor_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.rag_release_id,
+                    safe_anchor_id,
+                    list(safe_excluded),
+                    list(safe_tiers),
+                    list(safe_tiers),
+                    safe_year_min,
+                    safe_year_min,
+                    safe_year_max,
+                    safe_year_max,
+                    list(safe_required),
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    safe_binding.projection_id,
+                    safe_binding.rag_release_id,
+                    list(safe_required),
+                    list(safe_required),
+                    vector_parameter,
+                    vector_parameter,
+                    vector_parameter,
+                    vector_parameter,
+                    safe_binding.rag_release_id,
+                    safe_limit + 1,
+                ),
+            )
+            raw_rows = cursor.fetchall()
+        return _recommendations_from_rows(
+            raw_rows,
+            safe_binding,
+            safe_anchor_id,
+            required_entity_ids=safe_required,
+            release_year_min=safe_year_min,
+            release_year_max=safe_year_max,
+            data_tiers=safe_tiers,
+            excluded_movie_entity_ids=safe_excluded,
+            semantic_embedding=safe_embedding,
+            limit=safe_limit,
+        )
+
     def neighborhood(
         self,
         binding: GraphBinding,
@@ -3363,6 +4136,8 @@ def validate_graph_alias_record(
 def validate_graph_entity_snapshot(
     snapshot: object,
     normalization_policy: GraphNormalizationPolicy | None = None,
+    *,
+    allow_normalized_genre_id: bool = False,
 ) -> GraphEntitySnapshot:
     """Reconstruct canonical entity, alias, identity, and evidence facts."""
 
@@ -3511,8 +4286,11 @@ def validate_graph_entity_snapshot(
             else:
                 if any(alias.source_fields != ("genre",) for alias in aliases):
                     raise GraphValidationError("graph genre evidence is invalid")
+                valid_genre_ids = {genre_entity_id(fresh_record.canonical_label)}
+                if allow_normalized_genre_id:
+                    valid_genre_ids.add(genre_entity_id(fresh_record.canonical_key))
                 if (
-                    genre_entity_id(fresh_record.canonical_label) != entity_id
+                    entity_id not in valid_genre_ids
                     or labels != {fresh_record.canonical_label}
                     or fresh_record.canonical_key
                     != normalize_query_key(fresh_record.canonical_label)
@@ -3660,6 +4438,533 @@ def _graph_edge_id(value: object) -> str:
     return value
 
 
+def _validate_path_continuity(
+    entities: Sequence[GraphEntitySnapshot],
+    edges: Sequence[GraphEdgeRecord],
+    label: str,
+) -> None:
+    if any(type(entity) is not GraphEntitySnapshot for entity in entities):
+        raise GraphValidationError(f"{label} entity is invalid")
+    if any(type(edge) is not GraphEdgeRecord for edge in edges):
+        raise GraphValidationError(f"{label} edge is invalid")
+    entity_ids = tuple(entity.record.entity_id for entity in entities)
+    edge_ids = tuple(edge.edge_id for edge in edges)
+    if len(set(entity_ids)) != len(entity_ids) or len(set(edge_ids)) != len(edge_ids):
+        raise GraphValidationError(f"{label} must be simple")
+    if any(
+        {edge.subject_entity_id, edge.object_entity_id}
+        != {entity_ids[index], entity_ids[index + 1]}
+        for index, edge in enumerate(edges)
+    ):
+        raise GraphValidationError(f"{label} is discontinuous")
+
+
+def _task7_graph_entity_id(value: object) -> str:
+    if type(value) is not str:
+        raise GraphValidationError("graph entity ID is invalid")
+    return _graph_entity_id(value)
+
+
+def _task7_movie_entity_id(value: object, label: str) -> str:
+    result = _task7_graph_entity_id(value)
+    if not result.startswith("movie:"):
+        raise GraphValidationError(f"{label} must be a movie entity")
+    return result
+
+
+def _task7_entity_id_sequence(
+    label: str,
+    value: object,
+    *,
+    minimum: int,
+    maximum: int,
+) -> tuple[str, ...]:
+    if type(value) not in {tuple, list}:
+        raise GraphValidationError(f"graph {label} are invalid")
+    result = tuple(_task7_graph_entity_id(item) for item in cast(Sequence[object], value))
+    if not minimum <= len(result) <= maximum:
+        raise GraphValidationError(f"graph {label} are invalid")
+    return result
+
+
+def _task7_edge_id_sequence(value: object, *, maximum: int) -> tuple[str, ...]:
+    if type(value) not in {tuple, list}:
+        raise GraphValidationError("graph path edges are invalid")
+    result = tuple(_graph_edge_id(item) for item in cast(Sequence[object], value))
+    if len(result) > maximum:
+        raise GraphValidationError("graph path edges are invalid")
+    return result
+
+
+def _unique_entities_from_rows(
+    raw_rows: Sequence[Sequence[object]], binding: GraphBinding, label: str
+) -> dict[str, GraphEntitySnapshot]:
+    result: dict[str, GraphEntitySnapshot] = {}
+    for raw in raw_rows:
+        entity = _entity_snapshot_from_db(raw, binding)
+        if entity.record.entity_id in result:
+            raise GraphValidationError(f"graph {label} contains duplicate entity rows")
+        result[entity.record.entity_id] = entity
+    return result
+
+
+def _unique_edges_from_rows(
+    raw_rows: Sequence[Sequence[object]], binding: GraphBinding, label: str
+) -> dict[str, GraphEdgeRecord]:
+    result: dict[str, GraphEdgeRecord] = {}
+    for raw in raw_rows:
+        edge = _edge_from_db(raw, binding)
+        if edge.edge_id in result:
+            raise GraphValidationError(f"graph {label} contains duplicate edge rows")
+        result[edge.edge_id] = edge
+    return result
+
+
+def _entity_snapshot_from_mapping(
+    value: object,
+    binding: GraphBinding,
+    *,
+    allow_normalized_genre_id: bool = False,
+) -> GraphEntitySnapshot:
+    if type(value) is not dict or set(cast(dict[object, object], value)) != {
+        "projection_id",
+        "rag_release_id",
+        "entity_id",
+        "entity_type",
+        "canonical_label",
+        "canonical_key",
+        "identity_status",
+        "movie_payload_sha256",
+        "evidence_set_sha256",
+        "payload",
+        "aliases",
+        "movie_payload",
+    }:
+        raise GraphValidationError("graph entity row is invalid")
+    item = cast(dict[str, object], value)
+    return _entity_snapshot_from_db(
+        tuple(item[name] for name in _TASK7_ENTITY_RESULT_COLUMNS),
+        binding,
+        allow_normalized_genre_id=allow_normalized_genre_id,
+    )
+
+
+_TASK7_ENTITY_RESULT_COLUMNS = (
+    "projection_id",
+    "rag_release_id",
+    "entity_id",
+    "entity_type",
+    "canonical_label",
+    "canonical_key",
+    "identity_status",
+    "movie_payload_sha256",
+    "evidence_set_sha256",
+    "payload",
+    "aliases",
+    "movie_payload",
+)
+
+
+def _shortest_paths_from_rows(
+    raw_rows: object,
+    binding: GraphBinding,
+    source_entity_id: str,
+    target_entity_id: str,
+    *,
+    max_depth: int,
+    max_paths: int,
+) -> GraphShortestPathsResult:
+    if type(raw_rows) is not list:
+        raise GraphValidationError("graph shortest-path rows are invalid")
+    rows = cast(list[object], raw_rows)
+    if not rows or len(rows) > max_paths + 1:
+        raise GraphValidationError("graph shortest-path row limit is invalid")
+    parsed: list[GraphShortestPathSnapshot] = []
+    sentinel: tuple[bool, bool] | None = None
+    for raw in rows:
+        if type(raw) is not tuple or len(raw) != 4:
+            raise GraphValidationError("graph shortest-path row is invalid")
+        source_exists, target_exists, entity_values, edge_values = raw
+        if type(source_exists) is not bool or type(target_exists) is not bool:
+            raise GraphValidationError("graph shortest-path endpoint state is invalid")
+        if entity_values is None or edge_values is None:
+            if (
+                entity_values is not None
+                or edge_values is not None
+                or sentinel is not None
+                or parsed
+            ):
+                raise GraphValidationError("graph shortest-path endpoint sentinel is invalid")
+            sentinel = (source_exists, target_exists)
+            continue
+        if (
+            sentinel is not None
+            or not source_exists
+            or not target_exists
+            or type(entity_values) is not list
+            or type(edge_values) is not list
+        ):
+            raise GraphValidationError("graph shortest-path row is invalid")
+        entities = tuple(
+            _entity_snapshot_from_mapping(item, binding)
+            for item in cast(list[object], entity_values)
+        )
+        edges = tuple(
+            _edge_from_mapping(_exact_json_mapping(item, "graph shortest-path edge"), binding)
+            for item in cast(list[object], edge_values)
+        )
+        if (
+            not 1 <= len(edges) <= max_depth
+            or len(entities) != len(edges) + 1
+            or entities[0].record.entity_id != source_entity_id
+            or entities[-1].record.entity_id != target_entity_id
+        ):
+            raise GraphValidationError("graph shortest-path endpoints or depth are invalid")
+        parsed.append(GraphShortestPathSnapshot(entities, edges))
+    if sentinel is not None:
+        if len(rows) != 1:
+            raise GraphValidationError("graph shortest-path sentinel cannot be combined with paths")
+        return GraphShortestPathsResult(sentinel[0], sentinel[1], (), False)
+    if not parsed:
+        raise GraphValidationError("graph shortest-path endpoint sentinel is missing")
+    depths = {len(path.edges) for path in parsed}
+    if len(depths) != 1:
+        raise GraphValidationError("graph shortest paths are not globally shortest")
+    keys = [tuple(edge.edge_id for edge in path.edges) for path in parsed]
+    if keys != sorted(keys) or len(set(keys)) != len(keys):
+        raise GraphValidationError("graph shortest-path order or uniqueness is invalid")
+    incomplete = len(parsed) > max_paths
+    returned = tuple(parsed[:max_paths])
+    return GraphShortestPathsResult(True, True, returned, incomplete)
+
+
+def _recommendation_required_ids(value: object) -> tuple[str, ...]:
+    result = _task7_entity_id_sequence(
+        "recommendation required entity IDs", value, minimum=0, maximum=8
+    )
+    if len(set(result)) != len(result) or any(
+        not item.startswith(("person-name:", "genre:")) for item in result
+    ):
+        raise GraphValidationError("recommendation required entity IDs are invalid")
+    return result
+
+
+def _recommendation_year(label: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1888 <= value <= 2100:
+        raise GraphValidationError(f"{label} is invalid")
+    return value
+
+
+def _recommendation_tiers(value: object) -> tuple[str, ...]:
+    if type(value) not in {tuple, list}:
+        raise GraphValidationError("recommendation data tiers are invalid")
+    result = tuple(cast(Sequence[object], value))
+    if (
+        len(result) > 3
+        or len(set(result)) != len(result)
+        or any(type(item) is not str or item not in {"S", "A", "B"} for item in result)
+    ):
+        raise GraphValidationError("recommendation data tiers are invalid")
+    return cast(tuple[str, ...], result)
+
+
+def _recommendation_exclusions(value: object) -> tuple[str, ...]:
+    if type(value) not in {tuple, list}:
+        raise GraphValidationError("recommendation excluded movies are invalid")
+    result = tuple(
+        _task7_movie_entity_id(item, "recommendation exclusion")
+        for item in cast(Sequence[object], value)
+    )
+    if len(result) > 36 or len(set(result)) != len(result):
+        raise GraphValidationError("recommendation excluded movies are invalid")
+    return result
+
+
+def _recommendation_embedding(value: object) -> tuple[float, ...] | None:
+    if value is None:
+        return None
+    if type(value) not in {tuple, list}:
+        raise GraphValidationError("recommendation embedding is invalid")
+    result = tuple(cast(Sequence[object], value))
+    if len(result) != 768 or any(
+        type(item) is not float or not math.isfinite(item) for item in result
+    ):
+        raise GraphValidationError("recommendation embedding is invalid")
+    return cast(tuple[float, ...], result)
+
+
+def _exact_json_mapping(value: object, label: str) -> dict[str, object]:
+    if type(value) is not dict or any(type(key) is not str for key in cast(dict, value)):
+        raise GraphValidationError(f"{label} is invalid")
+    return cast(dict[str, object], value)
+
+
+def _recommendation_direct_ids(candidate: GraphEntitySnapshot, source_field: str) -> set[str]:
+    if candidate.movie_payload is None:
+        raise GraphValidationError("recommendation candidate payload is invalid")
+    raw = candidate.movie_payload.get(source_field)
+    if type(raw) is not str:
+        raise GraphValidationError("recommendation candidate payload is invalid")
+    result: set[str] = set()
+    for _, label in split_source_value(raw):
+        if source_field == "genre":
+            result.update((genre_entity_id(label), genre_entity_id(normalize_query_key(label))))
+        else:
+            result.add(person_entity_id(_query_normalization_policy().equivalence_key(label)))
+    return result
+
+
+def _recommendation_reason_from_json(
+    value: object,
+    binding: GraphBinding,
+    anchor_entity_id: str,
+    candidate: GraphEntitySnapshot,
+) -> GraphRecommendationReasonSnapshot:
+    item = _exact_json_mapping(value, "graph recommendation reason")
+    if set(item) != {
+        "component",
+        "contributors",
+        "total_shared_count",
+        "ordered_shared_entities",
+    }:
+        raise GraphValidationError("graph recommendation reason is invalid")
+    component = item["component"]
+    if type(component) is not str or component not in _RECOMMENDATION_COMPONENTS:
+        raise GraphValidationError("graph recommendation component is invalid")
+    raw_contributors = item["contributors"]
+    if type(raw_contributors) is not list:
+        raise GraphValidationError("graph recommendation contributors are invalid")
+    predicate, source_field, cap, _weight = _RECOMMENDATION_COMPONENTS[component]
+    if not 1 <= len(raw_contributors) <= cap:
+        raise GraphValidationError("graph recommendation contributor cap is invalid")
+    total = item["total_shared_count"]
+    candidate_role_ids = _recommendation_direct_ids(candidate, source_field)
+    if type(total) is not int or total < len(raw_contributors) or total > len(candidate_role_ids):
+        raise GraphValidationError("graph recommendation total is invalid")
+    raw_ordered_entities = item["ordered_shared_entities"]
+    if type(raw_ordered_entities) is not list or len(raw_ordered_entities) != total:
+        raise GraphValidationError("graph recommendation ordered evidence is invalid")
+    ordered_entities = tuple(
+        _entity_snapshot_from_mapping(
+            raw_entity,
+            binding,
+            allow_normalized_genre_id=True,
+        )
+        for raw_entity in raw_ordered_entities
+    )
+    ordered_keys = tuple(
+        (entity.record.canonical_label.encode("utf-8"), entity.record.entity_id)
+        for entity in ordered_entities
+    )
+    ordered_ids = tuple(entity.record.entity_id for entity in ordered_entities)
+    if (
+        len(set(ordered_ids)) != len(ordered_ids)
+        or set(ordered_ids) - candidate_role_ids
+        or ordered_keys != tuple(sorted(ordered_keys))
+    ):
+        raise GraphValidationError("graph recommendation ordered evidence is invalid")
+    contributors: list[GraphRecommendationContributorSnapshot] = []
+    seen_entities: set[str] = set()
+    seen_edges: set[str] = set()
+    candidate_id = candidate.record.entity_id
+    anchor_movie_id = anchor_entity_id.removeprefix("movie:")
+    candidate_movie_id = candidate_id.removeprefix("movie:")
+    for raw_contributor in raw_contributors:
+        contributor_item = _exact_json_mapping(raw_contributor, "graph recommendation contributor")
+        if set(contributor_item) != {"shared_entity", "anchor_edge", "candidate_edge"}:
+            raise GraphValidationError("graph recommendation contributor is invalid")
+        shared = _entity_snapshot_from_mapping(
+            contributor_item["shared_entity"],
+            binding,
+            allow_normalized_genre_id=True,
+        )
+        anchor_edge = _edge_from_mapping(
+            _exact_json_mapping(contributor_item["anchor_edge"], "anchor recommendation edge"),
+            binding,
+        )
+        candidate_edge = _edge_from_mapping(
+            _exact_json_mapping(
+                contributor_item["candidate_edge"], "candidate recommendation edge"
+            ),
+            binding,
+        )
+        shared_id = shared.record.entity_id
+        if (
+            shared_id in seen_entities
+            or shared_id not in candidate_role_ids
+            or shared.record.entity_type != ("genre" if component == "shared_genre" else "person")
+            or anchor_edge.predicate != predicate
+            or candidate_edge.predicate != predicate
+            or anchor_edge.source_field != source_field
+            or candidate_edge.source_field != source_field
+            or anchor_edge.source_movie_id != anchor_movie_id
+            or candidate_edge.source_movie_id != candidate_movie_id
+            or {anchor_edge.subject_entity_id, anchor_edge.object_entity_id}
+            != {anchor_entity_id, shared_id}
+            or {candidate_edge.subject_entity_id, candidate_edge.object_entity_id}
+            != {candidate_id, shared_id}
+            or anchor_edge.edge_id == candidate_edge.edge_id
+            or anchor_edge.edge_id in seen_edges
+            or candidate_edge.edge_id in seen_edges
+        ):
+            raise GraphValidationError("graph recommendation same-role evidence is invalid")
+        seen_entities.add(shared_id)
+        seen_edges.update((anchor_edge.edge_id, candidate_edge.edge_id))
+        contributors.append(
+            GraphRecommendationContributorSnapshot(shared, anchor_edge, candidate_edge)
+        )
+    order = [
+        (
+            item.shared_entity.record.canonical_label.encode("utf-8"),
+            item.shared_entity.record.entity_id,
+        )
+        for item in contributors
+    ]
+    if order != sorted(order):
+        raise GraphValidationError("graph recommendation contributor order is invalid")
+    if tuple(item.shared_entity.record.entity_id for item in contributors) != ordered_ids[:cap]:
+        raise GraphValidationError("graph recommendation contributor prefix is invalid")
+    return GraphRecommendationReasonSnapshot(
+        cast(GraphRecommendationComponent, component),
+        tuple(contributors),
+        total,
+        ordered_entities,
+    )
+
+
+def _recommendations_from_rows(
+    raw_rows: object,
+    binding: GraphBinding,
+    anchor_entity_id: str,
+    *,
+    required_entity_ids: tuple[str, ...],
+    release_year_min: int | None,
+    release_year_max: int | None,
+    data_tiers: tuple[str, ...],
+    excluded_movie_entity_ids: tuple[str, ...],
+    semantic_embedding: tuple[float, ...] | None,
+    limit: int,
+) -> GraphRecommendationResult:
+    if type(raw_rows) is not list:
+        raise GraphValidationError("graph recommendation rows are invalid")
+    rows = cast(list[object], raw_rows)
+    if len(rows) > limit + 1:
+        raise GraphValidationError("graph recommendation row limit is invalid")
+    parsed: list[GraphRecommendationRow] = []
+    seen_candidates: set[str] = set()
+    previous_key: tuple[int, float, bytes] | None = None
+    for raw in rows:
+        if type(raw) is not tuple or len(raw) != 18:
+            raise GraphValidationError("graph recommendation row is invalid")
+        candidate = _entity_snapshot_from_db(raw[:12], binding)
+        candidate_id = candidate.record.entity_id
+        if (
+            candidate.record.entity_type != "movie"
+            or candidate_id == anchor_entity_id
+            or candidate_id in excluded_movie_entity_ids
+            or candidate_id in seen_candidates
+        ):
+            raise GraphValidationError("graph recommendation candidate filter is invalid")
+        seen_candidates.add(candidate_id)
+        tier = raw[12]
+        score = raw[13]
+        raw_reasons = raw[14]
+        distance = raw[15]
+        metadata_count = raw[16]
+        metadata_dimension = raw[17]
+        if (
+            type(tier) is not str
+            or tier not in {"S", "A", "B"}
+            or (data_tiers and tier not in data_tiers)
+        ):
+            raise GraphValidationError("graph recommendation tier filter is invalid")
+        if type(score) is not int or score <= 0 or type(raw_reasons) is not list:
+            raise GraphValidationError("graph recommendation score or reasons are invalid")
+        reasons = tuple(
+            _recommendation_reason_from_json(item, binding, anchor_entity_id, candidate)
+            for item in raw_reasons
+        )
+        components = [reason.component for reason in reasons]
+        if (
+            not reasons
+            or len(set(components)) != len(components)
+            or components
+            != [
+                component
+                for component in _RECOMMENDATION_COMPONENT_ORDER
+                if component in components
+            ]
+        ):
+            raise GraphValidationError("graph recommendation reason order is invalid")
+        expected_score = sum(
+            _RECOMMENDATION_COMPONENTS[reason.component][3]
+            * (
+                1
+                if reason.component in {"shared_director", "shared_screenwriter"}
+                else min(
+                    reason.total_shared_count,
+                    _RECOMMENDATION_COMPONENTS[reason.component][2],
+                )
+            )
+            for reason in reasons
+        )
+        if score != expected_score:
+            raise GraphValidationError("graph recommendation score is invalid")
+        all_direct_ids = set().union(
+            *(
+                _recommendation_direct_ids(candidate, source_field)
+                for source_field in ("director", "screenwriter", "cast", "genre")
+            )
+        )
+        if any(item not in all_direct_ids for item in required_entity_ids):
+            raise GraphValidationError("graph recommendation required filter is invalid")
+        if candidate.movie_payload is None:
+            raise GraphValidationError("graph recommendation candidate payload is invalid")
+        raw_release_date = candidate.movie_payload.get("release_date")
+        if type(raw_release_date) is not str:
+            raise GraphValidationError("graph recommendation year filter is invalid")
+        try:
+            release_year = date.fromisoformat(raw_release_date).year
+        except ValueError:
+            raise GraphValidationError("graph recommendation year filter is invalid") from None
+        if (release_year_min is not None and release_year < release_year_min) or (
+            release_year_max is not None and release_year > release_year_max
+        ):
+            raise GraphValidationError("graph recommendation year filter is invalid")
+        if semantic_embedding is None:
+            if distance is not None or metadata_count != 0 or metadata_dimension is not None:
+                raise GraphValidationError("graph recommendation semantic state is invalid")
+            order_distance = 0.0
+        else:
+            if (
+                type(distance) is not float
+                or not math.isfinite(distance)
+                or not 0.0 <= distance <= 2.0
+                or type(metadata_count) is not int
+                or metadata_count != 1
+                or type(metadata_dimension) is not int
+                or metadata_dimension != 768
+            ):
+                raise GraphValidationError("graph recommendation metadata is invalid")
+            order_distance = distance
+        key = (-score, order_distance, candidate_id.encode("utf-8"))
+        if previous_key is not None and key <= previous_key:
+            raise GraphValidationError("graph recommendation ranking order is invalid")
+        previous_key = key
+        parsed.append(
+            GraphRecommendationRow(
+                candidate,
+                score,
+                reasons,
+                cast(float | None, distance),
+                cast(str, tier),
+            )
+        )
+    return GraphRecommendationResult(tuple(parsed[:limit]))
+
+
 def _search_after(value: Sequence[object]) -> GraphSearchSortKey:
     try:
         result = validate_graph_cursor_sort_key("search", value)
@@ -3751,7 +5056,12 @@ def _aliases_from_json(
     return tuple(_alias_from_json(item, projection_id, entity_id) for item in value)
 
 
-def _entity_snapshot_from_db(row: Sequence[object], binding: GraphBinding) -> GraphEntitySnapshot:
+def _entity_snapshot_from_db(
+    row: Sequence[object],
+    binding: GraphBinding,
+    *,
+    allow_normalized_genre_id: bool = False,
+) -> GraphEntitySnapshot:
     if len(row) != 12:
         raise GraphValidationError("graph entity row is invalid")
     if (row[0], row[1]) != (binding.projection_id, binding.rag_release_id):
@@ -3771,7 +5081,11 @@ def _entity_snapshot_from_db(row: Sequence[object], binding: GraphBinding) -> Gr
         aliases = _aliases_from_json(row[10], binding.projection_id, record.entity_id)
         movie_payload = None if row[11] is None else _mapping(row[11], "graph movie payload")
         snapshot = GraphEntitySnapshot(record, aliases, movie_payload, cast(str, row[1]))
-        return validate_graph_entity_snapshot(snapshot, _query_normalization_policy())
+        return validate_graph_entity_snapshot(
+            snapshot,
+            _query_normalization_policy(),
+            allow_normalized_genre_id=allow_normalized_genre_id,
+        )
     except GraphValidationError:
         raise
     except (TypeError, ValueError):
