@@ -2506,7 +2506,7 @@ def _task7_recommendation_contributor(
     predicate, source_field, _, _ = _TASK7_COMPONENTS[component]
     raw_source = _TASK7_CREDIT_VALUES[source_field]
     if source_field == "genre":
-        shared_entity_id = genre_entity_id(normalize_query_key(label))
+        shared_entity_id = genre_entity_id(label)
         shared_row = _task7_genre_row(
             label,
             entity_id=shared_entity_id,
@@ -3706,6 +3706,26 @@ def test_recommend_movies_rejects_candidate_only_same_role_entity_beyond_public_
         _task7_recommend_movies(GraphRepository(connection))
 
 
+def test_recommend_movies_rejects_omitted_real_shared_entity_beyond_public_cap() -> None:
+    reason = _task7_recommendation_reason("shared_cast")
+    ordered_evidence = cast(list[dict[str, object]], reason["ordered_shared_evidence"])
+    omitted = ordered_evidence.pop()
+    omitted_entity = cast(dict[str, object], omitted["shared_entity"])
+    assert omitted_entity["canonical_label"] == "D Cast"
+    reason["total_shared_count"] = 3
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(
+            graph_score=6,
+            reasons=[reason],
+        )
+    ]
+
+    with pytest.raises(GraphValidationError, match="total|ordered|same-role evidence"):
+        _task7_recommend_movies(GraphRepository(connection))
+
+
 def test_recommend_movies_direct_and_pool_reads_own_exact_query_transactions() -> None:
     for use_pool in (False, True):
         connection = ScriptedConnection()
@@ -3803,7 +3823,7 @@ def test_recommend_movies_sql_qualifies_graph_before_one_optional_metadata_vecto
     ]
     required = (
         person_entity_id(normalize_query_key("Ann Director")),
-        genre_entity_id(normalize_query_key("Action")),
+        genre_entity_id("Action"),
     )
     excluded = ("movie:1990_EXCLUDED_001",)
     embedding = [0.125] * 768

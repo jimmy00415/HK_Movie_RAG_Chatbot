@@ -4731,7 +4731,7 @@ def _recommendation_direct_ids(candidate: GraphEntitySnapshot, source_field: str
     result: set[str] = set()
     for _, label in split_source_value(raw):
         if source_field == "genre":
-            result.update((genre_entity_id(label), genre_entity_id(normalize_query_key(label))))
+            result.add(genre_entity_id(label))
         else:
             result.add(person_entity_id(_query_normalization_policy().equivalence_key(label)))
     return result
@@ -4762,7 +4762,8 @@ def _recommendation_reason_from_json(
     anchor_role_ids = _recommendation_direct_ids(anchor, source_field)
     total = item["total_shared_count"]
     candidate_role_ids = _recommendation_direct_ids(candidate, source_field)
-    if type(total) is not int or total <= 0 or total > len(candidate_role_ids):
+    expected_shared_ids = anchor_role_ids & candidate_role_ids
+    if type(total) is not int or total <= 0:
         raise GraphValidationError("graph recommendation total is invalid")
     raw_ordered_evidence = item["ordered_shared_evidence"]
     if type(raw_ordered_evidence) is not list or len(raw_ordered_evidence) != total:
@@ -4784,6 +4785,9 @@ def _recommendation_reason_from_json(
         candidate_movie_id=candidate_movie_id,
         expected_count=total,
     )
+    ordered_ids = {item.shared_entity.record.entity_id for item in ordered_evidence}
+    if total != len(expected_shared_ids) or ordered_ids != expected_shared_ids:
+        raise GraphValidationError("graph recommendation ordered evidence is invalid")
     raw_contributors = item["contributors"]
     expected_public_count = min(total, cap)
     if type(raw_contributors) is not list or len(raw_contributors) != expected_public_count:
