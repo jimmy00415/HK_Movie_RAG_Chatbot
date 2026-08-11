@@ -247,6 +247,10 @@ def test_raw_html_links_and_link_attributes_are_rejected(answer: str) -> None:
         f"第一段。<!--[{REQUIRED[0]}]-->\n第二段。[{REQUIRED[1]}]",
         f'<input title="[{REQUIRED[0]}]" value="Unsupported claim">\n第二段。[{REQUIRED[1]}]',
         f"[{REQUIRED[0]}]: relative\n第二段。[{REQUIRED[1]}]",
+        f" [alt [{REQUIRED[0]}]]: relative\n第二段。[{REQUIRED[1]}]",
+        f"第一段。<?target [{REQUIRED[0]}]?>\n第二段。[{REQUIRED[1]}]",
+        f"第一段。<!DOCTYPE [{REQUIRED[0]}]>\n第二段。[{REQUIRED[1]}]",
+        f"第一段。<![CDATA[[{REQUIRED[0]}]]]>\n第二段。[{REQUIRED[1]}]",
     ],
 )
 def test_hidden_citation_markers_are_rejected(answer: str) -> None:
@@ -270,6 +274,37 @@ def test_empty_markdown_link_or_image_label_cannot_hide_marker_in_target(
     prefix: str,
 ) -> None:
     answer = f"第一段。{prefix}[]([{REQUIRED[0]}])\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize("prefix", ["", "!"])
+def test_nested_markdown_link_or_image_label_cannot_hide_a_marker(prefix: str) -> None:
+    answer = f"第一段。{prefix}[alt [{REQUIRED[0]}]]()\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize(
+    "path", [r"\\server\share", r"\secret", r".\secret", r"..\secret", r"folder\secret"]
+)
+def test_generated_answer_rejects_windows_paths(path: str) -> None:
+    answer = f"第一段包含 {path}。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+def test_drive_letter_windows_path_is_already_rejected_as_a_uri() -> None:
+    answer = f"第一段包含 C:\\secret。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
 
     with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
         validate_graph_generated_answer(
@@ -531,6 +566,43 @@ def test_no_optional_rag_supplies_only_mandatory_graph_evidence() -> None:
     assert all(type(item) is GraphEdgeEvidence for item in generator.calls[0][1])
 
 
+@pytest.mark.parametrize("question", ["", "   ", "x" * 1_001, "\ud800"])
+def test_question_contract_rejects_empty_oversized_or_invalid_unicode(
+    question: str,
+) -> None:
+    path = _path(1)
+    reloader, generator = _PathReloader(path), _Generator()
+    service = GraphExplanationService(path_reloader=reloader, generator=generator)
+
+    with pytest.raises(
+        GraphGroundingError, match="^graph explanation request is invalid$"
+    ) as captured:
+        service.explain(
+            question,
+            tuple(item.record.entity_id for item in path.entities),
+            tuple(item.edge_id for item in path.edges),
+        )
+
+    assert captured.value.__cause__ is None
+    assert not reloader.calls
+    assert not generator.calls
+
+
+def test_question_contract_accepts_exactly_one_thousand_normalized_characters() -> None:
+    path, generator = _path(1), _Generator()
+    service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
+    question = "x" * 1_000
+
+    result = service.explain(
+        question,
+        tuple(item.record.entity_id for item in path.entities),
+        tuple(item.edge_id for item in path.edges),
+    )
+
+    assert result.answer_markdown
+    assert generator.calls[0][0] == question
+
+
 def test_deep_question_without_pdf_evidence_stays_explicitly_unavailable() -> None:
     path, generator = _path(1), _Generator()
     service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
@@ -551,6 +623,12 @@ def test_deep_question_without_pdf_evidence_stays_explicitly_unavailable() -> No
         "Explain the historical context of this relationship.",
         "Explain the historic context of this relationship.",
         "Historically, explain this relationship.",
+        "Explain the history of this relationship.",
+        "Compare the histories of these relationships.",
+        "Ask a historian about this relationship.",
+        "Ask historians about this relationship.",
+        "Explain the historiography of this relationship.",
+        "Give a historiographical account of this relationship.",
     ],
 )
 def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
@@ -597,6 +675,14 @@ def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
         "Does this relationship feel fast paced?",
         "Is this relationship brisk paced?",
         "Is this relationship briskly paced?",
+        "Is this relationship representative?",
+        "Is this relationship distinctive?",
+        "這段關係有代表性嗎？",
+        "這段關係獨特嗎？",
+        "这段关系独特吗？",
+        "Is this relationship common?",
+        "Is this relationship brisk?",
+        "Is this a brisk relationship?",
     ],
 )
 def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_generation(
@@ -629,6 +715,7 @@ def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_gener
         "這部電影與動作類型有什麼關係？",
         "這條邊的謂詞是什麼？",
         "What type of relationship connects these entities?",
+        "Who is the common director on this path?",
     ],
 )
 def test_straightforward_graph_relation_and_type_questions_still_generate(
@@ -672,6 +759,30 @@ def test_deep_explanation_with_available_pdf_must_actually_cite_a_pdf_passage() 
     [
         "這段關係具有重要歷史意義。",
         "這段關係具有鮮明特色。",
+        "These histories frame the relationship.",
+        "A historian would frame the relationship.",
+        "Historians would frame the relationship.",
+        "The historiography frames the relationship.",
+        "This historiographical account frames the relationship.",
+        "This relationship is representative.",
+        "This relationship is distinctive.",
+        "這段關係具有代表性。",
+        "這段關係很獨特。",
+        "这段关系很独特。",
+        "These films portray the relationship.",
+        "This film portrays the relationship.",
+        "These films depict the relationship.",
+        "This film depicts the relationship.",
+        "These films express the relationship.",
+        "This film expresses the relationship.",
+        "These films represent the relationship.",
+        "This film represents the relationship.",
+        "This relationship was represented in the film.",
+        "This film is representing the relationship.",
+        "This relationship is common.",
+        "This relationship is brisk.",
+        "This is a brisk relationship.",
+        "The storytelling is brisk.",
     ],
 )
 def test_structural_question_cannot_return_provider_qualitative_claim_without_pdf(

@@ -22,19 +22,28 @@ from .retrieval import has_deep_analysis_intent
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MARKER_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
-_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\r\n]*\]\([^\r\n)]*\)")
-_MARKDOWN_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\[\]\r\n]+\]:[ \t]*\S")
-_RAW_HTML_RE = re.compile(r"(?is)<!--|<\s*/?\s*[a-z][^>]*>")
+_MARKDOWN_INLINE_DESTINATION_RE = re.compile(r"\]\(")
+_MARKDOWN_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\r\n]*\]:[ \t]*\S")
+_RAW_HTML_RE = re.compile(r"(?is)<\s*(?:[!?]|/?\s*[a-z][^>]*>)")
 _HTML_LINK_ATTRIBUTE_RE = re.compile(r"(?i)\b(?:href|src)\s*=")
 _URI_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")
 _DOMAIN_RE = re.compile(r"(?i)\b(?:www\.|(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+)[a-z]{2,63}")
 _PATH_RE = re.compile(r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+")
+_WINDOWS_PATH_RE = re.compile(
+    r"(?i)(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])"
+    r"(?:\\\\[^\\\s<>:\"|?*]+\\[^\\\s<>:\"|?*]+|"
+    r"\\[^\\\s<>:\"|?*]+|"
+    r"(?:\.{1,2}|[^\\\s<>:\"|?*]+)\\[^\\\s<>:\"|?*]+)"
+)
 _MAX_PASSAGES = 8
 _UNSUPPORTED_DEEP = "目前只有結構化關係證據，不能提供沒有深度文檔支持的分析。"
 _HISTORICAL_WORDS = ("歷史", "历史")
-_HISTORICAL_ENGLISH_RE = re.compile(r"(?<![a-z0-9])(?:history|historic(?:al|ally)?)(?![a-z0-9])")
+_HISTORICAL_ENGLISH_RE = re.compile(
+    r"(?<![a-z0-9])(?:history|histories|historic|historical|historically|historian|"
+    r"historians|historiography|historiographical)(?![a-z0-9])"
+)
 _GRAPH_QUALITATIVE_CHINESE_PATTERNS = (
-    re.compile(r"(?:特色|特[點点])"),
+    re.compile(r"(?:特色|特[點点]|代表性|獨特|独特)"),
     re.compile(
         r"(?:(?:共同|常[見见])[^？?。！!\r\n]{0,24}(?:元素|角色)|"
         r"(?:元素|角色)[^？?。！!\r\n]{0,24}(?:共同|常[見见]))"
@@ -44,10 +53,32 @@ _GRAPH_QUALITATIVE_CHINESE_PATTERNS = (
 )
 _ENGLISH_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
 _REPRESENTATIVE_WORDS = frozenset({"representative", "distinctive"})
-_FEATURE_WORDS = frozenset({"feature", "features", "characteristic", "characteristics"})
 _COMMON_WORDS = frozenset({"common"})
+_COMMON_AT_END_RE = re.compile(r"\bcommon\b[.!?]?\s*(?:\[[^\]\r\n]+\]\s*)*\Z")
+_COPULA_WORDS = frozenset({"am", "are", "be", "been", "being", "is", "was", "were"})
 _ELEMENT_ROLE_WORDS = frozenset({"element", "elements", "role", "roles"})
+_STRUCTURED_COMMON_NOUNS = frozenset(
+    {
+        "actor",
+        "actors",
+        "director",
+        "directors",
+        "genre",
+        "genres",
+        "movie",
+        "movies",
+        "predicate",
+        "predicates",
+        "screenwriter",
+        "screenwriters",
+        "type",
+        "types",
+        "writer",
+        "writers",
+    }
+)
 _HOW_WORDS = frozenset({"how"})
+_RELATIONSHIP_WORDS = frozenset({"relationship", "relationships"})
 _REPRESENTATION_WORDS = frozenset(
     {
         "depict",
@@ -66,17 +97,17 @@ _REPRESENTATION_WORDS = frozenset(
         "presented",
         "presenting",
         "presents",
+        "represent",
+        "represented",
+        "representing",
+        "represents",
     }
 )
-_ASSERTIVE_REPRESENTATION_WORDS = _REPRESENTATION_WORDS - {
-    "depict",
-    "express",
-    "portray",
-    "present",
-}
+_ASSERTIVE_REPRESENTATION_WORDS = _REPRESENTATION_WORDS - {"present"}
 _PACING_WORDS = frozenset({"fast-paced", "pacing"})
 _PACE_MODIFIER_WORDS = frozenset({"brisk", "briskly", "fast"})
 _PACED_WORDS = frozenset({"paced"})
+_BRISK_WORDS = frozenset({"brisk", "briskly"})
 
 
 class GraphGroundingError(RuntimeError):
@@ -249,13 +280,14 @@ def validate_graph_generated_answer(
     for citation_id in citation_ids:
         without_markers = without_markers.replace(f"[{citation_id}]", "", 1)
     if (
-        _MARKDOWN_LINK_RE.search(markdown)
+        _MARKDOWN_INLINE_DESTINATION_RE.search(markdown)
         or _MARKDOWN_REFERENCE_DEFINITION_RE.search(markdown)
         or _RAW_HTML_RE.search(markdown)
         or _HTML_LINK_ATTRIBUTE_RE.search(markdown)
         or _URI_RE.search(without_markers)
         or _DOMAIN_RE.search(without_markers)
         or _PATH_RE.search(without_markers)
+        or _WINDOWS_PATH_RE.search(without_markers)
         or not any(character.isalnum() for character in without_markers)
     ):
         raise GraphGroundingError("graph generation response is invalid")
@@ -443,11 +475,27 @@ def _has_graph_qualitative_intent(folded: str) -> bool:
     return (
         any(word in _PACING_WORDS for word in words)
         or any(word in _ASSERTIVE_REPRESENTATION_WORDS for word in words)
+        or any(word in _REPRESENTATIVE_WORDS for word in words)
+        or _has_contextual_common(folded, words)
+        or _word_families_within(words, _BRISK_WORDS, _RELATIONSHIP_WORDS, 2)
         or _word_families_within(words, _PACE_MODIFIER_WORDS, _PACED_WORDS, 0)
-        or _word_families_within(words, _REPRESENTATIVE_WORDS, _FEATURE_WORDS, 4)
         or _word_families_within(words, _COMMON_WORDS, _ELEMENT_ROLE_WORDS, 6)
         or _word_families_within(words, _HOW_WORDS, _REPRESENTATION_WORDS, 12)
     )
+
+
+def _has_contextual_common(folded: str, words: tuple[str, ...]) -> bool:
+    for index, word in enumerate(words):
+        if word != "common" or (
+            index + 1 < len(words) and words[index + 1] in _STRUCTURED_COMMON_NOUNS
+        ):
+            continue
+        if _COMMON_AT_END_RE.search(folded) is not None or any(
+            words[position] in _COPULA_WORDS
+            for position in range(max(0, index - 4), min(len(words), index + 5))
+        ):
+            return True
+    return False
 
 
 def _word_families_within(
