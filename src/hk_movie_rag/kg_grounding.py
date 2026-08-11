@@ -22,7 +22,10 @@ from .retrieval import has_deep_analysis_intent
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MARKER_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
-_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]\r\n]+\]\([^\r\n)]+\)")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\r\n]*\]\([^\r\n)]*\)")
+_MARKDOWN_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\[\]\r\n]+\]:[ \t]*\S")
+_RAW_HTML_RE = re.compile(r"(?is)<!--|<\s*/?\s*[a-z][^>]*>")
+_HTML_LINK_ATTRIBUTE_RE = re.compile(r"(?i)\b(?:href|src)\s*=")
 _URI_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")
 _DOMAIN_RE = re.compile(r"(?i)\b(?:www\.|(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+)[a-z]{2,63}")
 _PATH_RE = re.compile(r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+")
@@ -30,20 +33,50 @@ _MAX_PASSAGES = 8
 _UNSUPPORTED_DEEP = "目前只有結構化關係證據，不能提供沒有深度文檔支持的分析。"
 _HISTORICAL_WORDS = ("歷史", "历史")
 _HISTORICAL_ENGLISH_RE = re.compile(r"(?<![a-z0-9])(?:history|historic(?:al|ally)?)(?![a-z0-9])")
-_GRAPH_QUALITATIVE_PATTERNS = (
-    re.compile(r"(?:代表)?(?:特色|特[點点])"),
-    re.compile(r"常[見见][^？?。！!]{0,24}(?:元素|角色)"),
-    re.compile(r"如何(?:表[現现]|呈[現现])"),
-    re.compile(r"(?:節奏明快|节奏明快|快節奏|快节奏)"),
-    re.compile(r"(?<![a-z0-9])representative\s+(?:features?|characteristics?)(?![a-z0-9])"),
-    re.compile(r"(?<![a-z0-9])common\s+(?:elements?|roles?)(?![a-z0-9])"),
+_GRAPH_QUALITATIVE_CHINESE_PATTERNS = (
+    re.compile(r"(?:特色|特[點点])"),
     re.compile(
-        r"(?<![a-z0-9])how\b.{0,80}\b"
-        r"(?:portray(?:s|ed|ing)?|represent(?:s|ed|ing)?|present(?:s|ed|ing)?|"
-        r"express(?:es|ed|ing)?)(?![a-z0-9])"
+        r"(?:(?:共同|常[見见])[^？?。！!\r\n]{0,24}(?:元素|角色)|"
+        r"(?:元素|角色)[^？?。！!\r\n]{0,24}(?:共同|常[見见]))"
     ),
-    re.compile(r"(?<![a-z0-9])(?:fast[- ]paced|brisk(?:ly)? paced|pacing)(?![a-z0-9])"),
+    re.compile(r"(?:表[現现]|呈[現现])"),
+    re.compile(r"(?:節奏|节奏)"),
 )
+_ENGLISH_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
+_REPRESENTATIVE_WORDS = frozenset({"representative", "distinctive"})
+_FEATURE_WORDS = frozenset({"feature", "features", "characteristic", "characteristics"})
+_COMMON_WORDS = frozenset({"common"})
+_ELEMENT_ROLE_WORDS = frozenset({"element", "elements", "role", "roles"})
+_HOW_WORDS = frozenset({"how"})
+_REPRESENTATION_WORDS = frozenset(
+    {
+        "depict",
+        "depicted",
+        "depicting",
+        "depicts",
+        "express",
+        "expressed",
+        "expresses",
+        "expressing",
+        "portray",
+        "portrayed",
+        "portraying",
+        "portrays",
+        "present",
+        "presented",
+        "presenting",
+        "presents",
+    }
+)
+_ASSERTIVE_REPRESENTATION_WORDS = _REPRESENTATION_WORDS - {
+    "depict",
+    "express",
+    "portray",
+    "present",
+}
+_PACING_WORDS = frozenset({"fast-paced", "pacing"})
+_PACE_MODIFIER_WORDS = frozenset({"brisk", "briskly", "fast"})
+_PACED_WORDS = frozenset({"paced"})
 
 
 class GraphGroundingError(RuntimeError):
@@ -216,7 +249,10 @@ def validate_graph_generated_answer(
     for citation_id in citation_ids:
         without_markers = without_markers.replace(f"[{citation_id}]", "", 1)
     if (
-        _MARKDOWN_LINK_RE.search(without_markers)
+        _MARKDOWN_LINK_RE.search(markdown)
+        or _MARKDOWN_REFERENCE_DEFINITION_RE.search(markdown)
+        or _RAW_HTML_RE.search(markdown)
+        or _HTML_LINK_ATTRIBUTE_RE.search(markdown)
         or _URI_RE.search(without_markers)
         or _DOMAIN_RE.search(without_markers)
         or _PATH_RE.search(without_markers)
@@ -224,8 +260,17 @@ def validate_graph_generated_answer(
     ):
         raise GraphGroundingError("graph generation response is invalid")
     for line in markdown.splitlines():
-        if line.strip() and not _MARKER_RE.search(line):
+        if not line.strip():
+            continue
+        line_marker_ids = tuple(_MARKER_RE.findall(line))
+        if not line_marker_ids:
             raise GraphGroundingError("graph generation contains an uncited claim")
+        if _requires_deep_evidence(line) and not any(
+            type(evidence_by_id[citation_id]) is EvidencePassage
+            and cast(EvidencePassage, evidence_by_id[citation_id]).source_kind == "pdf_page"
+            for citation_id in line_marker_ids
+        ):
+            raise GraphGroundingError("deep graph claim is not document grounded")
     return GraphExplanation(
         markdown,
         citation_ids,
@@ -385,9 +430,35 @@ def _requires_deep_evidence(question: str) -> bool:
     folded = question.casefold()
     return (
         has_deep_analysis_intent(question)
-        or any(pattern.search(folded) is not None for pattern in _GRAPH_QUALITATIVE_PATTERNS)
+        or _has_graph_qualitative_intent(folded)
         or any(word in folded for word in _HISTORICAL_WORDS)
         or _HISTORICAL_ENGLISH_RE.search(folded) is not None
+    )
+
+
+def _has_graph_qualitative_intent(folded: str) -> bool:
+    if any(pattern.search(folded) is not None for pattern in _GRAPH_QUALITATIVE_CHINESE_PATTERNS):
+        return True
+    words = tuple(_ENGLISH_WORD_RE.findall(folded))
+    return (
+        any(word in _PACING_WORDS for word in words)
+        or any(word in _ASSERTIVE_REPRESENTATION_WORDS for word in words)
+        or _word_families_within(words, _PACE_MODIFIER_WORDS, _PACED_WORDS, 0)
+        or _word_families_within(words, _REPRESENTATIVE_WORDS, _FEATURE_WORDS, 4)
+        or _word_families_within(words, _COMMON_WORDS, _ELEMENT_ROLE_WORDS, 6)
+        or _word_families_within(words, _HOW_WORDS, _REPRESENTATION_WORDS, 12)
+    )
+
+
+def _word_families_within(
+    words: tuple[str, ...], left: frozenset[str], right: frozenset[str], distance: int
+) -> bool:
+    left_positions = tuple(index for index, word in enumerate(words) if word in left)
+    right_positions = tuple(index for index, word in enumerate(words) if word in right)
+    return any(
+        abs(left_index - right_index) - 1 <= distance
+        for left_index in left_positions
+        for right_index in right_positions
     )
 
 

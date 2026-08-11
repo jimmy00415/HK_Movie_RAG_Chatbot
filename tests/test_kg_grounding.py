@@ -207,6 +207,76 @@ def test_required_graph_markers_reject_reordered_missing_duplicate_or_foreign(an
         )
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "#fragment",
+        "relative",
+        "javascript%3Aalert",
+        "javascript&#58;alert",
+        "javascript&#x3A;alert",
+    ],
+)
+def test_citation_marker_cannot_be_used_as_a_markdown_link(target: str) -> None:
+    answer = f"第一段。[{REQUIRED[0]}]({target})\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        f'<a href="#fragment">第一段</a>[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]',
+        f'<img src="relative">第一段。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]',
+        f'href="relative" 第一段。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]',
+    ],
+)
+def test_raw_html_links_and_link_attributes_are_rejected(answer: str) -> None:
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        f"第一段。<!--[{REQUIRED[0]}]-->\n第二段。[{REQUIRED[1]}]",
+        f'<input title="[{REQUIRED[0]}]" value="Unsupported claim">\n第二段。[{REQUIRED[1]}]',
+        f"[{REQUIRED[0]}]: relative\n第二段。[{REQUIRED[1]}]",
+    ],
+)
+def test_hidden_citation_markers_are_rejected(answer: str) -> None:
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+def test_markdown_image_cannot_hide_a_citation_marker() -> None:
+    answer = f"第一段。![{REQUIRED[0]}](relative)\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize("prefix", ["", "!"])
+def test_empty_markdown_link_or_image_label_cannot_hide_marker_in_target(
+    prefix: str,
+) -> None:
+    answer = f"第一段。{prefix}[]([{REQUIRED[0]}])\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
 def test_optional_passage_citation_may_interleave_the_exact_graph_subsequence() -> None:
     optional_id = "passage:optional"
     citation_ids = (REQUIRED[0], optional_id, REQUIRED[1])
@@ -219,6 +289,46 @@ def test_optional_passage_citation_may_interleave_the_exact_graph_subsequence() 
     )
     assert explanation.citation_ids == citation_ids
     assert explanation.citations == SUPPLIED_EVIDENCE
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "這段關係具有鮮明特色。",
+        "這段關係展現獨特美學。",
+        "這段關係具有重要歷史意義。",
+    ],
+)
+def test_each_qualitative_deep_or_historical_claim_line_requires_its_own_pdf_marker(
+    claim: str,
+) -> None:
+    graph_id = REQUIRED[0]
+    pdf = _passage(source_kind="pdf_page")
+    supplied: tuple[SuppliedEvidence, ...] = (_graph_evidence(0), pdf)
+    answer = f"{claim}[{graph_id}]\n已檢索到 PDF。[{pdf.passage_id}]"
+
+    with pytest.raises(GraphGroundingError, match="^deep graph claim is not document grounded$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, (graph_id, pdf.passage_id)), supplied, (graph_id,)
+        )
+
+
+def test_structural_graph_line_needs_no_pdf_when_deep_line_has_its_own_pdf_marker() -> None:
+    graph_id = REQUIRED[0]
+    pdf = _passage(source_kind="pdf_page")
+    supplied: tuple[SuppliedEvidence, ...] = (_graph_evidence(0), pdf)
+    citation_ids = (graph_id, pdf.passage_id)
+
+    explanation = validate_graph_generated_answer(
+        GeneratedGraphAnswer(
+            f"袁和平導演第一部。[{graph_id}]\nPDF 顯示動作美學。[{pdf.passage_id}]",
+            citation_ids,
+        ),
+        supplied,
+        (graph_id,),
+    )
+
+    assert explanation.citation_ids == citation_ids
 
 
 def test_graph_grounding_types_are_immutable_and_service_has_no_history_or_evidence_body_input() -> (
@@ -480,6 +590,13 @@ def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
         "How does this film present urban space?",
         "Does this relationship have fast-paced storytelling?",
         "What does the pacing of this relationship reveal?",
+        "What elements are common to these films?",
+        "這段關係有哪些共同元素？",
+        "這段關係如何在電影中呈現？",
+        "這段關係的節奏如何？",
+        "Does this relationship feel fast paced?",
+        "Is this relationship brisk paced?",
+        "Is this relationship briskly paced?",
     ],
 )
 def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_generation(
@@ -548,6 +665,55 @@ def test_deep_explanation_with_available_pdf_must_actually_cite_a_pdf_passage() 
             tuple(item.record.entity_id for item in path.entities),
             tuple(item.edge_id for item in path.edges),
         )
+
+
+@pytest.mark.parametrize(
+    "provider_answer",
+    [
+        "這段關係具有重要歷史意義。",
+        "這段關係具有鮮明特色。",
+    ],
+)
+def test_structural_question_cannot_return_provider_qualitative_claim_without_pdf(
+    provider_answer: str,
+) -> None:
+    path = _path(1)
+    graph_id = f"graph:{path.edges[0].edge_id}"
+    generator = _Generator(
+        answer=GeneratedGraphAnswer(f"{provider_answer}[{graph_id}]", (graph_id,))
+    )
+    service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
+
+    with pytest.raises(GraphGroundingError, match="^graph explanation is unavailable$") as captured:
+        service.explain(
+            "它們有甚麼關係？",
+            tuple(item.record.entity_id for item in path.entities),
+            tuple(item.edge_id for item in path.edges),
+        )
+
+    assert captured.value.__cause__ is None
+    assert provider_answer not in str(captured.value)
+
+
+def test_link_shaped_citation_rejects_whole_service_answer_with_redaction() -> None:
+    path = _path(1)
+    entity_ids = tuple(item.record.entity_id for item in path.entities)
+    edge_ids = tuple(item.edge_id for item in path.edges)
+    graph_id = f"graph:{path.edges[0].edge_id}"
+    generator = _Generator(
+        answer=GeneratedGraphAnswer(
+            f"partial secret prose.[{graph_id}](relative-secret-target)", (graph_id,)
+        )
+    )
+    service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
+
+    with pytest.raises(GraphGroundingError, match="^graph explanation is unavailable$") as captured:
+        service.explain("關係？", entity_ids, edge_ids)
+
+    assert captured.value.__cause__ is None
+    assert "partial secret prose" not in str(captured.value)
+    assert entity_ids == tuple(item.record.entity_id for item in path.entities)
+    assert edge_ids == tuple(item.edge_id for item in path.edges)
 
 
 def test_path_or_provider_failure_is_redacted_and_preserves_caller_path_state() -> None:
