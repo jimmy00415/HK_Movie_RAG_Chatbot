@@ -323,6 +323,30 @@ def test_generated_answer_rejects_windows_paths(path: str) -> None:
         )
 
 
+@pytest.mark.parametrize("path", ["folder/secret", "docs/secret.txt", "~/secret"])
+def test_generated_answer_rejects_relative_posix_paths(path: str) -> None:
+    answer = f"第一段包含 {path}。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize("numeric_slashes", ["1/2", "2026/08/10"])
+def test_numeric_fractions_and_dates_are_not_treated_as_paths(
+    numeric_slashes: str,
+) -> None:
+    answer = f"第一段包含 {numeric_slashes}。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
+
+    explanation = validate_graph_generated_answer(
+        GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+    )
+
+    assert explanation.answer_markdown == answer
+    assert explanation.citation_ids == REQUIRED
+
+
 def test_drive_letter_windows_path_is_already_rejected_as_a_uri() -> None:
     answer = f"第一段包含 C:\\secret。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
 
