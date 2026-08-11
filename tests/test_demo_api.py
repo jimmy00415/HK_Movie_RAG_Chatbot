@@ -394,11 +394,38 @@ def test_reviewed_graph_assets_are_same_origin_with_exact_mime_and_csp(
         "graph-state.js",
         "graph-canvas.js",
         "graph-atlas.js",
+    ],
+)
+def test_task11_graph_modules_are_served_from_committed_same_origin_bytes(
+    client: TestClient, filename: str
+) -> None:
+    """Breaks if a Task 11 module is missing, aliased, or remotely executable."""
+    response = client.get(f"/static/{filename}")
+    committed = (
+        Path(__file__).resolve().parents[1] / "src" / "hk_movie_rag" / "static" / filename
+    ).read_bytes()
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/javascript; charset=utf-8"
+    assert response.content == committed
+    assert hashlib.sha256(response.content).digest() == hashlib.sha256(committed).digest()
+    assert response.headers["x-content-type-options"] == "nosniff"
+    csp = response.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert "unsafe-eval" not in csp
+    assert "http://" not in csp
+    assert "https://" not in csp
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
         "graph-inspector.js",
         "graph-explanation.js",
     ],
 )
-def test_planned_graph_modules_are_explicitly_allowlisted_before_their_bytes_exist(
+def test_later_graph_modules_are_explicitly_allowlisted_before_their_bytes_exist(
     client: TestClient, filename: str
 ) -> None:
     """Breaks if later UI tasks would need to widen the static routing boundary."""

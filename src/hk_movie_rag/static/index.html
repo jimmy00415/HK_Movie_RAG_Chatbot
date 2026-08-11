@@ -4,16 +4,16 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark light">
-    <title>香港電影 RAG｜受限技術演示</title>
+    <title>香港電影 Graph Atlas｜受限技術演示</title>
     <link rel="stylesheet" href="/static/styles.css">
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js" type="module"></script>
   </head>
   <body>
     <main class="shell">
       <header class="masthead">
         <div>
-          <p class="eyebrow">Hong Kong Movie RAG</p>
-          <h1>從電影資料，找到有出處的答案。</h1>
+          <p class="eyebrow">Hong Kong Movie Knowledge Graph</p>
+          <h1>沿著有出處的電影關係，探索香港影史。</h1>
         </div>
         <button id="logout-button" class="quiet-button" type="button" hidden>登出</button>
       </header>
@@ -37,6 +37,85 @@
           </div>
           <p id="access-error" class="error" role="alert" aria-live="polite"></p>
         </form>
+      </section>
+
+      <section id="graph-panel" class="atlas-product" aria-labelledby="atlas-title" hidden>
+        <header class="atlas-product-header">
+          <div>
+            <p class="section-kicker">Governed relationship explorer</p>
+            <h2 id="atlas-title">Graph Atlas</h2>
+          </div>
+          <form id="atlas-search-form" class="atlas-search-form" role="search">
+            <label for="atlas-search">搜尋電影、人物或類型</label>
+            <div class="atlas-search-row">
+              <input id="atlas-search" name="q" type="search" maxlength="128" autocomplete="off" required>
+              <button type="submit">搜尋圖譜</button>
+            </div>
+            <div class="atlas-search-feedback">
+              <p id="atlas-search-status" role="status" aria-live="polite"></p>
+              <button id="atlas-search-more" class="quiet-button" type="button" hidden>更多候選</button>
+            </div>
+          </form>
+          <p id="atlas-release-status" class="atlas-release-status" aria-live="polite"></p>
+        </header>
+
+        <ol id="atlas-search-results" class="atlas-search-results" aria-label="搜尋候選"></ol>
+
+        <p id="atlas-app-error" class="error atlas-app-error" role="alert" aria-live="assertive"></p>
+
+        <div class="atlas-workspace">
+          <aside class="atlas-controls" aria-label="圖譜控制">
+            <section aria-labelledby="atlas-legend-title">
+              <p class="section-kicker">Legend</p>
+              <h3 id="atlas-legend-title">節點</h3>
+              <ul class="atlas-legend">
+                <li><span class="legend-shape legend-movie" aria-hidden="true"></span>電影</li>
+                <li><span class="legend-shape legend-person" aria-hidden="true"></span>人物名稱群組</li>
+                <li><span class="legend-shape legend-genre" aria-hidden="true"></span>類型</li>
+              </ul>
+            </section>
+
+            <fieldset class="atlas-filters">
+              <legend>關係篩選</legend>
+              <label><input type="checkbox" data-predicate-filter="DIRECTED_BY" checked>導演</label>
+              <label><input type="checkbox" data-predicate-filter="WRITTEN_BY" checked>編劇</label>
+              <label><input type="checkbox" data-predicate-filter="ACTED_IN" checked>演出</label>
+              <label><input type="checkbox" data-predicate-filter="HAS_GENRE" checked>類型</label>
+            </fieldset>
+
+            <section class="atlas-viewport-controls" aria-labelledby="atlas-viewport-title">
+              <h3 id="atlas-viewport-title">視野</h3>
+              <button id="atlas-fit" class="quiet-button" type="button">顯示全部</button>
+              <button id="atlas-reset" class="quiet-button" type="button">重設視野</button>
+            </section>
+
+            <section class="atlas-expansion-controls" aria-labelledby="atlas-expansion-title">
+              <h3 id="atlas-expansion-title">探索</h3>
+              <button id="atlas-expand" type="button" disabled>展開路徑終點</button>
+              <button id="atlas-neighborhood-more" class="quiet-button" type="button" hidden>更多關係</button>
+            </section>
+          </aside>
+
+          <section class="atlas-canvas-region" aria-label="互動關係圖">
+            <div id="graph-canvas" class="graph-canvas" role="img" aria-label="香港電影關係圖；下方提供等價文字清單"></div>
+            <section id="relationship-list" class="relationship-list" aria-label="等價關係清單" tabindex="-1">
+              <p class="atlas-empty-state">尚未載入關係。</p>
+            </section>
+          </section>
+
+          <aside id="atlas-inspector" class="atlas-inspector" aria-label="實體與證據檢查器">
+            <p class="atlas-empty-state">選擇一個受控實體以檢查資料。</p>
+          </aside>
+        </div>
+
+        <nav class="atlas-pathbar" aria-label="目前圖譜路徑">
+          <div class="atlas-path-actions">
+            <button id="atlas-back" class="quiet-button" type="button" disabled>返回一步</button>
+            <button id="atlas-clear" class="quiet-button" type="button" disabled>清除路徑</button>
+          </div>
+          <ol id="atlas-breadcrumb" class="atlas-breadcrumb"></ol>
+          <p><span id="atlas-path-status">0 / 3</span> 條關係</p>
+        </nav>
       </section>
 
       <section id="chat-panel" class="chat-layout" aria-labelledby="chat-title" hidden>

@@ -1,316 +1,217 @@
 "use strict";
 
-const accessPanel = document.querySelector("#access-panel");
-const accessForm = document.querySelector("#access-form");
-const accessCode = document.querySelector("#access-code");
-const accessError = document.querySelector("#access-error");
-const chatPanel = document.querySelector("#chat-panel");
-const logoutButton = document.querySelector("#logout-button");
-const newChatButton = document.querySelector("#new-chat-button");
-const questionForm = document.querySelector("#question-form");
-const questionInput = document.querySelector("#question");
-const askButton = document.querySelector("#ask-button");
-const chatStatus = document.querySelector("#chat-status");
-const chatError = document.querySelector("#chat-error");
-const conversation = document.querySelector("#conversation");
-const releaseSummary = document.querySelector("#release-summary");
-const POSTER_RETRY_DELAYS_MS = [200, 500];
-let successfulHistory = [];
+import { createApiClient } from "./api.js";
+import { mountChat } from "./chat.js";
+import { mountGraphAtlas } from "./graph-atlas.js";
 
-function showAuthenticated(authenticated) {
-  accessPanel.hidden = authenticated;
-  chatPanel.hidden = !authenticated;
-  logoutButton.hidden = !authenticated;
-  if (authenticated) {
-    questionInput.focus();
-  } else {
-    accessCode.focus();
-  }
-}
+const CYTOSCAPE_MODULE_PATH = "/static/cytoscape-3.34.0.esm.min.mjs";
 
-async function requestJson(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: "same-origin",
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
-  });
-  if (!response.ok) {
-    const error = new Error(`request failed: ${response.status}`);
-    error.status = response.status;
-    throw error;
-  }
-  if (response.status === 204) {
-    return null;
-  }
-  return response.json();
-}
-
-async function loadConfig() {
-  const config = await requestJson("/api/config");
-  const counts = config.counts;
-  releaseSummary.textContent = `${counts.movies.toLocaleString()} 部電影 · ${counts.movie_documents} 份深度文檔 · ${config.embedding_dimension}D`;
-  return config;
-}
-
-accessForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  accessError.textContent = "";
-  const submittedCode = accessCode.value;
-  try {
-    await requestJson("/api/session", {
-      method: "POST",
-      body: JSON.stringify({ access_code: submittedCode }),
-    });
-    accessCode.value = "";
-    await loadConfig();
-    resetConversation();
-    showAuthenticated(true);
-  } catch (error) {
-    accessCode.value = "";
-    accessError.textContent = error.status === 401 ? "演示碼不正確。" : "暫時無法登入，請稍後再試。";
-    accessCode.focus();
-  }
-});
-
-logoutButton.addEventListener("click", async () => {
-  logoutButton.disabled = true;
-  chatError.textContent = "";
-  try {
-    await requestJson("/api/session", { method: "DELETE" });
-    resetConversation();
-    releaseSummary.textContent = "";
-    showAuthenticated(false);
-  } catch (error) {
-    chatError.textContent = "暫時無法登出，請再試一次。";
-  } finally {
-    logoutButton.disabled = false;
-  }
-});
-
-newChatButton.addEventListener("click", () => {
-  chatError.textContent = "";
-  questionInput.value = "";
-  resetConversation();
-  questionInput.focus();
-});
-
-document.querySelectorAll("[data-question]").forEach((button) => {
-  button.addEventListener("click", () => {
-    questionInput.value = button.dataset.question || "";
-    questionInput.focus();
-  });
-});
-
-questionForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const question = questionInput.value.trim();
-  if (!question) {
-    chatError.textContent = "請先輸入問題。";
-    questionInput.focus();
-    return;
-  }
-  setLoading(true);
-  chatError.textContent = "";
-  try {
-    const answer = await requestJson("/api/chat", {
-      method: "POST",
-      body: JSON.stringify({ question, history: successfulHistory }),
-    });
-    appendAnswer(question, answer);
-    successfulHistory = [
-      ...successfulHistory,
-      {
-        question,
-        answer: String(answer.answer_markdown || ""),
-        movie_ids: movieIds(answer.movies),
-      },
-    ].slice(-4);
-    questionInput.value = "";
-  } catch (error) {
-    if (error.status === 401) {
-      resetConversation();
-      showAuthenticated(false);
-      accessError.textContent = "工作階段已結束，請重新登入。";
-    } else if (error.status === 422) {
-      chatError.textContent = "問題格式不正確，請縮短後再試。";
-    } else {
-      chatError.textContent = "目前無法產生受引用支持的答案，請稍後再試。";
-    }
-  } finally {
-    setLoading(false);
-  }
-});
-
-function setLoading(loading) {
-  askButton.disabled = loading;
-  questionInput.disabled = loading;
-  chatStatus.textContent = loading ? "正在檢索受控資料並驗證引用…" : "";
-}
-
-function resetConversation() {
-  successfulHistory = [];
-  conversation.replaceChildren(paragraph("答案會在這裡顯示，並附上資料庫引用。", "empty-state"));
-}
-
-function appendAnswer(question, answer) {
-  if (successfulHistory.length === 0) conversation.replaceChildren();
-  const turn = document.createElement("section");
-  turn.className = "conversation-turn";
-
-  const questionCard = document.createElement("section");
-  questionCard.className = "question-card";
-  questionCard.append(paragraph(question));
-  turn.append(questionCard);
-
-  const answerCard = document.createElement("article");
-  answerCard.className = "answer-card";
-  const answerHeading = document.createElement("h3");
-  answerHeading.textContent = "回答";
-  answerCard.append(answerHeading);
-  String(answer.answer_markdown || "")
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .forEach((line) => answerCard.append(paragraph(line)));
-  turn.append(answerCard);
-
-  const movies = Array.isArray(answer.movies) ? answer.movies : [];
-  movies.forEach((movie) => turn.append(renderMovie(movie)));
-
-  const citations = Array.isArray(answer.citations) ? answer.citations : [];
-  const citationSection = document.createElement("details");
-  citationSection.className = "citation-section";
-  const citationHeading = document.createElement("summary");
-  citationHeading.textContent = `引用（${citations.length}）`;
-  citationSection.append(citationHeading);
-  citations.forEach((citation) => citationSection.append(renderCitation(citation)));
-  turn.append(citationSection);
-
-  conversation.append(turn);
-}
-
-function renderMovie(movie) {
-  const card = document.createElement("article");
-  card.className = "movie-card";
-  if (isSameOriginPosterPath(movie.poster_url)) {
-    const posterPath = movie.poster_url;
-    const image = document.createElement("img");
-    image.src = posterPath;
-    image.alt = `${movie.chinese_title || movie.movie_id} 海報（受限演示）`;
-    image.loading = "lazy";
-    let retryCount = 0;
-    let retryScheduled = false;
-    let finalized = false;
-    let loaded = false;
-    image.addEventListener("load", () => {
-      loaded = true;
-      retryScheduled = false;
-    });
-    image.addEventListener("error", () => {
-      if (loaded || finalized || retryScheduled) return;
-      if (retryCount < POSTER_RETRY_DELAYS_MS.length) {
-        const delay = POSTER_RETRY_DELAYS_MS[retryCount];
-        retryCount += 1;
-        retryScheduled = true;
-        setTimeout(() => {
-          retryScheduled = false;
-          if (loaded || finalized) return;
-          image.src = posterPath;
-        }, delay);
-        return;
-      }
-      finalized = true;
-      const unavailable = document.createElement("div");
-      const title = movie.chinese_title || movie.english_title || movie.movie_id;
-      unavailable.className = "poster-unavailable";
-      unavailable.setAttribute("role", "status");
-      unavailable.setAttribute("aria-label", `${title}海報暫時無法載入`);
-      unavailable.textContent = "海報暫時無法載入";
-      image.replaceWith(unavailable);
-    });
-    card.append(image);
-  } else {
-    card.append(posterState("暂无海报", "暂无海报"));
-  }
-  const details = document.createElement("div");
-  const heading = document.createElement("h3");
-  heading.textContent = movie.chinese_title || movie.english_title || movie.movie_id;
-  details.append(heading);
-  if (movie.english_title) details.append(paragraph(movie.english_title, "english-title"));
-  const facets = document.createElement("p");
-  facets.className = "movie-facets";
-  facets.textContent = `${movie.tier || "?"} 級${movie.pilot_movie === true ? " · 試點片" : ""}`;
-  details.append(facets);
-  const facts = [
-    ["上映", movie.release_date],
-    ["導演", movie.director],
-    ["演員", movie.cast],
-    ["類型", movie.genre],
-  ];
-  const list = document.createElement("dl");
-  facts.filter(([, value]) => value).forEach(([label, value]) => {
-    const row = document.createElement("div");
-    const term = document.createElement("dt");
-    term.textContent = label;
-    const description = document.createElement("dd");
-    description.textContent = value;
-    row.append(term, description);
-    list.append(row);
-  });
-  details.append(list);
-  card.append(details);
-  return card;
-}
-
-function posterState(text, label) {
-  const unavailable = document.createElement("div");
-  unavailable.className = "poster-unavailable";
-  unavailable.setAttribute("role", "status");
-  unavailable.setAttribute("aria-label", label);
-  unavailable.textContent = text;
-  return unavailable;
-}
-
-function movieIds(movies) {
-  if (!Array.isArray(movies)) return [];
-  return movies
-    .map((movie) => movie && movie.movie_id)
-    .filter((movieId) => typeof movieId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(movieId))
-    .slice(0, 8);
-}
-
-function renderCitation(citation) {
-  const card = document.createElement("article");
-  card.className = "citation-card";
-  const source = document.createElement("p");
-  source.className = "citation-source";
-  const page = citation.page_number ? ` · 第 ${citation.page_number} 頁` : " · 結構化資料";
-  source.textContent = `${citation.movie_title || citation.movie_id}${page}`;
-  const id = document.createElement("code");
-  id.textContent = citation.citation_id;
-  card.append(source, paragraph(citation.excerpt || ""), id);
-  return card;
-}
-
-function isSameOriginPosterPath(value) {
-  return typeof value === "string" && /^\/api\/posters\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
-}
-
-function paragraph(text, className = "") {
-  const element = document.createElement("p");
-  element.textContent = text;
-  if (className) element.className = className;
+function requiredElement(document, selector) {
+  const element = document.querySelector(selector);
+  if (!element) throw new TypeError(`Missing application element: ${selector}`);
   return element;
 }
 
-(async () => {
-  try {
-    await loadConfig();
-    showAuthenticated(true);
-  } catch (error) {
-    showAuthenticated(false);
+async function resolveCytoscapeFactory(injectedFactory) {
+  if (typeof injectedFactory === "function") return injectedFactory;
+  const module = await import(CYTOSCAPE_MODULE_PATH);
+  if (typeof module.default !== "function") {
+    throw new TypeError("The local Cytoscape module is invalid.");
   }
-})();
+  return module.default;
+}
+
+export async function bootstrapApp({
+  document,
+  fetchImpl,
+  cytoscapeFactory,
+  setTimer = globalThis.setTimeout,
+} = {}) {
+  if (!document || typeof document.querySelector !== "function") {
+    throw new TypeError("An application document is required.");
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new TypeError("A fetch implementation is required.");
+  }
+  const api = createApiClient(fetchImpl);
+  const accessPanel = requiredElement(document, "#access-panel");
+  const accessForm = requiredElement(document, "#access-form");
+  const accessCode = requiredElement(document, "#access-code");
+  const accessError = requiredElement(document, "#access-error");
+  const chatPanel = requiredElement(document, "#chat-panel");
+  const graphPanel = requiredElement(document, "#graph-panel");
+  const logoutButton = requiredElement(document, "#logout-button");
+  const chatError = requiredElement(document, "#chat-error");
+  const graphError = requiredElement(document, "#atlas-app-error");
+  const releaseSummary = requiredElement(document, "#release-summary");
+  const graphReleaseStatus = requiredElement(document, "#atlas-release-status");
+  const listeners = [];
+  let activeMount = null;
+  let activeMode = null;
+  let authGeneration = 0;
+  let destroyed = false;
+
+  function listen(element, eventName, listener) {
+    element.addEventListener(eventName, listener);
+    listeners.push([element, eventName, listener]);
+  }
+
+  function destroyActive({ reset = false } = {}) {
+    if (!activeMount) return;
+    if (reset) activeMount.reset?.();
+    activeMount.destroy?.();
+    activeMount = null;
+    activeMode = null;
+  }
+
+  function clearModeErrors() {
+    chatError.textContent = "";
+    graphError.textContent = "";
+  }
+
+  function showLoggedOut() {
+    accessPanel.hidden = false;
+    chatPanel.hidden = true;
+    graphPanel.hidden = true;
+    logoutButton.hidden = true;
+    logoutButton.disabled = false;
+    releaseSummary.textContent = "";
+    graphReleaseStatus.textContent = "";
+    accessCode.focus();
+  }
+
+  function showAuthenticatedMode(mode) {
+    accessPanel.hidden = true;
+    chatPanel.hidden = mode !== "chat";
+    graphPanel.hidden = mode !== "graph";
+    logoutButton.hidden = false;
+    logoutButton.disabled = false;
+  }
+
+  function expireSession() {
+    if (destroyed) return;
+    authGeneration += 1;
+    destroyActive({ reset: true });
+    showLoggedOut();
+    accessError.textContent = "工作階段已結束，請重新登入。";
+  }
+
+  async function mountConfig(config, generation) {
+    if (destroyed || generation !== authGeneration) return;
+    destroyActive({ reset: true });
+    clearModeErrors();
+    if (config?.graph_enabled === true) {
+      activeMode = "graph";
+      showAuthenticatedMode("graph");
+      try {
+        const factory = await resolveCytoscapeFactory(cytoscapeFactory);
+        if (destroyed || generation !== authGeneration) return;
+        activeMount = mountGraphAtlas(graphPanel, {
+          api,
+          cytoscapeFactory: factory,
+          initialConfig: config,
+          onUnauthorized: expireSession,
+        });
+      } catch {
+        if (destroyed || generation !== authGeneration) return;
+        activeMount = null;
+        graphError.textContent = "知識圖譜綁定未通過驗證，聊天不會作為替代來源。";
+      }
+      return;
+    }
+
+    if (config?.graph_enabled !== false) {
+      activeMode = "graph";
+      showAuthenticatedMode("graph");
+      activeMount = null;
+      graphError.textContent = "功能旗標未通過驗證，聊天不會作為替代來源。";
+      return;
+    }
+
+    activeMode = "chat";
+    showAuthenticatedMode("chat");
+    activeMount = mountChat(chatPanel, {
+      api,
+      config,
+      onUnauthorized: expireSession,
+      setTimer,
+    });
+  }
+
+  async function loadAuthenticatedHome(generation) {
+    const config = await api.getConfig();
+    if (destroyed || generation !== authGeneration) return;
+    await mountConfig(config, generation);
+  }
+
+  listen(accessForm, "submit", async (event) => {
+    event.preventDefault();
+    const generation = ++authGeneration;
+    accessError.textContent = "";
+    const submittedCode = accessCode.value;
+    accessCode.value = "";
+    try {
+      await api.createSession(submittedCode);
+      if (destroyed || generation !== authGeneration) return;
+      await loadAuthenticatedHome(generation);
+    } catch (error) {
+      if (destroyed || generation !== authGeneration) return;
+      accessError.textContent = error?.status === 401
+        ? "演示碼不正確。"
+        : "暫時無法登入，請稍後再試。";
+      showLoggedOut();
+    }
+  });
+
+  listen(logoutButton, "click", async () => {
+    const generation = ++authGeneration;
+    logoutButton.disabled = true;
+    clearModeErrors();
+    try {
+      await api.deleteSession();
+      if (destroyed || generation !== authGeneration) return;
+      destroyActive({ reset: true });
+      showLoggedOut();
+    } catch {
+      if (destroyed || generation !== authGeneration) return;
+      if (activeMode === "graph") {
+        graphError.textContent = "暫時無法登出，請再試一次。";
+      } else {
+        chatError.textContent = "暫時無法登出，請再試一次。";
+      }
+    } finally {
+      if (!destroyed && generation === authGeneration) logoutButton.disabled = false;
+    }
+  });
+
+  const initialGeneration = ++authGeneration;
+  try {
+    await loadAuthenticatedHome(initialGeneration);
+  } catch {
+    if (!destroyed && initialGeneration === authGeneration) showLoggedOut();
+  }
+
+  return Object.freeze({
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      authGeneration += 1;
+      destroyActive();
+      for (const [element, eventName, listener] of listeners) {
+        element.removeEventListener(eventName, listener);
+      }
+      listeners.length = 0;
+    },
+  });
+}
+
+if (
+  typeof window !== "undefined"
+  && window.document
+  && typeof window.fetch === "function"
+) {
+  void bootstrapApp({
+    document: window.document,
+    fetchImpl: window.fetch.bind(window),
+  });
+}
