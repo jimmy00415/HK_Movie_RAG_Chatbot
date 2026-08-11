@@ -90,6 +90,14 @@ must carry finite pgvector cosine distance in `[0, 2]`, and rows above `0.36` ar
 title/history targets and structured recommendation/person/deep searches bypass only the cutoff;
 their distances remain mandatory and validated.
 
+Release-title scope is resolved before topic classification. Besides IDs and `《》` delimiters,
+the resolver accepts an exact active-Release title behind a bounded conversational lead-in such as
+`讲一下`, `聊聊`, `我想了解`, or `请分析一下`, while retaining strict longest-title, short-title,
+token-boundary, and explicit non-movie residual checks. Topic vocabulary such as `喜剧创作` is not
+used as an entity-recognition whitelist. This lets `讲一下富贵逼人的喜剧创作` enter target-only
+PDF retrieval without allowing `英雄` to escape from unrelated phrases such as `超级英雄` or
+`英雄联盟`.
+
 Recommendation generation returns ordered `{citation_id, reason}` items. The server, not the
 model, renders each line's title and final citation marker from the same ordered evidence tuple used
 for Citation and MovieCard objects. Missing, duplicate, reordered, foreign, or identity-bearing
@@ -98,6 +106,11 @@ only for HTTP `408`, `429`, `500`, `502`, `503`, and `504`; permanent and exhaus
 one fixed redacted error. Runtime startup also requires `RAG_RELEVANCE_POLICY_SHA256` to equal the
 packaged release/model/dimension/metric/cutoff/golden policy digest; `/api/config` exposes that
 non-secret digest for verification.
+
+The same identity invariant applies to generic grounded answers: movie cards and poster-authority
+lookups are derived only from the validated citation selection, never from uncited vector
+neighbours. The exact returned movie IDs are therefore also the only IDs eligible to become
+pronoun/follow-up anchors in the browser's next history exchange.
 
 Poster serving has a separate machine-readable authority at
 `src/hk_movie_rag/authorities/poster_serving_authority_v2.json`. R2 binds the SHA-256 of its exact
@@ -274,7 +287,9 @@ Take both expected identity values from the same redacted deployment-result JSON
 the protected config before and after the query suite, so a stable URL serving another revision or
 image fails acceptance. The smoke reports redacted JSON and retains public-health, authentication,
 active counts/models, release-manifest identity, metadata, all three page-cited PDFs, known poster
-bytes, logout, and post-logout rejection checks. It
+bytes, logout, and post-logout rejection checks. For R2 it also asks the exact unbracketed production
+regression `讲一下富贵逼人的喜剧创作` and requires only `1987_FGBR_001`, the governed PDF page-3
+citation, substantive comedy-mechanism terms, and the verified poster response. It
 also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
 prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
 behavior. The URL is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,

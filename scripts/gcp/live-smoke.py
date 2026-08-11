@@ -67,6 +67,11 @@ _R2_RELEVANCE_POLICY_SHA256 = (
 _R2_POSTER_AUTHORITY_SHA256 = (
     "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 )
+_R2_RELEASE_TITLE_DEEP_QUESTION = "讲一下富贵逼人的喜剧创作"
+_R2_RELEASE_TITLE_DEEP_MOVIE_ID = "1987_FGBR_001"
+_R2_RELEASE_TITLE_DEEP_CITATION_ID = (
+    "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3"
+)
 _R2_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
     "drunken-master-deep-analysis-v1": {
         "movie_id": "1978_ZQ_001",
@@ -1185,6 +1190,13 @@ def _execute(
     checks["deep_aces_go_places"] = True
 
     if authorities is not None:
+        checks["release_title_deep_query"] = _run_release_title_deep_query_gate(
+            authenticated,
+            base_url,
+            timeout,
+            session_cookie,
+            authorities,
+        )
         checks["deep_document_cases"] = _run_deep_answer_gate(
             authenticated,
             base_url,
@@ -1467,6 +1479,73 @@ def _run_deep_answer_gate(
         _assert_deep_answer_case(case, answer)
         completed += 1
     return completed
+
+
+def _run_release_title_deep_query_gate(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+    authorities: _SmokeAuthorities,
+) -> bool:
+    answer = _chat(
+        opener,
+        base_url,
+        _R2_RELEASE_TITLE_DEEP_QUESTION,
+        timeout,
+        history=[],
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_release_title_deep_query(answer)
+    return True
+
+
+def _assert_release_title_deep_query(answer: Mapping[str, Any]) -> None:
+    citations = answer.get("citations")
+    movies = answer.get("movies")
+    if not isinstance(citations, list) or not isinstance(movies, list):
+        raise SmokeFailure("release title deep query contract failed")
+    citation_ids = [
+        citation.get("citation_id") if isinstance(citation, dict) else None
+        for citation in citations
+    ]
+    if (
+        not citations
+        or len(set(citation_ids)) != len(citation_ids)
+        or _R2_RELEASE_TITLE_DEEP_CITATION_ID not in citation_ids
+        or any(
+            not isinstance(citation, dict)
+            or citation.get("movie_id") != _R2_RELEASE_TITLE_DEEP_MOVIE_ID
+            or citation.get("source_kind") != "pdf_page"
+            for citation in citations
+        )
+        or [
+            movie.get("movie_id") if isinstance(movie, dict) else None
+            for movie in movies
+        ]
+        != [_R2_RELEASE_TITLE_DEEP_MOVIE_ID]
+    ):
+        raise SmokeFailure("release title deep query contract failed")
+    _assert_answer_term_groups(
+        answer,
+        (
+            ("富貴逼人", "富贵逼人"),
+            ("喜劇", "喜剧", "笑點", "笑点", "處境", "处境"),
+            (
+                "階層焦慮",
+                "阶层焦虑",
+                "互相算計",
+                "互相算计",
+                "對白",
+                "对白",
+                "相聲",
+                "相声",
+                "家庭",
+            ),
+        ),
+        "release title deep query contract failed",
+    )
 
 
 def _assert_deep_answer_case(
@@ -2578,6 +2657,7 @@ def _empty_checks() -> dict[str, bool | int]:
         "person_simplified_default_five": False,
         "person_traditional_exact_three": False,
         "person_traditional_default_five": False,
+        "release_title_deep_query": False,
         "returned_posters": False,
         "out_of_domain_rejected": False,
         "post_logout_chat_rejected": False,

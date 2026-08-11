@@ -802,6 +802,92 @@ def test_retrieval_deduplicates_passages_and_never_supplies_more_than_eight() ->
     assert len({item.passage_id for item in evidence}) == 8
 
 
+def test_generic_answer_returns_cards_and_posters_only_for_cited_movies() -> None:
+    """Breaks if uncited vector neighbours leak into UI cards or chat history."""
+    passages = [
+        _passage(
+            "metadata:1987_FGBR_001",
+            "1987_FGBR_001",
+            chinese_title="富貴逼人",
+            english_title="It's a Mad, Mad, Mad World",
+            poster_available=True,
+        ),
+        _passage(
+            "metadata:1988_FGZBR_001",
+            "1988_FGZBR_001",
+            chinese_title="富貴再逼人",
+            english_title="It's a Mad, Mad, Mad World II",
+            poster_available=True,
+        ),
+        _passage(
+            "metadata:1989_FGZSBR_001",
+            "1989_FGZSBR_001",
+            chinese_title="富貴再三逼人",
+            english_title="It's a Mad, Mad, Mad World III",
+            poster_available=True,
+        ),
+    ]
+    service, repository, _, _ = _service(
+        passages,
+        "《富貴逼人》有受控資料。[metadata:1987_FGBR_001]",
+        ("metadata:1987_FGBR_001",),
+    )
+
+    result = service.answer("請解釋這批香港電影資料彼此的關係")
+
+    assert [citation.movie_id for citation in result.citations] == [
+        "1987_FGBR_001"
+    ]
+    assert [movie.movie_id for movie in result.movies] == ["1987_FGBR_001"]
+    assert repository.poster_batch_calls == [
+        (RELEASE_ID, ("1987_FGBR_001",))
+    ]
+
+
+def test_generic_cited_movie_is_the_only_followup_history_anchor() -> None:
+    passages = [
+        _passage(
+            "metadata:1987_FGBR_001",
+            "1987_FGBR_001",
+            chinese_title="富貴逼人",
+            english_title="It's a Mad, Mad, Mad World",
+            director="高志森",
+        ),
+        _passage(
+            "metadata:1988_FGZBR_001",
+            "1988_FGZBR_001",
+            chinese_title="富貴再逼人",
+            english_title="It's a Mad, Mad, Mad World II",
+        ),
+        _passage(
+            "metadata:1989_FGZSBR_001",
+            "1989_FGZSBR_001",
+            chinese_title="富貴再三逼人",
+            english_title="It's a Mad, Mad, Mad World III",
+        ),
+    ]
+    first_question = "請解釋這批香港電影資料彼此的關係"
+    service, repository, _, _ = _service(
+        passages,
+        "《富貴逼人》有受控資料。[metadata:1987_FGBR_001]",
+        ("metadata:1987_FGBR_001",),
+    )
+    first = service.answer(first_question)
+    history = (
+        ConversationExchange(
+            first_question,
+            first.answer_markdown,
+            tuple(movie.movie_id for movie in first.movies),
+        ),
+    )
+
+    followup = service.answer("它的導演是誰？", history)
+
+    assert repository.calls[-1]["target_movie_ids"] == ("1987_FGBR_001",)
+    assert "高志森" in followup.answer_markdown
+    assert [movie.movie_id for movie in followup.movies] == ["1987_FGBR_001"]
+
+
 def test_answer_rejects_model_citation_not_in_retrieval() -> None:
     passage = _passage(
         "metadata:1978_ZQ_001",
@@ -1446,6 +1532,43 @@ def test_exact_target_qualitative_question_sends_only_that_movies_pdf(
     assert "99" not in result.answer_markdown
     assert result.answer_markdown.endswith("[pdf:fgbr:p3]")
     assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "讲一下富贵逼人的喜剧创作",
+        "講下富貴逼人的喜劇創作",
+        "聊聊富貴逼人的家庭喜劇",
+        "我想了解富貴逼人的創作特色",
+        "请分析一下富贵逼人的笑点设计",
+        "富貴逼人的喜劇創作有何特色？",
+        "讲一下富贵逼人这部电影的喜剧创作",
+        "说说富贵逼人的喜剧创作",
+    ),
+)
+def test_conversational_release_title_reaches_targeted_grounded_rag(
+    question: str,
+) -> None:
+    """Breaks if title scope still depends on a whitelist of analysis topics."""
+    evidence = _flying_mr_boo_evidence()
+    for passage in evidence:
+        passage["poster_available"] = True
+    service, repository, embedder, generator = _service(
+        evidence,
+        "",
+        ("pdf:fgbr:p3",),
+    )
+
+    result = service.answer(question)
+
+    assert repository.calls[0]["target_movie_ids"] == ("1987_FGBR_001",)
+    assert len(embedder.calls) == 1
+    assert [item.source_kind for item in generator.calls[0][1]] == ["pdf_page"]
+    assert "喜劇張力" in result.answer_markdown
+    assert [item.citation_id for item in result.citations] == ["pdf:fgbr:p3"]
+    assert [movie.movie_id for movie in result.movies] == ["1987_FGBR_001"]
+    assert result.movies[0].poster_url == "/api/posters/1987_FGBR_001"
 
 
 def test_exact_target_qualitative_allows_verbatim_analytical_years() -> None:
@@ -5747,17 +5870,53 @@ def test_repository_broad_title_candidates_receive_opencc_normalized_question() 
     assert call.params[1] != question
 
 
-def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase() -> None:
+@pytest.mark.parametrize(
+    "question",
+    (
+        "英雄联盟怎麼玩？",
+        "講一下超級英雄的成長",
+    ),
+)
+def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase(
+    question: str,
+) -> None:
     connection = _SearchConnection(
         explicit_target_rows=[("1980_YX_001", "英雄", "Hero", 1)]
     )
     repository = RagRepository(connection)
 
-    result = repository.resolve_explicit_movie_ids(
-        RELEASE_ID, "英雄联盟怎麼玩？"
-    )
+    result = repository.resolve_explicit_movie_ids(RELEASE_ID, question)
 
     assert result == ()
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "讲一下富贵逼人的喜剧创作",
+        "講下富貴逼人的喜劇創作",
+        "聊聊富貴逼人的家庭喜劇",
+        "我想了解富貴逼人的創作特色",
+        "请分析一下富贵逼人的笑点设计",
+        "富貴逼人的喜劇創作有何特色？",
+        "讲一下富贵逼人这部电影的喜剧创作",
+        "说说富贵逼人的喜剧创作",
+    ),
+)
+def test_repository_resolves_conversational_release_title_without_topic_whitelist(
+    question: str,
+) -> None:
+    """Breaks if a safe title mention must use one pre-enumerated movie topic."""
+    connection = _SearchConnection(
+        explicit_target_rows=[
+            ("1987_FGBR_001", "富貴逼人", "It's a Mad, Mad, Mad World", 1)
+        ]
+    )
+    repository = RagRepository(connection)
+
+    assert repository.resolve_explicit_movie_ids(RELEASE_ID, question) == (
+        "1987_FGBR_001",
+    )
 
 
 @pytest.mark.parametrize(

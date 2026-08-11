@@ -2805,6 +2805,106 @@ def test_live_smoke_runs_governed_deep_cases_with_typed_history(
     assert seen == [history]
 
 
+def _release_title_deep_answer() -> dict[str, object]:
+    citation_id = "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3"
+    return {
+        "answer_markdown": (
+            "《富貴逼人》的喜劇機制來自家庭成員的階層焦慮、互相算計，"
+            f"以及相聲式對白節奏。[{citation_id}]"
+        ),
+        "citations": [
+            {
+                "citation_id": citation_id,
+                "movie_id": "1987_FGBR_001",
+                "source_kind": "pdf_page",
+            }
+        ],
+        "movies": [{"movie_id": "1987_FGBR_001"}],
+    }
+
+
+def test_live_smoke_runs_unbracketed_release_title_deep_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if deployment can pass without exercising the reported query shape."""
+    module_spec = importlib.util.spec_from_file_location("title_route_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    seen: list[tuple[object, object]] = []
+
+    def fake_chat(*args: object, **kwargs: object) -> dict[str, object]:
+        seen.append((args[2], kwargs.get("history")))
+        return _release_title_deep_answer()
+
+    monkeypatch.setattr(module, "_chat", fake_chat)
+
+    assert module._run_release_title_deep_query_gate(
+        object(), "https://example.test", 5, "rag_demo_session=x", object()
+    )
+    assert seen == [("讲一下富贵逼人的喜剧创作", [])]
+
+
+@pytest.mark.parametrize(
+    "invalid_case",
+    (
+        "domain_refusal",
+        "wrong_movie",
+        "metadata_only",
+        "missing_page_three",
+        "missing_semantics",
+        "extra_movie_card",
+    ),
+)
+def test_live_smoke_rejects_invalid_release_title_deep_answers(
+    invalid_case: str,
+) -> None:
+    module_spec = importlib.util.spec_from_file_location(
+        f"title_route_{invalid_case}_live_smoke", SMOKE
+    )
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    answer = _release_title_deep_answer()
+    citations = answer["citations"]
+    movies = answer["movies"]
+    assert isinstance(citations, list)
+    assert isinstance(movies, list)
+    if invalid_case == "domain_refusal":
+        answer["answer_markdown"] = "我目前只能回答这个 Release 内的香港电影问题。"
+        citations.clear()
+        movies.clear()
+    elif invalid_case == "wrong_movie":
+        assert isinstance(citations[0], dict)
+        citations[0]["movie_id"] = "1988_FGZBR_001"
+        movies[0] = {"movie_id": "1988_FGZBR_001"}
+    elif invalid_case == "metadata_only":
+        assert isinstance(citations[0], dict)
+        citations[0].update(
+            {
+                "citation_id": "metadata:1987_FGBR_001",
+                "source_kind": "movie_metadata",
+            }
+        )
+    elif invalid_case == "missing_page_three":
+        assert isinstance(citations[0], dict)
+        citations[0]["citation_id"] = (
+            "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p4"
+        )
+    elif invalid_case == "missing_semantics":
+        answer["answer_markdown"] = (
+            "《富貴逼人》是一部香港電影。"
+            "[pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3]"
+        )
+    else:
+        movies.append({"movie_id": "1988_FGZBR_001"})
+
+    with pytest.raises(module.SmokeFailure, match="release title deep query"):
+        module._assert_release_title_deep_query(answer)
+
+
 def test_live_smoke_requires_semantic_limited_evidence_disclosure() -> None:
     """Breaks if mere source attribution can masquerade as an evidence-limit disclosure."""
     module_spec = importlib.util.spec_from_file_location("limited_evidence_smoke", SMOKE)
@@ -4199,6 +4299,7 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "person_simplified_default_five": True,
         "person_traditional_exact_three": True,
         "person_traditional_default_five": True,
+        "release_title_deep_query": False,
         "returned_posters": True,
         "out_of_domain_rejected": True,
         "post_logout_chat_rejected": True,

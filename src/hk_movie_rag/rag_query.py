@@ -1088,10 +1088,14 @@ class QueryService:
                 generated, evidence
             )
         citations = _build_citations(citation_ids, evidence)
+        evidence_by_id = {passage.passage_id: passage for passage in evidence}
+        selected_evidence = tuple(
+            evidence_by_id[citation_id] for citation_id in citation_ids
+        )
         return ChatAnswer(
             answer_markdown=answer_markdown,
             citations=citations,
-            movies=self._authoritative_movie_cards(evidence),
+            movies=self._authoritative_movie_cards(selected_evidence),
         )
 
     def _approved_poster_movie_ids(

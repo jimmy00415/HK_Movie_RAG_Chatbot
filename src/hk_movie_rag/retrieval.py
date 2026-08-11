@@ -1109,6 +1109,14 @@ _TITLE_RIGHT_CONTEXT_PREFIXES = (
     "跟",
     "vs",
 )
+_TITLE_REQUEST_LEAD_IN_PATTERN = re.compile(
+    r"(?:^|[\s，,。！？!?：:；;])"
+    r"(?:我\s*)?(?:想(?:要)?\s*)?"
+    r"(?:(?:請|麻煩)\s*|幫我\s*|可以\s*|能否\s*|可否\s*)?"
+    r"(?:講(?:講)?|(?:說|説)(?:說|説)?|聊(?:聊)?|談(?:談)?|介紹|分析|了解|解釋|解析|評價|討論)"
+    r"(?:一下|下|一點|些)?\s*$",
+    re.IGNORECASE,
+)
 _TRIMMED_TITLE_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
 _NONMOVIE_OBJECT_TERMS = (
     "電子遊戲",
@@ -1304,17 +1312,31 @@ def _explicit_title_spans(
         while (position := normalized_question.find(delimited_title, start)) >= 0:
             spans.append((position, position + len(delimited_title)))
             start = position + 1
-    if not _has_title_specific_context(normalized_question):
-        return sorted(set(spans))
+    has_title_specific_context = _has_title_specific_context(normalized_question)
     start = 0
     while (position := normalized_question.find(normalized_title, start)) >= 0:
         end = position + len(normalized_title)
         prefix = normalized_question[:position]
         suffix = normalized_question[end:]
+        conversational_lead_in = _has_conversational_title_lead_in(prefix)
+        subject_reference = (
+            not prefix.strip(_TRIMMED_TITLE_PUNCTUATION)
+            and any(
+                suffix.startswith(term) for term in _TITLE_RIGHT_CONTEXT_PREFIXES
+            )
+        )
+        if not (
+            has_title_specific_context
+            or conversational_lead_in
+            or subject_reference
+        ):
+            start = position + 1
+            continue
         left_safe = (
             not prefix
             or not _is_title_continuation_character(prefix[-1])
             or any(prefix.endswith(term) for term in _TITLE_LEFT_CONTEXT_SUFFIXES)
+            or conversational_lead_in
         )
         right_safe = (
             not suffix
@@ -1325,6 +1347,11 @@ def _explicit_title_spans(
             spans.append((position, end))
         start = position + 1
     return sorted(set(spans))
+
+
+def _has_conversational_title_lead_in(prefix: str) -> bool:
+    """Recognize bounded speech acts without depending on the requested movie topic."""
+    return _TITLE_REQUEST_LEAD_IN_PATTERN.search(prefix) is not None
 
 
 def _has_title_specific_context(question: str) -> bool:
