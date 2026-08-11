@@ -282,6 +282,61 @@ TITLE_NORMALIZATION_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("叙", "敘"),
     ("学", "學"),
     ("题", "題"),
+    # Release-title orthographic equivalence classes observed across the
+    # governed HK title inventory.  Each class collapses to one deterministic
+    # key in both Python and the parameterized SQL candidate selector.
+    ("丰", "豐"),
+    ("幹", "乾"),
+    ("伙", "夥"),
+    ("系", "係"),
+    ("僵", "殭"),
+    ("冢", "塚"),
+    ("滙", "匯"),
+    ("升", "昇"),
+    ("卷", "捲"),
+    ("只", "隻"),
+    ("枱", "台"),
+    ("臺", "台"),
+    ("周", "週"),
+    ("啓", "啟"),
+    ("譁", "嘩"),
+    ("噹", "當"),
+    ("奸", "姦"),
+    ("姜", "薑"),
+    ("峰", "峯"),
+    ("綵", "彩"),
+    ("誌", "志"),
+    ("欲", "慾"),
+    ("扎", "紮"),
+    ("拚", "拼"),
+    ("斗", "鬥"),
+    ("泄", "洩"),
+    ("游", "遊"),
+    ("髮", "發"),
+    ("綉", "繡"),
+    ("綫", "線"),
+    ("豔", "艷"),
+    ("裡", "裏"),
+    ("里", "裏"),
+    ("証", "證"),
+    ("郁", "鬱"),
+    ("鍾", "鐘"),
+    ("鷄", "雞"),
+    ("須", "鬚"),
+    # OpenCC is context-sensitive, so a title embedded in a natural question
+    # can acquire a different HK glyph than the same title normalized alone.
+    # Collapse every release-wide contextual variant back to the stored key.
+    ("咸", "鹹"),
+    ("孃", "娘"),
+    ("樑", "梁"),
+    ("衝", "沖"),
+    ("回", "迴"),
+    ("襬", "擺"),
+    ("錶", "表"),
+    ("干", "乾"),
+    ("閤", "合"),
+    ("云", "雲"),
+    ("箇", "個"),
 )
 TITLE_DELIMITERS: tuple[tuple[str, str], ...] = (
     ("《", "》"),
@@ -388,6 +443,8 @@ class ExplicitMovieResolution:
 
     movie_ids: tuple[str, ...]
     residual_question: str
+    ambiguous: bool = False
+    ambiguous_movie_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -996,6 +1053,8 @@ _TITLE_CONTEXT_TERMS = (
     "卡司",
     "劇情",
     "剧情",
+    "喜劇創作",
+    "喜剧创作",
     "畫面",
     "画面",
     "呈現",
@@ -1112,9 +1171,12 @@ _TITLE_RIGHT_CONTEXT_PREFIXES = (
 _TITLE_REQUEST_LEAD_IN_PATTERN = re.compile(
     r"(?:^|[\s，,。！？!?：:；;])"
     r"(?:我\s*)?(?:想(?:要)?\s*)?"
-    r"(?:(?:請|麻煩)\s*|幫我\s*|可以\s*|能否\s*|可否\s*)?"
-    r"(?:講(?:講)?|(?:說|説)(?:說|説)?|聊(?:聊)?|談(?:談)?|介紹|分析|了解|解釋|解析|評價|討論)"
-    r"(?:一下|下|一點|些)?\s*$",
+    r"(?:(?:請問|請|麻煩|可以|能|能否|可否|可不可以)\s*)?"
+    r"(?:你\s*)?(?:(?:幫|給)我\s*)?"
+    r"(?:講(?:講|一講)?|(?:說|説)(?:(?:說|説)|一(?:說|説))?|"
+    r"聊(?:聊|一聊)?|談(?:談|一談)?|問|问|知道|關於|关于|"
+    r"介紹|分析|了解|解釋|解析|評價|討論)"
+    r"(?:一下|下|一點|些)?\s*[,，:：]?\s*$",
     re.IGNORECASE,
 )
 _TRIMMED_TITLE_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
@@ -1132,8 +1194,8 @@ _NONMOVIE_OBJECT_TERMS = (
     "游戏",
     "劇集",
     "剧集",
-    "書",
-    "书",
+    "本書",
+    "本书",
     "歌曲",
     "餐廳",
     "餐厅",
@@ -1150,6 +1212,19 @@ _NONMOVIE_OBJECT_TERMS = (
     "recipe",
     "song",
 )
+_EXPLICIT_BOOK_OBJECT_PATTERN = re.compile(
+    r"(?:"
+    r"[一二兩两三四五六七八九十這这那某哪幾几數数]\s*本"
+    r"[^，,。！？!?：:；;\r\n]{0,32}[書书]"
+    r"|本[書书]"
+    r"|[書书](?="
+    r"(?:講|讲|說|说|的內容|的内容|的作者|的出版|內容|内容|作者|出版|"
+    r"裡|里|中|怎麼|怎么|如何|好看|值得|推薦|推荐|改編|改编|"
+    r"評|评|讀|读|和電影|和电影|與電影|与电影|跟電影|跟电影|"
+    r"是否|是|有|版|$)"
+    r")"
+    r")"
+)
 
 
 def has_explicit_nonmovie_object_term(question: str) -> bool:
@@ -1157,10 +1232,7 @@ def has_explicit_nonmovie_object_term(question: str) -> bool:
     if not isinstance(question, str) or not question.strip():
         return False
     normalized = normalize_title_text(normalize_query_text(question))
-    return any(
-        _contains_alias(normalized, term.casefold())
-        for term in _NONMOVIE_OBJECT_TERMS
-    )
+    return _has_normalized_nonmovie_object_term(normalized)
 
 
 def explicit_movie_id_intent_position(question: str, movie_id: str) -> int:
@@ -1221,8 +1293,12 @@ def resolve_explicit_movie_identity_context(
         or max_results < 1
     ):
         return ExplicitMovieResolution((), question if isinstance(question, str) else "")
+    raw_question = question.casefold()
     normalized_question = normalize_title_text(normalize_query_text(question))
-    candidate_matches: list[tuple[str, str, str, list[tuple[int, int]]]] = []
+    candidate_matches: list[
+        tuple[str, str, str, list[tuple[int, int]], set[tuple[int, int]]]
+    ] = []
+    explicit_id_movie_ids: set[str] = set()
     for movie_id, chinese_title, english_title in candidates:
         if not all(
             isinstance(value, str)
@@ -1232,25 +1308,45 @@ def resolve_explicit_movie_identity_context(
         spans = _bounded_movie_id_spans(
             normalized_question, normalize_title_text(movie_id.strip())
         )
+        literal_title_spans: set[tuple[int, int]] = set()
+        if spans:
+            explicit_id_movie_ids.add(movie_id)
         for title in (chinese_title, english_title):
             normalized_title = normalize_title_text(title.strip())
             if normalized_title:
                 spans.extend(
                     _explicit_title_spans(normalized_question, normalized_title)
                 )
+                literal_title_spans.update(
+                    _literal_title_spans(raw_question, title.strip().casefold())
+                )
         if not spans:
             continue
         candidate_matches.append(
-            (movie_id, chinese_title, english_title, sorted(set(spans)))
+            (
+                movie_id,
+                chinese_title,
+                english_title,
+                sorted(set(spans)),
+                literal_title_spans,
+            )
         )
     all_spans = [
         span
-        for _, _, _, spans in candidate_matches
+        for _, _, _, spans, _ in candidate_matches
         for span in spans
     ]
-    matches: list[tuple[int, int, str]] = []
+    dominant_candidates: list[
+        tuple[str, str, str, list[tuple[int, int]], set[tuple[int, int]]]
+    ] = []
     identity_spans: list[tuple[int, int]] = []
-    for movie_id, chinese_title, english_title, spans in candidate_matches:
+    for (
+        movie_id,
+        chinese_title,
+        english_title,
+        spans,
+        literal_title_spans,
+    ) in candidate_matches:
         dominant_spans = [
             (start, end)
             for start, end in spans
@@ -1264,14 +1360,16 @@ def resolve_explicit_movie_identity_context(
         if not dominant_spans:
             continue
         identity_spans.extend(dominant_spans)
-        matches.append(
+        dominant_candidates.append(
             (
-                min(start for start, _ in dominant_spans),
-                -max(len(chinese_title), len(english_title)),
                 movie_id,
+                chinese_title,
+                english_title,
+                dominant_spans,
+                literal_title_spans,
             )
         )
-    if not matches:
+    if not dominant_candidates:
         return ExplicitMovieResolution((), normalized_question)
     residual = list(normalized_question)
     for start, end in identity_spans:
@@ -1279,6 +1377,61 @@ def resolve_explicit_movie_identity_context(
     residual_question = "".join(residual)
     if _has_normalized_nonmovie_object_term(residual_question):
         return ExplicitMovieResolution((), residual_question)
+    span_owners: dict[tuple[int, int], set[str]] = {}
+    for movie_id, _, _, spans, _ in dominant_candidates:
+        for span in spans:
+            span_owners.setdefault(span, set()).add(movie_id)
+    allowed_owners_by_span: dict[tuple[int, int], set[str]] = {}
+    unresolved_ambiguous_spans: set[tuple[int, int]] = set()
+    for span, owners in span_owners.items():
+        if len(owners) <= 1:
+            continue
+        explicit_owners = owners & explicit_id_movie_ids
+        if explicit_owners:
+            allowed_owners_by_span[span] = explicit_owners
+            continue
+        literal_owners = {
+            movie_id
+            for movie_id, _, _, spans, literal_spans in dominant_candidates
+            if span in spans and span in literal_spans
+        }
+        if len(literal_owners) == 1:
+            allowed_owners_by_span[span] = literal_owners
+        else:
+            unresolved_ambiguous_spans.add(span)
+    if unresolved_ambiguous_spans:
+        ambiguous_movie_ids = tuple(
+            sorted(
+                {
+                    movie_id
+                    for span in unresolved_ambiguous_spans
+                    for movie_id in span_owners[span]
+                }
+            )
+        )
+        return ExplicitMovieResolution(
+            (),
+            residual_question,
+            ambiguous=True,
+            ambiguous_movie_ids=ambiguous_movie_ids,
+        )
+    matches: list[tuple[int, int, str]] = []
+    for movie_id, chinese_title, english_title, spans, _ in dominant_candidates:
+        selected_spans = [
+            span
+            for span in spans
+            if span not in allowed_owners_by_span
+            or movie_id in allowed_owners_by_span[span]
+        ]
+        if not selected_spans:
+            continue
+        matches.append(
+            (
+                min(start for start, _ in selected_spans),
+                -max(len(chinese_title), len(english_title)),
+                movie_id,
+            )
+        )
     movie_ids = tuple(
         dict.fromkeys(movie_id for _, _, movie_id in sorted(matches))
     )[:max_results]
@@ -1296,6 +1449,18 @@ def _bounded_movie_id_spans(
     return [match.span() for match in pattern.finditer(normalized_question)]
 
 
+def _literal_title_spans(text: str, title: str) -> list[tuple[int, int]]:
+    """Return exact raw-title spans used to break normalized alias collisions."""
+    if not title:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while (position := text.find(title, start)) >= 0:
+        spans.append((position, position + len(title)))
+        start = position + 1
+    return spans
+
+
 def _explicit_title_spans(
     normalized_question: str, normalized_title: str
 ) -> list[tuple[int, int]]:
@@ -1310,17 +1475,29 @@ def _explicit_title_spans(
         delimited_title = f"{left}{normalized_title}{right}"
         start = 0
         while (position := normalized_question.find(delimited_title, start)) >= 0:
-            spans.append((position, position + len(delimited_title)))
+            title_start = position + len(left)
+            spans.append((title_start, title_start + len(normalized_title)))
             start = position + 1
     has_title_specific_context = _has_title_specific_context(normalized_question)
+    topic_independent_title = _supports_topic_independent_title_reference(
+        normalized_title
+    )
     start = 0
     while (position := normalized_question.find(normalized_title, start)) >= 0:
         end = position + len(normalized_title)
         prefix = normalized_question[:position]
         suffix = normalized_question[end:]
-        conversational_lead_in = _has_conversational_title_lead_in(prefix)
+        bounded_lead_in = _has_conversational_title_lead_in(prefix)
+        conversational_lead_in = (
+            bounded_lead_in
+            and (
+                topic_independent_title
+                or _has_title_specific_context(suffix)
+            )
+        )
         subject_reference = (
-            not prefix.strip(_TRIMMED_TITLE_PUNCTUATION)
+            topic_independent_title
+            and not prefix.strip(_TRIMMED_TITLE_PUNCTUATION)
             and any(
                 suffix.startswith(term) for term in _TITLE_RIGHT_CONTEXT_PREFIXES
             )
@@ -1354,6 +1531,14 @@ def _has_conversational_title_lead_in(prefix: str) -> bool:
     return _TITLE_REQUEST_LEAD_IN_PATTERN.search(prefix) is not None
 
 
+def _supports_topic_independent_title_reference(normalized_title: str) -> bool:
+    """Require enough identity signal before bypassing movie-topic vocabulary."""
+    identity_units = tuple(character for character in normalized_title if character.isalnum())
+    if any("\u3400" <= character <= "\u9fff" for character in identity_units):
+        return len(identity_units) >= 4
+    return len(identity_units) >= 8
+
+
 def _has_title_specific_context(question: str) -> bool:
     folded = question.casefold()
     return (
@@ -1374,7 +1559,7 @@ def _is_title_continuation_character(character: str) -> bool:
 
 
 def _has_normalized_nonmovie_object_term(normalized_question: str) -> bool:
-    return any(
+    return _EXPLICIT_BOOK_OBJECT_PATTERN.search(normalized_question) is not None or any(
         _contains_alias(normalized_question, term.casefold())
         for term in _NONMOVIE_OBJECT_TERMS
     )

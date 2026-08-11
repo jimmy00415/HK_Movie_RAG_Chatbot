@@ -688,6 +688,22 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        if explicit_resolution.ambiguous:
+            candidate_ids = "、".join(
+                f"`{movie_id}`"
+                for movie_id in explicit_resolution.ambiguous_movie_ids
+            )
+            clarification = (
+                "這個片名在 Release 內對應多部同名電影；"
+                f"請改用以下其中一個 movie ID：{candidate_ids}。"
+                if candidate_ids
+                else "這個片名在 Release 內對應多部同名電影；請改用 movie ID。"
+            )
+            return ChatAnswer(
+                answer_markdown=clarification,
+                citations=(),
+                movies=(),
+            )
         needs_target_clarification = False
         if not target_movie_ids:
             target_movie_ids, needs_target_clarification = _history_target_movie_ids(

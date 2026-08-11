@@ -1545,6 +1545,13 @@ def test_exact_target_qualitative_question_sends_only_that_movies_pdf(
         "富貴逼人的喜劇創作有何特色？",
         "讲一下富贵逼人这部电影的喜剧创作",
         "说说富贵逼人的喜剧创作",
+        "请帮我讲一下富贵逼人的喜剧创作",
+        "请你讲一下富贵逼人的喜剧创作",
+        "讲一讲富贵逼人的喜剧创作",
+        "请，讲一下富贵逼人的喜剧创作",
+        "麻烦你讲一下富贵逼人的喜剧创作",
+        "讲一下，富贵逼人的喜剧创作",
+        "讲一下富贵逼人的喜剧书写",
     ),
 )
 def test_conversational_release_title_reaches_targeted_grounded_rag(
@@ -2513,6 +2520,19 @@ def test_exact_title_cannot_authorize_a_title_owned_non_movie_object() -> None:
     [
         "《英雄》小說講什麼？",
         "《英雄》這本小說講什麼？",
+        "《英雄》這本書講什麼？",
+        "《英雄》書講什麼？",
+        "《英雄》书讲什么？",
+        "《英雄》書的內容？",
+        "電影英雄書講什麼？",
+        "香港電影英雄書的內容？",
+        "電影富貴逼人書講什麼？",
+        "《英雄》書值得看嗎？",
+        "《英雄》書的作者是誰？",
+        "《英雄》書出版於哪年？",
+        "《英雄》書評怎麼樣？",
+        "《英雄》書讀起來如何？",
+        "《英雄》書和電影比較",
         "《英雄》改編成的小說講什麼？",
         "《英雄》相關的遊戲怎麼樣？",
         "《英雄》遊戲怎麼樣？",
@@ -2851,6 +2871,125 @@ def test_short_release_title_inside_non_movie_phrase_is_not_an_explicit_target(
     assert repository.calls == []
     assert repository.recommendation_calls == []
     assert repository.deep_recommendation_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_polite_analysis_lead_in_keeps_short_title_target_scope() -> None:
+    """A short title plus movie-specific suffix must not fall back corpus-wide."""
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        "不應使用。[metadata:1978_ZQ_001]",
+        ("metadata:1978_ZQ_001",),
+    )
+
+    result = service.answer("请分析一下醉拳的视觉风格")
+
+    assert repository.calls[0]["target_movie_ids"] == ("1978_ZQ_001",)
+    assert [citation.citation_id for citation in result.citations] == [
+        "metadata:1978_ZQ_001"
+    ]
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "我想问一下醉拳的导演是谁？",
+        "请问一下醉拳的导演是谁？",
+        "关于醉拳的视觉风格",
+        "想知道醉拳的剧情",
+        "能介绍一下醉拳的动作设计吗？",
+        "可不可以聊聊醉拳的喜剧创作？",
+    ),
+)
+def test_bounded_request_grammar_keeps_short_title_target_scope(
+    question: str,
+) -> None:
+    """A bounded request plus movie-specific suffix may identify a short title."""
+    resolution = retrieval.resolve_explicit_movie_identity_context(
+        question,
+        (("1978_ZQ_001", "醉拳", "Drunken Master"),),
+    )
+
+    assert resolution.movie_ids == ("1978_ZQ_001",)
+    assert resolution.ambiguous is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "《英雄》的影像書寫有什麼特色？",
+        "《英雄》中書信如何推動劇情？",
+        "《英雄》裡的書架有什麼作用？",
+        "讲一下富贵逼人的喜剧书写",
+    ),
+)
+def test_movie_analysis_book_compounds_remain_in_movie_scope(question: str) -> None:
+    movie_id = "1987_FGBR_001" if "富" in question else "1980_YX_001"
+    title = "富貴逼人" if movie_id == "1987_FGBR_001" else "英雄"
+    passage = _passage(
+        f"metadata:{movie_id}",
+        movie_id,
+        chinese_title=title,
+        english_title="Fixture",
+    )
+    service, repository, _, generator = _service(
+        [passage],
+        f"不應使用。[metadata:{movie_id}]",
+        (f"metadata:{movie_id}",),
+    )
+
+    result = service.answer(question)
+
+    assert repository.calls[0]["target_movie_ids"] == (movie_id,)
+    assert [citation.citation_id for citation in result.citations] == [
+        f"metadata:{movie_id}"
+    ]
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    ("question", "governed_title"),
+    (
+        ("講一下她的想法", "她"),
+        ("屋的面積怎麼算？", "屋"),
+        ("聊聊朋友之間的信任", "朋友"),
+        ("談談天堂是否存在", "天堂"),
+        ("請分析海燕的遷徙習性", "海燕"),
+        ("講一下英雄的成長", "英雄"),
+    ),
+)
+def test_common_short_release_titles_do_not_authorize_ordinary_language(
+    question: str, governed_title: str
+) -> None:
+    """Breaks if a topic-independent grammar treats common nouns as movie scope."""
+    passage = _passage(
+        "metadata:common-title",
+        "common-title",
+        chinese_title=governed_title,
+        english_title="Common Title",
+    )
+    service, repository, embedder, generator = _service(
+        [passage],
+        "不應使用。[metadata:common-title]",
+        ("metadata:common-title",),
+    )
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.calls == []
     assert embedder.calls == []
     assert generator.calls == []
 
@@ -5425,6 +5564,58 @@ def test_long_explicit_title_does_not_also_resolve_its_short_title_prefix() -> N
     )
 
 
+def test_one_duplicate_release_title_mention_requires_disambiguation() -> None:
+    passages = [
+        _passage(
+            "metadata:1980_YX_001",
+            "1980_YX_001",
+            chinese_title="英雄",
+            english_title="Hero 1980",
+        ),
+        _passage(
+            "metadata:2002_YX_001",
+            "2002_YX_001",
+            chinese_title="英雄",
+            english_title="Hero 2002",
+        ),
+    ]
+    service, repository, embedder, generator = _service(
+        passages,
+        "不應使用。[metadata:1980_YX_001]",
+        ("metadata:1980_YX_001",),
+    )
+
+    result = service.answer("《英雄》的導演是誰？")
+
+    assert "同名" in result.answer_markdown
+    assert "movie ID" in result.answer_markdown
+    assert "1980_YX_001" in result.answer_markdown
+    assert "2002_YX_001" in result.answer_markdown
+    assert "上映年份" not in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_duplicate_title_resolution_exposes_ambiguity_without_target_ids() -> None:
+    resolution = retrieval.resolve_explicit_movie_identity_context(
+        "《英雄》的導演是誰？",
+        (
+            ("1980_YX_001", "英雄", "Hero 1980"),
+            ("2002_YX_001", "英雄", "Hero 2002"),
+        ),
+    )
+
+    assert resolution.movie_ids == ()
+    assert resolution.ambiguous is True
+    assert resolution.ambiguous_movie_ids == (
+        "1980_YX_001",
+        "2002_YX_001",
+    )
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -5871,9 +6062,115 @@ def test_repository_broad_title_candidates_receive_opencc_normalized_question() 
 
 
 @pytest.mark.parametrize(
+    ("query_title", "stored_title"),
+    (
+        ("导火线", "導火綫"),
+        ("聊斋艳谭", "聊齋艷譚"),
+        ("匯豐號黃金大風暴", "匯豐號黃金大風暴"),
+    ),
+)
+def test_query_and_stored_hk_title_variants_share_one_equivalence_key(
+    query_title: str, stored_title: str
+) -> None:
+    query_key = retrieval.normalize_title_text(
+        retrieval.normalize_query_text(query_title)
+    )
+    stored_key = retrieval.normalize_title_text(stored_title)
+
+    assert query_key == stored_key
+
+
+@pytest.mark.parametrize(
+    ("question", "stored_title"),
+    (
+        ("讲一下多謝老闆娘的独特之处", "多謝老闆娘"),
+        ("讲一下梁山怪招的独特之处", "梁山怪招"),
+        ("讲一下冲天炮的独特之处", "沖天炮"),
+        ("讲一下回转寿尸的独特之处", "迴轉壽屍"),
+        ("讲一下摆渡人的独特之处", "擺渡人"),
+        ("看表哥到怎么样", "表哥到"),
+        ("方世玉与胡惠干与醉拳比较", "方世玉與胡惠乾"),
+        ("錯體追擊組合中", "錯體追擊組合"),
+        ("有没有云南奇趣录", "雲南奇趣錄"),
+        ("两个只能活一个中谁演的", "兩個只能活一個"),
+    ),
+)
+def test_context_sensitive_opencc_title_variants_share_one_equivalence_key(
+    question: str, stored_title: str
+) -> None:
+    normalized_question = retrieval.normalize_title_text(
+        retrieval.normalize_query_text(question)
+    )
+
+    assert retrieval.normalize_title_text(stored_title) in normalized_question
+
+
+def test_title_equivalence_map_is_order_independent_across_python_and_sql() -> None:
+    """Breaks if nested SQL replacements can cascade unlike ``str.translate``."""
+    sources = [source for source, _ in retrieval.TITLE_NORMALIZATION_REPLACEMENTS]
+    targets = [target for _, target in retrieval.TITLE_NORMALIZATION_REPLACEMENTS]
+
+    assert all(
+        len(source) == len(target) == 1
+        for source, target in retrieval.TITLE_NORMALIZATION_REPLACEMENTS
+    )
+    assert len(sources) == len(set(sources))
+    assert set(sources).isdisjoint(targets)
+
+
+@pytest.mark.parametrize(
+    ("question", "movie_id", "stored_title"),
+    (
+        ("《导火线》的导演是谁？", "2007_DHX_001", "導火綫"),
+        ("《聊斋艳谭》的导演是谁？", "1990_LZYT_001", "聊齋艷譚"),
+        (
+            "《匯豐號黃金大風暴》的导演是谁？",
+            "1979_HFHHJDFB_001",
+            "匯豐號黃金大風暴",
+        ),
+    ),
+)
+def test_repository_resolves_release_title_orthographic_variants(
+    question: str, movie_id: str, stored_title: str
+) -> None:
+    connection = _SearchConnection(
+        explicit_target_rows=[(movie_id, stored_title, "Fixture", 1)]
+    )
+    repository = RagRepository(connection)
+
+    assert repository.resolve_explicit_movie_ids(RELEASE_ID, question) == (movie_id,)
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_movie_ids", "expected_ambiguous"),
+    (
+        ("《證人》的導演是誰？", ("1993_ZR_001",), False),
+        ("《証人》的導演是誰？", ("2008_ZR_001",), False),
+        ("《证人》的导演是谁？", (), True),
+    ),
+)
+def test_exact_raw_title_precedes_orthographic_equivalence_collision(
+    question: str,
+    expected_movie_ids: tuple[str, ...],
+    expected_ambiguous: bool,
+) -> None:
+    resolution = retrieval.resolve_explicit_movie_identity_context(
+        question,
+        (
+            ("1993_ZR_001", "證人", "The Beheaded 1000"),
+            ("2008_ZR_001", "証人", "The Beast Stalker"),
+        ),
+    )
+
+    assert resolution.movie_ids == expected_movie_ids
+    assert resolution.ambiguous is expected_ambiguous
+
+
+@pytest.mark.parametrize(
     "question",
     (
         "英雄联盟怎麼玩？",
+        "讲一下超级英雄的成长",
         "講一下超級英雄的成長",
     ),
 )
@@ -5891,6 +6188,29 @@ def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase(
 
 
 @pytest.mark.parametrize(
+    ("question", "governed_title"),
+    (
+        ("講一下她的想法", "她"),
+        ("屋的面積怎麼算？", "屋"),
+        ("聊聊朋友之間的信任", "朋友"),
+        ("談談天堂是否存在", "天堂"),
+        ("請分析海燕的遷徙習性", "海燕"),
+        ("讲一下英雄的成长", "英雄"),
+        ("講一下英雄的成長", "英雄"),
+    ),
+)
+def test_repository_rejects_topic_independent_common_short_titles(
+    question: str, governed_title: str
+) -> None:
+    connection = _SearchConnection(
+        explicit_target_rows=[("1980_CM_001", governed_title, "Common Title", 1)]
+    )
+    repository = RagRepository(connection)
+
+    assert repository.resolve_explicit_movie_ids(RELEASE_ID, question) == ()
+
+
+@pytest.mark.parametrize(
     "question",
     (
         "讲一下富贵逼人的喜剧创作",
@@ -5901,6 +6221,13 @@ def test_repository_strictly_rejects_short_title_candidate_inside_longer_phrase(
         "富貴逼人的喜劇創作有何特色？",
         "讲一下富贵逼人这部电影的喜剧创作",
         "说说富贵逼人的喜剧创作",
+        "请帮我讲一下富贵逼人的喜剧创作",
+        "请你讲一下富贵逼人的喜剧创作",
+        "讲一讲富贵逼人的喜剧创作",
+        "请，讲一下富贵逼人的喜剧创作",
+        "麻烦你讲一下富贵逼人的喜剧创作",
+        "讲一下，富贵逼人的喜剧创作",
+        "讲一下富贵逼人的喜剧书写",
     ),
 )
 def test_repository_resolves_conversational_release_title_without_topic_whitelist(
@@ -5924,6 +6251,19 @@ def test_repository_resolves_conversational_release_title_without_topic_whitelis
     [
         "《英雄》小說講什麼？",
         "《英雄》這本小說講什麼？",
+        "《英雄》這本書講什麼？",
+        "《英雄》書講什麼？",
+        "《英雄》书讲什么？",
+        "《英雄》書的內容？",
+        "電影英雄書講什麼？",
+        "香港電影英雄書的內容？",
+        "電影富貴逼人書講什麼？",
+        "《英雄》書值得看嗎？",
+        "《英雄》書的作者是誰？",
+        "《英雄》書出版於哪年？",
+        "《英雄》書評怎麼樣？",
+        "《英雄》書讀起來如何？",
+        "《英雄》書和電影比較",
         "《英雄》改編成的小說講什麼？",
         "《英雄》相關的遊戲怎麼樣？",
         "《英雄》遊戲怎麼樣？",

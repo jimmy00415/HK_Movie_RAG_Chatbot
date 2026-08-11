@@ -33,6 +33,15 @@ def _plain_stderr(result: subprocess.CompletedProcess[str]) -> str:
     return _ANSI_SGR.sub("", result.stderr).rstrip()
 
 
+def _assert_redacted_failure_status(
+    result: subprocess.CompletedProcess[str], expected_status: str
+) -> None:
+    """Assert controlled error fields without depending on PowerShell line wrapping."""
+    stderr = " ".join(_plain_stderr(result).replace("|", " ").split())
+    assert f"; {expected_status};" in stderr
+    assert "redacted_report=not_available" in stderr
+
+
 class _FakeCloudRunV2:
     """Real loopback HTTP boundary for the PowerShell Cloud Run v2 client."""
 
@@ -44,6 +53,7 @@ class _FakeCloudRunV2:
         self.service_get_count = 0
         self.operation_get_counts: dict[str, int] = {}
         self.concurrent_etag = False
+        self.candidate_tag_preserved = False
         controller = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -145,6 +155,8 @@ class _FakeCloudRunV2:
                 "preexisting-no-traffic-candidate-v1-traffic-race",
                 "preexisting-no-traffic-candidate-v2-traffic-race",
                 "preexisting-candidate-is-ready",
+                "preexisting-no-traffic-candidate-stable-smoke-failure",
+                "preexisting-no-traffic-candidate-post-state-mismatch",
             }:
                 return "fixture-etag-preexisting"
             return (
@@ -175,8 +187,12 @@ class _FakeCloudRunV2:
             "preexisting-no-traffic-candidate-v1-traffic-race",
             "preexisting-no-traffic-candidate-v2-traffic-race",
             "preexisting-candidate-is-ready",
+            "preexisting-no-traffic-candidate-stable-smoke-failure",
+            "preexisting-no-traffic-candidate-post-state-mismatch",
         }
-        tagged_zero = self.state == "prior" and (deployed or preexisting_candidate)
+        tagged_zero = (
+            self.state == "prior" and (deployed or preexisting_candidate)
+        ) or (self.state == "rollback" and self.candidate_tag_preserved)
         tagged_promoted = self.state == "candidate" and len(accepted_patches) == 1
         clean_new = self.state == "candidate" and len(accepted_patches) >= 2
         revision = _OLD_REVISION if self.state in {"prior", "rollback"} else _NEW_REVISION
@@ -355,6 +371,10 @@ class _FakeCloudRunV2:
             value.pop("etag")
         if self.scenario == "rollback-verification-mismatch" and self.state == "rollback":
             value["traffic"] = [dict(target, revision=_NEW_REVISION)]
+        if self.scenario == "rollback-url-mismatch" and self.state == "rollback":
+            value["uri"] = "https://changed-abc-uc.a.run.app"
+        if self.scenario == "rollback-service-not-ready" and self.state == "rollback":
+            value["terminalCondition"] = {"state": "CONDITION_FAILED"}
         return value
 
     def _handle_get(self, handler: http.server.BaseHTTPRequestHandler) -> None:
@@ -477,29 +497,59 @@ class _FakeCloudRunV2:
             return
         body_keys = sorted(body) if isinstance(body, dict) else []
         traffic = body.get("traffic") if isinstance(body, dict) else None
-        entry = traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
-        target_revision = entry.get("revision") if isinstance(entry, dict) else None
-        entry_keys = set(entry) if isinstance(entry, dict) else set()
-        tag = entry.get("tag") if isinstance(entry, dict) else None
-        exact_entry = (
-            isinstance(entry, dict)
-            and entry_keys
+        single_entry = (
+            traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
+        )
+        single_target = (
+            single_entry.get("revision") if isinstance(single_entry, dict) else None
+        )
+        single_keys = set(single_entry) if isinstance(single_entry, dict) else set()
+        single_tag = single_entry.get("tag") if isinstance(single_entry, dict) else None
+        exact_single_entry = (
+            isinstance(single_entry, dict)
+            and single_keys
             in (
                 {"type", "revision", "percent"},
                 {"type", "revision", "percent", "tag"},
             )
-            and entry.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
-            and target_revision in {_NEW_REVISION, _OLD_REVISION}
-            and type(entry.get("percent")) is int
-            and entry.get("percent") == 100
+            and single_entry.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+            and single_target in {_NEW_REVISION, _OLD_REVISION}
+            and type(single_entry.get("percent")) is int
+            and single_entry.get("percent") == 100
             and (
-                ("tag" not in entry and tag is None)
+                ("tag" not in single_entry and single_tag is None)
                 or (
-                    target_revision == _NEW_REVISION
-                    and tag == self._candidate_tag()
+                    single_target == _NEW_REVISION
+                    and single_tag == self._candidate_tag()
                 )
             )
         )
+        stable_entry = (
+            traffic[0] if isinstance(traffic, list) and len(traffic) == 2 else None
+        )
+        candidate_entry = (
+            traffic[1] if isinstance(traffic, list) and len(traffic) == 2 else None
+        )
+        exact_tagged_rollback = (
+            isinstance(stable_entry, dict)
+            and set(stable_entry) == {"type", "revision", "percent"}
+            and stable_entry.get("type")
+            == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+            and stable_entry.get("revision") == _OLD_REVISION
+            and type(stable_entry.get("percent")) is int
+            and stable_entry.get("percent") == 100
+            and isinstance(candidate_entry, dict)
+            and set(candidate_entry) == {"type", "revision", "percent", "tag"}
+            and candidate_entry.get("type")
+            == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
+            and candidate_entry.get("revision") == _NEW_REVISION
+            and type(candidate_entry.get("percent")) is int
+            and candidate_entry.get("percent") == 0
+            and candidate_entry.get("tag") == self._candidate_tag()
+        )
+        target_revision = _OLD_REVISION if exact_tagged_rollback else single_target
+        exact_traffic = exact_single_entry or exact_tagged_rollback
+        summary_entry = stable_entry if exact_tagged_rollback else single_entry
         request_valid = (
             parsed.path == _V2_SERVICE_PATH
             and query
@@ -512,17 +562,27 @@ class _FakeCloudRunV2:
             and set(body) == {"name", "etag", "traffic"}
             and body.get("name") == _V2_SERVICE_NAME
             and body.get("etag") == self._current_etag()
-            and exact_entry
+            and exact_traffic
         )
         summary = {
             "method": "PATCH",
             "auth_valid": True,
             "body_keys": body_keys,
-            "traffic_keys": sorted(entry) if isinstance(entry, dict) else [],
+            "traffic_keys": (
+                sorted(summary_entry) if isinstance(summary_entry, dict) else []
+            ),
+            "traffic_count": len(traffic) if isinstance(traffic, list) else 0,
             "target_revision": target_revision,
-            "percent": entry.get("percent") if isinstance(entry, dict) else None,
-            "allocation_type": entry.get("type") if isinstance(entry, dict) else None,
-            "tagged": "tag" in entry if isinstance(entry, dict) else False,
+            "percent": (
+                summary_entry.get("percent")
+                if isinstance(summary_entry, dict)
+                else None
+            ),
+            "allocation_type": (
+                summary_entry.get("type") if isinstance(summary_entry, dict) else None
+            ),
+            "tagged": exact_tagged_rollback
+            or ("tag" in single_entry if isinstance(single_entry, dict) else False),
             "etag_matched": body.get("etag") == self._current_etag()
             if isinstance(body, dict)
             else False,
@@ -560,6 +620,7 @@ class _FakeCloudRunV2:
                 },
             )
             return
+        self.candidate_tag_preserved = exact_tagged_rollback
         self.pending_target = str(target_revision)
         operation_id = "op-promote" if target_revision == _NEW_REVISION else "op-rollback"
         operation_name = (
@@ -723,9 +784,17 @@ if args[:3] == ["run", "hk-movie-rag", "verify-rag-bundle"]:
     }))
 elif args[:2] == ["run", "python"] and "live-smoke.py" in args[2]:
     base_url = args[args.index("--base-url") + 1]
+    stable_failure = (
+        os.environ["FAKE_DEPLOY_SCENARIO"]
+        in {
+            "stable-smoke-failure",
+            "preexisting-no-traffic-candidate-stable-smoke-failure",
+        }
+        and base_url == "https://hk-movie-rag-demo-abc-uc.a.run.app"
+    )
     print(json.dumps({
         "schema_version": "rag-demo-live-smoke/v1",
-        "passed": True,
+        "passed": not stable_failure,
         "base_url": base_url,
     }))
 elif args[:3] not in (
@@ -1246,6 +1315,8 @@ elif key[:3] == ("run", "services", "describe"):
             "preexisting-no-traffic-candidate-etag-race",
             "preexisting-no-traffic-candidate-v1-traffic-race",
             "preexisting-no-traffic-candidate-v2-traffic-race",
+            "preexisting-no-traffic-candidate-stable-smoke-failure",
+            "preexisting-no-traffic-candidate-post-state-mismatch",
         }:
             latest_created = new_revision
             traffic.append({
@@ -1324,6 +1395,7 @@ elif key[:3] == ("run", "services", "describe"):
             "post-state-mismatch",
             "post-state-mismatch-rollback-ready-prior",
             "post-state-mismatch-rollback-ready-third",
+            "preexisting-no-traffic-candidate-post-state-mismatch",
             "rollback-failure",
             "rollback-verification-mismatch",
             "rollback-url-mismatch",
@@ -2349,6 +2421,8 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "hk-rag-demo-key",
         "hk-rag-db-password",
         "hk-rag-demo-key",
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
     ]
 
     job_deploys = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
@@ -2359,6 +2433,8 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         call[call.index("--set-secrets") + 1] for call in [*job_deploys, service_deploy]
     ]
     assert secret_bindings == [
+        "DB_PASSWORD=hk-rag-db-password:5",
+        "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3",
@@ -2680,7 +2756,7 @@ def test_concurrent_same_tag_different_revision_is_never_claimed_or_patched(
 @pytest.mark.parametrize(
     "scenario,expected_v2_reads",
     [
-        ("preexisting-no-traffic-candidate-v1-traffic-race", 1),
+        ("preexisting-no-traffic-candidate-v1-traffic-race", 2),
         ("preexisting-no-traffic-candidate-v2-traffic-race", 2),
         ("preexisting-no-traffic-candidate-etag-race", 2),
     ],
@@ -2774,7 +2850,7 @@ def test_deploy_never_rolls_back_an_unowned_or_uncertain_promotion(
     else:
         assert len(patches) == 1
         expected_status = "rollback_skipped_unowned"
-    assert _plain_stderr(result).endswith(f"; {expected_status}")
+    _assert_redacted_failure_status(result, expected_status)
     assert "rollback_verified" not in result.stderr
     assert "rollback_failed_or_unverified" not in result.stderr
     combined = result.stdout + result.stderr
@@ -2803,9 +2879,81 @@ def test_deploy_times_out_promotion_and_only_cleans_the_exact_unchanged_tag(
     assert patches[1]["tagged"] is False
     assert patches[1]["etag_matched"] is True
     assert patches[1]["accepted"] is True
-    assert _plain_stderr(result).endswith("; candidate_tag_removed")
+    _assert_redacted_failure_status(result, "candidate_tag_removed")
     assert _TEST_BEARER not in result.stderr
     assert "fixture-etag" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_targets", "expected_status"),
+    (
+        (
+            "stable-smoke-failure",
+            (_NEW_REVISION, _OLD_REVISION, _OLD_REVISION),
+            "rollback_and_tag_cleanup_verified",
+        ),
+        (
+            "preexisting-no-traffic-candidate-stable-smoke-failure",
+            (_NEW_REVISION, _OLD_REVISION),
+            "rollback_with_preexisting_tag_verified",
+        ),
+    ),
+)
+def test_stable_smoke_failure_restores_candidate_tag_ownership_boundary(
+    deploy_fixture: dict[str, object],
+    scenario: str,
+    expected_targets: tuple[str, ...],
+    expected_status: str,
+) -> None:
+    """A rollback may remove only a candidate tag created by this apply."""
+    result, events = _run_apply(deploy_fixture, scenario)
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    patches = _v2_patches(events)
+    assert tuple(patch["target_revision"] for patch in patches) == expected_targets
+    assert patches[0]["tagged"] is True
+    assert patches[1]["tagged"] is True
+    assert patches[1]["traffic_count"] == 2
+    if scenario == "stable-smoke-failure":
+        assert patches[2]["tagged"] is False
+        assert patches[2]["traffic_count"] == 1
+    _assert_redacted_failure_status(result, expected_status)
+    assert "failure_stage=stable_smoke" in _plain_stderr(result)
+    assert _TEST_BEARER not in result.stderr
+    assert "fixture-etag" not in result.stderr
+    assert "LEAK-ME" not in result.stderr
+
+
+def test_post_cleanup_failure_restores_preexisting_candidate_tag(
+    deploy_fixture: dict[str, object],
+) -> None:
+    """A clean-state rollback must restore a candidate tag that predated this apply."""
+    result, events = _run_apply(
+        deploy_fixture, "preexisting-no-traffic-candidate-post-state-mismatch"
+    )
+
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    patches = _v2_patches(events)
+    assert [patch["target_revision"] for patch in patches] == [
+        _NEW_REVISION,
+        _NEW_REVISION,
+        _OLD_REVISION,
+    ]
+    assert patches[0]["tagged"] is True
+    assert patches[0]["traffic_count"] == 1
+    assert patches[1]["tagged"] is False
+    assert patches[1]["traffic_count"] == 1
+    assert patches[2]["tagged"] is True
+    assert patches[2]["traffic_count"] == 2
+    _assert_redacted_failure_status(
+        result, "post_cleanup_rollback_with_preexisting_tag_verified"
+    )
+    assert "failure_stage=post_cleanup_validation" in _plain_stderr(result)
+    assert _TEST_BEARER not in result.stderr
+    assert "fixture-etag" not in result.stderr
+    assert "LEAK-ME" not in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -2872,7 +3020,7 @@ def test_deploy_rolls_back_once_only_when_the_promoted_etag_is_still_owned(
             "rollback_and_tag_cleanup_verified",
             "rollback_skipped_unowned",
         }
-    assert _plain_stderr(result).endswith(f"; {expected_status}")
+    _assert_redacted_failure_status(result, expected_status)
     assert all(status not in result.stderr for status in unexpected_statuses)
     assert _TEST_BEARER not in result.stderr
     assert "fixture-etag" not in result.stderr
@@ -3007,6 +3155,8 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
     assert [call[3] for call in version_lists] == [
+        "hk-rag-db-password",
+        "hk-rag-demo-key",
         "hk-rag-db-password",
         "hk-rag-demo-key",
         "hk-rag-db-password",
@@ -3225,7 +3375,9 @@ def test_deploy_fails_closed_when_invoker_check_annotation_is_not_true(
 ) -> None:
     result, events = _run_apply(deploy_fixture, scenario)
     assert result.returncode != 0
-    assert "invoker IAM check" in result.stderr
+    stderr = _plain_stderr(result)
+    assert "failure_stage=candidate_service_validation" in stderr
+    assert "redacted_report=not_available" in stderr
     calls = [event["args"] for event in events if event["tool"] == "gcloud"]
     service_deploys = [call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]]
     assert len(service_deploys) == 1

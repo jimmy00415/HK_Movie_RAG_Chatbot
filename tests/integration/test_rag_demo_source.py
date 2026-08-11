@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -9,11 +10,102 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 import pytest
+from opencc import OpenCC
 
 from hk_movie_rag.rag_bundle import RagBundleError, build_rag_bundle, verify_rag_bundle
+from hk_movie_rag.retrieval import (
+    explicit_title_intent_position,
+    normalize_query_text,
+    normalize_title_text,
+)
 
 _PARENT_MANIFEST_SHA256 = "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
 _PARENT_POSTERS_SHA256 = "db08e8cf15ab97f7ac33134cb6b34af50dc0ff371d001ad5a3edc63bce1d5c78"
+
+
+def test_real_release_titles_share_query_and_stored_equivalence_keys() -> None:
+    """Breaks if full-query OpenCC context drifts outside resolver equality."""
+    source_value = os.environ.get("HK_MOVIE_RAG_SOURCE_ROOT")
+    if not source_value:
+        pytest.skip("set HK_MOVIE_RAG_SOURCE_ROOT for the local full-population proof")
+    movies_path = (
+        Path(source_value).resolve() / "data" / "release" / "v1.2" / "movies.csv"
+    )
+    with movies_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    simplify = OpenCC("hk2s")
+    mismatches: list[str] = []
+    prefixes = (
+        "", "看", "看看", "想看", "讲一下", "聊聊", "介绍", "分析", "请问",
+        "为什么", "关于", "香港电影", "电影", "这部电影", "推荐", "我想了解",
+        "比较", "重看", "细说", "说说", "讨论", "评价", "解析", "喜欢", "不喜欢",
+        "记得", "听说", "寻找", "有没有", "经典",
+    )
+    suffixes = (
+        "", "的", "怎么样", "好看吗", "的导演", "的剧情", "的创作", "的美学",
+        "的资料", "的结局", "的意义", "里", "中", "上", "下", "前", "后", "版",
+        "电影", "是谁演的", "为何经典", "与醉拳比较", "和其他电影", "讲什么",
+        "值得看吗", "的时代背景", "的喜剧创作", "的视觉风格", "的动作设计",
+        "的故事",
+    )
+    query_templates = tuple(f"{prefix}{{}}" for prefix in prefixes) + tuple(
+        f"{{}}{suffix}" for suffix in suffixes
+    )
+    for row in rows:
+        movie_id = str(row["movie_id"])
+        stored_title = str(row["chinese_title"]).strip()
+        stored_key = normalize_title_text(stored_title)
+        query_titles = (stored_title, simplify.convert(stored_title))
+        if any(
+            stored_key
+            not in normalize_title_text(
+                normalize_query_text(template.format(query_title))
+            )
+            for query_title in query_titles
+            for template in query_templates
+        ):
+            mismatches.append(movie_id)
+
+    assert len(rows) == 4658
+    assert mismatches == []
+
+
+def test_real_release_titles_support_bounded_request_templates() -> None:
+    """Breaks if a bounded request form works only for hand-picked titles."""
+    source_value = os.environ.get("HK_MOVIE_RAG_SOURCE_ROOT")
+    if not source_value:
+        pytest.skip("set HK_MOVIE_RAG_SOURCE_ROOT for the local full-population proof")
+    movies_path = (
+        Path(source_value).resolve() / "data" / "release" / "v1.2" / "movies.csv"
+    )
+    with movies_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    simplify = OpenCC("hk2s")
+    query_templates = (
+        "我想问一下{}的导演是谁？",
+        "请问一下{}的导演是谁？",
+        "关于{}的视觉风格",
+        "想知道{}的剧情",
+        "能介绍一下{}的动作设计吗？",
+        "可不可以聊聊{}的喜剧创作？",
+    )
+    misses: list[str] = []
+    for row in rows:
+        movie_id = str(row["movie_id"])
+        stored_title = str(row["chinese_title"]).strip()
+        query_titles = (stored_title, simplify.convert(stored_title))
+        if any(
+            explicit_title_intent_position(
+                template.format(query_title), stored_title
+            )
+            < 0
+            for query_title in query_titles
+            for template in query_templates
+        ):
+            misses.append(movie_id)
+
+    assert len(rows) == 4658
+    assert misses == []
 
 
 def test_real_release_build_has_4658_primary_rag_rows_and_keeps_parent_immutable(

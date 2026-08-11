@@ -2943,6 +2943,8 @@ $trafficPhase = 'candidate_unowned'
 $ownedEtag = ''
 $candidateRevision = ''
 $candidateTagUrl = ''
+$candidateTagOwnedByThisApply = $null -eq $capturedReusableCandidateV2
+$acceptanceStage = 'service_deploy_and_ownership'
 try {
     # Capture exact v2 ownership immediately after the mutation. Every later
     # validation failure can then remove only this owned tag with an etag CAS.
@@ -2987,6 +2989,7 @@ try {
     }
     $serviceDeploymentText = $serviceDeploymentResult.Output
 
+    $acceptanceStage = 'service_deployment_validation'
     $reusingCapturedCandidate = $candidateRevision -ceq $priorLatestCreatedRevision
     if ($reusingCapturedCandidate) {
         if (
@@ -3012,6 +3015,7 @@ try {
         throw 'Cloud Run deploy result does not identify the owned no-traffic candidate revision'
     }
 
+    $acceptanceStage = 'candidate_service_validation'
     $candidateServiceDescription = Invoke-GcloudObject -Arguments @(
         'run', 'services', 'describe', $service,
         "--region=$Region",
@@ -3046,6 +3050,7 @@ try {
         throw 'Cloud Run tagged candidate changed prior traffic or its owned URL'
     }
 
+    $acceptanceStage = 'candidate_revision_validation'
     $candidateRevisionDescription = Invoke-GcloudObject -Arguments @(
         'run', 'revisions', 'describe', $candidateRevision,
         "--region=$Region",
@@ -3059,6 +3064,7 @@ try {
         -DbSecretVersion $dbSecretVersion `
         -DemoSecretVersion $demoSecretVersion
 
+    $acceptanceStage = 'pre_smoke_secret_validation'
     $preSmokeDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
     $preSmokeDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
     if (
@@ -3068,6 +3074,7 @@ try {
         throw 'deployment secret versions changed before candidate smoke'
     }
 
+    $acceptanceStage = 'candidate_smoke'
     $null = Get-CloudRunV2TaggedState `
         -StableRevision $priorRevision `
         -CandidateRevision $candidateRevision `
@@ -3088,6 +3095,7 @@ try {
 
     # The smoke may take up to 1,800 seconds. Resolve both numeric versions
     # again after it and immediately before the conditional promotion.
+    $acceptanceStage = 'pre_promotion_secret_validation'
     $freshDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
     $freshDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
     if (
@@ -3097,6 +3105,7 @@ try {
         throw 'deployment secret versions changed after candidate smoke'
     }
 
+    $acceptanceStage = 'promotion'
     $null = Get-CloudRunV2TaggedState `
         -StableRevision $priorRevision `
         -CandidateRevision $candidateRevision `
@@ -3115,6 +3124,7 @@ try {
         -ExpectedUrl $priorServiceUrl
     $ownedEtag = $promotionCas.Etag
     $trafficPhase = 'candidate_promoted_tagged'
+    $acceptanceStage = 'stable_smoke'
     $null = Get-CloudRunV2TaggedState `
         -StableRevision '' `
         -CandidateRevision $candidateRevision `
@@ -3133,6 +3143,7 @@ try {
         -Phase 'stable'
     $stableSmokePassed = $true
 
+    $acceptanceStage = 'candidate_tag_cleanup'
     $preCleanup = Get-CloudRunV2TaggedState `
         -StableRevision '' `
         -CandidateRevision $candidateRevision `
@@ -3153,6 +3164,7 @@ try {
     $tagCleanupPassed = $true
     $trafficPhase = 'candidate_promoted_clean'
 
+    $acceptanceStage = 'post_cleanup_validation'
     $postServiceDescription = Invoke-GcloudObject -Arguments @(
         'run', 'services', 'describe', $service,
         "--region=$Region",
@@ -3196,7 +3208,7 @@ try {
 }
 catch {
     $rollbackStatus = 'rollback_skipped_unowned'
-    if ($trafficPhase -ceq 'candidate_tagged') {
+    if ($trafficPhase -ceq 'candidate_tagged' -and $candidateTagOwnedByThisApply) {
         try {
             $ownedCandidate = Get-CloudRunV2TaggedState `
                 -StableRevision $priorRevision `
@@ -3245,19 +3257,34 @@ catch {
                 -CandidateTag $candidateTag `
                 -CandidateUrl $candidateTagUrl `
                 -ExpectedUrl $priorServiceUrl
-            $cleanupRollback = Invoke-CloudRunV2TagCleanupCas `
-                -ExpectedEtag $rollbackTagged.Etag `
-                -TargetRevision $priorRevision `
-                -CandidateRevision $candidateRevision `
-                -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                -ExpectedUrl $priorServiceUrl
-            $null = Get-CloudRunV2ServiceState `
-                -ExpectedTrafficRevision $priorRevision `
-                -ExpectedLatestCreatedRevision $candidateRevision `
-                -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                -ExpectedUrl $priorServiceUrl `
-                -ExpectedEtag $cleanupRollback.Etag
-            $rollbackStatus = 'rollback_and_tag_cleanup_verified'
+            if ($candidateTagOwnedByThisApply) {
+                $cleanupRollback = Invoke-CloudRunV2TagCleanupCas `
+                    -ExpectedEtag $rollbackTagged.Etag `
+                    -TargetRevision $priorRevision `
+                    -CandidateRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl
+                $null = Get-CloudRunV2ServiceState `
+                    -ExpectedTrafficRevision $priorRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $cleanupRollback.Etag
+                $rollbackStatus = 'rollback_and_tag_cleanup_verified'
+            }
+            else {
+                $null = Get-CloudRunV2TaggedState `
+                    -StableRevision $priorRevision `
+                    -CandidateRevision $candidateRevision `
+                    -CandidateTag $candidateTag `
+                    -CandidatePercent 0 `
+                    -CandidateUrl $candidateTagUrl `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $rollbackTagged.Etag
+                $rollbackStatus = 'rollback_with_preexisting_tag_verified'
+            }
         }
         catch {
             # Never retry an owned conditional rollback or expose response data.
@@ -3271,19 +3298,41 @@ catch {
                 -ExpectedLatestReadyRevisions @($candidateRevision) `
                 -ExpectedUrl $priorServiceUrl `
                 -ExpectedEtag $ownedEtag
-            $rollbackClean = Invoke-CloudRunV2TrafficCas `
-                -ExpectedEtag $ownedClean.Etag `
-                -TargetRevision $priorRevision `
-                -ExpectedLatestCreatedRevision $candidateRevision `
-                -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                -ExpectedUrl $priorServiceUrl
-            $null = Get-CloudRunV2ServiceState `
-                -ExpectedTrafficRevision $priorRevision `
-                -ExpectedLatestCreatedRevision $candidateRevision `
-                -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                -ExpectedUrl $priorServiceUrl `
-                -ExpectedEtag $rollbackClean.Etag
-            $rollbackStatus = 'post_cleanup_rollback_verified'
+            if ($candidateTagOwnedByThisApply) {
+                $rollbackClean = Invoke-CloudRunV2TrafficCas `
+                    -ExpectedEtag $ownedClean.Etag `
+                    -TargetRevision $priorRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl
+                $null = Get-CloudRunV2ServiceState `
+                    -ExpectedTrafficRevision $priorRevision `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $rollbackClean.Etag
+                $rollbackStatus = 'post_cleanup_rollback_verified'
+            }
+            else {
+                $rollbackClean = Invoke-CloudRunV2TaggedRollbackCas `
+                    -ExpectedEtag $ownedClean.Etag `
+                    -StableRevision $priorRevision `
+                    -CandidateRevision $candidateRevision `
+                    -CandidateTag $candidateTag `
+                    -CandidateUrl $candidateTagUrl `
+                    -ExpectedUrl $priorServiceUrl
+                $null = Get-CloudRunV2TaggedState `
+                    -StableRevision $priorRevision `
+                    -CandidateRevision $candidateRevision `
+                    -CandidateTag $candidateTag `
+                    -CandidatePercent 0 `
+                    -CandidateUrl $candidateTagUrl `
+                    -ExpectedLatestCreatedRevision $candidateRevision `
+                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+                    -ExpectedUrl $priorServiceUrl `
+                    -ExpectedEtag $rollbackClean.Etag
+                $rollbackStatus = 'post_cleanup_rollback_with_preexisting_tag_verified'
+            }
         }
         catch {
             # Never overwrite state after an ownership drift.
@@ -3295,7 +3344,10 @@ catch {
     else {
         'redacted_report=not_available'
     }
-    throw "Cloud Run candidate acceptance failed; $rollbackStatus; $redactedReportStatus"
+    throw (
+        "Cloud Run candidate acceptance failed; failure_stage=$acceptanceStage; " +
+        "$rollbackStatus; $redactedReportStatus"
+    )
 }
 
 $serviceUrl = $priorServiceUrl

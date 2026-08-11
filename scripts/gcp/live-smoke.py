@@ -72,6 +72,18 @@ _R2_RELEASE_TITLE_DEEP_MOVIE_ID = "1987_FGBR_001"
 _R2_RELEASE_TITLE_DEEP_CITATION_ID = (
     "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3"
 )
+_TITLE_ROUTING_SHORT_QUESTION = "請問一下醉拳的導演是誰？"
+_TITLE_ROUTING_CONTEXTUAL_QUESTION = "錯體追擊組合中誰是導演？"
+_TITLE_ROUTING_AMBIGUOUS_QUESTION = "《证人》的导演是谁？"
+_TITLE_ROUTING_AMBIGUOUS_ANSWER = (
+    "這個片名在 Release 內對應多部同名電影；請改用以下其中一個 "
+    "movie ID：`1993_ZR_001`、`2008_ZR_001`。"
+)
+_TITLE_ROUTING_OOD_QUESTIONS = (
+    "講一下英雄的成長",
+    "聊聊朋友之間的信任",
+    "《英雄》這本書值得讀嗎？",
+)
 _R2_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
     "drunken-master-deep-analysis-v1": {
         "movie_id": "1978_ZQ_001",
@@ -1113,6 +1125,14 @@ def _execute(
     checks["known_unavailable_poster_card"] = True
     checks["known_unavailable_poster"] = True
 
+    checks["title_routing_regressions"] = _run_title_routing_regression_gate(
+        authenticated,
+        base_url,
+        timeout,
+        session_cookie,
+        authorities=authorities,
+    )
+
     drunken = _chat(
         authenticated,
         base_url,
@@ -1501,6 +1521,86 @@ def _run_release_title_deep_query_gate(
     return True
 
 
+def _run_title_routing_regression_gate(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+    *,
+    authorities: _SmokeAuthorities | None = None,
+) -> bool:
+    short_title = _chat(
+        opener,
+        base_url,
+        _TITLE_ROUTING_SHORT_QUESTION,
+        timeout,
+        history=[],
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_citation(short_title, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
+    _assert_answer_term_groups(
+        short_title,
+        (("醉拳",), ("袁和平",)),
+        "short-title routing regression failed",
+    )
+
+    contextual = _chat(
+        opener,
+        base_url,
+        _TITLE_ROUTING_CONTEXTUAL_QUESTION,
+        timeout,
+        history=[],
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_citation(
+        contextual,
+        "metadata:1995_CTZJZH_001",
+        "1995_CTZJZH_001",
+        "movie_metadata",
+    )
+    _assert_answer_term_groups(
+        contextual,
+        (("錯體追擊組合", "错体追击组合"), ("董煒", "董瑋", "董炜", "董玮")),
+        "contextual title routing regression failed",
+    )
+
+    ambiguous = _request(
+        opener,
+        base_url,
+        "POST",
+        "/api/chat",
+        payload={"question": _TITLE_ROUTING_AMBIGUOUS_QUESTION, "history": []},
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
+    if ambiguous.status != 200 or ambiguous.json() != {
+        "answer_markdown": _TITLE_ROUTING_AMBIGUOUS_ANSWER,
+        "citations": [],
+        "movies": [],
+    }:
+        raise SmokeFailure("ambiguous title routing regression failed")
+
+    for question in _TITLE_ROUTING_OOD_QUESTIONS:
+        result = _request(
+            opener,
+            base_url,
+            "POST",
+            "/api/chat",
+            payload={"question": question, "history": []},
+            headers={"Cookie": session_cookie},
+            timeout=timeout,
+        )
+        if result.status != 200 or result.json() != {
+            "answer_markdown": _EXPECTED_DOMAIN_REFUSAL,
+            "citations": [],
+            "movies": [],
+        }:
+            raise SmokeFailure("title routing OOD regression failed")
+    return True
+
+
 def _assert_release_title_deep_query(answer: Mapping[str, Any]) -> None:
     citations = answer.get("citations")
     movies = answer.get("movies")
@@ -1541,7 +1641,6 @@ def _assert_release_title_deep_query(answer: Mapping[str, Any]) -> None:
                 "对白",
                 "相聲",
                 "相声",
-                "家庭",
             ),
         ),
         "release title deep query contract failed",
@@ -2665,6 +2764,7 @@ def _empty_checks() -> dict[str, bool | int]:
         "public_health": False,
         "s_tier_only_excludes_b_tier": False,
         "tampered_session_cookie_rejected": False,
+        "title_routing_regressions": False,
         "unauthenticated_chat_rejected": False,
         "unauthenticated_poster_rejected": False,
     }

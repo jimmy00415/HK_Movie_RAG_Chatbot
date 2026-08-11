@@ -43,6 +43,11 @@ candidate/stable deployment sequence.
 
 ## Task 5: Verify locally
 
+- Audit every active Release title through the shared Python/SQL equivalence mapping; require zero
+  verbatim or Simplified-to-HK key mismatches, deterministic non-cascading replacements, and explicit
+  ambiguity handling for any cross-title collision.
+- Exercise compositional lead-ins, common short-title negatives, duplicate-title clarification,
+  exact-raw orthographic precedence, and explicit non-movie residual objects.
 - Run focused retrieval, relevance, query, API, and GCP script tests.
 - Run Ruff and mypy.
 - Run the complete pytest suite with sufficient timeout and inspect any slow-test boundary.

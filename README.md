@@ -34,7 +34,7 @@ into Git or the container image. The builder reads only these explicit paths and
 discover additional PDFs or movies.
 
 ```powershell
-$CodeWorktree = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\.worktrees\rag-r2'
+$CodeWorktree = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG'
 $SourceRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG'
 $DocumentSourceRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG_INPUTS\v1.2-demo-r2'
 $RagConfigPath = Join-Path $CodeWorktree 'config\rag_demo_r2.yaml'
@@ -96,7 +96,15 @@ the resolver accepts an exact active-Release title behind a bounded conversation
 token-boundary, and explicit non-movie residual checks. Topic vocabulary such as `喜剧创作` is not
 used as an entity-recognition whitelist. This lets `讲一下富贵逼人的喜剧创作` enter target-only
 PDF retrieval without allowing `英雄` to escape from unrelated phrases such as `超级英雄` or
-`英雄联盟`.
+`英雄联盟`. Topic-independent lead-ins require at least four CJK identity characters (or eight
+alphanumeric characters for non-CJK titles); shorter/common titles still require delimiters or a
+bounded request plus explicit movie-specific context such as director, plot, visual style, action
+design, or comedy creation. Explicit book predicates (`作者`, `出版`, `書評`, `值得讀`) remain
+out of domain, while compounds such as `書寫`, `書信`, and `書架` do not become false book matches.
+Python and SQL share one audited orthographic-equivalence map covering all
+4,658 active titles. If normalization merges genuinely different same-spelling titles, an exact raw
+Traditional title wins; an unresolved alias or duplicate title returns the exact candidate movie IDs
+instead of silently choosing a film.
 
 Recommendation generation returns ordered `{citation_id, reason}` items. The server, not the
 model, renders each line's title and final citation marker from the same ordered evidence tuple used
@@ -179,6 +187,7 @@ runs both authenticated acceptance smokes, so preload the existing access code i
 never put its value in command arguments, source, logs, or reports:
 
 ```powershell
+$BundleDirectory = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo-r2'
 if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
   throw 'operator must preload RAG_DEMO_ACCESS_KEY'
 }
@@ -271,6 +280,7 @@ access code into `RAG_DEMO_ACCESS_KEY` without printing it; this runbook does no
 Secret Manager:
 
 ```powershell
+$BundleDirectory = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG\artifacts\rag-demo\v1.2-demo-r2'
 if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
   throw 'operator must preload RAG_DEMO_ACCESS_KEY'
 }
@@ -278,6 +288,7 @@ uv run python scripts/gcp/live-smoke.py `
   --base-url 'https://SERVICE-URL.run.app' `
   --expected-revision 'hk-movie-rag-demo-00000-xxx' `
   --expected-image-digest 'sha256:DEPLOYMENT-RESULT-DIGEST' `
+  --manifest (Join-Path $BundleDirectory 'rag_release_manifest.json') `
   --access-code-env RAG_DEMO_ACCESS_KEY `
   --output 'artifacts/rag-demo/live-smoke.json'
 Remove-Item Env:RAG_DEMO_ACCESS_KEY
@@ -290,7 +301,9 @@ active counts/models, release-manifest identity, metadata, all three page-cited 
 bytes, logout, and post-logout rejection checks. For R2 it also asks the exact unbracketed production
 regression `讲一下富贵逼人的喜剧创作` and requires only `1987_FGBR_001`, the governed PDF page-3
 citation, substantive comedy-mechanism terms, and the verified poster response. It
-also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
+also gates a natural short-title director question, a context-sensitive HK-variant title, deterministic
+movie-ID-only clarification for the Simplified `《证人》` alias, and explicit short-title/book OOD
+controls. It requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
 prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
 behavior. The URL is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,
 poster verification, candidate/stable smokes, conditional promotion, and tag cleanup all pass.

@@ -1321,6 +1321,70 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 return
             question = str(payload.get("question", ""))
             self.chat_requests.append(payload)
+            if question in {
+                "講一下英雄的成長",
+                "聊聊朋友之間的信任",
+                "《英雄》這本書值得讀嗎？",
+            }:
+                self._json(
+                    200,
+                    {
+                        "answer_markdown": "我目前只能回答这个 Release 内的香港电影问题。",
+                        "citations": [],
+                        "movies": [],
+                    },
+                )
+                return
+            if question == "《证人》的导演是谁？":
+                self._json(
+                    200,
+                    {
+                        "answer_markdown": (
+                            "這個片名在 Release 內對應多部同名電影；請改用以下其中一個 "
+                            "movie ID：`1993_ZR_001`、`2008_ZR_001`。"
+                        ),
+                        "citations": [],
+                        "movies": [],
+                    },
+                )
+                return
+            if question == "錯體追擊組合中誰是導演？":
+                citation_id = "metadata:1995_CTZJZH_001"
+                self._json(
+                    200,
+                    {
+                        "answer_markdown": (
+                            "《錯體追擊組合》的導演是董煒（即董瑋）。 "
+                            f"[{citation_id}]"
+                        ),
+                        "citations": [
+                            {
+                                "citation_id": citation_id,
+                                "movie_id": "1995_CTZJZH_001",
+                                "movie_title": "錯體追擊組合",
+                                "source_kind": "movie_metadata",
+                                "page_number": None,
+                                "source_filename": None,
+                                "excerpt": "受控摘錄",
+                            }
+                        ],
+                        "movies": [
+                            {
+                                "movie_id": "1995_CTZJZH_001",
+                                "chinese_title": "錯體追擊組合",
+                                "english_title": "Fox hunter",
+                                "release_date": "1995-10-07",
+                                "director": "董煒 (即董瑋)",
+                                "cast": "梁琤、陳小春、於榮光",
+                                "genre": "動作 / 犯罪",
+                                "tier": "A",
+                                "pilot_movie": False,
+                                "poster_url": None,
+                            }
+                        ],
+                    },
+                )
+                return
             if question in GENERAL_RELEVANCE_OOD_QUESTIONS:
                 response: dict[str, Any] = {
                     "answer_markdown": "我目前只能回答这个 Release 内的香港电影问题。",
@@ -2854,6 +2918,7 @@ def test_live_smoke_runs_unbracketed_release_title_deep_query(
         "metadata_only",
         "missing_page_three",
         "missing_semantics",
+        "genre_only",
         "extra_movie_card",
     ),
 )
@@ -2896,6 +2961,11 @@ def test_live_smoke_rejects_invalid_release_title_deep_answers(
     elif invalid_case == "missing_semantics":
         answer["answer_markdown"] = (
             "《富貴逼人》是一部香港電影。"
+            "[pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3]"
+        )
+    elif invalid_case == "genre_only":
+        answer["answer_markdown"] = (
+            "《富貴逼人》是一部家庭喜劇。"
             "[pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3]"
         )
     else:
@@ -4263,7 +4333,7 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         exit_code = module.main()
 
     captured = capsys.readouterr()
-    assert exit_code == 0, captured.err
+    assert exit_code == 0, captured.out + captured.err
     assert _SmokeHandler.access_code not in captured.out
     assert _SmokeHandler.access_code not in captured.err
     assert _SmokeHandler.session_token not in captured.out
@@ -4307,10 +4377,11 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "public_health": True,
         "s_tier_only_excludes_b_tier": True,
         "tampered_session_cookie_rejected": True,
+        "title_routing_regressions": True,
         "unauthenticated_chat_rejected": True,
         "unauthenticated_poster_rejected": True,
     }
-    assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 8
+    assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 9
     assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 7
     assert _SmokeHandler.requested_posters.count(_SmokeHandler.unavailable_movie_id) == 1
     questions = [str(request.get("question", "")) for request in _SmokeHandler.chat_requests]
@@ -4321,5 +4392,11 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert "再推薦3部，不要重複。" in questions
     assert "推薦3部周星馳主演的喜劇電影。" in questions
     assert "最近哪隻股票值得買？" in questions
+    assert "請問一下醉拳的導演是誰？" in questions
+    assert "錯體追擊組合中誰是導演？" in questions
+    assert "《证人》的导演是谁？" in questions
+    assert "講一下英雄的成長" in questions
+    assert "聊聊朋友之間的信任" in questions
+    assert "《英雄》這本書值得讀嗎？" in questions
     assert sum(question in GENERAL_RELEVANCE_MOVIE_QUESTIONS for question in questions) == 20
     assert sum(question in GENERAL_RELEVANCE_OOD_QUESTIONS for question in questions) == 20
