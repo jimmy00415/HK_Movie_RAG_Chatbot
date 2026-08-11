@@ -269,8 +269,30 @@ def test_multiline_markdown_reference_definition_cannot_hide_markers() -> None:
         )
 
 
+@pytest.mark.parametrize("container_prefix", ["> ", "- ", "1. "])
+def test_commonmark_container_cannot_hide_reference_definition_markers(
+    container_prefix: str,
+) -> None:
+    answer = f'{container_prefix}[{REQUIRED[0]}]: relative "[{REQUIRED[1]}]"'
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+@pytest.mark.parametrize("path", ["folder/secret", r"folder\secret"])
+def test_commonmark_blockquote_cannot_hide_paths(path: str) -> None:
+    answer = f">{path}。[{REQUIRED[0]}]\n第二段。[{REQUIRED[1]}]"
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
 def test_visible_line_start_citations_without_colons_remain_valid() -> None:
-    answer = f"[{REQUIRED[0]}] 第一段。\n[{REQUIRED[1]}] 第二段。"
+    answer = f"[{REQUIRED[0]}]. 第一段。\n[{REQUIRED[1]}]. 第二段。"
 
     explanation = validate_graph_generated_answer(
         GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
