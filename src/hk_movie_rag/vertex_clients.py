@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from google import genai
 from google.auth.credentials import Credentials
@@ -22,6 +22,7 @@ from .identity_security import (
 from .retrieval import has_deep_analysis_intent
 
 if TYPE_CHECKING:
+    from .kg_grounding import GeneratedGraphAnswer, SuppliedEvidence
     from .rag_query import EvidencePassage, GeneratedAnswer
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -82,9 +83,7 @@ class VertexEmbeddingClient:
             project=project_id,
             location=location,
             credentials=credentials,
-            http_options=types.HttpOptions(
-                retry_options=types.HttpRetryOptions(attempts=1)
-            ),
+            http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
         )
 
     def embed_document(self, text: str, *, title: str) -> list[float]:
@@ -158,6 +157,15 @@ _GENERATION_RESPONSE_SCHEMA: dict[str, object] = {
     "required": ["answer_markdown", "citation_ids"],
     "additionalProperties": False,
 }
+_GRAPH_GROUNDING_SYSTEM_PROMPT = """你是香港電影 Graph Atlas 的受控關係解釋器。
+只可使用 supplied_evidence，不可使用模型記憶、常識、外部資料或對話歷史。
+graph_edge 是結構化關係事實；movie_metadata 和 pdf_page 只能補充其明確內容，不能創造關係。
+所有 required_graph_citation_ids 必須按指定順序、各恰好一次出現在 citation_ids 和文字標記中；
+可選引用可在其間穿插，但只可引用 supplied_evidence 內的 evidence_id。
+若問題要求美學、敘事、主題、歷史或其他 qualitative/deep/unsupported 分析而沒有相應
+pdf_page 深度證據，必須明確回答不支持：目前只有結構化關係證據，不能提供沒有深度文檔支持的分析。
+每個事實性輸出行都必須有引用；不要輸出 URL、Markdown 連結、路徑或無引用補充。
+輸出必須符合 JSON schema：answer_markdown 字串與 citation_ids 字串陣列。"""
 
 
 class VertexGenerationClient:
@@ -219,10 +227,7 @@ class VertexGenerationClient:
         if (
             not isinstance(conversation_context, tuple)
             or len(conversation_context) > 4
-            or any(
-                not isinstance(item, str) or not item.strip()
-                for item in conversation_context
-            )
+            or any(not isinstance(item, str) or not item.strip() for item in conversation_context)
         ):
             raise VertexGenerationError("grounded conversation context is invalid")
         passage_ids = tuple(passage.passage_id for passage in passages)
@@ -299,9 +304,7 @@ class VertexGenerationClient:
                 )
             except Exception:  # noqa: BLE001 - provider failures cross a redacted boundary
                 if fallback_enabled:
-                    return _metadata_recommendation_fallback(
-                        passages, required_citation_ids
-                    )
+                    return _metadata_recommendation_fallback(passages, required_citation_ids)
                 raise VertexGenerationError("grounded generation request failed") from None
             try:
                 payload = _generation_payload(response)
@@ -317,10 +320,66 @@ class VertexGenerationClient:
                     raise
                 if output_attempt + 1 < output_attempts:
                     continue
-                return _metadata_recommendation_fallback(
-                    passages, required_citation_ids
-                )
+                return _metadata_recommendation_fallback(passages, required_citation_ids)
         raise VertexGenerationError("grounded generation request failed")  # pragma: no cover
+
+    def generate_graph_explanation(
+        self,
+        question: str,
+        supplied_evidence: tuple[SuppliedEvidence, ...],
+        required_graph_citation_ids: tuple[str, ...],
+    ) -> GeneratedGraphAnswer:
+        """Generate one history-free JSON answer from server-owned graph evidence."""
+        if (
+            type(question) is not str
+            or not question.strip()
+            or len(question.strip()) > 1_000
+            or type(supplied_evidence) is not tuple
+            or not supplied_evidence
+            or type(required_graph_citation_ids) is not tuple
+            or not required_graph_citation_ids
+        ):
+            raise VertexGenerationError("graph explanation contract is invalid")
+        serialized = tuple(_graph_evidence_payload(item) for item in supplied_evidence)
+        evidence_ids = tuple(cast(str, item["evidence_id"]) for item in serialized)
+        graph_ids = tuple(
+            cast(str, item["evidence_id"])
+            for item in serialized
+            if item["evidence_kind"] == "graph_edge"
+        )
+        if (
+            len(set(evidence_ids)) != len(evidence_ids)
+            or required_graph_citation_ids != graph_ids
+            or len(set(required_graph_citation_ids)) != len(required_graph_citation_ids)
+        ):
+            raise VertexGenerationError("graph explanation contract is invalid")
+        contents = json.dumps(
+            {
+                "question": question.strip(),
+                "supplied_evidence": list(serialized),
+                "required_graph_citation_ids": list(required_graph_citation_ids),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        try:
+            response = self._client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=_GRAPH_GROUNDING_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_json_schema=_GENERATION_RESPONSE_SCHEMA,
+                    max_output_tokens=1024,
+                ),
+            )
+        except Exception:  # noqa: BLE001 - provider failures cross a redacted boundary
+            raise VertexGenerationError("graph explanation request failed") from None
+        try:
+            return _validated_graph_payload(_generation_payload(response))
+        except Exception:  # noqa: BLE001 - provider output stays behind one fixed boundary
+            raise VertexGenerationError("graph explanation response is invalid") from None
 
 
 def _recommendation_response_schema(
@@ -351,8 +410,7 @@ def _recommendation_response_schema(
                 "type": "array",
                 "items": item_schema(),
                 "prefixItems": [
-                    item_schema([citation_id])
-                    for citation_id in required_citation_ids
+                    item_schema([citation_id]) for citation_id in required_citation_ids
                 ],
                 "minItems": len(required_citation_ids),
                 "maxItems": len(required_citation_ids),
@@ -371,19 +429,14 @@ def _validated_recommendation_payload(
     if set(payload) != {"items"}:
         raise VertexGenerationError("recommendation response has unexpected JSON keys")
     raw_items = payload.get("items")
-    if (
-        not isinstance(raw_items, list)
-        or len(raw_items) != len(required_citation_ids)
-    ):
+    if not isinstance(raw_items, list) or len(raw_items) != len(required_citation_ids):
         raise VertexGenerationError("recommendation response items are invalid")
     passage_by_id = {passage.passage_id: passage for passage in passages}
     if len(passage_by_id) != len(passages):
         raise VertexGenerationError("recommendation evidence identity is invalid")
     forbidden_identities = _recommendation_identities(passages)
     lines: list[str] = []
-    for raw_item, expected_citation_id in zip(
-        raw_items, required_citation_ids, strict=True
-    ):
+    for raw_item, expected_citation_id in zip(raw_items, required_citation_ids, strict=True):
         if not isinstance(raw_item, Mapping) or set(raw_item) != {
             "citation_id",
             "reason",
@@ -402,9 +455,7 @@ def _validated_recommendation_payload(
             or any(character in normalized_reason for character in "\r\n")
             or has_forbidden_identity_controls(normalized_reason)
             or _contains_uri_or_path(normalized_reason)
-            or contains_adversarial_identity(
-                normalized_reason, forbidden_identities
-            )
+            or contains_adversarial_identity(normalized_reason, forbidden_identities)
             or re.search(r"\[[^\[\]\r\n]+\]", normalized_reason) is not None
         ):
             raise VertexGenerationError("recommendation reason is invalid")
@@ -440,6 +491,65 @@ def _validated_general_payload(payload: Mapping[str, object]) -> GeneratedAnswer
     return GeneratedAnswer(answer_markdown=answer, citation_ids=tuple(citation_ids))
 
 
+def _validated_graph_payload(payload: Mapping[str, object]) -> GeneratedGraphAnswer:
+    if set(payload) != {"answer_markdown", "citation_ids"}:
+        raise VertexGenerationError("graph response has unexpected JSON keys")
+    answer = payload.get("answer_markdown")
+    citation_ids = payload.get("citation_ids")
+    if (
+        type(answer) is not str
+        or not answer.strip()
+        or type(citation_ids) is not list
+        or any(type(item) is not str or not item for item in citation_ids)
+    ):
+        raise VertexGenerationError("graph response is invalid")
+    from .kg_grounding import GeneratedGraphAnswer
+
+    return GeneratedGraphAnswer(answer.strip(), tuple(citation_ids))
+
+
+def _graph_evidence_payload(value: SuppliedEvidence) -> dict[str, object]:
+    from .kg_grounding import GraphEdgeEvidence
+    from .rag_query import EvidencePassage
+
+    if type(value) is GraphEdgeEvidence:
+        edge = cast(GraphEdgeEvidence, value)
+        return {
+            "evidence_kind": "graph_edge",
+            "evidence_id": edge.evidence_id,
+            "edge_id": edge.edge_id,
+            "predicate": edge.predicate,
+            "subject_entity_id": edge.subject_entity_id,
+            "subject_label": edge.subject_label,
+            "object_entity_id": edge.object_entity_id,
+            "object_label": edge.object_label,
+            "source_movie_id": edge.source_movie_id,
+            "source_field": edge.source_field,
+            "source_value_sha256": edge.source_value_sha256,
+        }
+    if type(value) is EvidencePassage:
+        passage = cast(EvidencePassage, value)
+        if (
+            passage.source_kind not in {"movie_metadata", "pdf_page"}
+            or not passage.passage_id
+            or passage.passage_id.startswith("graph:")
+            or not passage.movie_id
+            or not passage.body
+            or passage.movie.get("movie_id") != passage.movie_id
+        ):
+            raise VertexGenerationError("graph explanation evidence is invalid")
+        return {
+            "evidence_kind": passage.source_kind,
+            "evidence_id": passage.passage_id,
+            "movie_id": passage.movie_id,
+            "page_number": passage.page_number,
+            "source_filename": passage.source_filename,
+            "body": passage.body,
+            "movie": dict(passage.movie),
+        }
+    raise VertexGenerationError("graph explanation evidence is invalid")
+
+
 def _validate_metadata_recommendation_evidence(
     passages: Sequence[EvidencePassage],
 ) -> None:
@@ -462,10 +572,7 @@ def _metadata_recommendation_fallback(
 ) -> GeneratedAnswer:
     _validate_metadata_recommendation_evidence(passages)
     passage_by_id = {passage.passage_id: passage for passage in passages}
-    if (
-        len(passage_by_id) != len(passages)
-        or tuple(passage_by_id) != required_citation_ids
-    ):
+    if len(passage_by_id) != len(passages) or tuple(passage_by_id) != required_citation_ids:
         raise VertexGenerationError("recommendation fallback identity is invalid")
     forbidden_identities = _recommendation_identities(passages)
     lines: list[str] = []
@@ -572,15 +679,12 @@ _DOMAIN = re.compile(
     r"(?i)\b(?:www\.|(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+)"
     r"[a-z]{2,63}(?:[/?:#][^\s<>]*)?"
 )
-_PATH_REFERENCE = re.compile(
-    r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+"
-)
+_PATH_REFERENCE = re.compile(r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.\.?/|/)[^\s<>\[\]]+")
 
 
 def _contains_uri_or_path(text: str) -> bool:
     return any(
-        pattern.search(text) is not None
-        for pattern in (_URI_SCHEME, _DOMAIN, _PATH_REFERENCE)
+        pattern.search(text) is not None for pattern in (_URI_SCHEME, _DOMAIN, _PATH_REFERENCE)
     )
 
 
@@ -614,18 +718,26 @@ def _status_code(exc: Exception) -> int | None:
 def _validated_vector(response: object, dimension: int) -> list[float]:
     embeddings = getattr(response, "embeddings", None)
     if not isinstance(embeddings, Sequence) or len(embeddings) != 1:
-        raise VertexEmbeddingError(f"embedding response must contain exactly {dimension} finite floats")
+        raise VertexEmbeddingError(
+            f"embedding response must contain exactly {dimension} finite floats"
+        )
     values = getattr(embeddings[0], "values", None)
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
-        raise VertexEmbeddingError(f"embedding response must contain exactly {dimension} finite floats")
+        raise VertexEmbeddingError(
+            f"embedding response must contain exactly {dimension} finite floats"
+        )
     try:
         vector = [float(value) for value in values if not isinstance(value, bool)]
     except (TypeError, ValueError, OverflowError) as exc:
         raise VertexEmbeddingError(
             f"embedding response must contain exactly {dimension} finite floats"
         ) from exc
-    if len(vector) != dimension or len(values) != dimension or not all(
-        math.isfinite(value) for value in vector
+    if (
+        len(vector) != dimension
+        or len(values) != dimension
+        or not all(math.isfinite(value) for value in vector)
     ):
-        raise VertexEmbeddingError(f"embedding response must contain exactly {dimension} finite floats")
+        raise VertexEmbeddingError(
+            f"embedding response must contain exactly {dimension} finite floats"
+        )
     return vector

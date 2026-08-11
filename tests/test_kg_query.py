@@ -700,6 +700,41 @@ def _task7_recommendation_path(
     )
 
 
+@pytest.mark.parametrize("edge_count", [1, 2, 3])
+def test_explanation_path_reload_reuses_the_task7_exact_path_boundary(edge_count: int) -> None:
+    entities, edges = _task7_path_chain(edge_count)
+    repository = FakeGraphRepository(
+        recommendation_path_snapshot=_task7_recommendation_path(entities, edges)
+    )
+    service = _task7_service(repository)
+    entity_ids = tuple(item.record.entity_id for item in entities)
+    edge_ids = tuple(item.edge_id for item in edges)
+
+    result = service.reload_explanation_path(entity_ids, edge_ids)
+
+    assert result.entities == entities
+    assert result.edges == edges
+    assert repository.calls == [("load_recommendation_path", (BINDING, entity_ids, edge_ids), {})]
+
+
+@pytest.mark.parametrize(
+    ("entity_ids", "edge_ids"),
+    [
+        ((MOVIE_ID,), ()),
+        ((MOVIE_ID, PERSON_ID), (SHA_A, SHA_B)),
+        ((MOVIE_ID, PERSON_ID, MOVIE_ID), (SHA_A, SHA_B)),
+        ((MOVIE_ID, PERSON_ID), ("caller-body",)),
+    ],
+)
+def test_explanation_path_reload_rejects_tampered_selection_before_repository(
+    entity_ids: tuple[str, ...], edge_ids: tuple[str, ...]
+) -> None:
+    repository = FakeGraphRepository()
+    with pytest.raises(GraphQueryValidationError):
+        _task7_service(repository).reload_explanation_path(entity_ids, edge_ids)
+    assert repository.calls == []
+
+
 def _task7_shortest_paths_result(
     paths: Sequence[object] = (),
     *,

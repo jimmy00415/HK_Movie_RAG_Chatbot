@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
 from google.genai import Client as RealGenaiClient
 from google.oauth2.credentials import Credentials
 
+from hk_movie_rag.kg_grounding import GeneratedGraphAnswer, GraphEdgeEvidence
 from hk_movie_rag.rag_query import EvidencePassage, GeneratedAnswer
 from hk_movie_rag.vertex_clients import VertexGenerationClient, VertexGenerationError
 
@@ -202,11 +205,10 @@ def test_recommendation_generation_uses_position_bound_items_and_server_owned_li
     )
 
     assert result == GeneratedAnswer(
-        "《第一部》：有受控理由。[metadata:first]\n"
-        "《第二部》：也有受控理由。[metadata:second]",
+        "《第一部》：有受控理由。[metadata:first]\n《第二部》：也有受控理由。[metadata:second]",
         ("metadata:first", "metadata:second"),
     )
-    config = models.calls[0]["config"]
+    config = cast(Any, models.calls[0]["config"])
     schema = config.response_json_schema
     assert schema["required"] == ["items"]
     assert schema["properties"]["items"]["minItems"] == 2
@@ -329,9 +331,7 @@ def test_general_and_deep_generation_fail_closed_without_metadata_fallback(
 def test_recommendation_rejects_non_metadata_evidence_before_provider_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, models = _capture_sequence_client(
-        monkeypatch, [RuntimeError("must not be called")]
-    )
+    client, models = _capture_sequence_client(monkeypatch, [RuntimeError("must not be called")])
 
     with pytest.raises(VertexGenerationError, match="recommendation"):
         client.generate_grounded(
@@ -465,10 +465,8 @@ def test_general_generation_keeps_the_existing_answer_and_citation_schema(
         required_citation_ids=(),
     )
 
-    assert result == GeneratedAnswer(
-        "有受控資料。[metadata:first]", ("metadata:first",)
-    )
-    assert models.calls[0]["config"].response_json_schema["required"] == [
+    assert result == GeneratedAnswer("有受控資料。[metadata:first]", ("metadata:first",))
+    assert cast(Any, models.calls[0]["config"]).response_json_schema["required"] == [
         "answer_markdown",
         "citation_ids",
     ]
@@ -483,7 +481,7 @@ def test_generation_client_configures_exact_bounded_sdk_retry_and_timeout(
         {"answer_markdown": "有證據。[metadata:first]", "citation_ids": ["metadata:first"]},
     )
 
-    options = observed["http_options"]
+    options = cast(Any, observed["http_options"])
     retry = options.retry_options
     assert options.timeout == 20_000
     assert retry.attempts == 3
@@ -492,6 +490,97 @@ def test_generation_client_configures_exact_bounded_sdk_retry_and_timeout(
     assert retry.exp_base == 2.0
     assert retry.jitter == 0.1
     assert retry.http_status_codes == [408, 429, 500, 502, 503, 504]
+
+
+def _graph_evidence() -> GraphEdgeEvidence:
+    return GraphEdgeEvidence(
+        evidence_id=f"graph:{'a' * 64}",
+        edge_id="a" * 64,
+        predicate="DIRECTED_BY",
+        subject_entity_id="movie:one",
+        subject_label="電影一",
+        object_entity_id=f"person-name:{'b' * 64}",
+        object_label="導演",
+        source_movie_id="one",
+        source_field="director",
+        source_value_sha256="c" * 64,
+    )
+
+
+def test_graph_generation_is_single_turn_and_serializes_only_bounded_supplied_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = _graph_evidence()
+    required = (evidence.evidence_id,)
+    client, models, _ = _capture_client(
+        monkeypatch,
+        {
+            "answer_markdown": f"關係。[{evidence.evidence_id}]",
+            "citation_ids": list(required),
+        },
+    )
+
+    result = client.generate_graph_explanation("關係？", (evidence,), required)
+
+    assert result == GeneratedGraphAnswer(f"關係。[{evidence.evidence_id}]", required)
+    call = models.calls[0]
+    contents = call["contents"]
+    assert isinstance(contents, str)
+    payload = json.loads(contents)
+    assert set(payload) == {
+        "question",
+        "supplied_evidence",
+        "required_graph_citation_ids",
+    }
+    assert "conversation" not in contents
+    assert payload["supplied_evidence"] == [
+        {
+            "evidence_id": evidence.evidence_id,
+            "evidence_kind": "graph_edge",
+            "edge_id": evidence.edge_id,
+            "predicate": evidence.predicate,
+            "subject_entity_id": evidence.subject_entity_id,
+            "subject_label": evidence.subject_label,
+            "object_entity_id": evidence.object_entity_id,
+            "object_label": evidence.object_label,
+            "source_movie_id": evidence.source_movie_id,
+            "source_field": evidence.source_field,
+            "source_value_sha256": evidence.source_value_sha256,
+        }
+    ]
+    config = cast(Any, call["config"])
+    instruction = config.system_instruction
+    assert "unsupported" in instruction.lower() or "不支持" in instruction
+    assert "順序" in instruction and "恰好一次" in instruction
+
+
+def test_graph_generation_signature_has_no_history_parameter() -> None:
+    assert tuple(
+        inspect.signature(VertexGenerationClient.generate_graph_explanation).parameters
+    ) == (
+        "self",
+        "question",
+        "supplied_evidence",
+        "required_graph_citation_ids",
+    )
+
+
+@pytest.mark.parametrize(
+    "provider_result",
+    [RuntimeError("secret timeout detail"), "not-json"],
+)
+def test_graph_generation_timeout_or_invalid_json_is_fixed_and_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_result: object,
+) -> None:
+    client, _ = _capture_sequence_client(monkeypatch, [provider_result])
+    evidence = _graph_evidence()
+    with pytest.raises(
+        VertexGenerationError,
+        match="^graph explanation (?:request failed|response is invalid)$",
+    ) as captured:
+        client.generate_graph_explanation("關係？", (evidence,), (evidence.evidence_id,))
+    assert captured.value.__cause__ is None
 
 
 def _vertex_success(payload: dict[str, object]) -> httpx.Response:
@@ -518,11 +607,11 @@ def _real_transport_client(
     clients: list[httpx.Client] = []
 
     def factory(**kwargs: object) -> object:
-        options = kwargs["http_options"]
+        options = cast(Any, kwargs["http_options"])
         http_client = httpx.Client(transport=transport)
         clients.append(http_client)
         options.httpx_client = http_client
-        return RealGenaiClient(**kwargs)
+        return RealGenaiClient(**cast(Any, kwargs))
 
     monkeypatch.setattr("hk_movie_rag.vertex_clients.genai.Client", factory)
     try:
@@ -570,10 +659,10 @@ def test_real_sdk_recommendation_request_uses_only_vertex_supported_schema_field
     item_schema = schema["properties"]["items"]  # type: ignore[index]
     assert item_schema["minItems"] == 2
     assert item_schema["maxItems"] == 2
-    assert [
-        item["properties"]["citation_id"]["enum"]
-        for item in item_schema["prefixItems"]
-    ] == [["metadata:first"], ["metadata:second"]]
+    assert [item["properties"]["citation_id"]["enum"] for item in item_schema["prefixItems"]] == [
+        ["metadata:first"],
+        ["metadata:second"],
+    ]
 
 
 def test_sdk_retries_transient_http_to_success_without_logging_remote_detail(
@@ -633,9 +722,7 @@ def test_sdk_does_not_retry_permanent_http_and_adapter_traceback_is_redacted(
     caplog.set_level(logging.INFO)
     with (
         _real_transport_client(monkeypatch, handler) as client,
-        pytest.raises(
-            VertexGenerationError, match="grounded generation request failed"
-        ) as raised,
+        pytest.raises(VertexGenerationError, match="grounded generation request failed") as raised,
     ):
         client.generate_grounded(
             "香港電影資料",
@@ -705,9 +792,7 @@ def test_exhausted_transient_failure_is_fixed_redacted_and_three_attempts(
     caplog.set_level(logging.INFO)
     with (
         _real_transport_client(monkeypatch, handler) as client,
-        pytest.raises(
-            VertexGenerationError, match="grounded generation request failed"
-        ) as raised,
+        pytest.raises(VertexGenerationError, match="grounded generation request failed") as raised,
     ):
         client.generate_grounded(
             "香港電影資料",

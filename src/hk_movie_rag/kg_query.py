@@ -805,6 +805,33 @@ class GraphQueryService:
             trusted.incomplete,
         )
 
+    def reload_explanation_path(
+        self,
+        path_entity_ids: tuple[str, ...],
+        path_edge_ids: tuple[str, ...],
+    ) -> GraphRecommendationPathSnapshot:
+        """Reload one caller-selected Task 7 path without accepting its evidence body."""
+        if type(path_entity_ids) is not tuple or type(path_edge_ids) is not tuple:
+            raise GraphQueryValidationError("graph explanation path is invalid")
+        entity_ids = tuple(_entity_id(item) for item in path_entity_ids)
+        edge_ids = tuple(_edge_id(item) for item in path_edge_ids)
+        if (
+            not 2 <= len(entity_ids) <= 4
+            or len(edge_ids) != len(entity_ids) - 1
+            or len(set(entity_ids)) != len(entity_ids)
+            or len(set(edge_ids)) != len(edge_ids)
+        ):
+            raise GraphQueryValidationError("graph explanation path is invalid")
+        try:
+            raw_path = self._repository.load_recommendation_path(
+                self._binding, entity_ids, edge_ids
+            )
+        except Exception:  # noqa: BLE001 - repository providers cross a redacted boundary
+            raise GraphQueryUnavailableError("graph query is unavailable") from None
+        if raw_path is None:
+            raise GraphQueryNotFoundError("graph entity was not found")
+        return self._validate_recommendation_path(raw_path, entity_ids, edge_ids)
+
     def recommendations(self, request: GraphRecommendationRequest) -> GraphRecommendationResponse:
         (
             anchor_id,
