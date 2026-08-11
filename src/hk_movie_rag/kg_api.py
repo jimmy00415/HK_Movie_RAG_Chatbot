@@ -46,6 +46,7 @@ from .kg_query import (
     GraphSearchRequest as QueryGraphSearchRequest,
 )
 from .kg_runtime import GraphRuntimeBinding
+from .rag_payload import rag_movie_payload_sha256
 from .rag_query import EvidencePassage
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -54,6 +55,12 @@ _MOVIE_BARE_ID = re.compile(r"[A-Za-z0-9._~-]+\Z")
 _CURSOR = re.compile(r"[\x21-\x7e]{1,1024}\Z")
 _ENTITY_TYPES = frozenset({"movie", "person", "genre"})
 _PREDICATES = frozenset({"ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY"})
+_EDGE_CONTRACTS = {
+    "ACTED_IN": ("cast", "person", "movie"),
+    "DIRECTED_BY": ("director", "movie", "person"),
+    "HAS_GENRE": ("genre", "movie", "genre"),
+    "WRITTEN_BY": ("screenwriter", "movie", "person"),
+}
 _DATA_TIERS = frozenset({"S", "A", "B"})
 _UNSAFE_URI = re.compile(r"(?i)(?:postgres(?:ql)?|gcs|gs|s3|file|https?)://")
 _UNSAFE_WINDOWS_PATH = re.compile(r"(?i)(?:^|[\s='\"(\[])\w:[\\/]")
@@ -438,6 +445,8 @@ class _PublicEntity(_StrictModel):
                 or self.movie_payload.movie_id != bare
                 or self.movie_payload_sha256 is None
                 or _SHA256.fullmatch(self.movie_payload_sha256) is None
+                or self.movie_payload_sha256
+                != rag_movie_payload_sha256(self.movie_payload.model_dump(mode="python"))
                 or self.evidence_set_sha256 is not None
                 or self.identity_caveat is not None
                 or self.poster_url not in {None, f"/api/posters/{bare}"}
@@ -489,22 +498,21 @@ class _PublicEdge(_StrictModel):
 
     @model_validator(mode="after")
     def edge_contract(self) -> _PublicEdge:
-        fields = {
-            "ACTED_IN": "cast",
-            "DIRECTED_BY": "director",
-            "HAS_GENRE": "genre",
-            "WRITTEN_BY": "screenwriter",
-        }
+        expected_field, expected_subject_kind, expected_object_kind = _EDGE_CONTRACTS[
+            self.predicate
+        ]
         subject_id, subject_kind = validate_graph_entity_id(self.subject_entity_id)
         object_id, object_kind = validate_graph_entity_id(self.object_entity_id)
-        expected_object_kind = "genre" if self.predicate == "HAS_GENRE" else "person"
+        movie_entity_id = (
+            self.subject_entity_id if expected_subject_kind == "movie" else self.object_entity_id
+        )
         if (
-            self.source_field != fields[self.predicate]
+            self.source_field != expected_field
             or subject_id != self.subject_entity_id
-            or subject_kind != "movie"
+            or subject_kind != expected_subject_kind
             or object_id != self.object_entity_id
             or object_kind != expected_object_kind
-            or self.source_movie_id != self.subject_entity_id.removeprefix("movie:")
+            or self.source_movie_id != movie_entity_id.removeprefix("movie:")
         ):
             raise ValueError("invalid public graph edge")
         return self
@@ -755,21 +763,20 @@ class _GraphCitation(_StrictModel):
 
     @model_validator(mode="after")
     def graph_edge_contract(self) -> _GraphCitation:
-        fields = {
-            "ACTED_IN": "cast",
-            "DIRECTED_BY": "director",
-            "HAS_GENRE": "genre",
-            "WRITTEN_BY": "screenwriter",
-        }
+        expected_field, expected_subject_kind, expected_object_kind = _EDGE_CONTRACTS[
+            self.predicate
+        ]
         _, subject_kind = validate_graph_entity_id(self.subject_entity_id)
         _, object_kind = validate_graph_entity_id(self.object_entity_id)
-        expected_object_kind = "genre" if self.predicate == "HAS_GENRE" else "person"
+        movie_entity_id = (
+            self.subject_entity_id if expected_subject_kind == "movie" else self.object_entity_id
+        )
         if (
             self.citation_id != f"graph:{self.edge_id}"
-            or self.source_field != fields[self.predicate]
-            or subject_kind != "movie"
+            or self.source_field != expected_field
+            or subject_kind != expected_subject_kind
             or object_kind != expected_object_kind
-            or self.source_movie_id != self.subject_entity_id.removeprefix("movie:")
+            or self.source_movie_id != movie_entity_id.removeprefix("movie:")
         ):
             raise ValueError("invalid graph citation")
         return self

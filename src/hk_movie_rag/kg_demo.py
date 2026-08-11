@@ -8,6 +8,7 @@ from typing import Any, cast
 from .kg_grounding import GraphEdgeEvidence, GraphExplanation
 from .kg_query import GraphQueryNotFoundError
 from .kg_runtime import GraphRuntimeBinding, load_packaged_graph_binding
+from .rag_payload import rag_movie_payload_sha256
 
 _MOVIE_1 = "movie:1978_ZQ_001"
 _MOVIE_2 = "movie:1982_ZJPD_001"
@@ -109,6 +110,7 @@ class _OfflineGraphService:
             }
         else:
             raise GraphQueryNotFoundError("offline entity is unavailable")
+        movie_payload = _movie_payload(bare, label, english)
         return {
             **fields,
             "entity_id": entity_id,
@@ -116,10 +118,10 @@ class _OfflineGraphService:
             "canonical_label": label,
             "identity_status": "authoritative",
             "identity_caveat": None,
-            "movie_payload_sha256": "a" * 64,
+            "movie_payload_sha256": rag_movie_payload_sha256(movie_payload),
             "evidence_set_sha256": None,
             "aliases": [],
-            "movie_payload": _movie_payload(bare, label, english),
+            "movie_payload": movie_payload,
             "poster_url": f"/api/posters/{bare}" if poster else None,
         }
 
@@ -201,8 +203,8 @@ class _OfflineGraphService:
         cast = self._edge(
             _CAST_EDGE,
             "ACTED_IN",
-            _MOVIE_2,
             _PERSON,
+            _MOVIE_2,
             "1982_ZJPD_001",
             "cast",
         )
@@ -275,8 +277,8 @@ class _OfflineGraphService:
                 self._edge(
                     _CAST_EDGE,
                     "ACTED_IN",
-                    _MOVIE_2,
                     _PERSON,
+                    _MOVIE_2,
                     "1982_ZJPD_001",
                     "cast",
                 ),
@@ -381,10 +383,10 @@ class _OfflineGraphService:
             ),
             _CAST_EDGE: (
                 "ACTED_IN",
-                _MOVIE_2,
-                "醉拳（續作）",
                 _PERSON,
                 "袁和平",
+                _MOVIE_2,
+                "醉拳（續作）",
                 "1982_ZJPD_001",
                 "cast",
             ),

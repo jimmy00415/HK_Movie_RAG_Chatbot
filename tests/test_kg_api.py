@@ -43,6 +43,7 @@ from hk_movie_rag.kg_query import (
     GraphSearchRequest as QueryGraphSearchRequest,
 )
 from hk_movie_rag.kg_runtime import GraphRuntimeBinding
+from hk_movie_rag.rag_payload import rag_movie_payload_sha256
 from hk_movie_rag.rag_query import EvidencePassage
 
 PROJECTION_ID = "v1.2-kg1"
@@ -93,6 +94,7 @@ def _entity(
 ) -> dict[str, object]:
     movie = entity_type == "movie"
     bare_movie_id = entity_id.removeprefix("movie:")
+    movie_payload = _movie_payload(bare_movie_id) if movie else None
     return {
         "projection_id": PROJECTION_ID,
         "projection_digest": PROJECTION_DIGEST,
@@ -107,10 +109,12 @@ def _entity(
             if entity_type == "person"
             else None
         ),
-        "movie_payload_sha256": "4" * 64 if movie else None,
+        "movie_payload_sha256": (
+            rag_movie_payload_sha256(movie_payload) if movie_payload is not None else None
+        ),
         "evidence_set_sha256": None if movie else "5" * 64,
         "aliases": [],
-        "movie_payload": _movie_payload(bare_movie_id) if movie else None,
+        "movie_payload": movie_payload,
         "poster_url": f"/api/posters/{bare_movie_id}" if movie else None,
     }
 
@@ -993,6 +997,21 @@ def test_nested_response_binding_extra_path_and_strict_scalar_smuggling_is_rejec
     assert "private-bucket" not in response.text
 
 
+def test_movie_payload_digest_is_recomputed_before_response_serialization() -> None:
+    expected_digest = rag_movie_payload_sha256(_movie_payload())
+
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        entity = payload["items"][0]["entity"]
+        assert entity["movie_payload_sha256"] == expected_digest
+        entity["movie_payload"]["english_title"] = "Tampered title"
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).get(
+        "/api/graph/search?q=醉拳"
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
 @pytest.mark.parametrize("bad_result", [ThrowingResult(), NonMappingResult()])
 def test_to_dict_exception_or_nonmapping_is_a_redacted_unavailable_response(
     bad_result: object,
@@ -1120,6 +1139,42 @@ def test_public_edges_require_canonical_predicate_direction_and_movie_binding(
             )
         else:
             edge["source_movie_id"] = "1982_ZJPD_001"
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/neighborhood",
+        json=_valid_post_requests()["/api/graph/neighborhood"],
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+def test_public_edge_accepts_authoritative_acted_in_person_to_movie_direction() -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        edge = payload["groups"][0]["edges"][0]
+        edge.update(
+            {
+                "predicate": "ACTED_IN",
+                "subject_entity_id": PERSON_ID,
+                "object_entity_id": MOVIE_ID,
+                "source_movie_id": "1978_ZQ_001",
+                "source_field": "cast",
+            }
+        )
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/neighborhood",
+        json=_valid_post_requests()["/api/graph/neighborhood"],
+    )
+
+    assert response.status_code == 200
+    edge = response.json()["groups"][0]["edges"][0]
+    assert (edge["subject_entity_id"], edge["object_entity_id"]) == (PERSON_ID, MOVIE_ID)
+
+
+def test_public_edge_rejects_reversed_acted_in_movie_to_person_direction() -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        edge = payload["groups"][0]["edges"][0]
+        edge.update({"predicate": "ACTED_IN", "source_field": "cast"})
 
     response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
         "/api/graph/neighborhood",
@@ -1625,6 +1680,58 @@ def test_explanation_graph_citations_are_bound_to_selected_path_in_order(
         return result
 
     service.explain = compromised  # type: ignore[method-assign]
+    response = _client(GateState(service=service)).post(
+        "/api/graph/explain", json=_valid_post_requests()["/api/graph/explain"]
+    )
+
+    _assert_graph_error(
+        response,
+        503,
+        "graph explanation temporarily unavailable",
+        bound=True,
+    )
+
+
+def test_graph_citation_accepts_authoritative_acted_in_person_to_movie_direction() -> None:
+    service = FakeGraphService()
+    original = service.explain
+
+    def authoritative(*args: Any, **kwargs: Any) -> GraphExplanation:
+        result = original(*args, **kwargs)
+        graph = result.citations[0]
+        object.__setattr__(graph, "predicate", "ACTED_IN")
+        object.__setattr__(graph, "subject_entity_id", PERSON_ID)
+        object.__setattr__(graph, "subject_label", "袁和平")
+        object.__setattr__(graph, "object_entity_id", MOVIE_ID)
+        object.__setattr__(graph, "object_label", "醉拳")
+        object.__setattr__(graph, "source_field", "cast")
+        return result
+
+    service.explain = authoritative  # type: ignore[method-assign]
+    response = _client(GateState(service=service)).post(
+        "/api/graph/explain", json=_valid_post_requests()["/api/graph/explain"]
+    )
+
+    assert response.status_code == 200
+    citation = response.json()["citations"][0]
+    assert (citation["subject_entity_id"], citation["object_entity_id"]) == (
+        PERSON_ID,
+        MOVIE_ID,
+    )
+
+
+def test_graph_citation_rejects_reversed_acted_in_movie_to_person_direction() -> None:
+    service = FakeGraphService()
+    original = service.explain
+
+    def reversed_direction(*args: Any, **kwargs: Any) -> GraphExplanation:
+        result = original(*args, **kwargs)
+        graph = result.citations[0]
+        object.__setattr__(graph, "predicate", "ACTED_IN")
+        object.__setattr__(graph, "source_field", "cast")
+        return result
+
+    service.explain = reversed_direction  # type: ignore[method-assign]
     response = _client(GateState(service=service)).post(
         "/api/graph/explain", json=_valid_post_requests()["/api/graph/explain"]
     )

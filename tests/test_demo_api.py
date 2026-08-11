@@ -30,6 +30,7 @@ from hk_movie_rag.demo_auth import SessionAuth
 from hk_movie_rag.kg_runtime import GraphRuntimeBinding
 from hk_movie_rag.poster_authority import PosterAuthorityError
 from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
+from hk_movie_rag.rag_payload import rag_movie_payload_sha256
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
 from hk_movie_rag.relevance import load_general_relevance_policy
 from hk_movie_rag.retrieval import ConversationExchange
@@ -1976,6 +1977,29 @@ except DemoConfigurationError:
     assert executed.stdout.strip() == "guarded"
 
 
+def test_offline_movie_entities_bind_their_canonical_payload_digest() -> None:
+    application = create_offline_app(
+        environ={
+            "RAG_DEMO_OFFLINE": "1",
+            "RAG_DEMO_ACCESS_KEY": "local-only-code",
+            "RAG_GRAPH_ENABLED": "true",
+            "RAG_GRAPH_PROJECTION_SHA256": _GRAPH_PROJECTION_SHA256,
+        }
+    )
+
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": "local-only-code"})
+        responses = [
+            test_client.get(f"/api/graph/entities/movie:{movie_id}")
+            for movie_id in ("1978_ZQ_001", "1982_ZJPD_001", "offline_unavailable")
+        ]
+
+    for response in responses:
+        assert response.status_code == 200
+        entity = response.json()["entity"]
+        assert entity["movie_payload_sha256"] == rag_movie_payload_sha256(entity["movie_payload"])
+
+
 def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:
     application = create_offline_app(
         environ={
@@ -2160,6 +2184,7 @@ def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:
     assert person_page_1.json()["has_more"] is True
     assert person_page_1.json()["next_cursor"] == "offline-neighborhood-page-2"
     assert person_page_2.json()["groups"][0]["entity"]["entity_id"] == "movie:1982_ZJPD_001"
+    offline_cast_edge = person_page_2.json()["groups"][0]["edges"][0]
     assert any(
         group["entity"]["entity_id"] == genre_id
         for group in second_movie_neighborhood.json()["groups"]
@@ -2171,6 +2196,7 @@ def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:
         edge_cast,
         edge_genre,
     ]
+    path_cast_edge = paths.json()["paths"][0]["edges"][1]
     assert recommendations.status_code == 200
     assert recommendations.json()["items"][0]["entity"]["entity_id"] == "movie:1982_ZJPD_001"
     assert explanation.status_code == 200
@@ -2181,6 +2207,21 @@ def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:
         f"graph:{edge_cast}",
         f"graph:{edge_genre}",
     ]
+    cast_citation = long_explanation.json()["citations"][1]
+    for acted_in in (offline_cast_edge, path_cast_edge, cast_citation):
+        assert (
+            acted_in["predicate"],
+            acted_in["subject_entity_id"],
+            acted_in["object_entity_id"],
+            acted_in["source_movie_id"],
+            acted_in["source_field"],
+        ) == (
+            "ACTED_IN",
+            person_id,
+            "movie:1982_ZJPD_001",
+            "1982_ZJPD_001",
+            "cast",
+        )
     assert unavailable.status_code == 404
 
 
