@@ -148,7 +148,13 @@ class _OfflineGraphService:
         }
 
     def search(self, request: Any) -> _Result:
-        if "袁和平" in request.query:
+        if request.query in {
+            "海報不可用示範",
+            _MOVIE_UNAVAILABLE,
+            "Unavailable Poster Fixture",
+        }:
+            entity_ids = [_MOVIE_UNAVAILABLE]
+        elif "袁和平" in request.query:
             entity_ids = [_PERSON]
         elif "動作" in request.query:
             entity_ids = [_GENRE]

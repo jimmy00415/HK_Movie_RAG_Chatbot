@@ -580,6 +580,123 @@ export function followRelationship(state, edgeId, adjacentEntityId) {
   });
 }
 
+export function commitReturnedPath(state, response, pathIndex) {
+  assertJsonSafe(response);
+  assertApiBinding(response, state.binding);
+  const sourceEntityId = response.source_entity_id;
+  const targetEntityId = response.target_entity_id;
+  entityKind(sourceEntityId);
+  entityKind(targetEntityId);
+  if (
+    sourceEntityId === targetEntityId
+    || typeof response.incomplete !== "boolean"
+    || !Array.isArray(response.paths)
+    || response.paths.length < 1
+    || response.paths.length > 20
+    || !Number.isInteger(pathIndex)
+    || pathIndex < 0
+    || pathIndex >= response.paths.length
+  ) {
+    fail("Graph path response is invalid.");
+  }
+
+  const entitiesById = new Map();
+  const edgesById = new Map();
+  const pathKeys = new Set();
+  const validatedPaths = [];
+  for (const rawPath of response.paths) {
+    if (
+      !isPlainObject(rawPath)
+      || !Array.isArray(rawPath.entities)
+      || !Array.isArray(rawPath.edges)
+      || rawPath.entities.length < 2
+      || rawPath.entities.length > 4
+      || rawPath.edges.length !== rawPath.entities.length - 1
+    ) {
+      fail("Graph path candidate is invalid.");
+    }
+    const pathEntities = rawPath.entities.map((entity) => validateEntity(entity, state.binding));
+    const pathEdges = rawPath.edges.map((graphEdge) => validateEdge(graphEdge, state.binding));
+    const entityIds = pathEntities.map((entity) => entity.entity_id);
+    const edgeIds = pathEdges.map((graphEdge) => graphEdge.edge_id);
+    if (
+      new Set(entityIds).size !== entityIds.length
+      || new Set(edgeIds).size !== edgeIds.length
+      || entityIds[0] !== sourceEntityId
+      || entityIds.at(-1) !== targetEntityId
+    ) {
+      fail("Graph path candidate endpoints or uniqueness are invalid.");
+    }
+    const pathKey = canonicalJson({ entityIds, edgeIds });
+    if (pathKeys.has(pathKey)) fail("Duplicate graph path candidate.");
+    pathKeys.add(pathKey);
+
+    for (const entity of pathEntities) {
+      const loaded = state.nodesById.get(entity.entity_id);
+      if (loaded && !structurallyEqual(loaded, entity)) {
+        fail("Graph path entity conflicts with the loaded graph state.");
+      }
+      const existing = entitiesById.get(entity.entity_id);
+      if (existing && !structurallyEqual(existing, entity)) {
+        fail("Conflicting entity payload in graph path response.");
+      }
+      if (!existing) entitiesById.set(entity.entity_id, entity);
+    }
+    for (let index = 0; index < pathEdges.length; index += 1) {
+      const graphEdge = pathEdges[index];
+      const loaded = state.edgesById.get(graphEdge.edge_id);
+      if (loaded && !structurallyEqual(loaded, graphEdge)) {
+        fail("Graph path edge conflicts with the loaded graph state.");
+      }
+      const endpoints = new Set([
+        graphEdge.subject_entity_id,
+        graphEdge.object_entity_id,
+      ]);
+      if (
+        endpoints.size !== 2
+        || !endpoints.has(entityIds[index])
+        || !endpoints.has(entityIds[index + 1])
+      ) {
+        fail("Graph path edge does not join consecutive entities.");
+      }
+      const existing = edgesById.get(graphEdge.edge_id);
+      if (existing && !structurallyEqual(existing, graphEdge)) {
+        fail("Conflicting edge payload in graph path response.");
+      }
+      if (!existing) edgesById.set(graphEdge.edge_id, graphEdge);
+    }
+    validatedPaths.push({ entities: pathEntities, edges: pathEdges });
+  }
+
+  const selectedPath = validatedPaths[pathIndex];
+  const selectedNodes = new Map();
+  const selectedEdges = new Map();
+  const nodeIntroductionDepth = new Map();
+  const edgeIntroductionDepth = new Map();
+  selectedPath.entities.forEach((entity, index) => {
+    selectedNodes.set(entity.entity_id, entity);
+    nodeIntroductionDepth.set(entity.entity_id, index);
+  });
+  selectedPath.edges.forEach((graphEdge, index) => {
+    selectedEdges.set(graphEdge.edge_id, graphEdge);
+    edgeIntroductionDepth.set(graphEdge.edge_id, index + 1);
+  });
+  return buildState({
+    binding: state.binding,
+    nodesById: selectedNodes,
+    edgesById: selectedEdges,
+    selectedEntityId: selectedPath.entities.at(-1).entity_id,
+    path: {
+      entityIds: selectedPath.entities.map((entity) => entity.entity_id),
+      edgeIds: selectedPath.edges.map((graphEdge) => graphEdge.edge_id),
+    },
+    predicateFilters: state.predicateFilters,
+    neighborhoodCursors: new Map(),
+    nodeIntroductionDepth,
+    edgeIntroductionDepth,
+  });
+}
+
 export function canExpandTerminal(state, entityId) {
   return (
     state.path.entityIds.length > 0

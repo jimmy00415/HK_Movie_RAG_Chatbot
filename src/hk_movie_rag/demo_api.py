@@ -559,6 +559,15 @@ def create_app(
     def index() -> Response:
         return _static_response("index.html", "text/html; charset=utf-8")
 
+    @application.get(
+        "/favicon.ico", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False
+    )
+    def favicon() -> Response:
+        return Response(
+            status_code=status.HTTP_204_NO_CONTENT,
+            headers=_static_security_headers(),
+        )
+
     _register_static_asset_routes(application)
 
     @application.get("/health")
@@ -1008,16 +1017,21 @@ def _static_response(filename: str, media_type: str) -> Response:
         body = resource.read_bytes()
     except (FileNotFoundError, OSError) as exc:
         raise HTTPException(status_code=503, detail="demo UI is unavailable") from exc
-    headers = {
+    return Response(content=body, media_type=media_type, headers=_static_security_headers())
+
+
+def _static_security_headers() -> dict[str, str]:
+    return {
         "Cache-Control": "public, max-age=300",
         "Content-Security-Policy": (
-            "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; "
+            "default-src 'self'; img-src 'self'; script-src 'self'; "
+            "style-src 'self' "
+            "'sha256-pgvDUBa4IjFA2yuSJ2cqcyxmNYJMborsd0ORcRv9vw8='; "
             "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         ),
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
     }
-    return Response(content=body, media_type=media_type, headers=headers)
 
 
 def _register_static_asset_routes(application: FastAPI) -> None:

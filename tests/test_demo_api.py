@@ -335,6 +335,38 @@ def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestCl
     assert "motionexpaiweb" not in combined
 
 
+def test_static_csp_allows_only_the_observed_cytoscape_inline_style_hash(
+    client: TestClient,
+) -> None:
+    """Breaks if Cytoscape styles are blocked or inline styling is broadly enabled."""
+    response = client.get("/")
+    directives = {
+        parts[0]: parts[1:]
+        for directive in response.headers["content-security-policy"].split(";")
+        if (parts := directive.split())
+    }
+
+    assert directives["style-src"] == [
+        "'self'",
+        "'sha256-pgvDUBa4IjFA2yuSJ2cqcyxmNYJMborsd0ORcRv9vw8='",
+    ]
+    assert "'unsafe-inline'" not in response.headers["content-security-policy"]
+
+
+def test_public_favicon_is_empty_204_with_static_security_headers(client: TestClient) -> None:
+    """Breaks if the browser favicon probe logs a 404 or loses the static security policy."""
+    page = client.get("/")
+    response = client.get("/favicon.ico")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert response.headers["content-security-policy"] == page.headers["content-security-policy"]
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "public, max-age=300"
+    assert "set-cookie" not in response.headers
+
+
 @pytest.mark.parametrize(
     ("path", "resource_name", "content_type", "content_prefix", "expected_size", "sha256"),
     [
@@ -425,14 +457,28 @@ def test_task11_graph_modules_are_served_from_committed_same_origin_bytes(
         "graph-explanation.js",
     ],
 )
-def test_later_graph_modules_are_explicitly_allowlisted_before_their_bytes_exist(
+def test_task12_graph_modules_are_served_from_exact_committed_same_origin_bytes(
     client: TestClient, filename: str
 ) -> None:
-    """Breaks if later UI tasks would need to widen the static routing boundary."""
+    """Breaks if a Task 12 module is absent, aliased, or remotely executable."""
     response = client.get(f"/static/{filename}")
+    committed_path = (
+        Path(__file__).resolve().parents[1] / "src" / "hk_movie_rag" / "static" / filename
+    )
 
-    assert response.status_code == 503
-    assert response.json() == {"detail": "demo UI is unavailable"}
+    assert response.status_code == 200
+    assert committed_path.is_file()
+    committed = committed_path.read_bytes()
+    assert response.headers["content-type"] == "text/javascript; charset=utf-8"
+    assert response.content == committed
+    assert hashlib.sha256(response.content).digest() == hashlib.sha256(committed).digest()
+    assert response.headers["x-content-type-options"] == "nosniff"
+    csp = response.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert "unsafe-eval" not in csp
+    assert "http://" not in csp
+    assert "https://" not in csp
 
 
 @pytest.mark.parametrize(
@@ -2025,6 +2071,43 @@ def test_offline_movie_entities_bind_their_canonical_payload_digest() -> None:
         assert response.status_code == 200
         entity = response.json()["entity"]
         assert entity["movie_payload_sha256"] == rag_movie_payload_sha256(entity["movie_payload"])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "海報不可用示範",
+        "movie:offline_unavailable",
+        "Unavailable Poster Fixture",
+    ],
+)
+def test_offline_unavailable_poster_entity_is_reachable_only_by_its_exact_fixture_queries(
+    query: str,
+) -> None:
+    """Breaks if browser acceptance cannot explicitly reach the null-poster fixture."""
+    application = create_offline_app(
+        environ={
+            "RAG_DEMO_OFFLINE": "1",
+            "RAG_DEMO_ACCESS_KEY": "local-only-code",
+            "RAG_GRAPH_ENABLED": "true",
+            "RAG_GRAPH_PROJECTION_SHA256": _GRAPH_PROJECTION_SHA256,
+        }
+    )
+
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": "local-only-code"})
+        response = test_client.get(
+            "/api/graph/search",
+            params={"q": query, "entity_type": "movie"},
+        )
+
+    assert response.status_code == 200
+    assert [item["entity"]["entity_id"] for item in response.json()["items"]] == [
+        "movie:offline_unavailable"
+    ]
+    assert response.json()["items"][0]["entity"]["poster_url"] is None
+    assert response.json()["has_more"] is False
+    assert response.json()["next_cursor"] is None
 
 
 def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:

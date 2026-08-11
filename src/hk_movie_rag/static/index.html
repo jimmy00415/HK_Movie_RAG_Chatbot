@@ -94,18 +94,43 @@
               <button id="atlas-expand" type="button" disabled>展開路徑終點</button>
               <button id="atlas-neighborhood-more" class="quiet-button" type="button" hidden>更多關係</button>
             </section>
+
+            <section class="atlas-path-finder" aria-labelledby="atlas-path-finder-title">
+              <h3 id="atlas-path-finder-title">Find a relationship path</h3>
+              <label for="atlas-path-start">起點</label>
+              <input id="atlas-path-start" type="search" maxlength="128" autocomplete="off">
+              <button id="atlas-path-start-search" class="quiet-button" type="button">搜尋起點</button>
+              <p id="atlas-path-start-status" role="status" aria-live="polite"></p>
+              <ol id="atlas-path-start-results" class="path-endpoint-results" aria-label="起點候選"></ol>
+              <label for="atlas-path-end">終點</label>
+              <input id="atlas-path-end" type="search" maxlength="128" autocomplete="off">
+              <button id="atlas-path-end-search" class="quiet-button" type="button">搜尋終點</button>
+              <p id="atlas-path-end-status" role="status" aria-live="polite"></p>
+              <ol id="atlas-path-end-results" class="path-endpoint-results" aria-label="終點候選"></ol>
+              <button id="atlas-path-find" type="button" disabled>查找最短路徑</button>
+              <p id="atlas-path-finder-status" role="status" aria-live="polite"></p>
+              <div id="atlas-path-results" class="atlas-path-results" aria-live="polite"></div>
+            </section>
           </aside>
 
           <section class="atlas-canvas-region" aria-label="互動關係圖">
-            <div id="graph-canvas" class="graph-canvas" role="img" aria-label="香港電影關係圖；下方提供等價文字清單"></div>
-            <section id="relationship-list" class="relationship-list" aria-label="等價關係清單" tabindex="-1">
+            <p id="graph-canvas-description" class="graph-canvas-description"><a class="graph-list-link" href="#relationship-list">跳至等價關係清單</a></p>
+            <div id="graph-canvas" class="graph-canvas" role="img" aria-label="香港電影關係圖" aria-describedby="graph-canvas-description"></div>
+            <section id="relationship-list" class="relationship-list" role="list" aria-label="等價關係清單" tabindex="-1">
               <p class="atlas-empty-state">尚未載入關係。</p>
             </section>
           </section>
 
-          <aside id="atlas-inspector" class="atlas-inspector" aria-label="實體與證據檢查器">
-            <p class="atlas-empty-state">選擇一個受控實體以檢查資料。</p>
-          </aside>
+          <button id="atlas-inspector-open" class="atlas-inspector-open quiet-button" type="button" aria-controls="atlas-inspector-sheet" aria-expanded="false">查看實體與證據</button>
+          <div id="atlas-inspector-sheet" class="atlas-inspector-sheet" aria-labelledby="atlas-inspector-sheet-title">
+            <header class="atlas-inspector-sheet-header">
+              <h3 id="atlas-inspector-sheet-title">實體與證據</h3>
+              <button id="atlas-inspector-close" class="atlas-inspector-close quiet-button" type="button">關閉</button>
+            </header>
+            <aside id="atlas-inspector" class="atlas-inspector" aria-label="實體與證據檢查器">
+              <p class="atlas-empty-state">選擇一個受控實體以檢查資料。</p>
+            </aside>
+          </div>
         </div>
 
         <nav class="atlas-pathbar" aria-label="目前圖譜路徑">
@@ -115,6 +140,7 @@
           </div>
           <ol id="atlas-breadcrumb" class="atlas-breadcrumb"></ol>
           <p><span id="atlas-path-status">0 / 3</span> 條關係</p>
+          <div id="atlas-explanation" class="graph-explanation-host"></div>
         </nav>
       </section>
 

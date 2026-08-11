@@ -12,6 +12,10 @@ const stylesSource = await readFile(
   new URL("../src/hk_movie_rag/static/styles.css", import.meta.url),
   "utf8",
 );
+const explanationSource = await readFile(
+  new URL("../src/hk_movie_rag/static/graph-explanation.js", import.meta.url),
+  "utf8",
+);
 
 class FakeElement {
   constructor(tagName = "div") {
@@ -1181,6 +1185,9 @@ function atlasRootFixture() {
     "#graph-canvas",
     "#relationship-list",
     "#atlas-inspector",
+    "#atlas-inspector-sheet",
+    "#atlas-inspector-open",
+    "#atlas-inspector-close",
     "#atlas-breadcrumb",
     "#atlas-back",
     "#atlas-clear",
@@ -1189,6 +1196,18 @@ function atlasRootFixture() {
     "#atlas-reset",
     "#atlas-expand",
     "#atlas-neighborhood-more",
+    "#atlas-path-start",
+    "#atlas-path-start-search",
+    "#atlas-path-start-results",
+    "#atlas-path-start-status",
+    "#atlas-path-end",
+    "#atlas-path-end-search",
+    "#atlas-path-end-results",
+    "#atlas-path-end-status",
+    "#atlas-path-find",
+    "#atlas-path-results",
+    "#atlas-path-finder-status",
+    "#atlas-explanation",
   ];
   const elements = Object.fromEntries(selectors.map((selector) => [selector, new FakeElement()]));
   const filters = ["ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY"].map((predicate) => {
@@ -2227,18 +2246,36 @@ test("served markup exposes the semantic Graph Atlas workspace without hiding it
   const graphCanvas = htmlTagById("graph-canvas");
   const relationshipList = htmlTagById("relationship-list");
   const inspector = htmlTagById("atlas-inspector");
+  const inspectorSheet = htmlTagById("atlas-inspector-sheet");
+  const inspectorOpen = htmlTagById("atlas-inspector-open");
+  const inspectorClose = htmlTagById("atlas-inspector-close");
   const breadcrumb = htmlTagById("atlas-breadcrumb");
+  const explanation = htmlTagById("atlas-explanation");
 
   assert.equal(graphPanel.tagName, "section");
   assert.equal(graphCanvas.tagName, "div");
   assert.equal(relationshipList.tagName, "section");
+  assert.match(graphCanvas.attributes, /\baria-describedby=["']graph-canvas-description["']/i);
+  assert.match(relationshipList.attributes, /\brole=["']list["']/i);
   assert.equal(inspector.tagName, "aside");
+  assert.equal(inspectorSheet.tagName, "div");
+  assert.equal(inspectorOpen.tagName, "button");
+  assert.equal(inspectorClose.tagName, "button");
+  assert.match(inspectorOpen.attributes, /\baria-expanded=["']false["']/i);
   assert.equal(breadcrumb.tagName, "ol");
+  assert.equal(explanation.tagName, "div");
   assert.equal(/\bhidden\b/i.test(relationshipList.attributes), false);
   assert.equal(/\baria-hidden\b/i.test(relationshipList.attributes), false);
   assert.match(indexHtml, /<script\b[^>]*\bsrc=["']\/static\/app\.js["'][^>]*\btype=["']module["'][^>]*>/i);
   assert.equal(/<(?:svg|img)\b/i.test(indexHtml), false);
   assert.equal(/(?:src|href)=["']https?:\/\//i.test(indexHtml), false);
+  assert.match(
+    indexHtml,
+    /<a\b[^>]*\bclass=["'][^"']*graph-list-link[^"']*["'][^>]*\bhref=["']#relationship-list["'][^>]*>/i,
+  );
+  for (const unsafeRenderer of ["innerHTML", "insertAdjacentHTML", "DOMParser"]) {
+    assert.equal(explanationSource.includes(unsafeRenderer), false);
+  }
 });
 
 test("Graph Atlas styles encode the approved desktop hierarchy and mobile list-first fallback", () => {
@@ -2253,7 +2290,18 @@ test("Graph Atlas styles encode the approved desktop hierarchy and mobile list-f
   }
   assert.match(stylesSource, /\.atlas-workspace\s*\{[^}]*grid-template-areas:/s);
   assert.match(stylesSource, /@media\s*\(max-width:\s*767px\)/);
+  assert.match(stylesSource, /@media\s*\(max-width:\s*1023px\)\s*and\s*\(min-width:\s*768px\)/);
+  assert.match(stylesSource, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   assert.match(stylesSource, /@media\s*\(max-width:\s*767px\)[\s\S]*\.relationship-list\s*\{[^}]*position:\s*static/s);
+  assert.match(stylesSource, /@media\s*\(max-width:\s*767px\)[\s\S]*\.graph-canvas-description\s*\{[^}]*position:\s*static/s);
+  assert.match(stylesSource, /\.atlas-product\s+button,[\s\S]*min-height:\s*44px/s);
+  const anchorTargetRule = stylesSource.match(/\.atlas-product\s+a\s*\{([^}]*)\}/s);
+  assert.notEqual(anchorTargetRule, null);
+  assert.match(anchorTargetRule[1], /min-height:\s*44px/);
+  assert.match(anchorTargetRule[1], /min-width:\s*44px/);
+  assert.match(stylesSource, /safe-area-inset-bottom/);
+  assert.match(stylesSource, /html,\s*body\s*\{[^}]*overflow-x:\s*hidden/s);
+  assert.match(stylesSource, /\.atlas-inspector-sheet\.is-open\s*\{/);
   assert.match(stylesSource, /#atlas-path-status\s*\{/);
   assert.match(stylesSource, /\.relationship-inspect\s*\{/);
   assert.match(stylesSource, /\.relationship-item:focus-visible\s*\{/);

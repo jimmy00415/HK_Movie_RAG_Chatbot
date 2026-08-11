@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import * as graphStateModule from "../src/hk_movie_rag/static/graph-state.js";
+
 import {
   backtrackPath,
   canExpandTerminal,
@@ -217,6 +219,168 @@ function stateAtPerson() {
   const loaded = mergeNeighborhood(initialState(), originNeighborhood());
   return followRelationship(loaded, DIRECTED_EDGE.edge_id, PERSON_ID);
 }
+
+function returnedPathResponse({
+  paths,
+  source = ORIGIN_ID,
+  target = GENRE_ID,
+  binding = API_BINDING,
+  incomplete = false,
+} = {}) {
+  return {
+    ...binding,
+    source_entity_id: source,
+    target_entity_id: target,
+    paths: paths ?? [{
+      entities: [
+        movieEntity(ORIGIN_ID, "醉拳"),
+        personEntity(),
+        movieEntity(SECOND_MOVIE_ID, "勇者無懼"),
+        genreEntity(),
+      ],
+      edges: [DIRECTED_EDGE, PERSON_TO_SECOND, SECOND_TO_GENRE].map(
+        (item) => structuredClone(item),
+      ),
+    }],
+    incomplete,
+  };
+}
+
+test("an explicit returned-path choice atomically replaces the visible graph snapshot", () => {
+  const { commitReturnedPath } = graphStateModule;
+  const prior = mergeNeighborhood(
+    stateAtPerson(),
+    personNeighborhood({ includeThird: true, cursor: "next-page" }),
+  );
+  const response = returnedPathResponse();
+
+  assert.equal(prior.neighborhoodCursors.size, 1);
+  const committed = commitReturnedPath(prior, response, 0);
+
+  assert.deepEqual([...committed.nodesById.keys()], [
+    ORIGIN_ID,
+    PERSON_ID,
+    SECOND_MOVIE_ID,
+    GENRE_ID,
+  ]);
+  assert.deepEqual([...committed.edgesById.keys()], [
+    DIRECTED_EDGE.edge_id,
+    PERSON_TO_SECOND.edge_id,
+    SECOND_TO_GENRE.edge_id,
+  ]);
+  assert.deepEqual(committed.path.entityIds, [
+    ORIGIN_ID,
+    PERSON_ID,
+    SECOND_MOVIE_ID,
+    GENRE_ID,
+  ]);
+  assert.deepEqual(committed.path.edgeIds, [
+    DIRECTED_EDGE.edge_id,
+    PERSON_TO_SECOND.edge_id,
+    SECOND_TO_GENRE.edge_id,
+  ]);
+  assert.equal(committed.selectedEntityId, GENRE_ID);
+  assert.deepEqual([...committed.nodeIntroductionDepth.entries()], [
+    [ORIGIN_ID, 0],
+    [PERSON_ID, 1],
+    [SECOND_MOVIE_ID, 2],
+    [GENRE_ID, 3],
+  ]);
+  assert.deepEqual([...committed.edgeIntroductionDepth.entries()], [
+    [DIRECTED_EDGE.edge_id, 1],
+    [PERSON_TO_SECOND.edge_id, 2],
+    [SECOND_TO_GENRE.edge_id, 3],
+  ]);
+  assert.deepEqual(
+    [...committed.predicateFilters],
+    ["ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY"],
+  );
+  assert.equal(committed.neighborhoodCursors.size, 0);
+  assert.deepEqual(prior.path.entityIds, [ORIGIN_ID, PERSON_ID]);
+  assert.equal(prior.nodesById.has(THIRD_MOVIE_ID), true);
+
+  const filtered = setPredicateFilters(prior, ["DIRECTED_BY", "HAS_GENRE"]);
+  const filteredCommit = commitReturnedPath(filtered, response, 0);
+  assert.deepEqual([...filteredCommit.predicateFilters], ["DIRECTED_BY", "HAS_GENRE"]);
+});
+
+test("returned-path commit validates the complete response and rejects every defect atomically", () => {
+  const { commitReturnedPath } = graphStateModule;
+  assert.equal(typeof commitReturnedPath, "function");
+  const state = stateAtPerson();
+  const before = {
+    nodes: [...state.nodesById.entries()],
+    edges: [...state.edgesById.entries()],
+    selected: state.selectedEntityId,
+    path: state.path,
+    filters: [...state.predicateFilters],
+  };
+  const valid = returnedPathResponse();
+  const malformed = [];
+
+  const cyclic = returnedPathResponse();
+  cyclic.paths[0].cycle = cyclic;
+  malformed.push(cyclic);
+  malformed.push({ ...valid, projection_digest: "9".repeat(64) });
+  malformed.push({ ...valid, source_entity_id: "movie:../escape" });
+  malformed.push({ ...valid, target_entity_id: SECOND_MOVIE_ID });
+  malformed.push({ ...valid, incomplete: "false" });
+  malformed.push({ ...valid, paths: [] });
+
+  const tooShort = structuredClone(valid);
+  tooShort.paths[0] = { entities: [tooShort.paths[0].entities[0]], edges: [] };
+  malformed.push(tooShort);
+  const tooLong = structuredClone(valid);
+  tooLong.paths[0].entities.push(movieEntity(THIRD_MOVIE_ID, "快餐車"));
+  tooLong.paths[0].edges.push(PERSON_TO_THIRD);
+  malformed.push(tooLong);
+  const duplicateEntity = structuredClone(valid);
+  duplicateEntity.paths[0].entities[2] = structuredClone(duplicateEntity.paths[0].entities[0]);
+  malformed.push(duplicateEntity);
+  const duplicateEdge = structuredClone(valid);
+  duplicateEdge.paths[0].edges[1] = structuredClone(duplicateEdge.paths[0].edges[0]);
+  malformed.push(duplicateEdge);
+  const discontinuous = structuredClone(valid);
+  discontinuous.paths[0].edges[1].object_entity_id = THIRD_MOVIE_ID;
+  discontinuous.paths[0].edges[1].source_movie_id = "1984_KG_001";
+  malformed.push(discontinuous);
+  const reversedDirection = structuredClone(valid);
+  reversedDirection.paths[0].edges[1].subject_entity_id = SECOND_MOVIE_ID;
+  reversedDirection.paths[0].edges[1].object_entity_id = PERSON_ID;
+  malformed.push(reversedDirection);
+  const wrongSource = structuredClone(valid);
+  wrongSource.paths[0].edges[1].source_field = "director";
+  malformed.push(wrongSource);
+  const nestedCrossBinding = structuredClone(valid);
+  nestedCrossBinding.paths[0].entities[1].projection_digest = "9".repeat(64);
+  malformed.push(nestedCrossBinding);
+  const conflictWithLoadedEntity = structuredClone(valid);
+  conflictWithLoadedEntity.paths[0].entities[0].canonical_label = "衝突標題";
+  malformed.push(conflictWithLoadedEntity);
+  const conflictWithLoadedEdge = structuredClone(valid);
+  conflictWithLoadedEdge.paths[0].edges[0].occurrence_count = 2;
+  malformed.push(conflictWithLoadedEdge);
+  const conflictingCandidate = structuredClone(valid);
+  const secondPath = structuredClone(conflictingCandidate.paths[0]);
+  secondPath.entities[1].canonical_label = "衝突人物";
+  conflictingCandidate.paths.push(secondPath);
+  malformed.push(conflictingCandidate);
+  const duplicateCandidate = structuredClone(valid);
+  duplicateCandidate.paths.push(structuredClone(duplicateCandidate.paths[0]));
+  malformed.push(duplicateCandidate);
+
+  for (const response of malformed) {
+    assert.throws(() => commitReturnedPath(state, response, 0), TypeError);
+    assert.deepEqual([...state.nodesById.entries()], before.nodes);
+    assert.deepEqual([...state.edgesById.entries()], before.edges);
+    assert.equal(state.selectedEntityId, before.selected);
+    assert.equal(state.path, before.path);
+    assert.deepEqual([...state.predicateFilters], before.filters);
+  }
+  for (const pathIndex of [-1, 1, 0.5, "0", null]) {
+    assert.throws(() => commitReturnedPath(state, valid, pathIndex), TypeError);
+  }
+});
 
 function personNeighborhood({ includeThird = false, cursor = null } = {}) {
   const groups = [
