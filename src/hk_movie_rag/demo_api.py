@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
@@ -55,6 +55,25 @@ _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REQUIRED_DEMO_COUNTS = (4658, 4658, 4658, 2, 6, 4664)
 _REQUIRED_FACET_COUNTS = FacetStats(4658, 50, 313, 4295, 24)
+_STATIC_ASSET_ALLOWLIST = {
+    "api.js": ("api.js", "text/javascript; charset=utf-8"),
+    "app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "chat.js": ("chat.js", "text/javascript; charset=utf-8"),
+    "cytoscape-3.34.0.LICENSE.txt": (
+        "cytoscape-3.34.0.LICENSE.txt",
+        "text/plain; charset=utf-8",
+    ),
+    "cytoscape-3.34.0.esm.min.mjs": (
+        "cytoscape-3.34.0.esm.min.mjs",
+        "text/javascript; charset=utf-8",
+    ),
+    "graph-atlas.js": ("graph-atlas.js", "text/javascript; charset=utf-8"),
+    "graph-canvas.js": ("graph-canvas.js", "text/javascript; charset=utf-8"),
+    "graph-explanation.js": ("graph-explanation.js", "text/javascript; charset=utf-8"),
+    "graph-inspector.js": ("graph-inspector.js", "text/javascript; charset=utf-8"),
+    "graph-state.js": ("graph-state.js", "text/javascript; charset=utf-8"),
+    "styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
 _LOGGER = logging.getLogger(__name__)
 _FailureStage = Literal["config_db", "chat_backend", "poster_db", "poster_storage"]
 
@@ -108,7 +127,9 @@ class DemoSettings:
             "RAG_IMAGE_DIGEST": self.image_digest,
             "RAG_DEMO_ACCESS_KEY": self.access_key,
         }
-        missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
+        missing = [
+            name for name, value in text_values.items() if not isinstance(value, str) or not value
+        ]
         if missing:
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         if self.vertex_location != "global":
@@ -352,7 +373,9 @@ class _HistoryExchangeRequest(BaseModel):
     @field_validator("movie_ids")
     @classmethod
     def movie_ids_must_be_unique_bounded_identifiers(cls, value: list[str]) -> list[str]:
-        if len(set(value)) != len(value) or any(_MOVIE_ID.fullmatch(movie_id) is None for movie_id in value):
+        if len(set(value)) != len(value) or any(
+            _MOVIE_ID.fullmatch(movie_id) is None for movie_id in value
+        ):
             raise ValueError("history movie ids are invalid")
         return value
 
@@ -400,7 +423,9 @@ def create_app(
 ) -> FastAPI:
     """Build the ASGI app; tests inject external boundaries but never bypass auth."""
     injected = (settings, query_service, repository, poster_storage)
-    if any(item is not None for item in injected) and not all(item is not None for item in injected):
+    if any(item is not None for item in injected) and not all(
+        item is not None for item in injected
+    ):
         raise DemoConfigurationError("all injected demo dependencies are required")
 
     @asynccontextmanager
@@ -450,13 +475,7 @@ def create_app(
     def index() -> Response:
         return _static_response("index.html", "text/html; charset=utf-8")
 
-    @application.get("/static/app.js", include_in_schema=False)
-    def javascript() -> Response:
-        return _static_response("app.js", "text/javascript; charset=utf-8")
-
-    @application.get("/static/styles.css", include_in_schema=False)
-    def stylesheet() -> Response:
-        return _static_response("styles.css", "text/css; charset=utf-8")
+    _register_static_asset_routes(application)
 
     @application.get("/health")
     def health() -> dict[str, str]:
@@ -530,7 +549,9 @@ def create_app(
                 raise DemoConfigurationError("active release contract is unavailable")
         except Exception as exc:
             _log_stage_failure("config_db", exc)
-            raise HTTPException(status_code=503, detail="configuration temporarily unavailable") from exc
+            raise HTTPException(
+                status_code=503, detail="configuration temporarily unavailable"
+            ) from exc
         return {
             "access_mode": "restricted_demo",
             "rag_release_id": services.settings.release_id,
@@ -601,9 +622,7 @@ def create_app(
         except Exception as exc:
             _log_stage_failure("poster_storage", exc)
             raise HTTPException(status_code=503, detail="poster temporarily unavailable") from exc
-        if not _valid_poster_content(
-            content, expected_sha256, expected_size, expected_mime_type
-        ):
+        if not _valid_poster_content(content, expected_sha256, expected_size, expected_mime_type):
             close = getattr(getattr(content, "stream", None), "close", None)
             if callable(close):
                 with suppress(Exception):
@@ -825,6 +844,25 @@ def _static_response(filename: str, media_type: str) -> Response:
         "X-Content-Type-Options": "nosniff",
     }
     return Response(content=body, media_type=media_type, headers=headers)
+
+
+def _register_static_asset_routes(application: FastAPI) -> None:
+    for route_name, (resource_name, media_type) in _STATIC_ASSET_ALLOWLIST.items():
+        endpoint = _static_asset_endpoint(resource_name, media_type)
+        endpoint.__name__ = f"static_{route_name.replace('.', '_').replace('-', '_')}"
+        application.add_api_route(
+            f"/static/{route_name}",
+            endpoint,
+            methods=["GET"],
+            include_in_schema=False,
+        )
+
+
+def _static_asset_endpoint(resource_name: str, media_type: str) -> Callable[[], Response]:
+    def endpoint() -> Response:
+        return _static_response(resource_name, media_type)
+
+    return endpoint
 
 
 _OFFLINE_POSTER = (

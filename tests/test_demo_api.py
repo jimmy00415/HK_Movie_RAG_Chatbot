@@ -7,6 +7,7 @@ import logging
 import traceback
 from dataclasses import dataclass, field
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -80,9 +81,7 @@ class FakeQueryService:
     questions: list[str] = field(default_factory=list)
     calls: list[QueryCall] = field(default_factory=list)
 
-    def answer(
-        self, question: str, history: tuple[ConversationExchange, ...] = ()
-    ) -> ChatAnswer:
+    def answer(self, question: str, history: tuple[ConversationExchange, ...] = ()) -> ChatAnswer:
         if self.failure is not None:
             raise self.failure
         self.questions.append(question)
@@ -214,13 +213,9 @@ def repository() -> FakeRepository:
                 "manual_movie",
                 quality_status="manual_approved",
             ),
-            "rights_restricted": _poster_asset(
-                "rights_restricted", rights_status="restricted"
-            ),
+            "rights_restricted": _poster_asset("rights_restricted", rights_status="restricted"),
             "rights_cleared": _poster_asset("rights_cleared", rights_status="cleared"),
-            "rights_forbidden": _poster_asset(
-                "rights_forbidden", rights_status="forbidden"
-            ),
+            "rights_forbidden": _poster_asset("rights_forbidden", rights_status="forbidden"),
             "rights_empty": _poster_asset("rights_empty", rights_status=""),
             "rights_missing": _poster_asset("rights_missing", rights_status=None),
             "conflicted_movie": _poster_asset(
@@ -323,6 +318,160 @@ def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestCl
     assert _ACCESS_CODE not in combined
     assert "private-demo-bucket" not in combined
     assert "motionexpaiweb" not in combined
+
+
+@pytest.mark.parametrize(
+    ("path", "resource_name", "content_type", "content_prefix", "expected_size", "sha256"),
+    [
+        (
+            "/static/cytoscape-3.34.0.esm.min.mjs",
+            "cytoscape-3.34.0.esm.min.mjs",
+            "text/javascript; charset=utf-8",
+            b"function e(e,t){",
+            433_927,
+            "6b366a8557116695ac8cfcccc998f36ffc8cef6135e12100db45fdb26f98f051",
+        ),
+        (
+            "/static/cytoscape-3.34.0.LICENSE.txt",
+            "cytoscape-3.34.0.LICENSE.txt",
+            "text/plain; charset=utf-8",
+            b"Copyright (c) 2016-2026, The Cytoscape Consortium.",
+            1_082,
+            "eb319c6e6f233607f71e8e2f450391751883cfc0eeb3ca7ef574c13d1d9c2203",
+        ),
+    ],
+)
+def test_reviewed_graph_assets_are_same_origin_with_exact_mime_and_csp(
+    client: TestClient,
+    path: str,
+    resource_name: str,
+    content_type: str,
+    content_prefix: bytes,
+    expected_size: int,
+    sha256: str,
+) -> None:
+    """Breaks if reviewed bytes are missing, mislabeled, or permitted remote script sources."""
+    response = client.get(path)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == content_type
+    assert response.content.startswith(content_prefix)
+    assert len(response.content) == expected_size
+    assert hashlib.sha256(response.content).hexdigest() == sha256
+    committed = (
+        Path(__file__).resolve().parents[1] / "src" / "hk_movie_rag" / "static" / resource_name
+    ).read_bytes()
+    assert response.content == committed
+    assert response.headers["x-content-type-options"] == "nosniff"
+    csp = response.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert "unsafe-eval" not in csp
+    assert "http://" not in csp
+    assert "https://" not in csp
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "api.js",
+        "chat.js",
+        "graph-state.js",
+        "graph-canvas.js",
+        "graph-atlas.js",
+        "graph-inspector.js",
+        "graph-explanation.js",
+    ],
+)
+def test_planned_graph_modules_are_explicitly_allowlisted_before_their_bytes_exist(
+    client: TestClient, filename: str
+) -> None:
+    """Breaks if later UI tasks would need to widen the static routing boundary."""
+    response = client.get(f"/static/{filename}")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "demo UI is unavailable"}
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "api.js",
+        "chat.js",
+        "graph-state.js",
+        "graph-canvas.js",
+        "graph-atlas.js",
+        "graph-inspector.js",
+        "graph-explanation.js",
+    ],
+)
+def test_planned_graph_module_route_binds_the_same_literal_filename_and_js_mime(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+) -> None:
+    """Breaks if a future module route aliases another resource or non-JavaScript MIME."""
+    captured: list[tuple[str, str]] = []
+
+    def sentinel_static_response(resource_name: str, media_type: str) -> demo_api.Response:
+        captured.append((resource_name, media_type))
+        return demo_api.Response(content=b"route-sentinel", media_type=media_type)
+
+    monkeypatch.setattr(demo_api, "_static_response", sentinel_static_response)
+
+    response = client.get(f"/static/{filename}")
+
+    assert response.status_code == 200
+    assert response.content == b"route-sentinel"
+    assert captured == [(filename, "text/javascript; charset=utf-8")]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/static/not-allowlisted.js",
+        "/static/nested/graph-atlas.js",
+        "/static/graph-atlas.js%2Fextra.js",
+        "/static/graph-atlas.js%5Cextra.js",
+        "/static/graph-atlas.js%252Fextra.js",
+        "/static/graph-atlas.js%255Cextra.js",
+        "/static/nested%5Cgraph-atlas.js",
+        "/static/%2e%2e/demo_api.py",
+        "/static/%2e%2e%5Cdemo_api.py",
+        "/static/%252e%252e%252fdemo_api.py",
+    ],
+)
+def test_static_asset_route_rejects_unknown_nested_encoded_and_traversal_paths(
+    client: TestClient, path: str
+) -> None:
+    """Breaks if an attacker can turn the filename allowlist into filesystem access."""
+    response = client.get(path)
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("resource_name", "media_type"),
+    [
+        ("../demo_api.py", "text/plain"),
+        ("..\\demo_api.py", "text/plain"),
+        ("cytoscape-3.34.0.LICENSE.txt", "text/plain"),
+    ],
+)
+def test_static_route_query_cannot_override_literal_resource_or_mime(
+    client: TestClient, resource_name: str, media_type: str
+) -> None:
+    """Breaks if FastAPI exposes closure captures as attacker-controlled query parameters."""
+    baseline = client.get("/static/app.js")
+    attempted_override = client.get(
+        "/static/app.js",
+        params={"resource_name": resource_name, "media_type": media_type},
+    )
+
+    assert baseline.status_code == 200
+    assert attempted_override.status_code == 200
+    assert attempted_override.content == baseline.content
+    assert attempted_override.headers["content-type"] == "text/javascript; charset=utf-8"
 
 
 def test_session_cookie_is_signed_secure_http_only_strict_and_path_scoped(
@@ -540,9 +689,7 @@ def test_chat_passes_bounded_history_and_returns_facet_cards(
         "/api/chat",
         json={
             "question": "還有別的嗎？",
-            "history": [
-                {"question": "推薦喜劇", "answer": "三部。", "movie_ids": ["a", "b", "c"]}
-            ],
+            "history": [{"question": "推薦喜劇", "answer": "三部。", "movie_ids": ["a", "b", "c"]}],
         },
     )
 
@@ -573,7 +720,13 @@ def test_chat_rejects_fifth_history_exchange(client: TestClient, login: Any) -> 
     [
         [{"question": "問題", "answer": "答案", "movie_ids": ["valid"], "extra": "nope"}],
         [{"question": "問題", "answer": "答案"}],
-        [{"question": "問題", "answer": "答案", "movie_ids": [f"movie_{index}" for index in range(9)]}],
+        [
+            {
+                "question": "問題",
+                "answer": "答案",
+                "movie_ids": [f"movie_{index}" for index in range(9)],
+            }
+        ],
         [{"question": "問題", "answer": "答" * 12_001, "movie_ids": []}],
     ],
 )
@@ -609,7 +762,9 @@ def test_config_refuses_incomplete_facet_health(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        assert test_client.post("/api/session", json={"access_code": _ACCESS_CODE}).status_code == 204
+        assert (
+            test_client.post("/api/session", json={"access_code": _ACCESS_CODE}).status_code == 204
+        )
         response = test_client.get("/api/config")
 
     assert response.status_code == 503
@@ -791,9 +946,7 @@ def test_runtime_lifespan_uses_pooled_repository_and_closes_pool_exactly_once(
         return repository
 
     monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool, raising=False)
-    monkeypatch.setattr(
-        demo_api.RagRepository, "from_pool", classmethod(from_pool), raising=False
-    )
+    monkeypatch.setattr(demo_api.RagRepository, "from_pool", classmethod(from_pool), raising=False)
     monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
     monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
     monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
@@ -854,9 +1007,7 @@ def _assert_redacted_stage_log(
     caplog: pytest.LogCaptureFixture, *, stage: str, exception_type: str, secret: str
 ) -> None:
     messages = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "hk_movie_rag.demo_api"
+        record.getMessage() for record in caplog.records if record.name == "hk_movie_rag.demo_api"
     ]
     assert messages == [f"stage={stage} exception_type={exception_type}"]
     assert secret not in caplog.text
@@ -930,9 +1081,7 @@ def test_poster_database_failure_logs_only_stage_and_exception_type(
     secret = "postgresql://rag_user:poster-db-secret@cloudsql/rag"
 
     class FailingRepository(FakeRepository):
-        def get_poster_asset(
-            self, release_id: str, movie_id: str
-        ) -> dict[str, object] | None:
+        def get_poster_asset(self, release_id: str, movie_id: str) -> dict[str, object] | None:
             del release_id, movie_id
             raise RuntimeError(secret)
 
