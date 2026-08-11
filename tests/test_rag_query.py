@@ -2095,6 +2095,8 @@ def test_exact_metadata_only_target_is_not_upgraded_by_unrelated_pdf(
         "無間道透過色彩傳達了甚麼？",
         "無間道的畫面如何營造張力？",
         "無間道導演用了甚麼手法？",
+        "請問一下無間道導演用了甚麼手法？",
+        "我想問一下無間道導演用了甚麼手法？",
         "How does Infernal Affairs use colour to convey emotion?",
     ],
 )
@@ -2135,6 +2137,10 @@ def test_metadata_only_exact_target_refuses_every_non_whitelisted_intent(
     [
         "無間道是哪一年上映？",
         "無間道的導演是誰？",
+        "請問一下無間道的導演是誰？",
+        "请问一下无间道的导演是谁？",
+        "我想問一下無間道的導演是誰？",
+        "我想问一下无间道的导演是谁？",
         "無間道的主演有哪些？",
         "What is the runtime of Infernal Affairs?",
         "Who stars in Infernal Affairs?",
@@ -2168,6 +2174,7 @@ def test_metadata_only_exact_target_allows_present_canonical_metadata_intents(
 
     result = service.answer(question)
 
+    assert "目前只有結構化電影資料" not in result.answer_markdown
     assert result.answer_markdown.endswith("[metadata:ia]")
     assert [item.citation_id for item in result.citations] == ["metadata:ia"]
     assert generator.calls == []
@@ -2895,6 +2902,37 @@ def test_polite_analysis_lead_in_keeps_short_title_target_scope() -> None:
     assert [citation.citation_id for citation in result.citations] == [
         "metadata:1978_ZQ_001"
     ]
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "我想问一下醉拳的导演是谁？",
+        "请问一下醉拳的导演是谁？",
+        "我想問一下醉拳的導演是誰？",
+        "請問一下醉拳的導演是誰？",
+    ],
+)
+def test_polite_exact_title_director_question_uses_canonical_metadata(
+    question: str,
+) -> None:
+    passage = _passage(
+        "metadata:1978_ZQ_001",
+        "1978_ZQ_001",
+        chinese_title="醉拳",
+        english_title="Drunken Master",
+        director="袁和平",
+    )
+    service, repository, _, generator = _service([passage], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result.answer_markdown == "《醉拳》導演：袁和平。[metadata:1978_ZQ_001]"
+    assert [item.citation_id for item in result.citations] == [
+        "metadata:1978_ZQ_001"
+    ]
+    assert repository.calls[0]["target_movie_ids"] == ("1978_ZQ_001",)
     assert generator.calls == []
 
 

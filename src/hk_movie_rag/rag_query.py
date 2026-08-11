@@ -329,6 +329,10 @@ _SAFE_METADATA_ENGLISH = frozenset(
     }
 )
 _SAFE_METADATA_CHINESE = (
+    "我想問一下",
+    "我想问一下",
+    "請問一下",
+    "请问一下",
     "我想知道",
     "告訴我",
     "告诉我",
