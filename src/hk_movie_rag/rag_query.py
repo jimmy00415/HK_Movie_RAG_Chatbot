@@ -160,6 +160,7 @@ _NON_PERSON_NAME_FRAGMENTS = (
     "類型",
     "風格",
     "題材",
+    "內涵",
     "古裝",
     "田園",
     "方言",
@@ -167,6 +168,8 @@ _NON_PERSON_NAME_FRAGMENTS = (
     "演技",
     "功力",
     "表現",
+    "有沒有",
+    "好歌",
 )
 _COMMON_CHINESE_SURNAME_INITIALS = frozenset(
     "陳林黃張李王吳劉蔡楊許鄭謝郭洪曾邱廖賴徐周葉蘇莊呂江何蕭羅高潘"
@@ -655,8 +658,8 @@ class QueryService:
         qualifier = (
             _person_role_label(person_query_shape.role)
             if person_query_shape is not None
-            and _plausible_person_name(
-                person_query_shape.candidate_names[0], plan
+            and not _has_non_person_candidate_signal(
+                person_query_shape.candidate_names[0]
             )
             else _person_qualifier_label(question, plan)
         )
@@ -729,8 +732,15 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        strong_ood = has_strong_out_of_domain_signal(
+            explicit_resolution.residual_question
+            if explicit_resolution.movie_ids
+            else normalized
+        )
         person_query_shape = (
-            None if target_movie_ids else parse_person_query_shape(normalized)
+            None
+            if target_movie_ids or strong_ood
+            else parse_person_query_shape(normalized)
         )
         if person_query_shape is not None and (
             len(person_query_shape.candidate_names) != 1
@@ -778,6 +788,8 @@ class QueryService:
             current_person_shape = (
                 person_query_shape
                 if person_query_shape is not None
+                and recommendation_plan is not None
+                and recommendation_plan.scope_label == "metadata"
                 and (
                     not active_recommendation_plan.continuation
                     or person_query_shape.transition == "switch"
@@ -807,11 +819,6 @@ class QueryService:
             deep_recommendation_plan
             if deep_recommendation_plan is not None
             else recommendation_plan
-        )
-        strong_ood = has_strong_out_of_domain_signal(
-            explicit_resolution.residual_question
-            if explicit_resolution.movie_ids
-            else normalized
         )
         successful_continuation = bool(
             active_recommendation_plan is not None
@@ -1261,11 +1268,15 @@ def _plausible_person_name(
 
 
 def _plausible_person_candidate(candidate: str) -> bool:
-    if candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
-        fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
-    ):
+    if _has_non_person_candidate_signal(candidate):
         return False
     return candidate[0] in _COMMON_CHINESE_SURNAME_INITIALS
+
+
+def _has_non_person_candidate_signal(candidate: str) -> bool:
+    return candidate in _NON_PERSON_POSSESSIVE_QUALIFIERS or any(
+        fragment in candidate for fragment in _NON_PERSON_NAME_FRAGMENTS
+    )
 
 
 def _person_role_label(role: PersonRole | None) -> str:

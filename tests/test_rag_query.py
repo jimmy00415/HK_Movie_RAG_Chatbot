@@ -3683,6 +3683,24 @@ def test_unresolved_bare_person_genres_fail_closed_before_generic_search() -> No
     assert generator.calls == []
 
 
+def test_unknown_stage_name_actor_shape_fails_closed_before_generic_search() -> None:
+    """Breaks if a current parsed actor shape depends on a surname heuristic."""
+    question = "阿飛主演的動作電影"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "演員" in result.answer_markdown
+    assert "精確解析" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
 @pytest.mark.parametrize("question", ("周星馳的歌曲", "王家衛的書"))
 def test_bare_person_nonmovie_object_keeps_domain_rejection(question: str) -> None:
     """Breaks if person parsing overrides the stronger non-movie object gate."""
