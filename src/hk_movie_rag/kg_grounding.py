@@ -23,7 +23,7 @@ from .retrieval import has_deep_analysis_intent
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MARKER_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
 _MARKDOWN_INLINE_DESTINATION_RE = re.compile(r"\]\(")
-_MARKDOWN_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\r\n]*\]:[ \t]*\S")
+_MARKDOWN_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\r\n]*\]:")
 _RAW_HTML_RE = re.compile(r"(?is)<\s*(?:[!?]|/?\s*[a-z][^>]*>)")
 _HTML_LINK_ATTRIBUTE_RE = re.compile(r"(?i)\b(?:href|src)\s*=")
 _URI_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:(?=\S)")

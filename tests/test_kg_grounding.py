@@ -260,6 +260,26 @@ def test_hidden_citation_markers_are_rejected(answer: str) -> None:
         )
 
 
+def test_multiline_markdown_reference_definition_cannot_hide_markers() -> None:
+    answer = f'[{REQUIRED[0]}]:\nrelative "[{REQUIRED[1]}]"'
+
+    with pytest.raises(GraphGroundingError, match="^graph generation response is invalid$"):
+        validate_graph_generated_answer(
+            GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+        )
+
+
+def test_visible_line_start_citations_without_colons_remain_valid() -> None:
+    answer = f"[{REQUIRED[0]}] 第一段。\n[{REQUIRED[1]}] 第二段。"
+
+    explanation = validate_graph_generated_answer(
+        GeneratedGraphAnswer(answer, REQUIRED), SUPPLIED_EVIDENCE, REQUIRED
+    )
+
+    assert explanation.answer_markdown == answer
+    assert explanation.citation_ids == REQUIRED
+
+
 def test_markdown_image_cannot_hide_a_citation_marker() -> None:
     answer = f"第一段。![{REQUIRED[0]}](relative)\n第二段。[{REQUIRED[1]}]"
 
