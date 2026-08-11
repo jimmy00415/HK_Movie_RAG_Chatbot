@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+import subprocess
+import sys
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,7 @@ from hk_movie_rag.demo_api import (
     create_offline_app,
 )
 from hk_movie_rag.demo_auth import SessionAuth
+from hk_movie_rag.kg_runtime import GraphRuntimeBinding
 from hk_movie_rag.poster_authority import PosterAuthorityError
 from hk_movie_rag.rag_db import FacetStats, RagDatabaseError, ReleaseState, ReleaseStats
 from hk_movie_rag.rag_query import ChatAnswer, Citation, GroundingError, MovieCard
@@ -35,6 +39,16 @@ _POSTER_BYTES = b"RIFF\x0c\x00\x00\x00WEBPVP8 "
 _POSTER_SHA256 = hashlib.sha256(_POSTER_BYTES).hexdigest()
 _ORIGINAL_POSTER_SHA256 = hashlib.sha256(b"different original image bytes").hexdigest()
 _POSTER_AUTHORITY_SHA256 = "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+_GRAPH_PROJECTION_SHA256 = "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b"
+_GRAPH_MANIFEST_SHA256 = "33a76cf20bea22eb3b39a6752c3515ce2a31015a183d55c4469e2c1e366ff1e4"
+_GRAPH_ASSET_SHA256 = "6b366a8557116695ac8cfcccc998f36ffc8cef6135e12100db45fdb26f98f051"
+_GRAPH_BINDING = GraphRuntimeBinding(
+    projection_id="v1.2-kg1",
+    rag_release_id="v1.2-demo",
+    projection_digest=_GRAPH_PROJECTION_SHA256,
+    manifest_file_sha256=_GRAPH_MANIFEST_SHA256,
+    graph_asset_sha256=_GRAPH_ASSET_SHA256,
+)
 
 
 @dataclass(frozen=True)
@@ -547,6 +561,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
         "poster_authority_sha256": _POSTER_AUTHORITY_SHA256,
         "serving_revision": "hk-movie-rag-demo-00010-abc",
         "image_digest": f"sha256:{'1' * 64}",
+        "graph_enabled": False,
         "facets": {
             "total": 4658,
             "tier_s": 50,
@@ -1436,6 +1451,7 @@ def test_explicit_offline_factory_runs_same_auth_chat_and_poster_contract_withou
     assert answer.status_code == 200
     assert config.status_code == 200
     assert config.json()["poster_authority_sha256"] == _POSTER_AUTHORITY_SHA256
+    assert config.json()["graph_enabled"] is False
     assert answer.json()["citations"][0]["page_number"] == 2
     assert drunken_poster.status_code == 200
     assert aces_poster.status_code == 200
@@ -1454,6 +1470,718 @@ def test_offline_factory_refuses_cloud_run_environment() -> None:
                 "K_SERVICE": "hk-movie-rag-demo",
             }
         )
+
+
+def test_disabled_config_omits_every_graph_binding_key_and_routes_remain_controlled(
+    client: TestClient,
+    login: Any,
+) -> None:
+    login()
+
+    config = client.get("/api/config")
+    graph = client.get("/api/graph/search?q=醉拳")
+
+    assert config.status_code == 200
+    assert config.json()["graph_enabled"] is False
+    assert "graph_projection_id" not in config.json()
+    assert "graph_projection_sha256" not in config.json()
+    assert "graph_asset_sha256" not in config.json()
+    assert graph.status_code == 404
+    assert graph.json()["detail"] == "graph not found"
+    assert re.fullmatch(r"[0-9a-f]{32}", graph.json()["request_id"])
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status_code", "detail"),
+    [
+        ("get", "/api/graph/not-a-route", 404, "graph not found"),
+        ("put", "/api/graph/search", 405, "invalid graph request"),
+        (
+            "get",
+            "/api/graph/entities/gs:%2F%2Fprivate-bucket%2Fgraph",
+            404,
+            "graph not found",
+        ),
+    ],
+)
+def test_graph_framework_404_and_405_use_safe_request_id_envelopes(
+    client: TestClient,
+    method: str,
+    path: str,
+    status_code: int,
+    detail: str,
+) -> None:
+    response = getattr(client, method)(path)
+
+    assert response.status_code == status_code
+    assert response.json()["detail"] == detail
+    assert re.fullmatch(r"[0-9a-f]{32}", response.json()["request_id"])
+    assert "private-bucket" not in response.text
+
+
+def test_graphical_prefix_is_not_treated_as_graph_namespace(client: TestClient) -> None:
+    response = client.get("/api/graphical")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert "request_id" not in response.text
+
+
+def test_enabled_config_uses_only_validated_dynamic_binding_values(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    repository: FakeRepository,
+    storage: FakePosterStorage,
+) -> None:
+    enabled = replace(
+        settings,
+        graph_enabled=True,
+        graph_projection_sha256=_GRAPH_PROJECTION_SHA256,
+    )
+    application = create_app(
+        settings=enabled,
+        query_service=query_service,
+        repository=repository,
+        poster_storage=storage,
+        graph_binding=_GRAPH_BINDING,
+        graph_service=object(),
+    )
+    with TestClient(application, base_url="https://testserver") as test_client:
+        assert (
+            test_client.post("/api/session", json={"access_code": _ACCESS_CODE}).status_code == 204
+        )
+        response = test_client.get("/api/config")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["graph_enabled"] is True
+    assert payload["graph_asset_sha256"] == _GRAPH_BINDING.graph_asset_sha256
+    assert payload["graph_projection_id"] == _GRAPH_BINDING.projection_id
+    assert payload["graph_projection_sha256"] == _GRAPH_BINDING.projection_digest
+    assert _GRAPH_MANIFEST_SHA256 not in response.text
+
+
+def test_enabled_but_database_not_ready_isolated_to_graph_config_and_routes(
+    settings: DemoSettings,
+    query_service: FakeQueryService,
+    repository: FakeRepository,
+    storage: FakePosterStorage,
+) -> None:
+    enabled = replace(
+        settings,
+        graph_enabled=True,
+        graph_projection_sha256=_GRAPH_PROJECTION_SHA256,
+    )
+    application = create_app(
+        settings=enabled,
+        query_service=query_service,
+        repository=repository,
+        poster_storage=storage,
+        graph_binding=_GRAPH_BINDING,
+        graph_service=None,
+    )
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
+        config = test_client.get("/api/config")
+        graph = test_client.get("/api/graph/search?q=醉拳")
+        chat = test_client.post("/api/chat", json={"question": "醉拳？"})
+        poster = test_client.get("/api/posters/1978_ZQ_001")
+
+    assert config.status_code == 503
+    assert config.json() == {"detail": "configuration temporarily unavailable"}
+    assert graph.status_code == 503
+    assert graph.json()["projection_id"] == "v1.2-kg1"
+    assert chat.status_code == 200
+    assert poster.status_code == 200
+
+
+def test_matching_graph_package_is_proven_before_pool_and_reuses_runtime_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+) -> None:
+    events: list[object] = []
+
+    class Pool:
+        def close(self) -> None:
+            events.append("pool_close")
+
+    pool = Pool()
+
+    class ReadyGraphRepository:
+        def assert_projection_ready(self, *args: object) -> None:
+            events.append(("graph_ready", args))
+
+    graph_repository = ReadyGraphRepository()
+    embedding = object()
+    generation = object()
+    graph_query = object()
+    graph_explanation = object()
+    graph_facade = object()
+
+    monkeypatch.setattr(
+        demo_api,
+        "load_packaged_graph_binding",
+        lambda: events.append("load_binding") or _GRAPH_BINDING,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "create_db_pool",
+        lambda _settings: events.append("pool") or pool,
+    )
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(
+            lambda _cls, received: events.append(("rag_repository", received)) or repository
+        ),
+    )
+
+    class GraphRepositoryFactory:
+        @classmethod
+        def from_pool(cls, received: object) -> object:
+            del cls
+            events.append(("graph_repository", received))
+            return graph_repository
+
+    monkeypatch.setattr(demo_api, "GraphRepository", GraphRepositoryFactory)
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: events.append("embedding") or embedding,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: events.append("generation") or generation,
+    )
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(
+        demo_api,
+        "GraphQueryService",
+        lambda **kwargs: events.append(("graph_query", kwargs)) or graph_query,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "GraphExplanationService",
+        lambda **kwargs: events.append(("graph_explanation", kwargs)) or graph_explanation,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "GraphServiceFacade",
+        lambda query, explanation: events.append(("facade", query, explanation)) or graph_facade,
+    )
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+    environ = _runtime_environ()
+    environ.update(
+        RAG_GRAPH_ENABLED="true",
+        RAG_GRAPH_PROJECTION_SHA256=_GRAPH_PROJECTION_SHA256,
+    )
+
+    services = demo_api._runtime_services(environ)
+
+    assert events.index("load_binding") < events.index("pool")
+    assert events.count("embedding") == 1
+    assert events.count("generation") == 1
+    assert services.graph_binding is _GRAPH_BINDING
+    assert services.graph_service is graph_facade
+    readiness = next(
+        item for item in events if isinstance(item, tuple) and item[0] == "graph_ready"
+    )
+    assert readiness[1] == (
+        "v1.2-kg1",
+        _GRAPH_PROJECTION_SHA256,
+        "v1.2-demo",
+    )
+    assert events.index(readiness) < next(
+        index
+        for index, item in enumerate(events)
+        if isinstance(item, tuple) and item[0] == "graph_query"
+    )
+    graph_query_kwargs = next(
+        item[1] for item in events if isinstance(item, tuple) and item[0] == "graph_query"
+    )
+    assert graph_query_kwargs["binding"].projection_id == "v1.2-kg1"
+    assert graph_query_kwargs["binding"].projection_digest == _GRAPH_PROJECTION_SHA256
+    assert graph_query_kwargs["binding"].rag_release_id == "v1.2-demo"
+    assert graph_query_kwargs["repository"] is graph_repository
+    assert graph_query_kwargs["poster_repository"] is repository
+    assert graph_query_kwargs["embedding_client"] is embedding
+    graph_explanation_kwargs = next(
+        item[1] for item in events if isinstance(item, tuple) and item[0] == "graph_explanation"
+    )
+    assert graph_explanation_kwargs["path_reloader"] is graph_query
+    assert graph_explanation_kwargs["generator"] is generation
+    assert graph_explanation_kwargs["rag_repository"] is repository
+    assert graph_explanation_kwargs["embedding_client"] is embedding
+
+
+def test_syntactically_valid_graph_digest_mismatch_refuses_before_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        demo_api,
+        "load_packaged_graph_binding",
+        lambda: events.append("binding") or _GRAPH_BINDING,
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "create_db_pool",
+        lambda _settings: events.append("pool") or object(),
+    )
+    environ = _runtime_environ()
+    environ.update(RAG_GRAPH_ENABLED="true", RAG_GRAPH_PROJECTION_SHA256="0" * 64)
+
+    with pytest.raises(DemoConfigurationError, match="graph configuration"):
+        demo_api._runtime_services(environ)
+
+    assert events == ["binding"]
+
+
+def test_disabled_runtime_never_reads_or_constructs_graph_dependencies_and_reuses_one_client_pair(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+) -> None:
+    events: list[str] = []
+
+    class Pool:
+        def close(self) -> None:
+            events.append("close")
+
+    class ForbiddenGraphRepository:
+        @classmethod
+        def from_pool(cls, _pool: object) -> object:
+            raise AssertionError("graph repository constructed while disabled")
+
+    monkeypatch.setattr(
+        demo_api,
+        "load_packaged_graph_binding",
+        lambda: (_ for _ in ()).throw(AssertionError("graph authority read while disabled")),
+    )
+    monkeypatch.setattr(demo_api, "GraphRepository", ForbiddenGraphRepository)
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: Pool())
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: events.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: events.append("generation") or object(),
+    )
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+
+    services = demo_api._runtime_services(_runtime_environ())
+
+    assert events == ["embedding", "generation"]
+    assert services.graph_binding is None
+    assert services.graph_service is None
+
+
+@pytest.mark.parametrize(
+    "readiness_error",
+    [demo_api.GraphNotReadyError, demo_api.GraphDatabaseError],
+)
+def test_runtime_graph_readiness_failure_keeps_legacy_services_and_bound_unavailable_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+    readiness_error: type[Exception],
+) -> None:
+    secret = "postgresql://runtime-secret@private/graph"
+    events: list[object] = []
+
+    class Pool:
+        def close(self) -> None:
+            events.append("close")
+
+    class NotReadyGraphRepository:
+        @classmethod
+        def from_pool(cls, received: object) -> NotReadyGraphRepository:
+            events.append(("graph_repository", received))
+            return cls()
+
+        def assert_projection_ready(self, *args: object) -> None:
+            events.append(("readiness", args))
+            raise readiness_error(secret)
+
+    monkeypatch.setattr(demo_api, "load_packaged_graph_binding", lambda: _GRAPH_BINDING)
+    monkeypatch.setattr(demo_api, "GraphRepository", NotReadyGraphRepository)
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: Pool())
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+    )
+    monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+    environ = _runtime_environ()
+    environ.update(
+        RAG_GRAPH_ENABLED="true",
+        RAG_GRAPH_PROJECTION_SHA256=_GRAPH_PROJECTION_SHA256,
+    )
+
+    services = demo_api._runtime_services(environ)
+
+    assert services.query_service is query_service
+    assert services.repository is repository
+    assert services.graph_binding is _GRAPH_BINDING
+    assert services.graph_service is None
+    assert ("readiness", ("v1.2-kg1", _GRAPH_PROJECTION_SHA256, "v1.2-demo")) in events
+    assert "close" not in events
+
+
+def test_runtime_graph_constructor_failure_blocks_startup_and_closes_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+) -> None:
+    events: list[object] = []
+
+    class Pool:
+        def close(self) -> None:
+            events.append("close")
+
+    class ReadyGraphRepository:
+        @classmethod
+        def from_pool(cls, received: object) -> ReadyGraphRepository:
+            events.append(("graph_repository", received))
+            return cls()
+
+        def assert_projection_ready(self, *args: object) -> None:
+            events.append(("readiness", args))
+
+    monkeypatch.setattr(demo_api, "load_packaged_graph_binding", lambda: _GRAPH_BINDING)
+    monkeypatch.setattr(demo_api, "GraphRepository", ReadyGraphRepository)
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: Pool())
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+    )
+    monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        demo_api,
+        "GraphQueryService",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("missing packaged graph normalization policy")
+        ),
+    )
+    environ = _runtime_environ()
+    environ.update(
+        RAG_GRAPH_ENABLED="true",
+        RAG_GRAPH_PROJECTION_SHA256=_GRAPH_PROJECTION_SHA256,
+    )
+
+    with pytest.raises(RagDatabaseError, match="runtime service startup failed"):
+        demo_api._runtime_services(environ)
+
+    assert "close" in events
+    assert any(isinstance(item, tuple) and item[0] == "readiness" for item in events)
+
+
+@pytest.mark.parametrize("failure_stage", ["repository", "readiness"])
+def test_unexpected_graph_repository_failure_is_redacted_and_closes_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: FakeRepository,
+    query_service: FakeQueryService,
+    failure_stage: str,
+) -> None:
+    secret = "postgresql://operator:secret@private/graph"
+    events: list[str] = []
+
+    class Pool:
+        def close(self) -> None:
+            events.append("close")
+
+    class UnexpectedGraphRepository:
+        @classmethod
+        def from_pool(cls, _received: object) -> UnexpectedGraphRepository:
+            if failure_stage == "repository":
+                raise RuntimeError(secret)
+            return cls()
+
+        def assert_projection_ready(self, *_args: object) -> None:
+            raise ValueError(secret)
+
+    monkeypatch.setattr(demo_api, "load_packaged_graph_binding", lambda: _GRAPH_BINDING)
+    monkeypatch.setattr(demo_api, "GraphRepository", UnexpectedGraphRepository)
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: Pool())
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: repository),
+    )
+    monkeypatch.setattr(demo_api, "VertexEmbeddingClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "VertexGenerationClient", lambda *_args: object())
+    monkeypatch.setattr(demo_api, "QueryService", lambda *_args: query_service)
+    monkeypatch.setattr(demo_api.storage, "Client", lambda **_kwargs: object())
+    environ = _runtime_environ()
+    environ.update(
+        RAG_GRAPH_ENABLED="true",
+        RAG_GRAPH_PROJECTION_SHA256=_GRAPH_PROJECTION_SHA256,
+    )
+
+    with pytest.raises(RagDatabaseError) as caught:
+        demo_api._runtime_services(environ)
+
+    assert str(caught.value) == "runtime service startup failed"
+    assert secret not in str(caught.value)
+    assert events == ["close"]
+
+
+def test_production_import_and_rejected_offline_guard_never_import_graph_fixture(
+    tmp_path: Path,
+) -> None:
+    script = """
+import builtins
+real_import = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name == 'hk_movie_rag.kg_demo' or name.endswith('.kg_demo'):
+        raise AssertionError('offline fixture imported')
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = guarded
+from hk_movie_rag.demo_api import DemoConfigurationError, create_app, create_offline_app
+create_app()
+try:
+    create_offline_app({'RAG_DEMO_OFFLINE':'1','RAG_DEMO_ACCESS_KEY':'x','K_SERVICE':'cloud'})
+except DemoConfigurationError:
+    print('guarded')
+"""
+    executed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert executed.returncode == 0, executed.stdout + executed.stderr
+    assert executed.stdout.strip() == "guarded"
+
+
+def test_offline_fixture_serves_deterministic_graph_only_after_guard() -> None:
+    application = create_offline_app(
+        environ={
+            "RAG_DEMO_OFFLINE": "1",
+            "RAG_DEMO_ACCESS_KEY": "local-only-code",
+            "RAG_GRAPH_ENABLED": "true",
+            "RAG_GRAPH_PROJECTION_SHA256": _GRAPH_PROJECTION_SHA256,
+        }
+    )
+    person_id = f"person-name:{'1' * 64}"
+    genre_id = "genre:%E5%8B%95%E4%BD%9C"
+    edge_director = "2" * 64
+    edge_writer = "3" * 64
+    edge_cast = "4" * 64
+    edge_genre = "5" * 64
+    with TestClient(application, base_url="https://testserver") as test_client:
+        test_client.post("/api/session", json={"access_code": "local-only-code"})
+        config = test_client.get("/api/config")
+        search = test_client.get("/api/graph/search?q=醉拳")
+        search_page_1 = test_client.get("/api/graph/search?q=醉拳&limit=1")
+        search_page_2 = test_client.get(
+            "/api/graph/search?q=醉拳&limit=1&cursor=offline-search-page-2"
+        )
+        person_search = test_client.get("/api/graph/search?q=袁和平&entity_type=person")
+        entity = test_client.get("/api/graph/entities/movie:1978_ZQ_001")
+        person_entity = test_client.get(f"/api/graph/entities/{person_id}")
+        genre_entity = test_client.get(f"/api/graph/entities/{genre_id}")
+        unavailable_entity = test_client.get("/api/graph/entities/movie:offline_unavailable")
+        neighborhood = test_client.post(
+            "/api/graph/neighborhood",
+            json={
+                "origin_entity_id": "movie:1978_ZQ_001",
+                "expanded_entity_id": person_id,
+                "path": {
+                    "entity_ids": ["movie:1978_ZQ_001", person_id],
+                    "edge_ids": [edge_director],
+                },
+                "predicates": ["DIRECTED_BY", "WRITTEN_BY", "ACTED_IN"],
+                "page_size": 30,
+                "cursor": None,
+            },
+        )
+        movie_neighborhood = test_client.post(
+            "/api/graph/neighborhood",
+            json={
+                "origin_entity_id": "movie:1978_ZQ_001",
+                "expanded_entity_id": "movie:1978_ZQ_001",
+                "path": {
+                    "entity_ids": ["movie:1978_ZQ_001"],
+                    "edge_ids": [],
+                },
+                "predicates": ["DIRECTED_BY", "WRITTEN_BY"],
+                "page_size": 30,
+                "cursor": None,
+            },
+        )
+        person_page_1 = test_client.post(
+            "/api/graph/neighborhood",
+            json={
+                "origin_entity_id": "movie:1978_ZQ_001",
+                "expanded_entity_id": person_id,
+                "path": {
+                    "entity_ids": ["movie:1978_ZQ_001", person_id],
+                    "edge_ids": [edge_director],
+                },
+                "predicates": ["DIRECTED_BY", "WRITTEN_BY", "ACTED_IN"],
+                "page_size": 1,
+                "cursor": None,
+            },
+        )
+        person_page_2 = test_client.post(
+            "/api/graph/neighborhood",
+            json={
+                "origin_entity_id": "movie:1978_ZQ_001",
+                "expanded_entity_id": person_id,
+                "path": {
+                    "entity_ids": ["movie:1978_ZQ_001", person_id],
+                    "edge_ids": [edge_director],
+                },
+                "predicates": ["DIRECTED_BY", "WRITTEN_BY", "ACTED_IN"],
+                "page_size": 1,
+                "cursor": "offline-neighborhood-page-2",
+            },
+        )
+        second_movie_neighborhood = test_client.post(
+            "/api/graph/neighborhood",
+            json={
+                "origin_entity_id": "movie:1978_ZQ_001",
+                "expanded_entity_id": "movie:1982_ZJPD_001",
+                "path": {
+                    "entity_ids": [
+                        "movie:1978_ZQ_001",
+                        person_id,
+                        "movie:1982_ZJPD_001",
+                    ],
+                    "edge_ids": [edge_director, edge_cast],
+                },
+                "predicates": ["ACTED_IN", "HAS_GENRE"],
+                "page_size": 30,
+                "cursor": None,
+            },
+        )
+        paths = test_client.post(
+            "/api/graph/paths",
+            json={
+                "source_entity_id": "movie:1978_ZQ_001",
+                "target_entity_id": genre_id,
+                "max_depth": 3,
+                "max_paths": 20,
+            },
+        )
+        recommendations = test_client.post(
+            "/api/graph/recommendations",
+            json={
+                "anchor_entity_id": "movie:1978_ZQ_001",
+                "path": None,
+                "required_entity_ids": [],
+                "release_year_min": None,
+                "release_year_max": None,
+                "data_tiers": [],
+                "preference": "",
+                "limit": 8,
+                "excluded_movie_entity_ids": [],
+            },
+        )
+        explanation = test_client.post(
+            "/api/graph/explain",
+            json={
+                "question": "醉拳和袁和平有什麼關係？",
+                "path_entity_ids": ["movie:1978_ZQ_001", person_id],
+                "path_edge_ids": [edge_director],
+            },
+        )
+        long_explanation = test_client.post(
+            "/api/graph/explain",
+            json={
+                "question": "這條三段關係是什麼？",
+                "path_entity_ids": [
+                    "movie:1978_ZQ_001",
+                    person_id,
+                    "movie:1982_ZJPD_001",
+                    genre_id,
+                ],
+                "path_edge_ids": [edge_director, edge_cast, edge_genre],
+            },
+        )
+        unavailable = test_client.get("/api/posters/offline_unavailable")
+
+    assert config.status_code == 200
+    assert config.json()["graph_enabled"] is True
+    assert config.json()["graph_asset_sha256"] == _GRAPH_ASSET_SHA256
+    assert search.status_code == 200
+    assert search.json()["items"][0]["entity"]["canonical_label"] == "醉拳"
+    assert search.json()["projection_id"] == "v1.2-kg1"
+    assert len(search.json()["items"]) >= 2
+    assert search_page_1.json()["has_more"] is True
+    assert search_page_1.json()["next_cursor"] == "offline-search-page-2"
+    assert search_page_2.json()["items"][0]["entity"]["entity_id"] == "movie:1982_ZJPD_001"
+    assert person_search.status_code == 200
+    assert person_search.json()["items"][0]["entity"]["canonical_label"] == "袁和平"
+    assert entity.status_code == 200
+    assert entity.json()["entity"]["poster_url"] == "/api/posters/1978_ZQ_001"
+    assert person_entity.status_code == 200
+    assert person_entity.json()["entity"]["entity_type"] == "person"
+    assert person_entity.json()["entity"]["identity_caveat"] == (
+        "Matched by exact governed credit name within this Release; "
+        "same-name people may be combined."
+    )
+    assert genre_entity.status_code == 200
+    assert genre_entity.json()["entity"]["entity_type"] == "genre"
+    assert unavailable_entity.status_code == 200
+    assert unavailable_entity.json()["entity"]["poster_url"] is None
+    assert neighborhood.status_code == 200
+    parallel = next(
+        group
+        for group in neighborhood.json()["groups"]
+        if group["entity"]["entity_id"] == "movie:1978_ZQ_001"
+    )
+    assert [edge["edge_id"] for edge in parallel["edges"]] == [edge_director, edge_writer]
+    assert movie_neighborhood.status_code == 200
+    assert movie_neighborhood.json()["groups"][0]["entity"]["entity_id"] == person_id
+    assert person_page_1.json()["has_more"] is True
+    assert person_page_1.json()["next_cursor"] == "offline-neighborhood-page-2"
+    assert person_page_2.json()["groups"][0]["entity"]["entity_id"] == "movie:1982_ZJPD_001"
+    assert any(
+        group["entity"]["entity_id"] == genre_id
+        for group in second_movie_neighborhood.json()["groups"]
+    )
+    assert paths.status_code == 200
+    assert len(paths.json()["paths"]) >= 2
+    assert [edge["edge_id"] for edge in paths.json()["paths"][0]["edges"]] == [
+        edge_director,
+        edge_cast,
+        edge_genre,
+    ]
+    assert recommendations.status_code == 200
+    assert recommendations.json()["items"][0]["entity"]["entity_id"] == "movie:1982_ZJPD_001"
+    assert explanation.status_code == 200
+    assert explanation.json()["citation_ids"] == [f"graph:{edge_director}"]
+    assert long_explanation.status_code == 200
+    assert long_explanation.json()["citation_ids"] == [
+        f"graph:{edge_director}",
+        f"graph:{edge_cast}",
+        f"graph:{edge_genre}",
+    ]
+    assert unavailable.status_code == 404
 
 
 @dataclass

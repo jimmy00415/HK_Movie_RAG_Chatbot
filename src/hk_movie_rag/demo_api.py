@@ -12,15 +12,27 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from importlib.resources import files
 from io import BytesIO
-from typing import IO, Literal, Protocol, cast
+from typing import IO, Any, Literal, Protocol, cast
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.cloud import storage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .demo_auth import SessionAuth
+from .kg_api import (
+    GraphApiService,
+    GraphServiceFacade,
+    create_graph_router,
+    graph_error_response,
+)
+from .kg_cursor import GraphCursorCodec, derive_graph_cursor_key
+from .kg_db import GraphDatabaseError, GraphNotReadyError, GraphRepository
+from .kg_grounding import GraphExplanationService
+from .kg_query import GraphQueryService
+from .kg_runtime import GraphRuntimeBinding, load_packaged_graph_binding
 from .poster_authority import (
     POSTER_SERVING_AUTHORITY_SHA256,
     PosterAuthorityError,
@@ -95,6 +107,10 @@ def _log_stage_failure(stage: _FailureStage, exc: Exception) -> None:
     _LOGGER.warning("stage=%s exception_type=%s", stage, type(exc).__name__)
 
 
+def _is_graph_path(path: str) -> bool:
+    return path == "/api/graph" or path.startswith("/api/graph/")
+
+
 @dataclass(frozen=True)
 class DemoSettings:
     """Non-secret app settings plus a repr-protected access code."""
@@ -111,6 +127,8 @@ class DemoSettings:
     serving_revision: str
     image_digest: str
     access_key: str = field(repr=False)
+    graph_enabled: bool = False
+    graph_projection_sha256: str | None = None
     session_ttl_seconds: int = 3600
 
     def __post_init__(self) -> None:
@@ -169,6 +187,16 @@ class DemoSettings:
             raise DemoConfigurationError("poster authority digest is invalid")
         if self.session_ttl_seconds < 1:
             raise DemoConfigurationError("session TTL must be positive")
+        if type(self.graph_enabled) is not bool:
+            raise DemoConfigurationError("graph configuration is invalid")
+        if self.graph_enabled:
+            if (
+                type(self.graph_projection_sha256) is not str
+                or _SHA256.fullmatch(self.graph_projection_sha256) is None
+            ):
+                raise DemoConfigurationError("graph configuration is invalid")
+        else:
+            object.__setattr__(self, "graph_projection_sha256", None)
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", self.poster_bucket):
             raise DemoConfigurationError("release bucket name is invalid")
 
@@ -203,6 +231,23 @@ class DemoSettings:
             ttl = int(values.get("RAG_SESSION_TTL_SECONDS", "3600"))
         except ValueError as exc:
             raise DemoConfigurationError("numeric demo setting is invalid") from exc
+        raw_graph_enabled = values.get("RAG_GRAPH_ENABLED")
+        if raw_graph_enabled is None:
+            graph_enabled = False
+        elif raw_graph_enabled == "true":
+            graph_enabled = True
+        elif raw_graph_enabled == "false":
+            graph_enabled = False
+        else:
+            raise DemoConfigurationError("graph configuration is invalid")
+        graph_projection_sha256 = (
+            values.get("RAG_GRAPH_PROJECTION_SHA256") if graph_enabled else None
+        )
+        if graph_enabled and (
+            type(graph_projection_sha256) is not str
+            or _SHA256.fullmatch(graph_projection_sha256) is None
+        ):
+            raise DemoConfigurationError("graph configuration is invalid")
         return cls(
             project_id=values["GOOGLE_CLOUD_PROJECT"],
             vertex_location=values["VERTEX_LOCATION"],
@@ -216,6 +261,8 @@ class DemoSettings:
             serving_revision=values["K_REVISION"],
             image_digest=values["RAG_IMAGE_DIGEST"],
             access_key=values["RAG_DEMO_ACCESS_KEY"],
+            graph_enabled=graph_enabled,
+            graph_projection_sha256=graph_projection_sha256,
             session_ttl_seconds=ttl,
         )
 
@@ -339,6 +386,8 @@ class _DemoServices:
     query_service: DemoQueryService
     repository: DemoRepository
     poster_storage: PosterStorage
+    graph_binding: GraphRuntimeBinding | None = None
+    graph_service: GraphApiService | None = None
     closeable: object | None = None
 
     def close(self) -> None:
@@ -419,6 +468,8 @@ def create_app(
     query_service: DemoQueryService | None = None,
     repository: DemoRepository | None = None,
     poster_storage: PosterStorage | None = None,
+    graph_binding: GraphRuntimeBinding | None = None,
+    graph_service: GraphApiService | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> FastAPI:
     """Build the ASGI app; tests inject external boundaries but never bypass auth."""
@@ -426,6 +477,19 @@ def create_app(
     if any(item is not None for item in injected) and not all(
         item is not None for item in injected
     ):
+        raise DemoConfigurationError("all injected demo dependencies are required")
+    if all(item is not None for item in injected):
+        assert settings is not None
+        if settings.graph_enabled:
+            if (
+                graph_binding is None
+                or graph_binding.projection_digest != settings.graph_projection_sha256
+                or graph_binding.rag_release_id != settings.release_id
+            ):
+                raise DemoConfigurationError("graph configuration is invalid")
+        elif graph_binding is not None or graph_service is not None:
+            raise DemoConfigurationError("graph configuration is invalid")
+    elif graph_binding is not None or graph_service is not None:
         raise DemoConfigurationError("all injected demo dependencies are required")
 
     @asynccontextmanager
@@ -444,6 +508,8 @@ def create_app(
                 query_service=query_service,
                 repository=repository,
                 poster_storage=poster_storage,
+                graph_binding=graph_binding,
+                graph_service=graph_service,
             )
         else:
             try:
@@ -467,9 +533,27 @@ def create_app(
 
     @application.exception_handler(RequestValidationError)
     async def controlled_validation_error(
-        _request: Request, _exc: RequestValidationError
+        request: Request, _exc: RequestValidationError
     ) -> JSONResponse:
+        if _is_graph_path(request.url.path):
+            return graph_error_response(422, "invalid graph request")
         return JSONResponse(status_code=422, content={"detail": "invalid request"})
+
+    @application.exception_handler(StarletteHTTPException)
+    async def controlled_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        if _is_graph_path(request.url.path):
+            if exc.status_code == 404:
+                return graph_error_response(404, "graph not found")
+            if exc.status_code == 405:
+                return graph_error_response(405, "invalid graph request")
+            if exc.status_code == 401:
+                return graph_error_response(401, "authentication required")
+            return graph_error_response(503, "graph temporarily unavailable")
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=exc.headers,
+        )
 
     @application.get("/", include_in_schema=False)
     def index() -> Response:
@@ -512,12 +596,30 @@ def create_app(
 
     def require_session(
         request: Request,
-        token: str | None = Cookie(default=None, alias=_COOKIE_NAME),
     ) -> _DemoServices:
         services = _services(request)
+        token = request.cookies.get(_COOKIE_NAME)
         if not services.auth.is_valid_token(token):
             raise HTTPException(status_code=401, detail="authentication required")
         return services
+
+    def get_graph_binding(services: _DemoServices) -> GraphRuntimeBinding | None:
+        if not services.settings.graph_enabled:
+            return None
+        if services.graph_binding is None:
+            raise DemoConfigurationError("graph configuration is invalid")
+        return services.graph_binding
+
+    def get_graph_service(services: _DemoServices) -> GraphApiService | None:
+        return services.graph_service
+
+    application.include_router(
+        create_graph_router(
+            require_session=require_session,
+            get_graph_service=get_graph_service,
+            get_graph_binding=get_graph_binding,
+        )
+    )
 
     session_dependency = Depends(require_session)
     movie_id_path = Path(min_length=1, max_length=128, pattern=_MOVIE_ID.pattern)
@@ -547,6 +649,23 @@ def create_app(
                 or facets != _REQUIRED_FACET_COUNTS
             ):
                 raise DemoConfigurationError("active release contract is unavailable")
+            graph_config: dict[str, object] = {"graph_enabled": services.settings.graph_enabled}
+            if services.settings.graph_enabled:
+                binding = services.graph_binding
+                if (
+                    binding is None
+                    or services.graph_service is None
+                    or binding.rag_release_id != services.settings.release_id
+                    or binding.projection_digest != services.settings.graph_projection_sha256
+                ):
+                    raise DemoConfigurationError("graph configuration is unavailable")
+                graph_config.update(
+                    {
+                        "graph_asset_sha256": binding.graph_asset_sha256,
+                        "graph_projection_id": binding.projection_id,
+                        "graph_projection_sha256": binding.projection_digest,
+                    }
+                )
         except Exception as exc:
             _log_stage_failure("config_db", exc)
             raise HTTPException(
@@ -563,6 +682,7 @@ def create_app(
             "poster_authority_sha256": services.settings.poster_authority_sha256,
             "serving_revision": services.settings.serving_revision,
             "image_digest": services.settings.image_digest,
+            **graph_config,
             "facets": {
                 "total": facets.total,
                 "tier_s": facets.tier_s,
@@ -646,33 +766,87 @@ def create_app(
 def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
     values = os.environ if environ is None else environ
     settings = DemoSettings.from_env(values)
+    graph_binding: GraphRuntimeBinding | None = None
+    if settings.graph_enabled:
+        graph_binding = load_packaged_graph_binding()
+        if (
+            graph_binding.projection_digest != settings.graph_projection_sha256
+            or graph_binding.rag_release_id != settings.release_id
+        ):
+            raise DemoConfigurationError("graph configuration is invalid")
     pool = create_db_pool(DatabaseSettings.from_env(values))
     try:
         repository = RagRepository.from_pool(pool)
+        embedding_client = VertexEmbeddingClient(
+            settings.project_id,
+            settings.vertex_location,
+            settings.embedding_model,
+            settings.embedding_dimension,
+        )
+        generation_client = VertexGenerationClient(
+            settings.project_id,
+            settings.vertex_location,
+            settings.generation_model,
+        )
         query_service = QueryService(
             settings.release_id,
             cast(QueryRepository, repository),
-            VertexEmbeddingClient(
-                settings.project_id,
-                settings.vertex_location,
-                settings.embedding_model,
-                settings.embedding_dimension,
-            ),
-            VertexGenerationClient(
-                settings.project_id,
-                settings.vertex_location,
-                settings.generation_model,
-            ),
+            embedding_client,
+            generation_client,
         )
+        poster_storage = GcsPosterStorage(storage.Client(project=settings.project_id))
+        auth = SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds)
+    except Exception:  # noqa: BLE001 - initialized pool must close on any constructor failure
+        with suppress(Exception):
+            pool.close()
+        raise RagDatabaseError("runtime service startup failed") from None
+    graph_service: GraphApiService | None = None
+    if graph_binding is not None:
+        try:
+            graph_repository = GraphRepository.from_pool(pool)
+            graph_repository.assert_projection_ready(
+                graph_binding.projection_id,
+                graph_binding.projection_digest,
+                graph_binding.rag_release_id,
+            )
+        except (GraphDatabaseError, GraphNotReadyError):
+            graph_service = None
+        except Exception:  # noqa: BLE001 - unexpected repository failures block startup
+            with suppress(Exception):
+                pool.close()
+            raise RagDatabaseError("runtime service startup failed") from None
+        else:
+            try:
+                graph_query = GraphQueryService(
+                    binding=graph_binding.as_graph_binding(),
+                    repository=cast(Any, graph_repository),
+                    poster_repository=repository,
+                    cursor_codec=GraphCursorCodec(derive_graph_cursor_key(settings.access_key)),
+                    embedding_client=embedding_client,
+                )
+                graph_explanation = GraphExplanationService(
+                    path_reloader=graph_query,
+                    generator=generation_client,
+                    rag_repository=repository,
+                    embedding_client=embedding_client,
+                )
+                graph_service = GraphServiceFacade(graph_query, graph_explanation)
+            except Exception:  # noqa: BLE001 - invalid constructors block startup
+                with suppress(Exception):
+                    pool.close()
+                raise RagDatabaseError("runtime service startup failed") from None
+    try:
         return _DemoServices(
             settings=settings,
-            auth=SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds),
+            auth=auth,
             query_service=query_service,
             repository=repository,
-            poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
+            poster_storage=poster_storage,
+            graph_binding=graph_binding,
+            graph_service=graph_service,
             closeable=pool,
         )
-    except Exception:  # noqa: BLE001 - initialized pool must close on any constructor failure
+    except Exception:  # noqa: BLE001 - post-pool assembly must fail closed
         with suppress(Exception):
             pool.close()
         raise RagDatabaseError("runtime service startup failed") from None
@@ -979,6 +1153,25 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
     access_key = values.get("RAG_DEMO_ACCESS_KEY")
     if not access_key:
         raise DemoConfigurationError("missing required demo settings: RAG_DEMO_ACCESS_KEY")
+    raw_graph_enabled = values.get("RAG_GRAPH_ENABLED")
+    if raw_graph_enabled is None or raw_graph_enabled == "false":
+        graph_enabled = False
+    elif raw_graph_enabled == "true":
+        graph_enabled = True
+    else:
+        raise DemoConfigurationError("graph configuration is invalid")
+    graph_projection_sha256 = values.get("RAG_GRAPH_PROJECTION_SHA256") if graph_enabled else None
+    graph_binding: GraphRuntimeBinding | None = None
+    graph_service: GraphApiService | None = None
+    if graph_enabled:
+        if (
+            type(graph_projection_sha256) is not str
+            or _SHA256.fullmatch(graph_projection_sha256) is None
+        ):
+            raise DemoConfigurationError("graph configuration is invalid")
+        from .kg_demo import create_offline_graph_fixture
+
+        graph_binding, graph_service = create_offline_graph_fixture(graph_projection_sha256)
     return create_app(
         settings=DemoSettings(
             project_id="offline-local",
@@ -993,10 +1186,14 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             serving_revision="offline-local-00001-dev",
             image_digest=f"sha256:{hashlib.sha256(b'offline-image').hexdigest()}",
             access_key=access_key,
+            graph_enabled=graph_enabled,
+            graph_projection_sha256=graph_projection_sha256,
         ),
         query_service=_OfflineQueryService(),
         repository=_OfflineRepository(),
         poster_storage=_OfflinePosterStorage(),
+        graph_binding=graph_binding,
+        graph_service=graph_service,
     )
 
 
