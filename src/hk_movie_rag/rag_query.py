@@ -658,8 +658,11 @@ class QueryService:
         qualifier = (
             _person_role_label(person_query_shape.role)
             if person_query_shape is not None
-            and not _has_non_person_candidate_signal(
-                person_query_shape.candidate_names[0]
+            and (
+                person_query_shape.role is not None
+                or not _has_non_person_candidate_signal(
+                    person_query_shape.candidate_names[0]
+                )
             )
             else _person_qualifier_label(question, plan)
         )
