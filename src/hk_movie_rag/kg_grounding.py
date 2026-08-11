@@ -18,7 +18,7 @@ from .rag_query import (
     _ordered_unique_evidence,
     _validated_query_contract,
 )
-from .retrieval import has_deep_analysis_intent, has_unsupported_broad_analysis_intent
+from .retrieval import has_deep_analysis_intent
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MARKER_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
@@ -30,6 +30,20 @@ _MAX_PASSAGES = 8
 _UNSUPPORTED_DEEP = "目前只有結構化關係證據，不能提供沒有深度文檔支持的分析。"
 _HISTORICAL_WORDS = ("歷史", "历史")
 _HISTORICAL_ENGLISH_RE = re.compile(r"(?<![a-z0-9])(?:history|historic(?:al|ally)?)(?![a-z0-9])")
+_GRAPH_QUALITATIVE_PATTERNS = (
+    re.compile(r"(?:代表)?(?:特色|特[點点])"),
+    re.compile(r"常[見见][^？?。！!]{0,24}(?:元素|角色)"),
+    re.compile(r"如何(?:表[現现]|呈[現现])"),
+    re.compile(r"(?:節奏明快|节奏明快|快節奏|快节奏)"),
+    re.compile(r"(?<![a-z0-9])representative\s+(?:features?|characteristics?)(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])common\s+(?:elements?|roles?)(?![a-z0-9])"),
+    re.compile(
+        r"(?<![a-z0-9])how\b.{0,80}\b"
+        r"(?:portray(?:s|ed|ing)?|represent(?:s|ed|ing)?|present(?:s|ed|ing)?|"
+        r"express(?:es|ed|ing)?)(?![a-z0-9])"
+    ),
+    re.compile(r"(?<![a-z0-9])(?:fast[- ]paced|brisk(?:ly)? paced|pacing)(?![a-z0-9])"),
+)
 
 
 class GraphGroundingError(RuntimeError):
@@ -371,7 +385,7 @@ def _requires_deep_evidence(question: str) -> bool:
     folded = question.casefold()
     return (
         has_deep_analysis_intent(question)
-        or has_unsupported_broad_analysis_intent(question)
+        or any(pattern.search(folded) is not None for pattern in _GRAPH_QUALITATIVE_PATTERNS)
         or any(word in folded for word in _HISTORICAL_WORDS)
         or _HISTORICAL_ENGLISH_RE.search(folded) is not None
     )

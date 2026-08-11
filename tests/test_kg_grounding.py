@@ -457,7 +457,34 @@ def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
     assert not generator.calls
 
 
-def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_generation() -> None:
+@pytest.mark.parametrize(
+    "question",
+    [
+        "這段關係有什麼代表特色？",
+        "香港動作喜劇有什麼代表特色？",
+        "香港電影裡的師徒關係如何表現？",
+        "港產片如何呈現都市空間？",
+        "What are the representative features of this relationship?",
+        "What is the representative feature of this relationship?",
+        "What are the representative characteristics of this relationship?",
+        "What is the representative characteristic of this relationship?",
+        "七十年代功夫片常見什麼元素？",
+        "七十年代功夫片常见什么角色？",
+        "這段關係如何表現？",
+        "港产片如何呈现都市空间？",
+        "想看節奏明快的香港動作片。",
+        "想看快节奏的香港动作片。",
+        "What are the common elements of this relationship?",
+        "What common role connects these entities?",
+        "How is this relationship portrayed?",
+        "How does this film present urban space?",
+        "Does this relationship have fast-paced storytelling?",
+        "What does the pacing of this relationship reveal?",
+    ],
+)
+def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_generation(
+    question: str,
+) -> None:
     path = _path(1)
     graph_id = f"graph:{path.edges[0].edge_id}"
     generator = _Generator(
@@ -469,7 +496,7 @@ def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_gener
     service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
 
     result = service.explain(
-        "這段關係有什麼代表特色？",
+        question,
         tuple(item.record.entity_id for item in path.entities),
         tuple(item.edge_id for item in path.edges),
     )
@@ -477,6 +504,30 @@ def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_gener
     assert "只有結構化關係證據" in result.answer_markdown
     assert "代表性" not in result.answer_markdown
     assert not generator.calls
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "這部電影與動作類型有什麼關係？",
+        "這條邊的謂詞是什麼？",
+        "What type of relationship connects these entities?",
+    ],
+)
+def test_straightforward_graph_relation_and_type_questions_still_generate(
+    question: str,
+) -> None:
+    path, generator = _path(3), _Generator()
+    service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
+
+    result = service.explain(
+        question,
+        tuple(item.record.entity_id for item in path.entities),
+        tuple(item.edge_id for item in path.edges),
+    )
+
+    assert "受管治的關係" in result.answer_markdown
+    assert len(generator.calls) == 1
 
 
 def test_deep_explanation_with_available_pdf_must_actually_cite_a_pdf_passage() -> None:
