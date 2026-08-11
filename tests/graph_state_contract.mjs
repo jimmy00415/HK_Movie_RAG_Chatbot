@@ -319,6 +319,50 @@ test("state collections and paths are immutable across inspection", () => {
   assert.doesNotThrow(() => JSON.stringify([...after.nodesById.values()]));
 });
 
+test("every public state collection rejects direct external mutation", () => {
+  const state = mergeNeighborhood(initialState(), originNeighborhood({ cursor: "next-page" }));
+  const maps = [
+    state.nodesById,
+    state.edgesById,
+    state.neighborhoodCursors,
+    state.nodeIntroductionDepth,
+    state.edgeIntroductionDepth,
+  ];
+  for (const collection of maps) {
+    const before = [...collection];
+    assert.equal(collection instanceof Map, true);
+    assert.throws(
+      () => collection.set("attacker", { uri: "gs://private-bucket/object" }),
+      /read-only/i,
+    );
+    assert.throws(() => collection.delete(before[0][0]), /read-only/i);
+    assert.throws(() => collection.clear(), /read-only/i);
+    assert.deepEqual([...collection], before);
+  }
+
+  const predicatesBefore = [...state.predicateFilters];
+  assert.equal(state.predicateFilters instanceof Set, true);
+  assert.throws(() => state.predicateFilters.add("ATTACKER_FACT"), /read-only/i);
+  assert.throws(() => state.predicateFilters.delete("ACTED_IN"), /read-only/i);
+  assert.throws(() => state.predicateFilters.clear(), /read-only/i);
+  assert.deepEqual([...state.predicateFilters], predicatesBefore);
+
+  assert.equal(Object.isFrozen(state), true);
+  assert.equal(Object.isFrozen(state.binding), true);
+  assert.equal(Object.isFrozen(state.path), true);
+  assert.equal(Object.isFrozen(state.path.entityIds), true);
+  assert.equal(Object.isFrozen(state.path.edgeIds), true);
+  assert.equal(Object.isFrozen(state.nodesById), true);
+  assert.equal(Object.isFrozen(state.edgesById), true);
+  assert.equal(Object.isFrozen(state.predicateFilters), true);
+  assert.equal(Object.isFrozen(state.neighborhoodCursors), true);
+  assert.equal(Object.isFrozen(state.nodeIntroductionDepth), true);
+  assert.equal(Object.isFrozen(state.edgeIntroductionDepth), true);
+  assert.equal(Object.isFrozen(state.nodesById.get(ORIGIN_ID)), true);
+  assert.equal(Object.isFrozen(state.nodesById.get(ORIGIN_ID).movie_payload), true);
+  assert.equal(Object.isFrozen(state.edgesById.get(DIRECTED_EDGE.edge_id)), true);
+});
+
 test("merge retains parallel edges and canonical person to ACTED_IN to movie direction", () => {
   const response = originNeighborhood();
   const before = initialState();
@@ -422,7 +466,19 @@ test("malformed IDs, endpoints, and reversed ACTED_IN direction reject", () => {
   invalidGenre.groups[1].entity.entity_id = "genre:%FF";
   assert.throws(() => mergeNeighborhood(initialState(), invalidGenre), /entity id/i);
 
-  for (const invalidId of ["genre:%2F", "genre:%5C", "genre:.", "genre:..", "movie:.", "movie:.."]) {
+  for (const invalidId of [
+    "genre:%2F",
+    "genre:%5C",
+    "genre:%EF%BC%8F",
+    "genre:%EF%BC%BC",
+    "genre:%E2%88%95",
+    "genre:%E2%81%84",
+    "genre:%E2%A7%B5",
+    "genre:.",
+    "genre:..",
+    "movie:.",
+    "movie:..",
+  ]) {
     const invalid = genreEntity();
     invalid.entity_id = invalidId;
     assert.throws(

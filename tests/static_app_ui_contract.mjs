@@ -771,7 +771,20 @@ test("API client rejects noncanonical entity and poster IDs before constructing 
   });
 
   await assert.rejects(() => api.getGraphEntity("genre:%e5%8b%95"), /canonical entity id/i);
-  await assert.rejects(() => api.getGraphEntity("genre:%2F"), /canonical entity id/i);
+  for (const pathLikeSeparator of [
+    "genre:%2F",
+    "genre:%5C",
+    "genre:%EF%BC%8F",
+    "genre:%EF%BC%BC",
+    "genre:%E2%88%95",
+    "genre:%E2%81%84",
+    "genre:%E2%A7%B5",
+  ]) {
+    await assert.rejects(
+      () => api.getGraphEntity(pathLikeSeparator),
+      /canonical entity id/i,
+    );
+  }
   await assert.rejects(() => api.getGraphEntity("genre:."), /canonical entity id/i);
   await assert.rejects(() => api.getGraphEntity("gs://private-bucket/object"), /canonical entity id/i);
   assert.throws(() => api.posterPath("../private"), /movie id/i);
@@ -865,9 +878,38 @@ function fakeCytoscapeHarness() {
     reset: 0,
     destroy: 0,
     removed: 0,
+    removedIds: [],
+    classUpdates: [],
+    fullRemovals: 0,
     batches: 0,
   };
   let nodeHandler = null;
+  const elementsById = new Map();
+
+  function addElement(spec) {
+    const id = spec.data.id;
+    assert.equal(elementsById.has(id), false, `duplicate Cytoscape element ${id}`);
+    let currentClasses = spec.classes || "";
+    const element = {
+      length: 1,
+      spec,
+      position: { x: elementsById.size * 10, y: elementsById.size * 5 },
+      classes(value) {
+        if (value === undefined) return currentClasses;
+        currentClasses = value;
+        calls.classUpdates.push([id, value]);
+        return element;
+      },
+      remove() {
+        if (elementsById.delete(id)) {
+          calls.removed += 1;
+          calls.removedIds.push(id);
+        }
+      },
+    };
+    elementsById.set(id, element);
+  }
+
   const cy = {
     on(eventName, selector, handler) {
       calls.on.push([eventName, selector]);
@@ -882,10 +924,24 @@ function fakeCytoscapeHarness() {
       callback();
     },
     elements() {
-      return { remove() { calls.removed += 1; } };
+      return {
+        remove() {
+          calls.removed += 1;
+          calls.fullRemovals += 1;
+          elementsById.clear();
+        },
+      };
+    },
+    getElementById(id) {
+      return elementsById.get(id) || {
+        length: 0,
+        classes() {},
+        remove() {},
+      };
     },
     add(elements) {
       calls.added.push(elements);
+      for (const spec of elements) addElement(spec);
     },
     layout(options) {
       calls.layouts.push(options);
@@ -906,6 +962,9 @@ function fakeCytoscapeHarness() {
     factory(options) {
       calls.options = options;
       return cy;
+    },
+    element(id) {
+      return elementsById.get(id) || null;
     },
     activateNode(entityId) {
       assert.equal(typeof nodeHandler, "function", "node activation handler not registered");
@@ -946,7 +1005,8 @@ test("graph canvas renders canonical direction and node activation only inspects
 
   assert.deepEqual(cytoscape.calls.on, [["tap", "node"]]);
   assert.equal(cytoscape.calls.batches, 1);
-  assert.equal(cytoscape.calls.removed, 1);
+  assert.equal(cytoscape.calls.removed, 0);
+  assert.equal(cytoscape.calls.fullRemovals, 0);
   assert.equal(cytoscape.calls.added.length, 1);
   const elements = cytoscape.calls.added[0];
   const renderedEdge = elements.find((item) => item.group === "edges");
@@ -960,6 +1020,50 @@ test("graph canvas renders canonical direction and node activation only inspects
   assert.equal(cytoscape.calls.layouts[0].randomize, false);
   assert.equal(cytoscape.calls.layouts[0].maxSimulationTime <= 1000, true);
   assert.equal(JSON.stringify(cytoscape.calls.options).includes("image"), false);
+
+  const retainedMovie = cytoscape.element(ORIGIN_ID);
+  const retainedPerson = cytoscape.element(PERSON_ID);
+  const retainedPosition = retainedPerson.position;
+  const styledState = {
+    ...state,
+    selectedEntityId: ORIGIN_ID,
+    path: { entityIds: [ORIGIN_ID, PERSON_ID], edgeIds: ["3".repeat(64)] },
+  };
+  canvas.render(styledState);
+  assert.equal(cytoscape.element(ORIGIN_ID), retainedMovie);
+  assert.equal(cytoscape.element(PERSON_ID), retainedPerson);
+  assert.equal(cytoscape.element(PERSON_ID).position, retainedPosition);
+  assert.match(cytoscape.element(ORIGIN_ID).classes(), /is-selected/);
+  assert.match(cytoscape.element(PERSON_ID).classes(), /is-terminal/);
+  assert.match(cytoscape.element("3".repeat(64)).classes(), /is-committed/);
+  assert.equal(cytoscape.calls.added.length, 1);
+  assert.equal(cytoscape.calls.removed, 0);
+  assert.equal(cytoscape.calls.layouts.length, 1);
+
+  canvas.render({
+    ...state,
+    predicateFilters: new Set(["DIRECTED_BY"]),
+  });
+  assert.equal(cytoscape.element("3".repeat(64)), null);
+  assert.deepEqual(cytoscape.calls.removedIds, ["3".repeat(64)]);
+  assert.equal(cytoscape.calls.layouts.length, 1);
+
+  canvas.render(state);
+  assert.notEqual(cytoscape.element("3".repeat(64)), null);
+  assert.equal(cytoscape.calls.added.length, 2);
+  assert.equal(cytoscape.calls.layouts.length, 1);
+
+  const expandedState = {
+    ...state,
+    nodesById: new Map([
+      ...state.nodesById,
+      [GENRE_ID, { entity_id: GENRE_ID, entity_type: "genre", canonical_label: "動作" }],
+    ]),
+  };
+  canvas.render(expandedState);
+  assert.notEqual(cytoscape.element(GENRE_ID), null);
+  assert.equal(cytoscape.calls.layouts.length, 2);
+  assert.equal(cytoscape.calls.fullRemovals, 0);
 
   cytoscape.activateNode(PERSON_ID);
   assert.deepEqual(inspected, [PERSON_ID]);
@@ -1047,6 +1151,21 @@ function actedEdge() {
     source_value_sha256: "1".repeat(64),
     occurrence_count: 1,
     edge_payload_sha256: "2".repeat(64),
+  };
+}
+
+function directedEdge() {
+  return {
+    ...GRAPH_API_BINDING,
+    edge_id: "1".repeat(64),
+    predicate: "DIRECTED_BY",
+    subject_entity_id: ORIGIN_ID,
+    object_entity_id: PERSON_ID,
+    source_movie_id: "1978_ZQ_001",
+    source_field: "director",
+    source_value_sha256: "4".repeat(64),
+    occurrence_count: 1,
+    edge_payload_sha256: "5".repeat(64),
   };
 }
 
@@ -1138,6 +1257,198 @@ function graphNeighborhoodResponse(body, { cursor = null, groups } = {}) {
   };
 }
 
+async function mountAtlasWithSeededFacts(nextSearch, { onUnauthorized = () => {} } = {}) {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasRootFixture();
+  let searchCalls = 0;
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph(criteria) {
+        searchCalls += 1;
+        if (searchCalls === 1) return graphSearchResponse({ cursor: "seed-search-next" });
+        return nextSearch(criteria, searchCalls);
+      },
+      async getGraphEntity() {
+        return { ...GRAPH_API_BINDING, entity: graphMovie() };
+      },
+      async getGraphNeighborhood(body) {
+        return graphNeighborhoodResponse(body, {
+          cursor: "seed-neighbor-next",
+          groups: [{ entity: graphPerson(), edges: [actedEdge()] }],
+        });
+      },
+    },
+    cytoscapeFactory: fakeCytoscapeHarness().factory,
+    initialConfig: GRAPH_CONFIG,
+    onUnauthorized,
+  });
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const candidate = findDescendant(
+    fixture.elements["#atlas-search-results"],
+    (element) => element.dataset.entityId === ORIGIN_ID,
+  );
+  await candidate.dispatch("click");
+  return { atlas, fixture };
+}
+
+function assertSeededAtlasFacts(fixture) {
+  assert.equal(fixture.elements["#atlas-release-status"].textContent, "v1.2-demo · v1.2-kg1");
+  assert.equal(fixture.elements["#atlas-breadcrumb"].children.length, 1);
+  assert.equal(
+    findDescendant(
+      fixture.elements["#atlas-inspector"],
+      (element) => element.textContent === "醉拳",
+    ) !== null,
+    true,
+  );
+  assert.equal(
+    findDescendant(
+      fixture.elements["#relationship-list"],
+      (element) => element.className === "relationship-item",
+    ) !== null,
+    true,
+  );
+}
+
+function assertAtlasFactsCleared(fixture) {
+  assert.equal(fixture.elements["#atlas-release-status"].textContent, "");
+  assert.equal(fixture.elements["#atlas-search-results"].children.length, 0);
+  assert.equal(fixture.elements["#atlas-breadcrumb"].children.length, 0);
+  assert.equal(fixture.elements["#atlas-path-status"].textContent, "0 / 3");
+  assert.equal(
+    findDescendant(
+      fixture.elements["#atlas-inspector"],
+      (element) => element.textContent === "醉拳",
+    ),
+    null,
+  );
+  assert.equal(
+    findDescendant(
+      fixture.elements["#relationship-list"],
+      (element) => element.className === "relationship-item",
+    ),
+    null,
+  );
+  assert.equal(fixture.elements["#atlas-search-more"].hidden, true);
+  assert.equal(fixture.elements["#atlas-neighborhood-more"].hidden, true);
+}
+
+for (const [failureName, nextSearch] of [
+  ["a 503 response", () => {
+    const error = new Error("provider internals");
+    error.status = 503;
+    throw error;
+  }],
+  ["a network failure", () => {
+    const error = new Error("private network detail");
+    error.status = 0;
+    throw error;
+  }],
+  ["an indistinguishable 404 response", () => {
+    const error = new Error("graph route or entity not found");
+    error.status = 404;
+    throw error;
+  }],
+  ["a cross-binding response", () => ({
+    ...graphSearchResponse(),
+    projection_digest: "9".repeat(64),
+  })],
+  ["a malformed nested entity", () => {
+    const entity = graphMovie();
+    entity.movie_payload.record_kind = "forged";
+    return graphSearchResponse({
+      items: [{
+        entity,
+        match_kind: "exact_source_label",
+        matched_aliases: [],
+        simplified_collision: false,
+      }],
+    });
+  }],
+]) {
+  test(`Graph Atlas clears every rendered fact after ${failureName}`, async () => {
+    const { atlas, fixture } = await mountAtlasWithSeededFacts(nextSearch);
+    assertSeededAtlasFacts(fixture);
+
+    fixture.elements["#atlas-search"].value = "另一個查詢";
+    await fixture.elements["#atlas-search-form"].dispatch("submit");
+
+    assertAtlasFactsCleared(fixture);
+    assert.equal(fixture.elements["#atlas-app-error"].textContent.length > 0, true);
+    assert.equal(
+      /provider internals|private network detail/.test(
+        fixture.elements["#atlas-app-error"].textContent,
+      ),
+      false,
+    );
+    atlas.destroy();
+  });
+}
+
+test("Graph Atlas restores its verified release label only after a verified retry", async () => {
+  let calls = 0;
+  const { atlas, fixture } = await mountAtlasWithSeededFacts(() => {
+    calls += 1;
+    if (calls === 1) {
+      const error = new Error("provider internals");
+      error.status = 503;
+      throw error;
+    }
+    return graphSearchResponse();
+  });
+
+  fixture.elements["#atlas-search"].value = "失敗查詢";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  assertAtlasFactsCleared(fixture);
+
+  fixture.elements["#atlas-search"].value = "已驗證重試";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  assert.equal(fixture.elements["#atlas-release-status"].textContent, "v1.2-demo · v1.2-kg1");
+  assert.notEqual(
+    findDescendant(
+      fixture.elements["#atlas-search-results"],
+      (element) => element.dataset.entityId === ORIGIN_ID,
+    ),
+    null,
+  );
+  atlas.destroy();
+});
+
+test("Graph Atlas retains verified graph facts for an explicit 422 request error", async () => {
+  const { atlas, fixture } = await mountAtlasWithSeededFacts(() => {
+    const error = new Error("invalid user query");
+    error.status = 422;
+    throw error;
+  });
+  assertSeededAtlasFacts(fixture);
+
+  fixture.elements["#atlas-search"].value = "不合法查詢";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+
+  assertSeededAtlasFacts(fixture);
+  assert.equal(fixture.elements["#atlas-search-results"].children.length, 0);
+  atlas.destroy();
+});
+
+test("Graph Atlas expires its authenticated surface after a 401", async () => {
+  let unauthorizedCalls = 0;
+  const { atlas, fixture } = await mountAtlasWithSeededFacts(
+    () => {
+      const error = new Error("expired session");
+      error.status = 401;
+      throw error;
+    },
+    { onUnauthorized: () => { unauthorizedCalls += 1; } },
+  );
+
+  fixture.elements["#atlas-search"].value = "需要登入";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+
+  assert.equal(unauthorizedCalls, 1);
+  atlas.destroy();
+});
+
 test("Graph Atlas requires explicit candidate selection and exact-edge follow", async () => {
   const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
   const fixture = atlasRootFixture();
@@ -1209,7 +1520,13 @@ test("Graph Atlas requires explicit candidate selection and exact-edge follow", 
     cursor: null,
   });
   assert.equal(fixture.elements["#atlas-neighborhood-more"].hidden, false);
-  assert.equal(fixture.elements["#relationship-list"].focusCount, 1);
+  const initialRelationship = findDescendant(
+    fixture.elements["#relationship-list"],
+    (element) => element.dataset.edgeId === actedEdge().edge_id,
+  );
+  assert.equal(initialRelationship.tabIndex, -1);
+  assert.equal(initialRelationship.focusCount, 1);
+  assert.equal(fixture.elements["#relationship-list"].focusCount, 0);
   assert.equal(fixture.elements["#atlas-path-status"].textContent, "0 / 3");
   assert.equal(fixture.elements["#atlas-breadcrumb"].children[0].tagName, "li");
 
@@ -1271,6 +1588,78 @@ test("Graph Atlas requires explicit candidate selection and exact-edge follow", 
   assert.equal(calls.search.at(-1).cursor, "search-next");
   atlas.destroy();
   assert.equal(cytoscape.calls.destroy, 1);
+});
+
+test("Graph Atlas focuses the first group from each nonempty neighborhood page", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasRootFixture();
+  let neighborhoodCalls = 0;
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph() {
+        return graphSearchResponse();
+      },
+      async getGraphEntity() {
+        return { ...GRAPH_API_BINDING, entity: graphMovie() };
+      },
+      async getGraphNeighborhood(body) {
+        neighborhoodCalls += 1;
+        if (neighborhoodCalls === 1) {
+          return graphNeighborhoodResponse(body, {
+            cursor: "neighbor-page-2",
+            groups: [{ entity: graphPerson(), edges: [actedEdge()] }],
+          });
+        }
+        if (neighborhoodCalls === 2) {
+          assert.equal(body.cursor, "neighbor-page-2");
+          return graphNeighborhoodResponse(body, {
+            cursor: "neighbor-page-3",
+            groups: [{ entity: graphPerson(), edges: [directedEdge()] }],
+          });
+        }
+        assert.equal(body.cursor, "neighbor-page-3");
+        return graphNeighborhoodResponse(body);
+      },
+    },
+    cytoscapeFactory: fakeCytoscapeHarness().factory,
+    initialConfig: GRAPH_CONFIG,
+  });
+
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const candidate = findDescendant(
+    fixture.elements["#atlas-search-results"],
+    (element) => element.dataset.entityId === ORIGIN_ID,
+  );
+  await candidate.dispatch("click");
+  const firstPageItem = findDescendant(
+    fixture.elements["#relationship-list"],
+    (element) => element.dataset.edgeId === actedEdge().edge_id,
+  );
+  assert.equal(firstPageItem.tabIndex, -1);
+  assert.equal(firstPageItem.focusCount, 1);
+
+  await fixture.elements["#atlas-neighborhood-more"].dispatch("click");
+  const continuationItem = findDescendant(
+    fixture.elements["#relationship-list"],
+    (element) => element.dataset.edgeId === directedEdge().edge_id,
+  );
+  const priorItemAfterContinuation = findDescendant(
+    fixture.elements["#relationship-list"],
+    (element) => element.dataset.edgeId === actedEdge().edge_id,
+  );
+  assert.equal(continuationItem.tabIndex, -1);
+  assert.equal(continuationItem.focusCount, 1);
+  assert.equal(priorItemAfterContinuation.focusCount, 0);
+
+  await fixture.elements["#atlas-neighborhood-more"].dispatch("click");
+  const relationshipItems = fixture.elements["#relationship-list"].children.filter(
+    (element) => element.className === "relationship-item",
+  );
+  assert.equal(relationshipItems.length, 2);
+  assert.equal(relationshipItems.every((element) => element.focusCount === 0), true);
+  assert.equal(fixture.elements["#relationship-list"].focusCount, 0);
+  atlas.destroy();
 });
 
 test("Graph Atlas search generation prevents an earlier same-binding response from winning", async () => {
@@ -1347,6 +1736,140 @@ test("Graph Atlas search generation prevents an earlier same-binding response fr
     ),
     null,
   );
+  atlas.destroy();
+});
+
+test("a replacement query detaches prior candidates before its failure resolves", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasRootFixture();
+  let rejectReplacement;
+  const api = {
+    async searchGraph({ query }) {
+      if (query === "查詢 A") return graphSearchResponse();
+      return new Promise((resolve, reject) => {
+        rejectReplacement = reject;
+      });
+    },
+    async getGraphEntity() {
+      assert.fail("a failed replacement query must not select the prior candidate");
+    },
+    async getGraphNeighborhood() {
+      assert.fail("a failed replacement query must not expand the prior candidate");
+    },
+  };
+  const atlas = mountGraphAtlas(fixture.root, {
+    api,
+    cytoscapeFactory: fakeCytoscapeHarness().factory,
+    initialConfig: GRAPH_CONFIG,
+  });
+  fixture.elements["#atlas-search"].value = "查詢 A";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const priorCandidate = findDescendant(
+    fixture.elements["#atlas-search-results"],
+    (element) => element.dataset.entityId === ORIGIN_ID,
+  );
+  assert.notEqual(priorCandidate, null);
+
+  fixture.elements["#atlas-search"].value = "查詢 B";
+  const replacement = fixture.elements["#atlas-search-form"].dispatch("submit");
+  const candidatesDuringRequest = fixture.elements["#atlas-search-results"].children.length;
+  const priorListenerDuringRequest = priorCandidate.listeners.has("click");
+  const validationError = new Error("invalid user query");
+  validationError.status = 422;
+  rejectReplacement(validationError);
+  await replacement;
+
+  assert.equal(candidatesDuringRequest, 0);
+  assert.equal(priorListenerDuringRequest, false);
+  assert.equal(fixture.elements["#atlas-search-results"].children.length, 0);
+  assert.equal(priorCandidate.listeners.has("click"), false);
+  atlas.destroy();
+});
+
+test("filter invalidation restores an in-flight search continuation control", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasRootFixture();
+  let finishContinuation;
+  let continuationCriteria;
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph(criteria) {
+        if (criteria.cursor === null) return graphSearchResponse({ cursor: "search-next" });
+        continuationCriteria = structuredClone(criteria);
+        return new Promise((resolve) => { finishContinuation = resolve; });
+      },
+      async getGraphEntity() {},
+      async getGraphNeighborhood() {},
+    },
+    cytoscapeFactory: fakeCytoscapeHarness().factory,
+    initialConfig: GRAPH_CONFIG,
+  });
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const continuation = fixture.elements["#atlas-search-more"].dispatch("click");
+  assert.equal(fixture.elements["#atlas-search-more"].disabled, true);
+  assert.equal(fixture.elements["#atlas-search-status"].textContent, "正在搜尋受控圖譜…");
+
+  fixture.filters[0].checked = false;
+  await fixture.filters[0].dispatch("change");
+
+  assert.equal(fixture.elements["#atlas-search-status"].textContent, "");
+  assert.equal(fixture.elements["#atlas-search-more"].disabled, false);
+  assert.equal(fixture.elements["#atlas-search-more"].hidden, false);
+  assert.equal(continuationCriteria.cursor, "search-next");
+  finishContinuation(graphSearchResponse({ items: [] }));
+  await continuation;
+  assert.equal(fixture.elements["#atlas-search-results"].children.length, 1);
+  assert.equal(fixture.elements["#atlas-search-more"].hidden, false);
+  atlas.destroy();
+});
+
+test("filter invalidation restores an in-flight neighborhood continuation control", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasRootFixture();
+  let finishContinuation;
+  let continuationBody;
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph() {
+        return graphSearchResponse();
+      },
+      async getGraphEntity() {
+        return { ...GRAPH_API_BINDING, entity: graphMovie() };
+      },
+      async getGraphNeighborhood(body) {
+        if (body.cursor === null) {
+          return graphNeighborhoodResponse(body, {
+            cursor: "neighbor-next",
+            groups: [{ entity: graphPerson(), edges: [actedEdge()] }],
+          });
+        }
+        continuationBody = structuredClone(body);
+        return new Promise((resolve) => { finishContinuation = resolve; });
+      },
+    },
+    cytoscapeFactory: fakeCytoscapeHarness().factory,
+    initialConfig: GRAPH_CONFIG,
+  });
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const candidate = findDescendant(
+    fixture.elements["#atlas-search-results"],
+    (element) => element.dataset.entityId === ORIGIN_ID,
+  );
+  await candidate.dispatch("click");
+  const continuation = fixture.elements["#atlas-neighborhood-more"].dispatch("click");
+  assert.equal(fixture.elements["#atlas-neighborhood-more"].disabled, true);
+
+  fixture.filters[0].checked = false;
+  await fixture.filters[0].dispatch("change");
+
+  assert.equal(fixture.elements["#atlas-neighborhood-more"].disabled, false);
+  assert.equal(fixture.elements["#atlas-neighborhood-more"].hidden, true);
+  assert.equal(continuationBody.cursor, "neighbor-next");
+  finishContinuation(graphNeighborhoodResponse(continuationBody));
+  await continuation;
+  assert.equal(fixture.elements["#atlas-neighborhood-more"].hidden, true);
   atlas.destroy();
 });
 
@@ -1448,7 +1971,7 @@ test("Graph Atlas filter actions invalidate an earlier in-flight search", async 
   atlas.destroy();
 });
 
-test("Graph Atlas rejects a malformed search page atomically before retry", async () => {
+test("Graph Atlas rejects a malformed continuation and requires a verified fresh retry", async () => {
   const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
   const fixture = atlasRootFixture();
   let continuationCalls = 0;
@@ -1489,7 +2012,6 @@ test("Graph Atlas rejects a malformed search page atomically before retry", asyn
   fixture.elements["#atlas-search"].value = "醉拳";
   await fixture.elements["#atlas-search-form"].dispatch("submit");
   await fixture.elements["#atlas-search-more"].dispatch("click");
-  await fixture.elements["#atlas-search-more"].dispatch("click");
 
   assert.equal(
     findDescendant(
@@ -1502,9 +2024,23 @@ test("Graph Atlas rejects a malformed search page atomically before retry", asyn
     findDescendant(
       fixture.elements["#atlas-search-results"],
       (element) => element.textContent === "醉拳",
+    ),
+    null,
+  );
+  assert.equal(fixture.elements["#atlas-release-status"].textContent, "");
+  assert.equal(fixture.elements["#atlas-search-more"].hidden, true);
+
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  assert.equal(
+    findDescendant(
+      fixture.elements["#atlas-search-results"],
+      (element) => element.textContent === "醉拳",
     ) !== null,
     true,
   );
+  assert.equal(fixture.elements["#atlas-release-status"].textContent, "v1.2-demo · v1.2-kg1");
+  assert.equal(continuationCalls, 1);
   atlas.destroy();
 });
 
@@ -1720,6 +2256,7 @@ test("Graph Atlas styles encode the approved desktop hierarchy and mobile list-f
   assert.match(stylesSource, /@media\s*\(max-width:\s*767px\)[\s\S]*\.relationship-list\s*\{[^}]*position:\s*static/s);
   assert.match(stylesSource, /#atlas-path-status\s*\{/);
   assert.match(stylesSource, /\.relationship-inspect\s*\{/);
+  assert.match(stylesSource, /\.relationship-item:focus-visible\s*\{/);
   const desktopListRule = stylesSource.match(/\.relationship-list\s*\{([^}]*)\}/s);
   assert.notEqual(desktopListRule, null);
   assert.equal(/display:\s*none|visibility:\s*hidden/i.test(desktopListRule[1]), false);

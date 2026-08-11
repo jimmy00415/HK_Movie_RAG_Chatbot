@@ -305,6 +305,7 @@ code { color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
 }
 
 .relationship-item { display: grid; gap: .55rem; padding: .72rem; border-bottom: 1px solid var(--line); }
+.relationship-item:focus-visible { outline: 3px solid var(--atlas-coral-bright); outline-offset: -3px; }
 .relationship-item:last-child { border-bottom: 0; }
 .relationship-item h3 { margin: 0; font-size: .88rem; font-weight: 650; line-height: 1.45; }
 .relationship-inspect { justify-self: start; border-color: var(--line); padding: .4rem .68rem; color: var(--atlas-ivory); background: transparent; font-size: .75rem; }

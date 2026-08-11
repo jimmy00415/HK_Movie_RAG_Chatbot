@@ -3,6 +3,7 @@
 const MOVIE_ENTITY_PATTERN = /^movie:([A-Za-z0-9._~-]+)$/;
 const PERSON_ENTITY_PATTERN = /^person-name:[0-9a-f]{64}$/;
 const GENRE_ENTITY_PATTERN = /^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$/;
+const PATH_LIKE_SEPARATOR_PATTERN = /[\/\\\uFF0F\uFF3C\u2215\u2044\u29F5]/u;
 const MOVIE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const ENTITY_TYPES = new Set(["movie", "person", "genre"]);
 
@@ -38,8 +39,7 @@ function canonicalEntityId(value) {
         normalized
         && normalized !== "."
         && normalized !== ".."
-        && !normalized.includes("/")
-        && !normalized.includes("\\")
+        && !PATH_LIKE_SEPARATOR_PATTERN.test(normalized)
         && encoded === suffix
       ) return value;
     } catch {

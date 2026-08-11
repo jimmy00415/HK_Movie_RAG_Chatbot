@@ -4,6 +4,7 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const MOVIE_ENTITY_PATTERN = /^movie:([A-Za-z0-9._~-]+)$/;
 const PERSON_ENTITY_PATTERN = /^person-name:[0-9a-f]{64}$/;
 const GENRE_ENTITY_PATTERN = /^genre:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$/;
+const PATH_LIKE_SEPARATOR_PATTERN = /[\/\\\uFF0F\uFF3C\u2215\u2044\u29F5]/u;
 const PREDICATES = Object.freeze([
   "ACTED_IN",
   "DIRECTED_BY",
@@ -22,6 +23,30 @@ const EDGE_CONTRACTS = Object.freeze({
 
 function fail(message) {
   throw new TypeError(message);
+}
+
+function rejectReadonlyMutation() {
+  fail("Graph state collections are read-only.");
+}
+
+function readonlyMap(entries) {
+  const collection = new Map(entries);
+  Object.defineProperties(collection, {
+    set: { value: rejectReadonlyMutation },
+    delete: { value: rejectReadonlyMutation },
+    clear: { value: rejectReadonlyMutation },
+  });
+  return Object.freeze(collection);
+}
+
+function readonlySet(values) {
+  const collection = new Set(values);
+  Object.defineProperties(collection, {
+    add: { value: rejectReadonlyMutation },
+    delete: { value: rejectReadonlyMutation },
+    clear: { value: rejectReadonlyMutation },
+  });
+  return Object.freeze(collection);
 }
 
 function isPlainObject(value) {
@@ -92,8 +117,7 @@ function entityKind(entityId) {
         normalized
         && normalized !== "."
         && normalized !== ".."
-        && !normalized.includes("/")
-        && !normalized.includes("\\")
+        && !PATH_LIKE_SEPARATOR_PATTERN.test(normalized)
         && encoded === suffix
       ) return "genre";
     } catch {
@@ -240,14 +264,14 @@ function buildState({
 }) {
   return Object.freeze({
     binding,
-    nodesById: new Map(nodesById),
-    edgesById: new Map(edgesById),
+    nodesById: readonlyMap(nodesById),
+    edgesById: readonlyMap(edgesById),
     selectedEntityId,
     path: freezePath(path.entityIds, path.edgeIds),
-    predicateFilters: new Set(predicateFilters),
-    neighborhoodCursors: new Map(neighborhoodCursors),
-    nodeIntroductionDepth: new Map(nodeIntroductionDepth),
-    edgeIntroductionDepth: new Map(edgeIntroductionDepth),
+    predicateFilters: readonlySet(predicateFilters),
+    neighborhoodCursors: readonlyMap(neighborhoodCursors),
+    nodeIntroductionDepth: readonlyMap(nodeIntroductionDepth),
+    edgeIntroductionDepth: readonlyMap(edgeIntroductionDepth),
   });
 }
 

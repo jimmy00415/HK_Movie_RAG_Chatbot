@@ -107,6 +107,8 @@ export function createGraphCanvas({ cytoscapeFactory, container, onInspectEntity
   });
   let reducedMotion = false;
   let destroyed = false;
+  let renderedNodeIds = new Set();
+  let renderedEdgeIds = new Set();
 
   const nodeActivation = (event) => {
     if (destroyed) return;
@@ -114,6 +116,15 @@ export function createGraphCanvas({ cytoscapeFactory, container, onInspectEntity
     if (typeof entityId === "string") onInspectEntity(entityId);
   };
   cy.on("tap", "node", nodeActivation);
+
+  function sameIds(left, right) {
+    return left.size === right.size && [...left].every((id) => right.has(id));
+  }
+
+  function updateClasses(id, classes) {
+    const element = cy.getElementById(id);
+    if (element.length > 0) element.classes(classes);
+  }
 
   function render(state) {
     if (destroyed) return;
@@ -146,28 +157,48 @@ export function createGraphCanvas({ cytoscapeFactory, container, onInspectEntity
         },
         classes: edgeClasses(edge, state),
       }));
+    const nodeSpecsById = new Map(nodes.map((spec) => [spec.data.id, spec]));
+    const edgeSpecsById = new Map(edges.map((spec) => [spec.data.id, spec]));
+    const nextNodeIds = new Set(nodeSpecsById.keys());
+    const nextEdgeIds = new Set(edgeSpecsById.keys());
+    const removedEdgeIds = [...renderedEdgeIds].filter((id) => !nextEdgeIds.has(id));
+    const removedNodeIds = [...renderedNodeIds].filter((id) => !nextNodeIds.has(id));
+    const addedSpecs = [
+      ...nodes.filter((spec) => !renderedNodeIds.has(spec.data.id)),
+      ...edges.filter((spec) => !renderedEdgeIds.has(spec.data.id)),
+    ];
+    const retainedNodeSpecs = nodes.filter((spec) => renderedNodeIds.has(spec.data.id));
+    const retainedEdgeSpecs = edges.filter((spec) => renderedEdgeIds.has(spec.data.id));
+    const nodeTopologyChanged = !sameIds(renderedNodeIds, nextNodeIds);
     cy.batch(() => {
-      cy.elements().remove();
-      cy.add([...nodes, ...edges]);
+      for (const edgeId of removedEdgeIds) cy.getElementById(edgeId).remove();
+      for (const nodeId of removedNodeIds) cy.getElementById(nodeId).remove();
+      if (addedSpecs.length > 0) cy.add(addedSpecs);
+      for (const spec of retainedNodeSpecs) updateClasses(spec.data.id, spec.classes);
+      for (const spec of retainedEdgeSpecs) updateClasses(spec.data.id, spec.classes);
     });
-    cy.layout({
-      name: "cose",
-      animate: !reducedMotion,
-      animationDuration: reducedMotion ? 0 : 240,
-      fit: false,
-      padding: 32,
-      randomize: false,
-      nodeRepulsion: 5000,
-      idealEdgeLength: 96,
-      edgeElasticity: 80,
-      nestingFactor: 1.1,
-      gravity: 0.28,
-      numIter: 400,
-      initialTemp: 120,
-      coolingFactor: 0.96,
-      minTemp: 1,
-      maxSimulationTime: 800,
-    }).run();
+    renderedNodeIds = nextNodeIds;
+    renderedEdgeIds = nextEdgeIds;
+    if (nodeTopologyChanged && nextNodeIds.size > 0) {
+      cy.layout({
+        name: "cose",
+        animate: !reducedMotion,
+        animationDuration: reducedMotion ? 0 : 240,
+        fit: false,
+        padding: 32,
+        randomize: false,
+        nodeRepulsion: 5000,
+        idealEdgeLength: 96,
+        edgeElasticity: 80,
+        nestingFactor: 1.1,
+        gravity: 0.28,
+        numIter: 400,
+        initialTemp: 120,
+        coolingFactor: 0.96,
+        minTemp: 1,
+        maxSimulationTime: 800,
+      }).run();
+    }
   }
 
   return Object.freeze({

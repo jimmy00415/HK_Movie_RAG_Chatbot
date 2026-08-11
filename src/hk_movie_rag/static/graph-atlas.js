@@ -142,15 +142,19 @@ export function mountGraphAtlas(root, {
     collection.length = 0;
   }
 
-  function clearSearchUi() {
+  function clearCandidateUi() {
     clearTransientListeners(candidateListeners);
     candidateStates.clear();
+    searchResults.replaceChildren();
+  }
+
+  function clearSearchUi() {
+    clearCandidateUi();
     searchCriteria = null;
     searchCursor = null;
     searchFingerprint = null;
     searchInput.value = "";
     searchStatus.textContent = "";
-    searchResults.replaceChildren();
     searchMore.disabled = false;
     searchMore.hidden = true;
   }
@@ -182,6 +186,11 @@ export function mountGraphAtlas(root, {
     selectionGeneration += 1;
     neighborhoodGeneration += 1;
     neighborhoodCursor = null;
+    if (searchStatus.textContent === "正在搜尋受控圖譜…") {
+      searchStatus.textContent = "";
+    }
+    searchMore.disabled = false;
+    neighborhoodMore.disabled = false;
     syncPaginationControls();
   }
 
@@ -189,11 +198,37 @@ export function mountGraphAtlas(root, {
     appError.textContent = message;
   }
 
+  function showVerifiedRelease() {
+    releaseStatus.textContent = `${binding.ragReleaseId} · ${binding.projectionId}`;
+  }
+
+  function retainsVerifiedFacts(error) {
+    return error?.status === 422;
+  }
+
+  function clearVerifiedFacts() {
+    searchGeneration += 1;
+    selectionGeneration += 1;
+    neighborhoodGeneration += 1;
+    const retainedPredicates = [...state.predicateFilters];
+    state = setPredicateFilters(createGraphState(binding), retainedPredicates);
+    clearCandidateUi();
+    searchCriteria = null;
+    searchCursor = null;
+    searchFingerprint = null;
+    neighborhoodCursor = null;
+    searchMore.disabled = false;
+    neighborhoodMore.disabled = false;
+    releaseStatus.textContent = "";
+    render();
+  }
+
   function handleError(error) {
     if (error?.status === 401) {
       onUnauthorized();
       return;
     }
+    if (!retainsVerifiedFacts(error)) clearVerifiedFacts();
     showControlledError();
   }
 
@@ -284,6 +319,7 @@ export function mountGraphAtlas(root, {
   }
 
   function renderRelationships() {
+    const itemsByEdgeId = new Map();
     relationshipList.replaceChildren();
     relationshipList.tabIndex = -1;
     const terminal = state.path.entityIds.at(-1) || null;
@@ -295,7 +331,7 @@ export function mountGraphAtlas(root, {
       .sort((left, right) => left.edge_id.localeCompare(right.edge_id));
     if (visibleEdges.length === 0) {
       relationshipList.append(paragraph(document, "尚未載入關係。", "atlas-empty-state"));
-      return;
+      return itemsByEdgeId;
     }
     for (const edge of visibleEdges) {
       const subject = state.nodesById.get(edge.subject_entity_id);
@@ -304,6 +340,8 @@ export function mountGraphAtlas(root, {
       const group = document.createElement("article");
       group.className = "relationship-item";
       group.dataset.edgeId = edge.edge_id;
+      group.tabIndex = -1;
+      itemsByEdgeId.set(edge.edge_id, group);
       const title = document.createElement("h3");
       title.textContent = `${subject.canonical_label} · ${PREDICATE_LABELS[edge.predicate]} · ${object.canonical_label}`;
       group.append(title);
@@ -344,6 +382,7 @@ export function mountGraphAtlas(root, {
       }
       relationshipList.append(group);
     }
+    return itemsByEdgeId;
   }
 
   function backtrackTo(entityId) {
@@ -383,8 +422,9 @@ export function mountGraphAtlas(root, {
     syncPaginationControls();
     canvas.render(state);
     renderInspector();
-    renderRelationships();
+    const relationshipItems = renderRelationships();
     renderBreadcrumb();
+    return relationshipItems;
   }
 
   function neighborhoodBody(context, cursor) {
@@ -420,8 +460,17 @@ export function mountGraphAtlas(root, {
         requestContext,
       });
       neighborhoodCursor = response.next_cursor;
-      render();
-      if (focus) relationshipList.focus();
+      showVerifiedRelease();
+      const relationshipItems = render();
+      if (focus) {
+        const pageEdgeIds = response.groups.flatMap(
+          (group) => group.edges.map((edge) => edge.edge_id),
+        );
+        const firstPageItem = pageEdgeIds
+          .map((edgeId) => relationshipItems.get(edgeId))
+          .find(Boolean);
+        firstPageItem?.focus();
+      }
     } catch (error) {
       if (!destroyed && generation === neighborhoodGeneration) handleError(error);
     } finally {
@@ -501,6 +550,7 @@ export function mountGraphAtlas(root, {
     }
     if (!append) {
       invalidateSelection();
+      clearCandidateUi();
       searchCriteria = { query, entityTypes: [...ENTITY_TYPES], limit: SEARCH_LIMIT };
       searchFingerprint = exactSearchFingerprint(query);
       searchCursor = null;
@@ -521,6 +571,7 @@ export function mountGraphAtlas(root, {
       if (destroyed || generation !== searchGeneration) return;
       validateSearchResponse(response, append);
       searchCursor = response.next_cursor;
+      showVerifiedRelease();
       renderCandidates();
       syncPaginationControls();
       searchStatus.textContent = candidateStates.size === 0
@@ -553,6 +604,7 @@ export function mountGraphAtlas(root, {
         throw new TypeError("Graph entity detail does not match the selected candidate.");
       }
       state = mergeEntityDetail(state, response);
+      showVerifiedRelease();
       render();
       await expandNeighborhood({ cursor: null, focus: true });
     } catch (error) {
@@ -601,7 +653,7 @@ export function mountGraphAtlas(root, {
 
   clearSearchUi();
   resetPredicateControls();
-  releaseStatus.textContent = `${binding.ragReleaseId} · ${binding.projectionId}`;
+  showVerifiedRelease();
   relationshipList.removeAttribute("aria-hidden");
   relationshipList.hidden = false;
   neighborhoodMore.hidden = true;
