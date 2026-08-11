@@ -442,6 +442,43 @@ def test_person_switch_inherits_filters_without_excluding_prior_person_movies() 
 
 
 @pytest.mark.parametrize(
+    ("question", "names", "exclusionary"),
+    (
+        ("推薦周星馳和成龍的電影", ("周星馳", "成龍"), False),
+        ("推薦周星馳的電影，不要成龍", ("周星馳", "成龍"), True),
+    ),
+)
+def test_recommendation_wrapped_person_ambiguity_fails_closed(
+    question: str, names: tuple[str, ...], exclusionary: bool
+) -> None:
+    """Breaks if recommendation wrappers hide unsafe person-selection semantics."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == names
+    assert shape.exclusionary is exclusionary
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "周星馳的動作或喜劇電影",
+        "周星馳的動作或者喜劇電影",
+        "周星馳的動作還是喜劇電影",
+        "周星馳的action or comedy movies",
+    ),
+)
+def test_person_genre_alternative_operators_compile_as_any(question: str) -> None:
+    """Breaks if an explicit alternative operator is weakened into conjunction."""
+    plan = plan_recommendation(question, ())
+
+    assert plan is not None
+    assert plan.genres_all == ()
+    assert plan.genres_any == ("喜劇", "動作")
+
+
+@pytest.mark.parametrize(
     "question",
     (
         "推荐周星驰的好电影",

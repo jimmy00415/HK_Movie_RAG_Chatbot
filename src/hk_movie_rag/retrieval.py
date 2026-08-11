@@ -205,6 +205,16 @@ _PERSON_NAME_CANDIDATE_PATTERN = re.compile(r"^[\u3400-\u9fff]{2,4}$")
 _PERSON_COORDINATION_PATTERN = re.compile(r"[、，,和與与及跟或]")
 _PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
 _PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
+_PERSON_RECOMMENDATION_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+    r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議)\s*"
+)
+_PERSON_TRAILING_EXCLUSION_PATTERN = re.compile(
+    r"(?:[，,、]\s*)?(?:不要|別要|除了|排除)(?P<names>[\u3400-\u9fff、，,和與及跟或]+)$"
+)
+_GENRE_ALTERNATIVE_OPERATOR_PATTERN = re.compile(
+    r"(?:或(?:者)?|還是|(?<![a-z])or(?![a-z]))", re.IGNORECASE
+)
 _PERSON_REGION_OR_TOPIC_QUALIFIERS = frozenset(
     {
         "香港",
@@ -829,12 +839,24 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     if not isinstance(question, str) or not question.strip():
         return None
     normalized = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    normalized = _PERSON_RECOMMENDATION_PREFIX_PATTERN.sub("", normalized)
     exclusionary = False
     for prefix in _PERSON_EXCLUSION_PREFIXES:
         if normalized.startswith(prefix):
             exclusionary = True
             normalized = normalized.removeprefix(prefix).lstrip()
             break
+
+    trailing_exclusion_names: tuple[str, ...] = ()
+    trailing_exclusion_match = _PERSON_TRAILING_EXCLUSION_PATTERN.search(normalized)
+    if trailing_exclusion_match is not None:
+        exclusionary = True
+        trailing_exclusion_names = _validated_person_candidate_names(
+            trailing_exclusion_match.group("names")
+        )
+        normalized = normalized[: trailing_exclusion_match.start()].rstrip(
+            _PERSON_QUERY_PUNCTUATION
+        )
 
     transition: Literal["new", "switch"] = "new"
     if normalized.startswith("換成"):
@@ -845,7 +867,11 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
         normalized = normalized[1:-1].strip()
 
     names_text, role = _person_query_name_segment(normalized, transition)
-    candidate_names = _validated_person_candidate_names(names_text)
+    candidate_names = tuple(
+        dict.fromkeys(
+            (*_validated_person_candidate_names(names_text), *trailing_exclusion_names)
+        )
+    )
     if not candidate_names:
         return None
     return PersonQueryShape(candidate_names, role, transition, exclusionary)
@@ -937,7 +963,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         and len(genres) > 1
         and not (structured_policy.genres_all or structured_policy.genres_any)
     ):
-        if "或" in canonical:
+        if _GENRE_ALTERNATIVE_OPERATOR_PATTERN.search(canonical) is not None:
             person_genres_any = genres
         else:
             person_genres_all = genres
@@ -986,6 +1012,10 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or structured_policy.force_recommendation
         or has_positive_person_selection
     )
+    if person_query_shape is not None and (
+        len(person_query_shape.candidate_names) != 1 or person_query_shape.exclusionary
+    ):
+        recommendation_intent = False
     if deep_analysis_intent and not has_recommendation_word:
         recommendation_intent = False
     if any(term in canonical for term in _UNSUPPORTED_STRUCTURED_FILTERS) or _has_normalized_nonmovie_object_term(
