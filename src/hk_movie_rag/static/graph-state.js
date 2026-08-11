@@ -12,6 +12,30 @@ const PREDICATES = Object.freeze([
   "WRITTEN_BY",
 ]);
 const PREDICATE_SET = new Set(PREDICATES);
+const NATIVE_MAP = Map;
+const NATIVE_SET = Set;
+const INTRINSIC_APPLY = Reflect.apply;
+const MAP_SET = Map.prototype.set;
+const MAP_GET = Map.prototype.get;
+const MAP_HAS = Map.prototype.has;
+const MAP_ENTRIES = Map.prototype.entries;
+const MAP_KEYS = Map.prototype.keys;
+const MAP_VALUES = Map.prototype.values;
+const MAP_FOR_EACH = Map.prototype.forEach;
+const MAP_ITERATOR = Map.prototype[Symbol.iterator];
+const MAP_SIZE_GETTER = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const SET_HAS = Set.prototype.has;
+const SET_ADD = Set.prototype.add;
+const SET_ENTRIES = Set.prototype.entries;
+const SET_KEYS = Set.prototype.keys;
+const SET_VALUES = Set.prototype.values;
+const SET_FOR_EACH = Set.prototype.forEach;
+const SET_ITERATOR = Set.prototype[Symbol.iterator];
+const SET_SIZE_GETTER = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const WEAK_MAP_GET = WeakMap.prototype.get;
+const WEAK_MAP_SET = WeakMap.prototype.set;
+const READONLY_MAP_BACKINGS = new WeakMap();
+const READONLY_SET_BACKINGS = new WeakMap();
 const PERSON_IDENTITY_CAVEAT =
   "Matched by exact governed credit name within this Release; same-name people may be combined.";
 const EDGE_CONTRACTS = Object.freeze({
@@ -29,24 +53,82 @@ function rejectReadonlyMutation() {
   fail("Graph state collections are read-only.");
 }
 
+const READONLY_COLLECTION_HANDLER = Object.freeze({
+  set: rejectReadonlyMutation,
+  defineProperty: rejectReadonlyMutation,
+  deleteProperty: rejectReadonlyMutation,
+  setPrototypeOf: rejectReadonlyMutation,
+  preventExtensions: rejectReadonlyMutation,
+});
+
+function readonlyFacade(prototype, descriptors) {
+  const facade = Object.create(prototype);
+  Object.defineProperties(facade, descriptors);
+  Object.freeze(facade);
+  return new Proxy(facade, READONLY_COLLECTION_HANDLER);
+}
+
 function readonlyMap(entries) {
-  const collection = new Map(entries);
-  Object.defineProperties(collection, {
+  const backing = new NATIVE_MAP();
+  const source = INTRINSIC_APPLY(WEAK_MAP_GET, READONLY_MAP_BACKINGS, [entries])
+    ?? entries;
+  INTRINSIC_APPLY(MAP_FOR_EACH, source, [
+    (value, key) => INTRINSIC_APPLY(MAP_SET, backing, [key, value]),
+  ]);
+  let exposed;
+  exposed = readonlyFacade(Map.prototype, {
+    size: { get: () => INTRINSIC_APPLY(MAP_SIZE_GETTER, backing, []) },
+    get: { value: (key) => INTRINSIC_APPLY(MAP_GET, backing, [key]) },
+    has: { value: (key) => INTRINSIC_APPLY(MAP_HAS, backing, [key]) },
+    entries: { value: () => INTRINSIC_APPLY(MAP_ENTRIES, backing, []) },
+    keys: { value: () => INTRINSIC_APPLY(MAP_KEYS, backing, []) },
+    values: { value: () => INTRINSIC_APPLY(MAP_VALUES, backing, []) },
+    forEach: {
+      value(callback, thisArg) {
+        if (typeof callback !== "function") fail("Map forEach callback must be a function.");
+        INTRINSIC_APPLY(MAP_FOR_EACH, backing, [
+          (value, key) => INTRINSIC_APPLY(callback, thisArg, [value, key, exposed]),
+        ]);
+      },
+    },
+    [Symbol.iterator]: { value: () => INTRINSIC_APPLY(MAP_ITERATOR, backing, []) },
     set: { value: rejectReadonlyMutation },
     delete: { value: rejectReadonlyMutation },
     clear: { value: rejectReadonlyMutation },
   });
-  return Object.freeze(collection);
+  INTRINSIC_APPLY(WEAK_MAP_SET, READONLY_MAP_BACKINGS, [exposed, backing]);
+  return exposed;
 }
 
 function readonlySet(values) {
-  const collection = new Set(values);
-  Object.defineProperties(collection, {
+  const backing = new NATIVE_SET();
+  const source = INTRINSIC_APPLY(WEAK_MAP_GET, READONLY_SET_BACKINGS, [values])
+    ?? values;
+  INTRINSIC_APPLY(SET_FOR_EACH, source, [
+    (value) => INTRINSIC_APPLY(SET_ADD, backing, [value]),
+  ]);
+  let exposed;
+  exposed = readonlyFacade(Set.prototype, {
+    size: { get: () => INTRINSIC_APPLY(SET_SIZE_GETTER, backing, []) },
+    has: { value: (value) => INTRINSIC_APPLY(SET_HAS, backing, [value]) },
+    entries: { value: () => INTRINSIC_APPLY(SET_ENTRIES, backing, []) },
+    keys: { value: () => INTRINSIC_APPLY(SET_KEYS, backing, []) },
+    values: { value: () => INTRINSIC_APPLY(SET_VALUES, backing, []) },
+    forEach: {
+      value(callback, thisArg) {
+        if (typeof callback !== "function") fail("Set forEach callback must be a function.");
+        INTRINSIC_APPLY(SET_FOR_EACH, backing, [
+          (value) => INTRINSIC_APPLY(callback, thisArg, [value, value, exposed]),
+        ]);
+      },
+    },
+    [Symbol.iterator]: { value: () => INTRINSIC_APPLY(SET_ITERATOR, backing, []) },
     add: { value: rejectReadonlyMutation },
     delete: { value: rejectReadonlyMutation },
     clear: { value: rejectReadonlyMutation },
   });
-  return Object.freeze(collection);
+  INTRINSIC_APPLY(WEAK_MAP_SET, READONLY_SET_BACKINGS, [exposed, backing]);
+  return exposed;
 }
 
 function isPlainObject(value) {

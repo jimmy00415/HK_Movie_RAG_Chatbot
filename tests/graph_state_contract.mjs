@@ -363,6 +363,241 @@ test("every public state collection rejects direct external mutation", () => {
   assert.equal(Object.isFrozen(state.edgesById.get(DIRECTED_EDGE.edge_id)), true);
 });
 
+const PUBLIC_MAP_FIELDS = Object.freeze([
+  "nodesById",
+  "edgesById",
+  "neighborhoodCursors",
+  "nodeIntroductionDepth",
+  "edgeIntroductionDepth",
+]);
+
+const NATIVE_MAP_MUTATIONS = Object.freeze([
+  ["set", (collection) => Map.prototype.set.call(
+    collection,
+    "attacker",
+    { uri: "gs://private-bucket/object" },
+  )],
+  ["delete", (collection, before) => Map.prototype.delete.call(collection, before[0][0])],
+  ["clear", (collection) => Map.prototype.clear.call(collection)],
+]);
+
+for (const field of PUBLIC_MAP_FIELDS) {
+  for (const [method, mutate] of NATIVE_MAP_MUTATIONS) {
+    test(`Map.prototype.${method}.call cannot mutate ${field}`, () => {
+      const state = mergeNeighborhood(
+        initialState(),
+        originNeighborhood({ cursor: "next-page" }),
+      );
+      const collection = state[field];
+      const before = [...collection];
+      assert.equal(before.length > 0, true, `${field} fixture must be populated`);
+
+      assert.throws(() => mutate(collection, before), TypeError);
+
+      assert.deepEqual([...collection], before);
+    });
+  }
+}
+
+const NATIVE_SET_MUTATIONS = Object.freeze([
+  ["add", (collection) => Set.prototype.add.call(collection, "ATTACKER_FACT")],
+  ["delete", (collection, before) => Set.prototype.delete.call(collection, before[0])],
+  ["clear", (collection) => Set.prototype.clear.call(collection)],
+]);
+
+for (const [method, mutate] of NATIVE_SET_MUTATIONS) {
+  test(`Set.prototype.${method}.call cannot mutate predicateFilters`, () => {
+    const collection = initialState().predicateFilters;
+    const before = [...collection];
+
+    assert.throws(() => mutate(collection, before), TypeError);
+
+    assert.deepEqual([...collection], before);
+  });
+}
+
+test("readonly collection read APIs never expose their backing collections", () => {
+  const state = mergeNeighborhood(initialState(), originNeighborhood({ cursor: "next-page" }));
+  for (const field of PUBLIC_MAP_FIELDS) {
+    const collection = state[field];
+    const expectedEntries = [...collection];
+    const [firstKey, firstValue] = expectedEntries[0];
+    assert.equal(collection instanceof Map, true);
+    assert.equal(collection.size, expectedEntries.length);
+    assert.equal(collection.has(firstKey), true);
+    assert.strictEqual(collection.get(firstKey), firstValue);
+    assert.deepEqual([...collection.entries()], expectedEntries);
+    assert.deepEqual([...collection.keys()], expectedEntries.map(([key]) => key));
+    assert.deepEqual([...collection.values()], expectedEntries.map(([, value]) => value));
+
+    const receiver = Object.freeze({ field });
+    const callbackEntries = [];
+    collection.forEach(function collect(value, key, exposedCollection) {
+      assert.strictEqual(this, receiver);
+      assert.strictEqual(exposedCollection, collection);
+      assert.throws(
+        () => Map.prototype.set.call(exposedCollection, "attacker", "fact"),
+        TypeError,
+      );
+      callbackEntries.push([key, value]);
+    }, receiver);
+    assert.deepEqual(callbackEntries, expectedEntries);
+    assert.equal(Object.isFrozen(collection), true);
+  }
+
+  const predicates = state.predicateFilters;
+  const expectedPredicates = [...predicates];
+  assert.equal(predicates instanceof Set, true);
+  assert.equal(predicates.size, expectedPredicates.length);
+  assert.equal(predicates.has(expectedPredicates[0]), true);
+  assert.deepEqual([...predicates.entries()], expectedPredicates.map((value) => [value, value]));
+  assert.deepEqual([...predicates.keys()], expectedPredicates);
+  assert.deepEqual([...predicates.values()], expectedPredicates);
+  const callbackValues = [];
+  predicates.forEach((value, key, exposedCollection) => {
+    assert.equal(key, value);
+    assert.strictEqual(exposedCollection, predicates);
+    assert.throws(
+      () => Set.prototype.add.call(exposedCollection, "ATTACKER_FACT"),
+      TypeError,
+    );
+    callbackValues.push(value);
+  });
+  assert.deepEqual(callbackValues, expectedPredicates);
+  assert.equal(Object.isFrozen(predicates), true);
+});
+
+test("readonly collection reflection cannot replace properties prototypes or extensibility", () => {
+  const state = mergeNeighborhood(initialState(), originNeighborhood({ cursor: "next-page" }));
+  const collections = [
+    ...PUBLIC_MAP_FIELDS.map((field) => state[field]),
+    state.predicateFilters,
+  ];
+  for (const collection of collections) {
+    const before = [...collection];
+    const expectedPrototype = collection instanceof Map ? Map.prototype : Set.prototype;
+    for (const mutate of [
+      () => Reflect.set(collection, "escape", "attacker"),
+      () => Reflect.defineProperty(collection, "escape", { value: "attacker" }),
+      () => Reflect.deleteProperty(collection, "size"),
+      () => Reflect.setPrototypeOf(collection, null),
+      () => Reflect.preventExtensions(collection),
+    ]) {
+      assert.throws(mutate, TypeError);
+    }
+    assert.strictEqual(Object.getPrototypeOf(collection), expectedPrototype);
+    assert.equal(Object.isFrozen(collection), true);
+    assert.deepEqual([...collection], before);
+  }
+});
+
+function interceptCollectionPrototypeReads(prototype, methodKeys, capturedReceivers) {
+  const methodDescriptors = methodKeys.map((key) => [
+    key,
+    Object.getOwnPropertyDescriptor(prototype, key),
+  ]);
+  const sizeDescriptor = Object.getOwnPropertyDescriptor(prototype, "size");
+  for (const [key, descriptor] of methodDescriptors) {
+    Object.defineProperty(prototype, key, {
+      ...descriptor,
+      value: function interceptedCollectionRead(...args) {
+        capturedReceivers.push(this);
+        return Reflect.apply(descriptor.value, this, args);
+      },
+    });
+  }
+  Object.defineProperty(prototype, "size", {
+    ...sizeDescriptor,
+    get() {
+      capturedReceivers.push(this);
+      return Reflect.apply(sizeDescriptor.get, this, []);
+    },
+  });
+  return () => {
+    for (const [key, descriptor] of methodDescriptors) {
+      Object.defineProperty(prototype, key, descriptor);
+    }
+    Object.defineProperty(prototype, "size", sizeDescriptor);
+  };
+}
+
+test("post-import Map prototype monkeypatches cannot observe a readonly backing Map", () => {
+  const collection = mergeNeighborhood(
+    initialState(),
+    originNeighborhood({ cursor: "next-page" }),
+  ).nodesById;
+  const capturedReceivers = [];
+  const restore = interceptCollectionPrototypeReads(
+    Map.prototype,
+    ["get", "has", "entries", "keys", "values", "forEach", Symbol.iterator],
+    capturedReceivers,
+  );
+  try {
+    assert.equal(collection.size, 3);
+    assert.equal(collection.has(ORIGIN_ID), true);
+    assert.equal(collection.get(ORIGIN_ID).canonical_label, "醉拳");
+    assert.equal(collection.entries().next().done, false);
+    assert.equal(collection.keys().next().done, false);
+    assert.equal(collection.values().next().done, false);
+    collection.forEach(() => {});
+    assert.equal(collection[Symbol.iterator]().next().done, false);
+  } finally {
+    restore();
+  }
+
+  for (const backing of capturedReceivers) {
+    Reflect.apply(Map.prototype.set, backing, ["attacker", "fact"]);
+  }
+  assert.deepEqual(capturedReceivers, []);
+  assert.equal(collection.has("attacker"), false);
+});
+
+test("post-import Set prototype monkeypatches cannot observe a readonly backing Set", () => {
+  const collection = initialState().predicateFilters;
+  const capturedReceivers = [];
+  const restore = interceptCollectionPrototypeReads(
+    Set.prototype,
+    ["has", "entries", "keys", "values", "forEach", Symbol.iterator],
+    capturedReceivers,
+  );
+  try {
+    assert.equal(collection.size, 4);
+    assert.equal(collection.has("ACTED_IN"), true);
+    assert.equal(collection.entries().next().done, false);
+    assert.equal(collection.keys().next().done, false);
+    assert.equal(collection.values().next().done, false);
+    collection.forEach(() => {});
+    assert.equal(collection[Symbol.iterator]().next().done, false);
+  } finally {
+    restore();
+  }
+
+  for (const backing of capturedReceivers) {
+    Reflect.apply(Set.prototype.add, backing, ["ATTACKER_FACT"]);
+  }
+  assert.deepEqual(capturedReceivers, []);
+  assert.equal(collection.has("ATTACKER_FACT"), false);
+});
+
+for (const [kind, collectionFactory] of [
+  ["Map", () => initialState().nodesById],
+  ["Set", () => initialState().predicateFilters],
+]) {
+  test(`readonly ${kind} forEach ignores a callback's shadowed call property`, () => {
+    const collection = collectionFactory();
+    let calls = 0;
+    function callback(_value, _key, exposedCollection) {
+      calls += 1;
+      assert.strictEqual(exposedCollection, collection);
+    }
+    Object.defineProperty(callback, "call", { value: null });
+
+    collection.forEach(callback);
+
+    assert.equal(calls, collection.size);
+  });
+}
+
 test("merge retains parallel edges and canonical person to ACTED_IN to movie direction", () => {
   const response = originNeighborhood();
   const before = initialState();
