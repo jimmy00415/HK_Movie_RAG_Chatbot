@@ -2662,23 +2662,33 @@ def _task7_recommendation_reason(
         "shared_genre": 3,
     }
     source_field = _TASK7_COMPONENTS[component][1]
-    ordered_shared_entities = [
+    ordered_shared_evidence = [
         _task7_recommendation_contributor(
             component,
             label,
             position=position,
             candidate_movie_id=candidate_movie_id,
-        )["shared_entity"]
+        )
         for position, label in split_source_value(_TASK7_CREDIT_VALUES[source_field])
     ]
-    ordered_shared_entities.sort(
+    ordered_shared_evidence.sort(
         key=lambda item: (
-            cast(str, cast(dict[str, object], item)["canonical_label"]).encode("utf-8"),
-            cast(dict[str, object], item)["entity_id"],
+            cast(
+                str,
+                cast(dict[str, object], item["shared_entity"])["canonical_label"],
+            ).encode("utf-8"),
+            cast(dict[str, object], item["shared_entity"])["entity_id"],
         )
     )
     return {
         "component": component,
+        "anchor_entity": _task7_entity_mapping(
+            _query_movie_row(
+                _TASK7_ANCHOR_MOVIE_ID,
+                "錨點電影",
+                movie_overrides=_TASK7_CREDIT_VALUES,
+            )[:12]
+        ),
         "contributors": [
             _task7_recommendation_contributor(
                 component,
@@ -2691,7 +2701,7 @@ def _task7_recommendation_reason(
         "total_shared_count": (
             default_totals[component] if total_shared_count is None else total_shared_count
         ),
-        "ordered_shared_entities": ordered_shared_entities,
+        "ordered_shared_evidence": ordered_shared_evidence,
     }
 
 
@@ -3642,6 +3652,60 @@ def test_recommend_movies_materializes_exact_score_reasons_contributors_and_edge
     assert first_contributor.candidate_edge.source_token_positions == candidate_positions
 
 
+def test_recommend_movies_rejects_candidate_only_same_role_entity_beyond_public_cap() -> None:
+    candidate_only_label = "Z Candidate Only"
+    candidate_cast = "A Cast、B Cast、C Cast、Z Candidate Only"
+    candidate_only_id = person_entity_id(normalize_query_key(candidate_only_label))
+    reason = _task7_recommendation_reason("shared_cast")
+    ordered_evidence = cast(list[dict[str, object]], reason["ordered_shared_evidence"])
+    candidate_only_evidence = _task7_recommendation_contributor(
+        "shared_cast",
+        candidate_only_label,
+        position=3,
+    )
+    candidate_only_evidence["shared_entity"] = _task7_entity_mapping(
+        _query_person_row(
+            candidate_only_label,
+            entity_id=candidate_only_id,
+            source_field="cast",
+            source_movie_id=_TASK7_CANDIDATE_MOVIE_ID,
+            source_value=candidate_cast,
+            source_position=3,
+        )
+    )
+    candidate_only_evidence["candidate_edge"] = _query_edge_mapping(
+        _query_edge_row(
+            subject=candidate_only_id,
+            predicate="ACTED_IN",
+            object_=_TASK7_CANDIDATE_ENTITY_ID,
+            source_value=candidate_cast,
+            source_positions=(3,),
+        )
+    )
+    ordered_evidence[-1] = candidate_only_evidence
+    ordered_evidence.sort(
+        key=lambda item: (
+            cast(
+                str,
+                cast(dict[str, object], item["shared_entity"])["canonical_label"],
+            ).encode("utf-8"),
+            cast(dict[str, object], item["shared_entity"])["entity_id"],
+        )
+    )
+    connection = ScriptedConnection()
+    connection.query_one["query_binding"] = _query_binding_row()
+    connection.query_rows["query_recommendations"] = [
+        _task7_recommendation_row(
+            graph_score=6,
+            reasons=[reason],
+            movie_overrides={**_TASK7_CREDIT_VALUES, "cast": candidate_cast},
+        )
+    ]
+
+    with pytest.raises(GraphValidationError, match="same-role evidence"):
+        _task7_recommend_movies(GraphRepository(connection))
+
+
 def test_recommend_movies_direct_and_pool_reads_own_exact_query_transactions() -> None:
     for use_pool in (False, True):
         connection = ScriptedConnection()
@@ -3952,16 +4016,25 @@ def test_recommend_movies_rejects_wrong_scores_caps_orders_and_roles(
     elif malformation == "unknown_component":
         reasons[0]["component"] = "shared_producer"
     elif malformation == "cross_role":
+        cross_role_contributor = _task7_canonical_cross_role_contributor()
         reasons = [
             {
                 "component": "shared_director",
-                "contributors": [_task7_canonical_cross_role_contributor()],
+                "anchor_entity": _task7_entity_mapping(
+                    _query_movie_row(
+                        _TASK7_ANCHOR_MOVIE_ID,
+                        "錨點電影",
+                        movie_overrides=_TASK7_CREDIT_VALUES,
+                    )[:12]
+                ),
+                "contributors": [cross_role_contributor],
                 "total_shared_count": 1,
+                "ordered_shared_evidence": [copy.deepcopy(cross_role_contributor)],
             }
         ]
         graph_score = 5
         movie_overrides = {
-            "director": "Unique Candidate Director",
+            "director": "Ann Director",
             "screenwriter": "Ann Director",
             "cast": "Unique Candidate Cast",
             "genre": "UniqueCandidateGenre",
@@ -3998,8 +4071,10 @@ def test_recommend_movies_rejects_wrong_scores_caps_orders_and_roles(
     with pytest.raises(
         GraphValidationError,
         match="recommendation|score|reason|component|contributor|order|role|positive",
-    ):
+    ) as captured:
         _task7_recommend_movies(GraphRepository(connection))
+    if malformation == "cross_role":
+        assert str(captured.value) == "graph recommendation same-role evidence is invalid"
 
 
 def test_recommend_movies_accepts_only_deterministic_final_ranking_order() -> None:

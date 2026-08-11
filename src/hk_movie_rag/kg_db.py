@@ -2989,6 +2989,10 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 WITH same_role_contributors AS (
                     SELECT candidate.entity_id AS candidate_entity_id,
                            candidate.payload ->> 'movie_id' AS candidate_movie_id,
+                           to_jsonb(anchor) || jsonb_build_object(
+                               'aliases', COALESCE(anchor_alias_rows.aliases, '[]'::jsonb),
+                               'movie_payload', anchor_movie.payload
+                           ) AS anchor_entity,
                            shared_entity.entity_id,
                            shared_entity.canonical_label,
                            CASE anchor_edge.predicate
@@ -3034,17 +3038,28 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                       ON candidate.projection_id = %s
                      AND candidate.rag_release_id = %s
                      AND candidate.entity_id = 'movie:' || candidate_edge.source_movie_id
-                     AND candidate.entity_id = ANY(ARRAY[
-                         candidate_edge.subject_entity_id, candidate_edge.object_entity_id
-                     ])
+                      AND candidate.entity_id = ANY(ARRAY[
+                          candidate_edge.subject_entity_id, candidate_edge.object_entity_id
+                      ])
+                    JOIN movies AS anchor_movie
+                      ON anchor_movie.release_id = %s
+                     AND anchor_movie.movie_id = anchor.payload ->> 'movie_id'
                     JOIN kg_entities AS shared_entity
                       ON shared_entity.projection_id = %s
                      AND shared_entity.rag_release_id = %s
                      AND shared_entity.entity_id = CASE
                          WHEN anchor_edge.subject_entity_id = anchor.entity_id
                          THEN anchor_edge.object_entity_id
-                         ELSE anchor_edge.subject_entity_id
-                     END
+                          ELSE anchor_edge.subject_entity_id
+                      END
+                    LEFT JOIN LATERAL (
+                        SELECT jsonb_agg(to_jsonb(anchor_alias) ORDER BY
+                                         convert_to(anchor_alias.source_label, 'UTF8'),
+                                         convert_to(anchor_alias.alias_id, 'UTF8')) AS aliases
+                        FROM kg_aliases AS anchor_alias
+                        WHERE anchor_alias.projection_id = anchor.projection_id
+                          AND anchor_alias.entity_id = anchor.entity_id
+                    ) AS anchor_alias_rows ON true
                     LEFT JOIN LATERAL (
                         SELECT jsonb_agg(to_jsonb(shared_alias) ORDER BY
                                          convert_to(shared_alias.source_label, 'UTF8'),
@@ -3085,7 +3100,7 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                      AND component_totals.component = shared_entity.component
                 ), reason_rows AS (
                     SELECT candidate_entity_id, component, component_rank,
-                           total_shared_count,
+                           total_shared_count, anchor_entity,
                            jsonb_agg(
                                jsonb_build_object(
                                    'shared_entity', shared_entity,
@@ -3100,20 +3115,25 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                                END
                            ) AS contributors,
                            jsonb_agg(
-                               shared_entity
+                               jsonb_build_object(
+                                   'shared_entity', shared_entity,
+                                   'anchor_edge', anchor_edge,
+                                   'candidate_edge', candidate_edge
+                               )
                                ORDER BY convert_to(canonical_label, 'UTF8'), entity_id
-                           ) AS ordered_shared_entities
+                           ) AS ordered_shared_evidence
                     FROM ranked_contributors
                     GROUP BY candidate_entity_id, component, component_rank,
-                             total_shared_count
+                             total_shared_count, anchor_entity
                 ), recommendation_reasons AS (
                     SELECT candidate_entity_id,
                            jsonb_agg(
                                jsonb_build_object(
                                    'component', component,
+                                   'anchor_entity', anchor_entity,
                                    'contributors', contributors,
                                    'total_shared_count', total_shared_count,
-                                   'ordered_shared_entities', ordered_shared_entities
+                                   'ordered_shared_evidence', ordered_shared_evidence
                                ) ORDER BY component_rank
                            ) AS reasons,
                            MAX(CASE WHEN component = 'shared_director'
@@ -3272,6 +3292,7 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                     safe_binding.projection_id,
                     safe_binding.rag_release_id,
                     safe_binding.projection_id,
+                    safe_binding.rag_release_id,
                     safe_binding.rag_release_id,
                     safe_binding.projection_id,
                     safe_binding.rag_release_id,
@@ -4725,53 +4746,94 @@ def _recommendation_reason_from_json(
     item = _exact_json_mapping(value, "graph recommendation reason")
     if set(item) != {
         "component",
+        "anchor_entity",
         "contributors",
         "total_shared_count",
-        "ordered_shared_entities",
+        "ordered_shared_evidence",
     }:
         raise GraphValidationError("graph recommendation reason is invalid")
     component = item["component"]
     if type(component) is not str or component not in _RECOMMENDATION_COMPONENTS:
         raise GraphValidationError("graph recommendation component is invalid")
-    raw_contributors = item["contributors"]
-    if type(raw_contributors) is not list:
-        raise GraphValidationError("graph recommendation contributors are invalid")
     predicate, source_field, cap, _weight = _RECOMMENDATION_COMPONENTS[component]
-    if not 1 <= len(raw_contributors) <= cap:
-        raise GraphValidationError("graph recommendation contributor cap is invalid")
+    anchor = _entity_snapshot_from_mapping(item["anchor_entity"], binding)
+    if anchor.record.entity_id != anchor_entity_id or anchor.record.entity_type != "movie":
+        raise GraphValidationError("graph recommendation anchor is invalid")
+    anchor_role_ids = _recommendation_direct_ids(anchor, source_field)
     total = item["total_shared_count"]
     candidate_role_ids = _recommendation_direct_ids(candidate, source_field)
-    if type(total) is not int or total < len(raw_contributors) or total > len(candidate_role_ids):
+    if type(total) is not int or total <= 0 or total > len(candidate_role_ids):
         raise GraphValidationError("graph recommendation total is invalid")
-    raw_ordered_entities = item["ordered_shared_entities"]
-    if type(raw_ordered_entities) is not list or len(raw_ordered_entities) != total:
+    raw_ordered_evidence = item["ordered_shared_evidence"]
+    if type(raw_ordered_evidence) is not list or len(raw_ordered_evidence) != total:
         raise GraphValidationError("graph recommendation ordered evidence is invalid")
-    ordered_entities = tuple(
-        _entity_snapshot_from_mapping(
-            raw_entity,
-            binding,
-            allow_normalized_genre_id=True,
-        )
-        for raw_entity in raw_ordered_entities
-    )
-    ordered_keys = tuple(
-        (entity.record.canonical_label.encode("utf-8"), entity.record.entity_id)
-        for entity in ordered_entities
-    )
-    ordered_ids = tuple(entity.record.entity_id for entity in ordered_entities)
-    if (
-        len(set(ordered_ids)) != len(ordered_ids)
-        or set(ordered_ids) - candidate_role_ids
-        or ordered_keys != tuple(sorted(ordered_keys))
-    ):
-        raise GraphValidationError("graph recommendation ordered evidence is invalid")
-    contributors: list[GraphRecommendationContributorSnapshot] = []
-    seen_entities: set[str] = set()
-    seen_edges: set[str] = set()
     candidate_id = candidate.record.entity_id
     anchor_movie_id = anchor_entity_id.removeprefix("movie:")
     candidate_movie_id = candidate_id.removeprefix("movie:")
-    for raw_contributor in raw_contributors:
+    ordered_evidence = _recommendation_contributors_from_json(
+        raw_ordered_evidence,
+        binding,
+        component=component,
+        predicate=predicate,
+        source_field=source_field,
+        anchor_role_ids=anchor_role_ids,
+        candidate_role_ids=candidate_role_ids,
+        anchor_entity_id=anchor_entity_id,
+        anchor_movie_id=anchor_movie_id,
+        candidate_id=candidate_id,
+        candidate_movie_id=candidate_movie_id,
+        expected_count=total,
+    )
+    raw_contributors = item["contributors"]
+    expected_public_count = min(total, cap)
+    if type(raw_contributors) is not list or len(raw_contributors) != expected_public_count:
+        raise GraphValidationError("graph recommendation contributor cap is invalid")
+    contributors = _recommendation_contributors_from_json(
+        raw_contributors,
+        binding,
+        component=component,
+        predicate=predicate,
+        source_field=source_field,
+        anchor_role_ids=anchor_role_ids,
+        candidate_role_ids=candidate_role_ids,
+        anchor_entity_id=anchor_entity_id,
+        anchor_movie_id=anchor_movie_id,
+        candidate_id=candidate_id,
+        candidate_movie_id=candidate_movie_id,
+        expected_count=expected_public_count,
+    )
+    if contributors != ordered_evidence[:expected_public_count]:
+        raise GraphValidationError("graph recommendation contributor prefix is invalid")
+    ordered_entities = tuple(item.shared_entity for item in ordered_evidence)
+    return GraphRecommendationReasonSnapshot(
+        cast(GraphRecommendationComponent, component),
+        contributors,
+        total,
+        ordered_entities,
+    )
+
+
+def _recommendation_contributors_from_json(
+    values: list[object],
+    binding: GraphBinding,
+    *,
+    component: str,
+    predicate: str,
+    source_field: str,
+    anchor_role_ids: set[str],
+    candidate_role_ids: set[str],
+    anchor_entity_id: str,
+    anchor_movie_id: str,
+    candidate_id: str,
+    candidate_movie_id: str,
+    expected_count: int,
+) -> tuple[GraphRecommendationContributorSnapshot, ...]:
+    if len(values) != expected_count:
+        raise GraphValidationError("graph recommendation contributor count is invalid")
+    contributors: list[GraphRecommendationContributorSnapshot] = []
+    seen_entities: set[str] = set()
+    seen_edges: set[str] = set()
+    for raw_contributor in values:
         contributor_item = _exact_json_mapping(raw_contributor, "graph recommendation contributor")
         if set(contributor_item) != {"shared_entity", "anchor_edge", "candidate_edge"}:
             raise GraphValidationError("graph recommendation contributor is invalid")
@@ -4793,6 +4855,7 @@ def _recommendation_reason_from_json(
         shared_id = shared.record.entity_id
         if (
             shared_id in seen_entities
+            or shared_id not in anchor_role_ids
             or shared_id not in candidate_role_ids
             or shared.record.entity_type != ("genre" if component == "shared_genre" else "person")
             or anchor_edge.predicate != predicate
@@ -4824,14 +4887,7 @@ def _recommendation_reason_from_json(
     ]
     if order != sorted(order):
         raise GraphValidationError("graph recommendation contributor order is invalid")
-    if tuple(item.shared_entity.record.entity_id for item in contributors) != ordered_ids[:cap]:
-        raise GraphValidationError("graph recommendation contributor prefix is invalid")
-    return GraphRecommendationReasonSnapshot(
-        cast(GraphRecommendationComponent, component),
-        tuple(contributors),
-        total,
-        ordered_entities,
-    )
+    return tuple(contributors)
 
 
 def _recommendations_from_rows(
