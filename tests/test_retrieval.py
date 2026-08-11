@@ -339,6 +339,109 @@ def test_standalone_four_digit_year_is_an_exact_filter(question: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("question", "names", "role", "transition"),
+    [
+        ("王家卫的电影", ("王家衛",), None, "new"),
+        ("周星驰的动作喜剧", ("周星馳",), None, "new"),
+        ("周星馳主演的喜劇", ("周星馳",), "actor", "new"),
+        ("王家衛導演的作品", ("王家衛",), "director", "new"),
+        ("換成成龍", ("成龍",), None, "switch"),
+        ("那周星馳呢", ("周星馳",), None, "switch"),
+    ],
+)
+def test_person_query_shape_is_name_agnostic_and_script_normalized(
+    question: str,
+    names: tuple[str, ...],
+    role: retrieval.PersonRole | None,
+    transition: str,
+) -> None:
+    """Breaks if natural person queries cannot compile before credit resolution."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == names
+    assert shape.role == role
+    assert shape.transition == transition
+    assert shape.exclusionary is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "王家衛的電影",
+        "周星馳的動作喜劇",
+        "周星馳主演的喜劇",
+        "王家衛導演的作品",
+    ),
+)
+def test_complete_person_movie_requests_compile_to_recommendation_plans(
+    question: str,
+) -> None:
+    """Breaks if a complete person-film request falls back to generic retrieval."""
+    assert plan_recommendation(question, ()) is not None
+
+
+def test_bare_person_is_not_a_plan_but_is_reconstructed_by_more_request() -> None:
+    """Breaks if a bare name is treated as a request or lost before continuation."""
+    history = (ConversationExchange("周星馳", "", ("a",)),)
+
+    assert plan_recommendation("周星馳", ()) is None
+    plan = plan_recommendation("還有別的嗎？", history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("a",)
+
+
+def test_adjacent_genres_compile_as_conjunction() -> None:
+    """Breaks if adjacent person-film genres are weakened into alternatives."""
+    plan = plan_recommendation("周星馳的動作喜劇", ())
+
+    assert plan is not None
+    assert plan.genres_all == ("喜劇", "動作")
+    assert plan.genres_any == ()
+
+
+def test_explicit_or_genres_compile_as_alternatives() -> None:
+    """Breaks if explicit genre alternatives are compiled as a conjunction."""
+    plan = plan_recommendation("周星馳的動作或喜劇電影", ())
+
+    assert plan is not None
+    assert plan.genres_all == ()
+    assert plan.genres_any == ("喜劇", "動作")
+
+
+def test_person_shape_retains_multiple_candidates_and_exclusion() -> None:
+    """Breaks if the compiler hides ambiguity or treats exclusions as selections."""
+    coordinated = retrieval.parse_person_query_shape("周星馳和成龍的電影")
+    exclusionary = retrieval.parse_person_query_shape("不要周星馳的電影")
+
+    assert coordinated is not None
+    assert coordinated.candidate_names == ("周星馳", "成龍")
+    assert exclusionary is not None
+    assert exclusionary.candidate_names == ("周星馳",)
+    assert exclusionary.exclusionary is True
+
+
+@pytest.mark.parametrize("question", ("香港電影", "動作喜劇", "哪些"))
+def test_person_shape_rejects_known_region_and_topic_qualifiers(question: str) -> None:
+    """Breaks if non-person Chinese phrases become credit candidates."""
+    assert retrieval.parse_person_query_shape(question) is None
+
+
+def test_person_switch_inherits_filters_without_excluding_prior_person_movies() -> None:
+    """Breaks if changing people also drops filters or hides eligible new-person films."""
+    history = (ConversationExchange("周星馳的喜劇電影", "", ("old-person-film",)),)
+
+    plan = plan_recommendation("換成成龍", history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ()
+
+
+@pytest.mark.parametrize(
     "question",
     (
         "推荐周星驰的好电影",

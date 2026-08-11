@@ -201,6 +201,34 @@ _DIRECTOR_ROLE_WORDS = (
     "director",
     "directed by",
 )
+_PERSON_NAME_CANDIDATE_PATTERN = re.compile(r"^[\u3400-\u9fff]{2,4}$")
+_PERSON_COORDINATION_PATTERN = re.compile(r"[、，,和與与及跟或]")
+_PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
+_PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
+_PERSON_REGION_OR_TOPIC_QUALIFIERS = frozenset(
+    {
+        "香港",
+        "港產",
+        "港片",
+        "華語",
+        "中國",
+        "台灣",
+        "亞洲",
+        "電影",
+        "影片",
+        "作品",
+        "演員",
+        "主演",
+        "導演",
+        "哪些",
+        "什麼",
+        "推薦",
+        "想看",
+        "想找",
+        "經典",
+        "代表",
+    }
+)
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
 )
@@ -438,6 +466,16 @@ class ResolvedPerson:
 
 
 @dataclass(frozen=True)
+class PersonQueryShape:
+    """A normalized, unresolved person-selection request from natural language."""
+
+    candidate_names: tuple[str, ...]
+    role: PersonRole | None
+    transition: Literal["new", "switch"]
+    exclusionary: bool
+
+
+@dataclass(frozen=True)
 class ExplicitMovieResolution:
     """Release-scoped movie identities plus the unowned normalized query text."""
 
@@ -506,6 +544,7 @@ class _QuestionConstraints:
     credit_role: PersonRole | None
     credit_exact_names: tuple[str, ...]
     scope_label: RecommendationScope
+    person_query_shape: PersonQueryShape | None
 
 
 @dataclass(frozen=True)
@@ -651,7 +690,10 @@ def plan_recommendation(
     )
     continuation = current.continuation
     excluded_movie_ids: tuple[str, ...] = ()
-    if continuation:
+    if continuation and not (
+        current.person_query_shape is not None
+        and current.person_query_shape.transition == "switch"
+    ):
         excluded_movie_ids = tuple(
             dict.fromkeys(
                 movie_id
@@ -692,7 +734,12 @@ def _effective_recommendation_constraints(
         constraints = _question_constraints(exchange.question)
         if constraints.deep_analysis_intent and not include_deep_analysis:
             continue
-        if not constraints.recommendation_intent and not (
+        has_positive_person_shape = bool(
+            constraints.person_query_shape is not None
+            and len(constraints.person_query_shape.candidate_names) == 1
+            and not constraints.person_query_shape.exclusionary
+        )
+        if not constraints.recommendation_intent and not has_positive_person_shape and not (
             effective is not None
             and constraints.continuation
             and constraints.requested_count is not None
@@ -746,6 +793,13 @@ def _merged_recommendation_constraints(
         credit_role = previous.credit_role
         credit_exact_names = previous.credit_exact_names
         scope_label = previous.scope_label
+    person_query_shape = (
+        current.person_query_shape
+        if current.person_query_shape is not None
+        else previous.person_query_shape
+        if previous is not None
+        else None
+    )
     return _QuestionConstraints(
         requested_count=requested_count,
         genres=genres,
@@ -766,6 +820,88 @@ def _merged_recommendation_constraints(
         credit_role=credit_role,
         credit_exact_names=credit_exact_names,
         scope_label=scope_label,
+        person_query_shape=person_query_shape,
+    )
+
+
+def parse_person_query_shape(question: str) -> PersonQueryShape | None:
+    """Compile a bounded Chinese person-selection phrase without resolving credits."""
+    if not isinstance(question, str) or not question.strip():
+        return None
+    normalized = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    exclusionary = False
+    for prefix in _PERSON_EXCLUSION_PREFIXES:
+        if normalized.startswith(prefix):
+            exclusionary = True
+            normalized = normalized.removeprefix(prefix).lstrip()
+            break
+
+    transition: Literal["new", "switch"] = "new"
+    if normalized.startswith("換成"):
+        transition = "switch"
+        normalized = normalized.removeprefix("換成").lstrip()
+    elif normalized.startswith("那") and normalized.endswith("呢"):
+        transition = "switch"
+        normalized = normalized[1:-1].strip()
+
+    names_text, role = _person_query_name_segment(normalized, transition)
+    candidate_names = _validated_person_candidate_names(names_text)
+    if not candidate_names:
+        return None
+    return PersonQueryShape(candidate_names, role, transition, exclusionary)
+
+
+def _person_query_name_segment(
+    normalized: str, transition: Literal["new", "switch"]
+) -> tuple[str, PersonRole | None]:
+    role_match = re.match(
+        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
+        r"(?P<role>主演|演員|導演|執導)的",
+        normalized,
+    )
+    if role_match is not None:
+        return role_match.group("names"), infer_person_role(role_match.group("role"))
+    plain_match = re.match(
+        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)的",
+        normalized,
+    )
+    if plain_match is not None:
+        return plain_match.group("names"), None
+    if transition == "switch":
+        return normalized.split("的", 1)[0], None
+    return normalized, None
+
+
+def _validated_person_candidate_names(names_text: str) -> tuple[str, ...]:
+    candidates = tuple(
+        candidate.strip()
+        for candidate in _PERSON_COORDINATION_PATTERN.split(names_text)
+        if candidate.strip()
+    )
+    if not candidates or not all(_is_person_name_candidate(candidate) for candidate in candidates):
+        return ()
+    return tuple(dict.fromkeys(candidates))
+
+
+def _is_person_name_candidate(candidate: str) -> bool:
+    if _PERSON_NAME_CANDIDATE_PATTERN.fullmatch(candidate) is None:
+        return False
+    if any(qualifier in candidate for qualifier in _PERSON_REGION_OR_TOPIC_QUALIFIERS):
+        return False
+    return not any(genre in candidate for genre, _ in _GENRE_ALIASES)
+
+
+def _is_complete_person_movie_request(
+    shape: PersonQueryShape,
+    genres: tuple[str, ...],
+    has_movie_word: bool,
+    has_work_word: bool,
+) -> bool:
+    return (
+        shape.role is not None
+        or has_movie_word
+        or bool(genres)
+        or has_work_word
     )
 
 
@@ -773,6 +909,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     folded = question.casefold()
     canonical = _QUERY_CONVERTER.convert(question).casefold()
     structured_policy = _structured_query_policy(question)
+    person_query_shape = parse_person_query_shape(question)
     count_match = _COUNT_PATTERN.search(question)
     if count_match is None:
         count_match = next(
@@ -791,6 +928,19 @@ def _question_constraints(question: str) -> _QuestionConstraints:
     )
     if not genres:
         genres = structured_policy.genres_all or structured_policy.genres_any
+    person_genres_all: tuple[str, ...] = ()
+    person_genres_any: tuple[str, ...] = ()
+    if (
+        person_query_shape is not None
+        and len(person_query_shape.candidate_names) == 1
+        and not person_query_shape.exclusionary
+        and len(genres) > 1
+        and not (structured_policy.genres_all or structured_policy.genres_any)
+    ):
+        if "或" in canonical:
+            person_genres_any = genres
+        else:
+            person_genres_all = genres
     tier_match = _TIER_PATTERN.search(question)
     tier = tier_match.group("tier").upper() if tier_match else None
     year_from, year_to, has_year_constraint = _year_constraints(question)
@@ -798,12 +948,15 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         phrase in folded
         for phrase in ("不同年代", "跨年代", "different decades", "across decades")
     )
-    continuation = any(word in folded for word in _CONTINUATION_WORDS)
+    continuation = any(word in folded for word in _CONTINUATION_WORDS) or bool(
+        person_query_shape is not None and person_query_shape.transition == "switch"
+    )
     has_recommendation_word = any(
         word in folded for word in (*_RECOMMENDATION_WORDS, *_DISCOVERY_WORDS)
     )
     has_list_word = has_controlled_movie_list_intent(question)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
+    has_work_word = "作品" in canonical
     has_filter = bool(
         genres
         or structured_policy.genres_all
@@ -815,15 +968,29 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or diversify_decades
     )
     deep_analysis_intent = has_deep_analysis_intent(question)
+    has_positive_person_selection = bool(
+        person_query_shape is not None
+        and len(person_query_shape.candidate_names) == 1
+        and not person_query_shape.exclusionary
+        and (
+            person_query_shape.transition == "switch"
+            or _is_complete_person_movie_request(
+                person_query_shape, genres, has_movie_word, has_work_word
+            )
+        )
+    )
     recommendation_intent = (
         has_recommendation_word
         or (has_list_word and (has_movie_word or has_filter))
         or (continuation and (has_movie_word or has_filter))
         or structured_policy.force_recommendation
+        or has_positive_person_selection
     )
     if deep_analysis_intent and not has_recommendation_word:
         recommendation_intent = False
-    if any(term in canonical for term in _UNSUPPORTED_STRUCTURED_FILTERS):
+    if any(term in canonical for term in _UNSUPPORTED_STRUCTURED_FILTERS) or _has_normalized_nonmovie_object_term(
+        canonical
+    ):
         recommendation_intent = False
     return _QuestionConstraints(
         requested_count=requested_count,
@@ -836,13 +1003,14 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         continuation=continuation,
         recommendation_intent=recommendation_intent,
         deep_analysis_intent=deep_analysis_intent,
-        genres_all=structured_policy.genres_all,
-        genres_any=structured_policy.genres_any,
+        genres_all=structured_policy.genres_all or person_genres_all,
+        genres_any=structured_policy.genres_any or person_genres_any,
         title_terms_any=structured_policy.title_terms_any,
         credit_group_id=structured_policy.credit_group_id,
         credit_role=structured_policy.credit_role,
         credit_exact_names=structured_policy.credit_exact_names,
         scope_label=structured_policy.scope_label,
+        person_query_shape=person_query_shape,
     )
 
 
