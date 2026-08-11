@@ -18,7 +18,7 @@ from .rag_query import (
     _ordered_unique_evidence,
     _validated_query_contract,
 )
-from .retrieval import has_deep_analysis_intent
+from .retrieval import has_deep_analysis_intent, has_unsupported_broad_analysis_intent
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MARKER_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
@@ -29,7 +29,7 @@ _PATH_RE = re.compile(r"(?:^|[\s:：,，;；!！?？(（\[【{<='\"“”])(?:\.
 _MAX_PASSAGES = 8
 _UNSUPPORTED_DEEP = "目前只有結構化關係證據，不能提供沒有深度文檔支持的分析。"
 _HISTORICAL_WORDS = ("歷史", "历史")
-_HISTORICAL_ENGLISH_RE = re.compile(r"(?<![a-z0-9])histor(?:y|ical)(?![a-z0-9])")
+_HISTORICAL_ENGLISH_RE = re.compile(r"(?<![a-z0-9])(?:history|historic(?:al|ally)?)(?![a-z0-9])")
 
 
 class GraphGroundingError(RuntimeError):
@@ -371,6 +371,7 @@ def _requires_deep_evidence(question: str) -> bool:
     folded = question.casefold()
     return (
         has_deep_analysis_intent(question)
+        or has_unsupported_broad_analysis_intent(question)
         or any(word in folded for word in _HISTORICAL_WORDS)
         or _HISTORICAL_ENGLISH_RE.search(folded) is not None
     )

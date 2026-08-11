@@ -436,7 +436,12 @@ def test_deep_question_without_pdf_evidence_stays_explicitly_unavailable() -> No
 
 @pytest.mark.parametrize(
     "question",
-    ["請解釋這段關係的歷史背景。", "Explain the historical context of this relationship."],
+    [
+        "請解釋這段關係的歷史背景。",
+        "Explain the historical context of this relationship.",
+        "Explain the historic context of this relationship.",
+        "Historically, explain this relationship.",
+    ],
 )
 def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
     question: str,
@@ -449,6 +454,28 @@ def test_historical_relationship_claim_without_pdf_stays_explicitly_unavailable(
         tuple(item.edge_id for item in path.edges),
     )
     assert "只有結構化關係證據" in result.answer_markdown
+    assert not generator.calls
+
+
+def test_governed_unsupported_qualitative_question_cannot_reach_graph_only_generation() -> None:
+    path = _path(1)
+    graph_id = f"graph:{path.edges[0].edge_id}"
+    generator = _Generator(
+        answer=GeneratedGraphAnswer(
+            f"這段關係很有代表性。[{graph_id}]",
+            (graph_id,),
+        )
+    )
+    service = GraphExplanationService(path_reloader=_PathReloader(path), generator=generator)
+
+    result = service.explain(
+        "這段關係有什麼代表特色？",
+        tuple(item.record.entity_id for item in path.entities),
+        tuple(item.edge_id for item in path.edges),
+    )
+
+    assert "只有結構化關係證據" in result.answer_markdown
+    assert "代表性" not in result.answer_markdown
     assert not generator.calls
 
 
