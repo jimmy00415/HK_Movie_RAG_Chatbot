@@ -1388,7 +1388,7 @@ test("ambiguous endpoint aliases preserve governed order and require an explicit
     item.match_kind = "query_key";
     item.matched_aliases = [publicAlias({
       label: index === 0 ? "醉拳" : "醉拳（續作）",
-      fields: ["director", "screenwriter"],
+      fields: [index === 0 ? "chinese_title" : "english_title"],
       movieIds: index === 0 ? ["1978_ZQ_001"] : ["1982_ZJPD_001"],
     })];
   });
@@ -1450,6 +1450,152 @@ test("ambiguous endpoint aliases preserve governed order and require an explicit
   atlas.destroy();
 });
 
+test("movie title aliases are accepted in nested entities and matched search evidence", async () => {
+  for (const fields of [
+    ["chinese_title"],
+    ["english_title"],
+    ["chinese_title", "english_title"],
+  ]) {
+    const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+    const fixture = atlasFixture();
+    const entity = movieEntity();
+    entity.aliases = [publicAlias({
+      label: "醉拳",
+      fields,
+      movieIds: ["1978_ZQ_001"],
+    })];
+    const response = searchResponse(entity);
+    response.items[0].matched_aliases = [publicAlias({
+      label: "醉拳",
+      fields,
+      movieIds: ["1978_ZQ_001"],
+    })];
+    const atlas = mountGraphAtlas(fixture.root, {
+      api: {
+        async searchGraph() { return response; },
+        async getGraphEntity() { throw new Error("not used"); },
+        async getGraphNeighborhood() { throw new Error("not used"); },
+        async getGraphPaths() { throw new Error("not used"); },
+        async getGraphRecommendations() { throw new Error("not used"); },
+        async explainGraph() { throw new Error("not used"); },
+      },
+      cytoscapeFactory: fakeCytoscapeFactory(),
+      initialConfig: {
+        graph_enabled: true,
+        graph_projection_id: BINDING.projection_id,
+        graph_projection_sha256: BINDING.projection_digest,
+        rag_release_id: BINDING.rag_release_id,
+      },
+    });
+    fixture.elements["#atlas-path-start"].value = "醉拳";
+    await fixture.elements["#atlas-path-start-search"].dispatch("click");
+    assert.equal(
+      byClass(fixture.elements["#atlas-path-start-results"], "path-endpoint-candidate").length,
+      1,
+      `expected governed movie title fields ${fields.join(",")} to be accepted`,
+    );
+    assert.equal(fixture.elements["#atlas-app-error"].textContent, "");
+    atlas.destroy();
+  }
+});
+
+test("person credit and genre aliases are accepted in nested and matched evidence", async () => {
+  for (const [entityFactory, fields] of [
+    [personEntity, ["director"]],
+    [personEntity, ["screenwriter"]],
+    [personEntity, ["cast"]],
+    [personEntity, ["director", "screenwriter", "cast"]],
+    [genreEntity, ["genre"]],
+  ]) {
+    const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+    const fixture = atlasFixture();
+    const entity = entityFactory();
+    entity.aliases = [publicAlias({ fields, movieIds: ["1978_ZQ_001"] })];
+    const response = searchResponse(entity);
+    response.items[0].matched_aliases = [publicAlias({
+      fields,
+      movieIds: ["1978_ZQ_001"],
+    })];
+    const atlas = mountGraphAtlas(fixture.root, {
+      api: {
+        async searchGraph() { return response; },
+        async getGraphEntity() { throw new Error("not used"); },
+        async getGraphNeighborhood() { throw new Error("not used"); },
+        async getGraphPaths() { throw new Error("not used"); },
+        async getGraphRecommendations() { throw new Error("not used"); },
+        async explainGraph() { throw new Error("not used"); },
+      },
+      cytoscapeFactory: fakeCytoscapeFactory(),
+      initialConfig: {
+        graph_enabled: true,
+        graph_projection_id: BINDING.projection_id,
+        graph_projection_sha256: BINDING.projection_digest,
+        rag_release_id: BINDING.rag_release_id,
+      },
+    });
+    fixture.elements["#atlas-path-start"].value = "別名";
+    await fixture.elements["#atlas-path-start-search"].dispatch("click");
+    assert.equal(
+      byClass(fixture.elements["#atlas-path-start-results"], "path-endpoint-candidate").length,
+      1,
+      `expected ${entity.entity_type} fields ${fields.join(",")} to be accepted`,
+    );
+    assert.equal(fixture.elements["#atlas-app-error"].textContent, "");
+    atlas.destroy();
+  }
+});
+
+test("endpoint aliases reject cross-entity and duplicate source fields in both locations", async () => {
+  for (const [entityFactory, location, fields] of [
+    [movieEntity, "matched", ["director"]],
+    [movieEntity, "nested", ["genre"]],
+    [movieEntity, "matched", ["chinese_title", "chinese_title"]],
+    [movieEntity, "nested", ["english_title", "english_title"]],
+    [personEntity, "matched", ["chinese_title"]],
+    [personEntity, "nested", ["english_title"]],
+    [personEntity, "matched", ["director", "director"]],
+    [personEntity, "nested", ["cast", "cast"]],
+    [genreEntity, "matched", ["cast"]],
+    [genreEntity, "nested", ["director"]],
+    [genreEntity, "matched", ["genre", "genre"]],
+    [genreEntity, "nested", ["genre", "genre"]],
+  ]) {
+    const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+    const fixture = atlasFixture();
+    const entity = entityFactory();
+    const response = searchResponse(entity);
+    const alias = publicAlias({ fields, movieIds: ["1978_ZQ_001"] });
+    if (location === "nested") entity.aliases = [alias];
+    else response.items[0].matched_aliases = [alias];
+    const atlas = mountGraphAtlas(fixture.root, {
+      api: {
+        async searchGraph() { return response; },
+        async getGraphEntity() { throw new Error("not used"); },
+        async getGraphNeighborhood() { throw new Error("not used"); },
+        async getGraphPaths() { throw new Error("not used"); },
+        async getGraphRecommendations() { throw new Error("not used"); },
+        async explainGraph() { throw new Error("not used"); },
+      },
+      cytoscapeFactory: fakeCytoscapeFactory(),
+      initialConfig: {
+        graph_enabled: true,
+        graph_projection_id: BINDING.projection_id,
+        graph_projection_sha256: BINDING.projection_digest,
+        rag_release_id: BINDING.rag_release_id,
+      },
+    });
+    fixture.elements["#atlas-path-start"].value = "別名";
+    await fixture.elements["#atlas-path-start-search"].dispatch("click");
+    assert.equal(
+      byClass(fixture.elements["#atlas-path-start-results"], "path-endpoint-candidate").length,
+      0,
+      `expected ${entity.entity_type} ${location} fields ${fields.join(",")} to fail closed`,
+    );
+    assert.equal(fixture.elements["#atlas-app-error"].textContent.length > 0, true);
+    atlas.destroy();
+  }
+});
+
 test("endpoint aliases and match kinds fail closed on malformed or private fields", async () => {
   const defects = [
     (item) => { item.match_kind = "private_rank"; },
@@ -1461,7 +1607,10 @@ test("endpoint aliases and match kinds fail closed on malformed or private field
     const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
     const fixture = atlasFixture();
     const response = searchResponse(movieEntity());
-    response.items[0].matched_aliases = [publicAlias({ movieIds: ["1978_ZQ_001"] })];
+    response.items[0].matched_aliases = [publicAlias({
+      fields: ["chinese_title"],
+      movieIds: ["1978_ZQ_001"],
+    })];
     mutate(response.items[0]);
     const atlas = mountGraphAtlas(fixture.root, {
       api: {

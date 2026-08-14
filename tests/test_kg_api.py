@@ -102,7 +102,7 @@ def _entity(
         "entity_id": entity_id,
         "entity_type": entity_type,
         "canonical_label": label,
-        "identity_status": "authoritative" if movie else "name_only",
+        "identity_status": "name_only" if entity_type == "person" else "authoritative",
         "identity_caveat": (
             "Matched by exact governed credit name within this Release; "
             "same-name people may be combined."
@@ -1425,6 +1425,109 @@ def test_governed_slash_titles_remain_valid_public_labels(governed_title: str) -
 
 
 @pytest.mark.parametrize(
+    "source_fields",
+    [
+        ["chinese_title"],
+        ["english_title"],
+        ["chinese_title", "english_title"],
+    ],
+)
+def test_search_accepts_governed_movie_title_aliases_from_query_results(
+    source_fields: list[str],
+) -> None:
+    alias = {
+        "source_label": "醉拳",
+        "source_fields": source_fields,
+        "occurrence_count": len(source_fields),
+        "source_movie_ids": ["1978_ZQ_001"],
+        "evidence_set_sha256": "9" * 64,
+    }
+
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        payload["items"][0]["entity"]["aliases"] = [alias]
+        payload["items"][0]["matched_aliases"] = [alias]
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).get(
+        "/api/graph/search?q=醉拳"
+    )
+
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["entity"]["aliases"][0]["source_fields"] == source_fields
+    assert item["matched_aliases"][0]["source_fields"] == source_fields
+
+
+@pytest.mark.parametrize("target", ["entity_aliases", "matched_aliases"])
+@pytest.mark.parametrize(
+    ("entity_id", "entity_type", "label", "valid_fields", "cross_type_fields"),
+    [
+        (MOVIE_ID, "movie", "醉拳", ["chinese_title"], ["director"]),
+        (PERSON_ID, "person", "袁和平", ["director"], ["chinese_title"]),
+        (GENRE_ID, "genre", "動作", ["genre"], ["cast"]),
+    ],
+)
+def test_search_rejects_cross_type_aliases_in_entity_and_match_payloads(
+    target: str,
+    entity_id: str,
+    entity_type: str,
+    label: str,
+    valid_fields: list[str],
+    cross_type_fields: list[str],
+) -> None:
+    def alias(source_fields: list[str]) -> dict[str, object]:
+        return {
+            "source_label": label,
+            "source_fields": source_fields,
+            "occurrence_count": len(source_fields),
+            "source_movie_ids": ["1978_ZQ_001"],
+            "evidence_set_sha256": "9" * 64,
+        }
+
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        item = payload["items"][0]
+        item["entity"] = _entity(entity_id, entity_type=entity_type, label=label)
+        item["entity"]["aliases"] = [
+            alias(cross_type_fields if target == "entity_aliases" else valid_fields)
+        ]
+        item["matched_aliases"] = [
+            alias(cross_type_fields if target == "matched_aliases" else valid_fields)
+        ]
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).get(
+        "/api/graph/search?q=醉拳"
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+@pytest.mark.parametrize("target", ["entity_aliases", "matched_aliases"])
+def test_search_rejects_duplicate_movie_alias_fields(target: str) -> None:
+    valid_alias = {
+        "source_label": "醉拳",
+        "source_fields": ["chinese_title"],
+        "occurrence_count": 1,
+        "source_movie_ids": ["1978_ZQ_001"],
+        "evidence_set_sha256": "9" * 64,
+    }
+    duplicate_alias = {
+        **valid_alias,
+        "source_fields": ["chinese_title", "chinese_title"],
+        "occurrence_count": 2,
+    }
+
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        item = payload["items"][0]
+        item["entity"]["aliases"] = [duplicate_alias if target == "entity_aliases" else valid_alias]
+        item["matched_aliases"] = [duplicate_alias if target == "matched_aliases" else valid_alias]
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).get(
+        "/api/graph/search?q=醉拳"
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+@pytest.mark.parametrize(
     "leaked_path",
     [
         "assets/posters/derived/1978_ZQ_001.webp",
@@ -1453,6 +1556,7 @@ def test_governed_high_frequency_alias_movie_ids_fit_frozen_movie_universe(
     movie_count: int,
 ) -> None:
     def mutate(_name: str, payload: dict[str, object]) -> None:
+        payload["items"][0]["entity"] = _entity(GENRE_ID, entity_type="genre", label="動作")
         payload["items"][0]["entity"]["aliases"] = [
             {
                 "source_label": "動作",
@@ -1475,6 +1579,7 @@ def test_governed_high_frequency_alias_movie_ids_fit_frozen_movie_universe(
 
 def test_alias_movie_ids_cannot_exceed_frozen_movie_universe() -> None:
     def mutate(_name: str, payload: dict[str, object]) -> None:
+        payload["items"][0]["entity"] = _entity(GENRE_ID, entity_type="genre", label="動作")
         payload["items"][0]["entity"]["aliases"] = [
             {
                 "source_label": "動作",

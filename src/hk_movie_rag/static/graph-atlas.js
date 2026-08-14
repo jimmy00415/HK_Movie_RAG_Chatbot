@@ -28,11 +28,18 @@ const ENDPOINT_MATCH_KINDS = new Set([
   "contained",
 ]);
 const PUBLIC_ALIAS_SOURCE_FIELDS = new Set([
+  "chinese_title",
+  "english_title",
   "director",
   "screenwriter",
   "cast",
   "genre",
 ]);
+const PUBLIC_ALIAS_FIELDS_BY_ENTITY_TYPE = Object.freeze({
+  movie: new Set(["chinese_title", "english_title"]),
+  person: new Set(["director", "screenwriter", "cast"]),
+  genre: new Set(["genre"]),
+});
 const PREDICATE_LABELS = Object.freeze({
   ACTED_IN: "演出",
   DIRECTED_BY: "導演",
@@ -129,10 +136,14 @@ function assertJsonSafe(value, ancestors = new Set()) {
 
 function validatePublicEntity(rawEntity, binding) {
   const validatedState = startPathFromEntity(createGraphState(binding), rawEntity);
-  return validatedState.nodesById.get(rawEntity.entity_id);
+  const entity = validatedState.nodesById.get(rawEntity.entity_id);
+  if (entity.aliases.length > 128) throw new TypeError("Graph public aliases are invalid.");
+  entity.aliases.forEach((alias) => validatePublicAlias(alias, entity.entity_type));
+  return entity;
 }
 
-function validatePublicAlias(alias) {
+function validatePublicAlias(alias, entityType) {
+  const allowedFields = PUBLIC_ALIAS_FIELDS_BY_ENTITY_TYPE[entityType];
   if (
     !hasExactKeys(alias, [
       "evidence_set_sha256",
@@ -148,6 +159,9 @@ function validatePublicAlias(alias) {
     || alias.source_fields.length < 1
     || alias.source_fields.length > 4
     || alias.source_fields.some((field) => !PUBLIC_ALIAS_SOURCE_FIELDS.has(field))
+    || new Set(alias.source_fields).size !== alias.source_fields.length
+    || !(allowedFields instanceof Set)
+    || alias.source_fields.some((field) => !allowedFields.has(field))
     || !Number.isInteger(alias.occurrence_count)
     || alias.occurrence_count < 1
     || alias.occurrence_count > 18_632
@@ -320,10 +334,8 @@ function validateEndpointSearchResponse(response, binding) {
       || item.matched_aliases.length > 128
       || typeof item.simplified_collision !== "boolean"
     ) throw new TypeError("Graph endpoint search item is invalid.");
-    item.matched_aliases.forEach(validatePublicAlias);
     const entity = validatePublicEntity(item.entity, binding);
-    if (entity.aliases.length > 128) throw new TypeError("Graph public aliases are invalid.");
-    entity.aliases.forEach(validatePublicAlias);
+    item.matched_aliases.forEach((alias) => validatePublicAlias(alias, entity.entity_type));
     if (ids.has(entity.entity_id)) throw new TypeError("Duplicate graph endpoint candidate.");
     ids.add(entity.entity_id);
     return entity;

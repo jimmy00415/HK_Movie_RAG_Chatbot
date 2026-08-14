@@ -401,9 +401,16 @@ class _MoviePayload(_StrictModel):
 
 class _PublicAlias(_StrictModel):
     source_label: str = Field(min_length=1, max_length=256)
-    source_fields: list[Literal["director", "screenwriter", "cast", "genre"]] = Field(
-        min_length=1, max_length=4
-    )
+    source_fields: list[
+        Literal[
+            "chinese_title",
+            "english_title",
+            "director",
+            "screenwriter",
+            "cast",
+            "genre",
+        ]
+    ] = Field(min_length=1, max_length=4)
     occurrence_count: int = Field(ge=1, le=18_632)
     source_movie_ids: list[str] = Field(min_length=1, max_length=4_658)
     evidence_set_sha256: str = Field(pattern=_SHA256_PATTERN)
@@ -415,6 +422,24 @@ class _PublicAlias(_StrictModel):
         if len(set(safe)) != len(safe):
             raise ValueError("duplicate source movie IDs")
         return safe
+
+
+_ALIAS_FIELDS_BY_ENTITY_TYPE = {
+    "movie": frozenset({"chinese_title", "english_title"}),
+    "person": frozenset({"director", "screenwriter", "cast"}),
+    "genre": frozenset({"genre"}),
+}
+
+
+def _aliases_match_entity_type(
+    aliases: list[_PublicAlias], entity_type: Literal["movie", "person", "genre"]
+) -> bool:
+    allowed = _ALIAS_FIELDS_BY_ENTITY_TYPE[entity_type]
+    return all(
+        len(alias.source_fields) == len(set(alias.source_fields))
+        and set(alias.source_fields) <= allowed
+        for alias in aliases
+    )
 
 
 class _PublicEntity(_StrictModel):
@@ -435,7 +460,11 @@ class _PublicEntity(_StrictModel):
     @model_validator(mode="after")
     def entity_contract(self) -> _PublicEntity:
         safe_id, kind = validate_graph_entity_id(self.entity_id)
-        if safe_id != self.entity_id or kind != self.entity_type:
+        if (
+            safe_id != self.entity_id
+            or kind != self.entity_type
+            or not _aliases_match_entity_type(self.aliases, self.entity_type)
+        ):
             raise ValueError("entity identity mismatch")
         if self.entity_type == "movie":
             bare = self.entity_id.removeprefix("movie:")
@@ -523,6 +552,12 @@ class _SearchItem(_StrictModel):
     match_kind: Literal["exact_source_label", "query_key", "prefix", "contained"]
     matched_aliases: list[_PublicAlias] = Field(max_length=128)
     simplified_collision: bool
+
+    @model_validator(mode="after")
+    def alias_contract(self) -> _SearchItem:
+        if not _aliases_match_entity_type(self.matched_aliases, self.entity.entity_type):
+            raise ValueError("search alias identity mismatch")
+        return self
 
 
 class _SearchResponse(_StrictModel):
