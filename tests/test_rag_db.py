@@ -614,6 +614,41 @@ def test_person_resolution_matches_identity_before_role_filtering(
     assert resolved.exact_names == ("周星馳",)
 
 
+def test_person_resolution_matches_longer_exact_release_credit(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if bounded longer compiler candidates cannot reach exact Release identity."""
+    connection.person_rows = [("大島由加里", "actor"), ("大島由加利", "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "大島由加里的電影"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == ("大島由加里", None)
+    assert resolved.exact_names == ("大島由加里",)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "周星馳和成龍的電影",
+        "周星馳的電影和成龍的作品",
+        "推薦周星馳的電影以及成龍的作品",
+        "比較周星馳跟成龍",
+    ),
+)
+def test_person_resolution_rejects_multiple_distinct_release_identities(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+) -> None:
+    """Breaks if repository resolution silently selects the earliest Release credit."""
+    connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
+
+    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+
+
 @pytest.mark.parametrize(
     ("question", "person_rows"),
     (

@@ -3623,8 +3623,52 @@ def test_bare_person_role_and_year_queries_preserve_hard_constraints(
     assert plan.excluded_movie_ids == ()
 
 
+def test_longer_release_person_uses_exact_structured_retrieval() -> None:
+    """Breaks if a five-character Release credit degrades to generic vector search."""
+    question = "大島由加里的電影"
+    passages = [
+        _passage(
+            f"metadata:yukari-{index}",
+            f"yukari-{index}",
+            chinese_title=f"大島由加里電影{index}",
+            english_title=f"Yukari Film {index}",
+            cast="大島由加里、測試演員",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(item["passage_id"]) for item in passages)
+    answer = "\n".join(
+        f"《大島由加里電影{index}》：符合精確人物條件。[metadata:yukari-{index}]"
+        for index in range(5)
+    )
+    service, repository, embedder, generator = _service(passages, answer, citation_ids)
+    repository.person_resolutions[question] = ("大島由加里", None)
+
+    result = service.answer(question)
+
+    assert len(result.movies) == 5
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.calls == []
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_exact_names) == (
+        "大島由加里",
+        ("大島由加里",),
+    )
+    assert len(embedder.calls) == 1
+    assert len(generator.calls) == 1
+
+
 @pytest.mark.parametrize(
-    "question", ("推薦周星馳和成龍的電影", "推薦成龍和甄子丹的電影")
+    "question",
+    (
+        "推薦周星馳和成龍的電影",
+        "推薦成龍和甄子丹的電影",
+        "推薦周星馳與成龍電影",
+        "周星馳的電影和成龍的作品",
+        "推薦周星馳的電影以及成龍的作品",
+        "周星馳主演的電影或成龍主演的作品",
+    ),
 )
 def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
     question: str,
@@ -3641,7 +3685,9 @@ def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
     assert result.movies == ()
     assert repository.person_resolution_calls == []
     assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
     assert repository.calls == []
+    assert repository.poster_batch_calls == []
     assert embedder.calls == []
     assert generator.calls == []
 
@@ -4044,6 +4090,52 @@ def test_unresolved_explicit_person_fails_closed_before_embedding_or_vector_fall
     assert repository.person_resolution_calls == [(RELEASE_ID, question)]
     assert repository.recommendation_calls == []
     assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    ("山田太郎的殭屍電影", "山田太郎的賭片"),
+)
+def test_unknown_person_in_controlled_title_scope_fails_closed_before_embedding(
+    question: str,
+) -> None:
+    """Breaks if a controlled title policy discards a positive person shape."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "人物" in result.answer_markdown
+    assert "精確解析" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_person_with_controlled_credit_group_is_rejected_before_embedding() -> None:
+    """Breaks if incompatible person and governed-group predicates reach retrieval."""
+    question = "山田太郎的女性導演電影"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.person_resolutions[question] = ("山田太郎", None)
+
+    result = service.answer(question)
+
+    assert "不支援" in result.answer_markdown
+    assert "人物" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
     assert embedder.calls == []
     assert generator.calls == []
 

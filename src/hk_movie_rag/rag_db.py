@@ -32,6 +32,7 @@ from .retrieval import (
     credit_query_alias,
     infer_person_role,
     normalize_query_text,
+    parse_person_query_shape,
     resolve_explicit_movie_identity_context,
     sql_title_normalization,
 )
@@ -1498,14 +1499,41 @@ class RagRepository:
         if not isinstance(question, str) or not question.strip():
             raise RagDatabaseError("person resolution question must be non-empty")
         normalized_question = normalize_query_text(question.strip())
-        requested_role = infer_person_role(normalized_question)
+        person_shape = parse_person_query_shape(normalized_question)
+        if person_shape is not None and (
+            len(person_shape.candidate_names) != 1 or person_shape.exclusionary
+        ):
+            return None
+        compiler_candidate = (
+            person_shape.candidate_names[0] if person_shape is not None else None
+        )
+        requested_role = (
+            person_shape.role
+            if person_shape is not None
+            else infer_person_role(normalized_question)
+        )
         lexicon = self._release_credit_lexicon(release_id)
         if not lexicon:
             return None
-        direct_matches = tuple(
+        all_direct_matches = tuple(
             (position, canonical_name, simplified_alias, equivalence_key)
             for canonical_name, _, simplified_alias, equivalence_key in lexicon
             if (position := question.find(canonical_name)) >= 0
+        )
+        all_direct_identities = {
+            (simplified_alias, equivalence_key)
+            for _, _, simplified_alias, equivalence_key in all_direct_matches
+        }
+        if len(all_direct_identities) > 1:
+            return None
+        direct_matches = (
+            tuple(
+                match
+                for match in all_direct_matches
+                if normalize_query_text(match[1]) == compiler_candidate
+            )
+            if compiler_candidate is not None
+            else all_direct_matches
         )
         if direct_matches:
             _, canonical_name, simplified_alias, equivalence_key = min(
@@ -1514,16 +1542,42 @@ class RagRepository:
             )
         else:
             simplified_question = credit_query_alias(normalized_question)
-            alias_positions = {
-                simplified_alias: simplified_question.find(simplified_alias)
-                for _, _, simplified_alias, _ in lexicon
-                if simplified_question.find(simplified_alias) >= 0
+            candidate_position = (
+                normalized_question.find(compiler_candidate)
+                if compiler_candidate is not None
+                else -1
+            )
+            candidate_alias = (
+                simplified_question[
+                    candidate_position : candidate_position + len(compiler_candidate)
+                ]
+                if compiler_candidate is not None and candidate_position >= 0
+                else None
+            )
+            alias_matches = tuple(
+                (position, simplified_alias, entry_equivalence_key)
+                for _, _, simplified_alias, entry_equivalence_key in lexicon
+                if (
+                    position := (
+                        candidate_position
+                        if compiler_candidate is not None
+                        and candidate_alias == simplified_alias
+                        else simplified_question.find(simplified_alias)
+                        if compiler_candidate is None
+                        else -1
+                    )
+                )
+                >= 0
+            )
+            alias_identities = {
+                (simplified_alias, entry_equivalence_key)
+                for _, simplified_alias, entry_equivalence_key in alias_matches
             }
-            if not alias_positions:
+            if len(alias_identities) != 1:
                 return None
-            simplified_alias = min(
-                alias_positions,
-                key=lambda alias: (alias_positions[alias], -len(alias), alias),
+            _, simplified_alias, equivalence_key = min(
+                alias_matches,
+                key=lambda match: (match[0], -len(match[1]), match[1]),
             )
             equivalence_keys = {
                 entry_equivalence_key
@@ -1532,7 +1586,6 @@ class RagRepository:
             }
             if len(equivalence_keys) != 1:
                 return None
-            equivalence_key = next(iter(equivalence_keys))
             canonical_name = min(
                 name
                 for name, _, entry_alias, entry_equivalence_key in lexicon

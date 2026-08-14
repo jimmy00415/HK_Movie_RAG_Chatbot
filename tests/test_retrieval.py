@@ -423,6 +423,36 @@ def test_person_shape_retains_multiple_candidates_and_exclusion() -> None:
     assert exclusionary.exclusionary is True
 
 
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦周星馳與成龍電影",
+        "周星馳的電影和成龍的作品",
+        "推薦周星馳的電影以及成龍的作品",
+        "周星馳主演的電影或成龍主演的作品",
+    ),
+)
+def test_person_shape_retains_bounded_coordinated_catalog_candidates(
+    question: str,
+) -> None:
+    """Breaks if catalog coordination hides all but the first named person."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳", "成龍")
+    assert shape.exclusionary is False
+
+
+def test_longer_release_credit_reaches_bounded_person_compilation() -> None:
+    """Breaks if a legitimate longer CJK Release credit falls into vector search."""
+    shape = retrieval.parse_person_query_shape("大島由加里的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == ("大島由加里",)
+    assert plan_recommendation("大島由加里的電影", ()) is not None
+    assert retrieval.parse_person_query_shape("甲乙丙丁戊己庚辛的電影") is None
+
+
 @pytest.mark.parametrize("question", ("香港電影", "動作喜劇", "哪些"))
 def test_person_shape_rejects_known_region_and_topic_qualifiers(question: str) -> None:
     """Breaks if non-person Chinese phrases become credit candidates."""

@@ -59,6 +59,9 @@ _UNSUPPORTED_BROAD_ANALYSIS = (
 _PERSON_SELECTION_CLARIFICATION = (
     "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
 )
+_UNSUPPORTED_PERSON_SCOPE_CLARIFICATION = (
+    "目前不支援同時指定一位人物與受控人物群組；請只保留其中一項條件。"
+)
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
 _CJK_INTERCHAR_WHITESPACE = re.compile(
     r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])"
@@ -788,11 +791,19 @@ class QueryService:
             else recommendation_plan
         )
         if active_recommendation_plan is not None:
+            if (
+                person_query_shape is not None
+                and active_recommendation_plan.scope_label
+                == "controlled_credit_group"
+            ):
+                return ChatAnswer(
+                    answer_markdown=_UNSUPPORTED_PERSON_SCOPE_CLARIFICATION,
+                    citations=(),
+                    movies=(),
+                )
             current_person_shape = (
                 person_query_shape
                 if person_query_shape is not None
-                and recommendation_plan is not None
-                and recommendation_plan.scope_label == "metadata"
                 and (
                     not active_recommendation_plan.continuation
                     or person_query_shape.transition == "switch"

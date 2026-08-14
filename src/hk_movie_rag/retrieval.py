@@ -201,8 +201,27 @@ _DIRECTOR_ROLE_WORDS = (
     "director",
     "directed by",
 )
-_PERSON_NAME_CANDIDATE_PATTERN = re.compile(r"^[\u3400-\u9fff]{2,4}$")
-_PERSON_COORDINATION_PATTERN = re.compile(r"[、，,和與与及跟或]")
+_PERSON_NAME_MAX_CJK_CHARACTERS = 7
+_PERSON_NAME_CANDIDATE_TEXT = (
+    rf"[\u3400-\u9fff]{{2,{_PERSON_NAME_MAX_CJK_CHARACTERS}}}"
+)
+_PERSON_NAME_CANDIDATE_PATTERN = re.compile(rf"^{_PERSON_NAME_CANDIDATE_TEXT}$")
+_PERSON_COORDINATION_TOKEN = r"(?:以及|或者|[、，,和與与及跟或])"
+_PERSON_COORDINATION_PATTERN = re.compile(_PERSON_COORDINATION_TOKEN)
+_PERSON_COORDINATED_NAME_TEXT = (
+    rf"(?:(?!的)[\u3400-\u9fff]){{2,{_PERSON_NAME_MAX_CJK_CHARACTERS}}}"
+)
+_PERSON_COORDINATED_CATALOG_PATTERN = re.compile(
+    rf"^(?P<names>{_PERSON_COORDINATED_NAME_TEXT}"
+    rf"(?:{_PERSON_COORDINATION_TOKEN}{_PERSON_COORDINATED_NAME_TEXT})+)"
+    r"(?:的)?(?:電影|影片|作品)$"
+)
+_PERSON_REPEATED_POSSESSIVE_PATTERN = re.compile(
+    rf"(?:^|{_PERSON_COORDINATION_TOKEN})\s*"
+    rf"(?P<name>{_PERSON_NAME_CANDIDATE_TEXT}?)\s*"
+    r"(?P<role>主演|演員|導演|執導)?的"
+    r"(?=[\u3400-\u9fff0-9]{0,12}(?:電影|影片|作品))"
+)
 _PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
 _PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
 _PERSON_RECOMMENDATION_PREFIX_PATTERN = re.compile(
@@ -230,6 +249,8 @@ _PERSON_REGION_OR_TOPIC_QUALIFIERS = frozenset(
         "演員",
         "主演",
         "導演",
+        "女性",
+        "攝影",
         "哪些",
         "什麼",
         "推薦",
@@ -866,6 +887,23 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
         transition = "switch"
         normalized = normalized[1:-1].strip()
 
+    repeated_matches = tuple(_PERSON_REPEATED_POSSESSIVE_PATTERN.finditer(normalized))
+    repeated_names = tuple(
+        dict.fromkeys(
+            candidate
+            for match in repeated_matches
+            for candidate in _validated_person_candidate_names(match.group("name"))
+        )
+    )
+    if len(repeated_matches) > 1 and repeated_names:
+        repeated_roles = {
+            role
+            for match in repeated_matches
+            if (role := infer_person_role(match.group("role") or "")) is not None
+        }
+        role = next(iter(repeated_roles)) if len(repeated_roles) == 1 else None
+        return PersonQueryShape(repeated_names, role, transition, exclusionary)
+
     names_text, role = _person_query_name_segment(normalized, transition)
     candidate_names = tuple(
         dict.fromkeys(
@@ -880,6 +918,9 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
 def _person_query_name_segment(
     normalized: str, transition: Literal["new", "switch"]
 ) -> tuple[str, PersonRole | None]:
+    coordinated_catalog_match = _PERSON_COORDINATED_CATALOG_PATTERN.fullmatch(normalized)
+    if coordinated_catalog_match is not None:
+        return coordinated_catalog_match.group("names"), None
     role_match = re.match(
         r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
         r"(?P<role>主演|演員|導演|執導)的",
