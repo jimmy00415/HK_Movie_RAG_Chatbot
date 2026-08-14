@@ -1,8 +1,11 @@
-# Hong Kong Movie minimum verifiable RAG demo
+# Hong Kong Movie Knowledge Graph + RAG demo
 
-This branch adds one access-controlled Vertex AI chatbot vertical slice on top of the governed
-Release v1.2 data foundation. It is intentionally separate from any pre-existing movie product:
-one deterministic RAG bundle, Cloud SQL PostgreSQL/pgvector, ingestion and poster-verification
+This branch adds an access-controlled visual Graph Atlas on top of the governed Release v1.2 data
+foundation. With the graph flag enabled, the interactive graph UI is the primary demo home—not a
+chatbot-only experience—and the existing citation-grounded RAG chat remains available as a
+secondary relationship-explanation tool. With the flag disabled, the existing chat home and API
+behavior remain intact. The deployment boundary is one deterministic RAG bundle, one immutable
+four-file graph projection, Cloud SQL PostgreSQL/pgvector, reused ingestion and poster-verification
 Cloud Run Jobs, and one Cloud Run API/UI service.
 
 The slice proves these exact boundaries:
@@ -19,6 +22,8 @@ The slice proves these exact boundaries:
   source provenance. Objects remain in private GCS and are returned only through the authenticated
   same-origin proxy; no raw GCS URL is exposed.
 - Generation uses `gemini-3.5-flash-lite`; embeddings use `gemini-embedding-2` at 768 dimensions.
+- The governed graph projection is fixed to `v1.2-kg1`; enabled graph responses bind to its exact
+  projection digest, while the visual client uses only the locally packaged Cytoscape asset.
 
 This is a minimum verifiable product slice, not a production-readiness, public-CDN, end-user auth,
 or 768-vs-1,536 evaluation claim.
@@ -108,8 +113,10 @@ gcloud services list --enabled --project=motionexpaiweb --limit=1 `
 Do not paste the captured account or ADC token into reports. Both GCP scripts pass project and
 region explicitly and remove ambient `GOOGLE_API_KEY`, `GOOGLE_CLOUD_LOCATION`, and
 `GOOGLE_CLOUD_PROJECT` only from gcloud child processes, preventing local shell overrides from
-silently retargeting a command. Test-only `RAG_DEMO_*` and pytest controls remain available to the
-offline fake-cloud gates.
+silently retargeting a command. Deployment also removes application/database secret variables from
+every ordinary local and gcloud child. Only the live-smoke child receives the in-memory access code
+and exact private-bucket authority; neither value is placed in argv or a receipt. Test-only polling
+and endpoint controls remain restricted to the offline fake-cloud gates.
 
 First inspect deterministic, non-mutating plans:
 
@@ -118,23 +125,43 @@ pwsh scripts/gcp/provision-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
 pwsh scripts/gcp/deploy-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 -PlanOnly
+pwsh scripts/gcp/deploy-demo.ps1 `
+  -ProjectId motionexpaiweb -Region us-central1 `
+  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' `
+  -EnableGraphAtlas `
+  -GraphProjectionDirectory 'artifacts\kg\v1.2-kg1-a' `
+  -PlanOnly
 ```
 
-The current `motionexpaiweb` environment is already provisioned and verified. Keep the
-provisioning command plan-only for audit; do not rerun provisioning in this existing environment.
-Apply only deployment from a clean tracked worktree:
+The current `motionexpaiweb` environment is already provisioned. Keep provisioning plan-only for
+audit; do not rerun it in this existing environment. These commands and local tests do not prove
+that graph objects were uploaded, the database projection was activated, a candidate was smoked,
+or stable traffic was changed. A future Apply requires separate authorization and must run from a
+completely clean implementation worktree. `-SourceRoot` is not wholly read-only during Apply:
+bundle construction regenerates ignored `assets/posters/derived/` and writes the selected bundle
+directory below ignored `artifacts/rag-demo/` (by default
+`artifacts/rag-demo/v1.2-demo-deploy/`). Governed release inputs, user-owned PDFs, and `tmp/` data
+are not modified. PlanOnly reports these exact local mutation roots and performs no mutation:
 
 ```powershell
 pwsh scripts/gcp/deploy-demo.ps1 `
   -ProjectId motionexpaiweb -Region us-central1 `
-  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' -Apply
+  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' `
+  -EnableGraphAtlas `
+  -GraphProjectionDirectory 'artifacts\kg\v1.2-kg1-a' `
+  -Apply
 ```
+
+Do not run that Apply command without separate rollout approval and a preloaded operator access
+code. The evidence ladder, failure receipts, prior-revision rollback, and graph-flag-off procedure
+are in [`docs/runbooks/graph-atlas-rollout.md`](docs/runbooks/graph-atlas-rollout.md).
 
 The deployment preserves the existing database secret, demo access-code secret, and their active
 versions. It neither generates nor replaces secret values, and no secret is hardcoded in this
 runbook. For a separately authorized fresh environment, the provisioning script is create-if-absent
 and fails on incompatible drift; it is not part of this existing-environment deployment procedure.
-Deployment rebuilds and verifies the bundle, hashes the exact poster allowlist, and uploads the
+Deployment first smokes the captured stable application, then rebuilds and verifies the bundle,
+hashes the exact poster allowlist, and uploads the
 upgraded manifest/bundle create-only beneath the new immutable `rag/v1.2-demo-mvp1/` prefix. It
 never overwrites the older `rag/v1.2-demo/` objects. It submits a commit-addressed image context extracted solely from
 `git archive HEAD` into a validated temporary directory. Untracked and ignored workspace files
@@ -144,7 +171,12 @@ facet reconciliation through the ingestion path, and requires the active-release
 fully streamed and checked against their canonical DB key, SHA-256, byte length, and MIME type,
 while all 113 unavailable rows must have no canonical object. The verifier uses at most 16 workers,
 closes every stream, and emits one redacted JSON report. Service deployment is blocked unless both
-Jobs succeed. Neither script deletes resources, weakens bucket IAM, or makes GCS public.
+Jobs succeed. Graph-enabled rollout additionally publishes `entities -> aliases -> edges ->
+manifest` create-only, activates the fixed projection through the existing ingestion Job with zero
+retries, proves exact counts from that execution's Cloud Logging summary, deploys a tagged
+zero-traffic candidate, and runs the full authenticated smoke before etag-CAS promotion. Stable
+smoke precedes a separate owned-tag cleanup. Neither script deletes resources, weakens bucket IAM,
+or makes GCS public.
 
 The exact resources are:
 
@@ -183,23 +215,34 @@ fail-closed smoke against the deployment result URL:
 if ([string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)) {
   throw 'operator must preload RAG_DEMO_ACCESS_KEY'
 }
+$env:RAG_EXPECTED_PRIVATE_BUCKET = 'motionexpaiweb-880586285913-hk-movie-rag-release'
 uv run python scripts/gcp/live-smoke.py `
   --base-url 'https://SERVICE-URL.run.app' `
   --expected-revision 'hk-movie-rag-demo-00000-xxx' `
   --expected-image-digest 'sha256:DEPLOYMENT-RESULT-DIGEST' `
+  --expected-graph-mode enabled `
+  --expected-graph-projection-sha256 39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b `
+  --expected-graph-asset-sha256 6b366a8557116695ac8cfcccc998f36ffc8cef6135e12100db45fdb26f98f051 `
   --access-code-env RAG_DEMO_ACCESS_KEY `
   --output 'artifacts/rag-demo/live-smoke.json'
-Remove-Item Env:RAG_DEMO_ACCESS_KEY
+Remove-Item Env:RAG_DEMO_ACCESS_KEY, Env:RAG_EXPECTED_PRIVATE_BUCKET
 ```
 
-Take both expected identity values from the same redacted deployment-result JSON. The smoke checks
+Use the exact observed service/revision identity; never construct a candidate-tag hostname. The
+deployment script discovers it from Cloud Run state. For a new graph-disabled candidate, use
+`--expected-graph-mode disabled` and omit both graph digests; `legacy` is reserved for the captured
+pre-Graph-Atlas revision oracle. The smoke checks
 the protected config before and after the query suite, so a stable URL serving another revision or
 image fails acceptance. The smoke reports redacted JSON and retains public-health, authentication,
 active counts/models,
 metadata, both page-cited PDFs, known poster bytes, logout, and post-logout rejection checks. It
 also requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
 prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
-behavior. The URL is deliverable only after this smoke and both deployment Jobs pass.
+behavior. Enabled mode additionally proves governed `醉拳`/`袁和平` search and detail, a selectable
+three-edge traversal with fourth expansion rejected, exact two-edge shortest paths, deterministic
+recommendations, the two exact `白发魔女传` collision candidates, ordered graph explanation
+citations, private/absent poster behavior, and authentication-first rejection. The URL is
+deliverable only after candidate and stable smokes plus both deployment Jobs pass.
 
 This remains a demo-to-MVP acceptance slice, not production readiness: access is a shared demo
 code, tab history is bounded and non-durable, there is no per-user authorization, public poster

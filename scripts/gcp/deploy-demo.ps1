@@ -15,6 +15,12 @@ param(
     [Parameter()]
     [string]$BundleDirectory = '',
 
+    [Parameter()]
+    [switch]$EnableGraphAtlas,
+
+    [Parameter()]
+    [System.IO.DirectoryInfo]$GraphProjectionDirectory,
+
     [Parameter(DontShow = $true)]
     [ValidateRange(0, 60000)]
     [int]$TestJobPollMilliseconds = 0,
@@ -54,9 +60,83 @@ $bundlePrefix = 'rag/v1.2-demo-mvp1/'
 $manifestObject = "${bundlePrefix}rag_release_manifest.json"
 $bundleObject = "${bundlePrefix}rag_bundle.jsonl"
 $posterPrefix = 'assets/posters/derived/'
+$graphProjectionId = 'v1.2-kg1'
+$graphPrefix = 'graph/v1.2-kg1/'
+$graphCandidateTag = 'graph-atlas-candidate'
+$packagedGraphProjectionSha256 = '39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b'
+$packagedGraphAssetSha256 = '6b366a8557116695ac8cfcccc998f36ffc8cef6135e12100db45fdb26f98f051'
+$script:ChildSecretVariables = @(
+    'RAG_DEMO_ACCESS_KEY',
+    'DB_PASSWORD',
+    'DATABASE_URL',
+    'DB_URL',
+    'RAG_DATABASE_URL',
+    'HK_MOVIE_RAG_DATABASE_URL',
+    'HK_MOVIE_RAG_TEST_DATABASE_URL',
+    'PGPASSWORD',
+    'GOOGLE_API_KEY',
+    'RAG_EXPECTED_PRIVATE_BUCKET'
+)
+$script:LocalOnlyCredentialVariables = @('GOOGLE_APPLICATION_CREDENTIALS')
+
+if ($EnableGraphAtlas -and $null -eq $GraphProjectionDirectory) {
+    throw 'GraphProjectionDirectory is required when Graph Atlas is enabled'
+}
+if (-not $EnableGraphAtlas -and $null -ne $GraphProjectionDirectory) {
+    throw 'GraphProjectionDirectory is forbidden when Graph Atlas is disabled'
+}
 
 function New-DeployPlan {
     param([string]$Mode)
+    $steps = if ($EnableGraphAtlas) {
+        @(
+            'verify_graph_projection',
+            'verify_source_release',
+            'build_and_verify_bundle',
+            'validate_exact_poster_allowlist',
+            'smoke_prior_stable_before_mutation',
+            'upload_private_release',
+            'upload_graph_entities',
+            'upload_graph_aliases',
+            'upload_graph_edges',
+            'upload_graph_manifest_last',
+            'build_image',
+            'deploy_ingest_job',
+            'execute_and_wait_ingest_job',
+            'require_zero_embedded_and_4664_skipped',
+            'activate_graph_with_existing_ingest_job',
+            'require_exact_graph_runtime_summary',
+            'deploy_poster_verify_job',
+            'execute_and_wait_poster_verify_job',
+            'deploy_tagged_no_traffic_candidate',
+            'smoke_candidate_before_promotion',
+            'promote_with_etag_cas',
+            'smoke_stable_service',
+            'remove_owned_candidate_tag_with_etag_cas',
+            'emit_redacted_result'
+        )
+    }
+    else {
+        @(
+            'verify_source_release',
+            'build_and_verify_bundle',
+            'validate_exact_poster_allowlist',
+            'smoke_prior_stable_before_mutation',
+            'upload_private_release',
+            'build_image',
+            'deploy_ingest_job',
+            'execute_and_wait_ingest_job',
+            'require_zero_embedded_and_4664_skipped',
+            'deploy_poster_verify_job',
+            'execute_and_wait_poster_verify_job',
+            'deploy_tagged_no_traffic_candidate',
+            'smoke_candidate_before_promotion',
+            'promote_with_etag_cas',
+            'smoke_stable_service',
+            'remove_owned_candidate_tag_with_etag_cas',
+            'emit_redacted_result'
+        )
+    }
     [ordered]@{
         schema_version = 'rag-demo-deploy/v1'
         mode = $Mode
@@ -84,26 +164,63 @@ function New-DeployPlan {
             destination_prefix = $bundlePrefix
             immutable_create_only = $true
         }
+        source_workspace_mutations = [ordered]@{
+            ignored_generated_roots = @('artifacts/', 'assets/posters/')
+            default_bundle_directory = 'artifacts/rag-demo/v1.2-demo-deploy/'
+            derived_poster_directory = 'assets/posters/derived/'
+            governed_source_inputs_mutated = $false
+        }
         image_template = "$Region-docker.pkg.dev/$ProjectId/$repository/demo:<git-sha-12>"
         cloud_run_job = $job
         poster_verify_job = $posterVerifyJob
         cloud_run_service = $service
         service_iam = 'invoker_iam_check_disabled_with_app_access_gate'
         gcs_publication = $false
-        steps = @(
-            'verify_source_release',
-            'build_and_verify_bundle',
-            'validate_exact_poster_allowlist',
-            'upload_private_release',
-            'build_image',
-            'deploy_ingest_job',
-            'execute_and_wait_ingest_job',
-            'require_zero_embedded_and_4664_skipped',
-            'deploy_poster_verify_job',
-            'execute_and_wait_poster_verify_job',
-            'deploy_access_gated_service',
-            'emit_redacted_result'
-        )
+        graph_atlas = [ordered]@{
+            enabled = [bool]$EnableGraphAtlas
+            projection_id = if ($EnableGraphAtlas) { $graphProjectionId } else { $null }
+            destination_prefix = if ($EnableGraphAtlas) { $graphPrefix } else { $null }
+            candidate_tag = $graphCandidateTag
+            publication = if ($EnableGraphAtlas) {
+                [ordered]@{
+                    ordered_objects = @(
+                        'kg_entities.jsonl',
+                        'kg_aliases.jsonl',
+                        'kg_edges.jsonl',
+                        'kg_projection_manifest.json'
+                    )
+                    create_only = $true
+                    manifest_last = $true
+                    remote_byte_proof = 'provider_md5_plus_sha256_metadata'
+                    cache_control = 'private,no-store'
+                }
+            }
+            else { $null }
+            activation_job = if ($EnableGraphAtlas) {
+                [ordered]@{
+                    name = $job
+                    max_retries = 0
+                    args = @(
+                        'ingest-kg-projection',
+                        "gs://$bucket/${graphPrefix}kg_projection_manifest.json",
+                        '--require-projection-id',
+                        $graphProjectionId,
+                        '--require-projection-sha256',
+                        '<packaged-projection-digest>'
+                    )
+                    runtime_summary_source = 'cloud_logging_exact_execution'
+                }
+            }
+            else { $null }
+            service_binding = [ordered]@{
+                RAG_GRAPH_ENABLED = if ($EnableGraphAtlas) { 'true' } else { 'false' }
+                RAG_GRAPH_PROJECTION_SHA256 = if ($EnableGraphAtlas) {
+                    '<packaged-projection-digest>'
+                }
+                else { $null }
+            }
+        }
+        steps = $steps
     }
 }
 
@@ -113,6 +230,56 @@ if ($PlanOnly) {
     }
     New-DeployPlan -Mode 'plan' | ConvertTo-Json -Depth 8 -Compress
     exit 0
+}
+
+$script:DeploymentStage = 'apply_initialization'
+$script:ReceiptPriorRevision = $null
+$script:ReceiptCandidateRevision = $null
+$script:ReceiptGraphExecution = $null
+$script:ReceiptRollbackStatus = 'not_used'
+$script:ReceiptPriorSmokePassed = $false
+$script:ReceiptCandidateSmokePassed = $false
+$script:ReceiptPromotionCompleted = $false
+$script:ReceiptStableSmokePassed = $false
+$script:ReceiptTagCleanupCompleted = $false
+trap {
+    if (-not $Apply) {
+        [Console]::Error.WriteLine([string]$_.Exception.Message)
+        exit 1
+    }
+    $operatorAccessCode = $null
+    $safeRevisionPattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
+    $safeExecutionPattern = '^' + [regex]::Escape($job) + '-[a-z0-9]{5}$'
+    $priorReceipt = if (
+        $script:ReceiptPriorRevision -is [string] -and
+        $script:ReceiptPriorRevision -cmatch $safeRevisionPattern
+    ) { $script:ReceiptPriorRevision } else { $null }
+    $candidateReceipt = if (
+        $script:ReceiptCandidateRevision -is [string] -and
+        $script:ReceiptCandidateRevision -cmatch $safeRevisionPattern
+    ) { $script:ReceiptCandidateRevision } else { $null }
+    $executionReceipt = if (
+        $script:ReceiptGraphExecution -is [string] -and
+        $script:ReceiptGraphExecution -cmatch $safeExecutionPattern
+    ) { $script:ReceiptGraphExecution } else { $null }
+    [ordered]@{
+        schema_version = 'rag-demo-deployment-result/v2'
+        status = 'failed'
+        stage = $script:DeploymentStage
+        error_code = "deployment_$($script:DeploymentStage)_failed"
+        release_id = $releaseId
+        graph_atlas_enabled = [bool]$EnableGraphAtlas
+        prior_revision = $priorReceipt
+        candidate_revision = $candidateReceipt
+        graph_execution = $executionReceipt
+        prior_smoke_passed = [bool]$script:ReceiptPriorSmokePassed
+        candidate_smoke_passed = [bool]$script:ReceiptCandidateSmokePassed
+        promotion_completed = [bool]$script:ReceiptPromotionCompleted
+        stable_smoke_passed = [bool]$script:ReceiptStableSmokePassed
+        tag_cleanup_completed = [bool]$script:ReceiptTagCleanupCompleted
+        rollback_status = $script:ReceiptRollbackStatus
+    } | ConvertTo-Json -Depth 4 -Compress
+    exit 1
 }
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
@@ -136,6 +303,7 @@ $gcloudCommand = Get-Command gcloud -ErrorAction Stop
 $script:Gcloud = $gcloudCommand.Source
 $jobPollMilliseconds = 15000
 $jobDeadlineSeconds = 86400
+$graphLogDeadlineSeconds = 300
 $cloudRunV2PollMilliseconds = 1000
 $cloudRunV2DeadlineSeconds = 600
 if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
@@ -150,6 +318,7 @@ if ($TestJobPollMilliseconds -ne 0 -or $TestJobDeadlineSeconds -ne 0) {
     }
     $jobPollMilliseconds = $TestJobPollMilliseconds
     $jobDeadlineSeconds = $TestJobDeadlineSeconds
+    $graphLogDeadlineSeconds = $TestJobDeadlineSeconds
     $cloudRunV2PollMilliseconds = $TestJobPollMilliseconds
     $cloudRunV2DeadlineSeconds = $TestJobDeadlineSeconds
 }
@@ -192,7 +361,7 @@ function New-GcloudStartInfo {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     foreach ($ambientGoogleVariable in @(
-        'GOOGLE_API_KEY', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_PROJECT'
+        $script:ChildSecretVariables + @('GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_PROJECT')
     )) {
         $null = $startInfo.Environment.Remove($ambientGoogleVariable)
     }
@@ -434,7 +603,8 @@ function New-LocalStartInfo {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [hashtable]$Environment = @{}
     )
     $command = Get-Command $Executable -ErrorAction Stop
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -452,6 +622,21 @@ function New-LocalStartInfo {
     foreach ($argument in $Arguments) {
         $startInfo.ArgumentList.Add($argument)
     }
+    foreach ($secretVariable in @(
+        $script:ChildSecretVariables + $script:LocalOnlyCredentialVariables
+    )) {
+        $null = $startInfo.Environment.Remove($secretVariable)
+    }
+    foreach ($entry in $Environment.GetEnumerator()) {
+        if (
+            $entry.Key -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($entry.Key) -or
+            $entry.Value -isnot [string]
+        ) {
+            throw 'local child environment override is invalid'
+        }
+        $startInfo.Environment[$entry.Key] = $entry.Value
+    }
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.RedirectStandardOutput = $true
@@ -465,13 +650,15 @@ function Invoke-Local {
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [hashtable]$Environment = @{},
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1800
     )
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = New-LocalStartInfo `
         -Executable $Executable `
         -Arguments $Arguments `
-        -WorkingDirectory $WorkingDirectory
+        -WorkingDirectory $WorkingDirectory `
+        -Environment $Environment
     try {
         if (-not $process.Start()) {
             throw "$Executable process did not start"
@@ -770,54 +957,153 @@ function Invoke-CloudRunV2Request {
     }
 }
 
+function Assert-CloudRunHttpsOrigin {
+    param(
+        [Parameter(Mandatory = $true)][object]$Value,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    $parsed = $null
+    if (
+        $Value -isnot [string] -or
+        -not [System.Uri]::TryCreate($Value, [System.UriKind]::Absolute, [ref]$parsed) -or
+        $parsed.Scheme -cne [System.Uri]::UriSchemeHttps -or
+        $parsed.HostNameType -ne [System.UriHostNameType]::Dns -or
+        -not $parsed.DnsSafeHost.EndsWith('.run.app', [System.StringComparison]::Ordinal) -or
+        -not $parsed.IsDefaultPort -or
+        -not [string]::IsNullOrEmpty($parsed.UserInfo) -or
+        -not [string]::IsNullOrEmpty($parsed.Query) -or
+        -not [string]::IsNullOrEmpty($parsed.Fragment) -or
+        $parsed.AbsolutePath -cne '/'
+    ) {
+        throw "$Context is not an exact Cloud Run HTTPS origin"
+    }
+    return [string]$Value
+}
+
+function Assert-CloudRunCandidateTagOrigin {
+    param(
+        [Parameter(Mandatory = $true)][object]$Value,
+        [Parameter(Mandatory = $true)][string]$StableUrl,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    $candidateUrl = Assert-CloudRunHttpsOrigin -Value $Value -Context $Context
+    $candidate = [System.Uri]::new($candidateUrl)
+    $stable = [System.Uri]::new(
+        (Assert-CloudRunHttpsOrigin -Value $StableUrl -Context "$Context stable origin")
+    )
+    $expectedHost = "$graphCandidateTag---$($stable.DnsSafeHost)"
+    if (-not [string]::Equals(
+        $candidate.DnsSafeHost,
+        $expectedHost,
+        [System.StringComparison]::Ordinal
+    )) {
+        throw "$Context is not the exact discovered owned tag origin"
+    }
+    return $candidateUrl
+}
+
 function Assert-CloudRunV2Traffic {
     param(
         [AllowNull()][object]$Traffic,
-        [Parameter(Mandatory = $true)][string]$ExpectedRevision,
-        [AllowEmptyString()][string]$ExpectedUrl = '',
+        [Parameter(Mandatory = $true)][string]$ExpectedStableRevision,
+        [AllowEmptyString()][string]$ExpectedCandidateRevision = '',
+        [AllowEmptyString()][string]$ExpectedStableUrl = '',
+        [AllowEmptyString()][string]$ExpectedCandidateUrl = '',
+        [switch]$RequireCandidateTag,
+        [switch]$Observed,
         [Parameter(Mandatory = $true)][string]$Context
     )
-    if ($Traffic -isnot [System.Array] -or $Traffic.Count -ne 1) {
-        throw "$Context is not one exact JSON traffic array"
+    $expectedCount = if ($RequireCandidateTag) { 2 } else { 1 }
+    if ($Traffic -isnot [System.Array] -or $Traffic.Count -ne $expectedCount) {
+        throw "$Context is not the exact owned traffic array"
     }
-    $entry = $Traffic[0]
-    if (
-        $entry -isnot [pscustomobject] -or
-        -not (Test-ExactString `
-            -Actual (Get-ObjectProperty -Object $entry -Name 'type') `
-            -Expected 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION') -or
-        -not (Test-ExactString `
-            -Actual (Get-ObjectProperty -Object $entry -Name 'revision') `
-            -Expected $ExpectedRevision) -or
-        (Get-ObjectProperty -Object $entry -Name 'percent') -isnot [long] -or
-        (Get-ObjectProperty -Object $entry -Name 'percent') -ne 100
-    ) {
-        throw "$Context is not one exact pinned numeric 100-percent revision"
+    $stableCount = 0
+    $candidateCount = 0
+    $candidateUrl = ''
+    foreach ($entry in $Traffic) {
+        if (
+            $entry -isnot [pscustomobject] -or
+            -not (Test-ExactString `
+                -Actual (Get-ObjectProperty -Object $entry -Name 'type') `
+                -Expected 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION')
+        ) {
+            throw "$Context contains a floating or malformed traffic target"
+        }
+        $revision = Get-ObjectProperty -Object $entry -Name 'revision'
+        $tag = Get-ObjectProperty -Object $entry -Name 'tag'
+        $hasPercent = Test-ObjectProperty -Object $entry -Name 'percent'
+        $percent = Get-ObjectProperty -Object $entry -Name 'percent'
+        $uri = Get-ObjectProperty -Object $entry -Name 'uri'
+        if ($null -eq $tag) {
+            if (
+                -not (Test-ExactString -Actual $revision -Expected $ExpectedStableRevision) -or
+                -not $hasPercent -or
+                $percent -isnot [long] -or
+                $percent -ne 100
+            ) {
+                throw "$Context stable target is not the exact pinned 100-percent revision"
+            }
+            $stableCount += 1
+            if ($Observed) {
+                $observedStableUrl = Assert-CloudRunHttpsOrigin `
+                    -Value $uri `
+                    -Context "$Context stable URL"
+                if (-not (Test-ExactString `
+                    -Actual $observedStableUrl `
+                    -Expected $ExpectedStableUrl)) {
+                    throw "$Context stable URL changed"
+                }
+            }
+            elseif ($null -ne $uri -and -not [string]::IsNullOrEmpty([string]$uri)) {
+                throw "$Context desired stable target unexpectedly contains a URL"
+            }
+            continue
+        }
+        if (
+            -not $RequireCandidateTag -or
+            -not (Test-ExactString -Actual $tag -Expected $graphCandidateTag) -or
+            [string]::IsNullOrEmpty($ExpectedCandidateRevision) -or
+            -not (Test-ExactString -Actual $revision -Expected $ExpectedCandidateRevision) -or
+            ($hasPercent -and ($percent -isnot [long] -or $percent -ne 0))
+        ) {
+            throw "$Context contains an unowned, duplicate, or malformed traffic tag"
+        }
+        $candidateCount += 1
+        if ($Observed) {
+            $candidateUrl = Assert-CloudRunCandidateTagOrigin `
+                -Value $uri `
+                -StableUrl $ExpectedStableUrl `
+                -Context "$Context candidate URL"
+            if (
+                -not [string]::IsNullOrEmpty($ExpectedCandidateUrl) -and
+                -not (Test-ExactString -Actual $candidateUrl -Expected $ExpectedCandidateUrl)
+            ) {
+                throw "$Context candidate tag URL changed"
+            }
+            if (Test-ExactString -Actual $candidateUrl -Expected $ExpectedStableUrl) {
+                throw "$Context candidate tag URL aliases the stable origin"
+            }
+        }
+        elseif ($null -ne $uri -and -not [string]::IsNullOrEmpty([string]$uri)) {
+            throw "$Context desired candidate target unexpectedly contains a URL"
+        }
     }
-    if (
-        (Test-ObjectProperty -Object $entry -Name 'tag') -and
-        $null -ne (Get-ObjectProperty -Object $entry -Name 'tag')
-    ) {
-        throw "$Context contains a traffic tag"
+    if ($stableCount -ne 1 -or $candidateCount -ne $(if ($RequireCandidateTag) { 1 } else { 0 })) {
+        throw "$Context does not contain exactly one stable target and the expected owned tag"
     }
-    if (
-        -not [string]::IsNullOrEmpty($ExpectedUrl) -and
-        (Test-ObjectProperty -Object $entry -Name 'uri') -and
-        -not (Test-ExactString `
-            -Actual (Get-ObjectProperty -Object $entry -Name 'uri') `
-            -Expected $ExpectedUrl)
-    ) {
-        throw "$Context does not match the exact stable service URL"
-    }
+    return $candidateUrl
 }
 
 function Assert-CloudRunV2ServiceState {
     param(
         [Parameter(Mandatory = $true)][pscustomobject]$Description,
-        [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedStableRevision,
+        [AllowEmptyString()][string]$ExpectedCandidateRevision = '',
         [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
         [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
         [Parameter(Mandatory = $true)][string]$ExpectedUrl,
+        [AllowEmptyString()][string]$ExpectedCandidateUrl = '',
+        [switch]$RequireCandidateTag,
         [AllowEmptyString()][string]$ExpectedEtag = ''
     )
     $serviceName = "projects/$ProjectId/locations/$Region/services/$service"
@@ -881,27 +1167,39 @@ function Assert-CloudRunV2ServiceState {
     ) {
         throw 'Cloud Run v2 service terminal condition did not succeed'
     }
-    Assert-CloudRunV2Traffic `
+    $null = Assert-CloudRunV2Traffic `
         -Traffic (Get-ObjectProperty -Object $Description -Name 'traffic') `
-        -ExpectedRevision $ExpectedTrafficRevision `
+        -ExpectedStableRevision $ExpectedStableRevision `
+        -ExpectedCandidateRevision $ExpectedCandidateRevision `
+        -ExpectedStableUrl $ExpectedUrl `
+        -ExpectedCandidateUrl $ExpectedCandidateUrl `
+        -RequireCandidateTag:$RequireCandidateTag `
         -Context 'Cloud Run v2 desired traffic'
-    Assert-CloudRunV2Traffic `
+    $candidateUrl = Assert-CloudRunV2Traffic `
         -Traffic (Get-ObjectProperty -Object $Description -Name 'trafficStatuses') `
-        -ExpectedRevision $ExpectedTrafficRevision `
-        -ExpectedUrl $ExpectedUrl `
+        -ExpectedStableRevision $ExpectedStableRevision `
+        -ExpectedCandidateRevision $ExpectedCandidateRevision `
+        -ExpectedStableUrl $ExpectedUrl `
+        -ExpectedCandidateUrl $ExpectedCandidateUrl `
+        -RequireCandidateTag:$RequireCandidateTag `
+        -Observed `
         -Context 'Cloud Run v2 observed traffic'
     return [pscustomobject]@{
         Etag = [string]$etag
         Generation = [string]$generation
+        CandidateUrl = if ($RequireCandidateTag) { [string]$candidateUrl } else { $null }
     }
 }
 
 function Get-CloudRunV2ServiceState {
     param(
-        [Parameter(Mandatory = $true)][string]$ExpectedTrafficRevision,
+        [Parameter(Mandatory = $true)][string]$ExpectedStableRevision,
+        [AllowEmptyString()][string]$ExpectedCandidateRevision = '',
         [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
         [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
         [Parameter(Mandatory = $true)][string]$ExpectedUrl,
+        [AllowEmptyString()][string]$ExpectedCandidateUrl = '',
+        [switch]$RequireCandidateTag,
         [AllowEmptyString()][string]$ExpectedEtag = ''
     )
     $description = Invoke-CloudRunV2Request `
@@ -909,10 +1207,13 @@ function Get-CloudRunV2ServiceState {
         -PathAndQuery "/v2/projects/$ProjectId/locations/$Region/services/$service"
     return Assert-CloudRunV2ServiceState `
         -Description $description `
-        -ExpectedTrafficRevision $ExpectedTrafficRevision `
+        -ExpectedStableRevision $ExpectedStableRevision `
+        -ExpectedCandidateRevision $ExpectedCandidateRevision `
         -ExpectedLatestCreatedRevision $ExpectedLatestCreatedRevision `
         -ExpectedLatestReadyRevisions $ExpectedLatestReadyRevisions `
         -ExpectedUrl $ExpectedUrl `
+        -ExpectedCandidateUrl $ExpectedCandidateUrl `
+        -RequireCandidateTag:$RequireCandidateTag `
         -ExpectedEtag $ExpectedEtag
 }
 
@@ -975,29 +1276,47 @@ function Wait-CloudRunV2Operation {
 function Invoke-CloudRunV2TrafficCas {
     param(
         [Parameter(Mandatory = $true)][string]$ExpectedEtag,
-        [Parameter(Mandatory = $true)][string]$TargetRevision,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('promote', 'cleanup', 'rollback', 'rollback_cleanup')]
+        [string]$Transition,
+        [Parameter(Mandatory = $true)][string]$StableRevision,
+        [Parameter(Mandatory = $true)][string]$CandidateRevision,
+        [switch]$PreserveCandidateTag,
         [Parameter(Mandatory = $true)][string]$ExpectedLatestCreatedRevision,
         [Parameter(Mandatory = $true)][string[]]$ExpectedLatestReadyRevisions,
-        [Parameter(Mandatory = $true)][string]$ExpectedUrl
+        [Parameter(Mandatory = $true)][string]$ExpectedUrl,
+        [AllowEmptyString()][string]$ExpectedCandidateUrl = ''
     )
     $revisionPattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
     if (
         [string]::IsNullOrWhiteSpace($ExpectedEtag) -or
-        $TargetRevision -cnotmatch $revisionPattern
+        $StableRevision -cnotmatch $revisionPattern -or
+        $CandidateRevision -cnotmatch $revisionPattern -or
+        ($PreserveCandidateTag -and [string]::IsNullOrEmpty($ExpectedCandidateUrl)) -or
+        ($Transition -in @('promote', 'rollback') -and -not $PreserveCandidateTag) -or
+        ($Transition -in @('cleanup', 'rollback_cleanup') -and $PreserveCandidateTag)
     ) {
         throw 'Cloud Run v2 traffic CAS input is outside the exact service scope'
     }
     $serviceName = "projects/$ProjectId/locations/$Region/services/$service"
+    $traffic = [System.Collections.Generic.List[object]]::new()
+    $traffic.Add([ordered]@{
+        type = 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION'
+        revision = $StableRevision
+        percent = 100
+    })
+    if ($PreserveCandidateTag) {
+        $traffic.Add([ordered]@{
+            type = 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION'
+            revision = $CandidateRevision
+            percent = 0
+            tag = $graphCandidateTag
+        })
+    }
     $body = [ordered]@{
         name = $serviceName
         etag = $ExpectedEtag
-        traffic = @(
-            [ordered]@{
-                type = 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION'
-                revision = $TargetRevision
-                percent = 100
-            }
-        )
+        traffic = @($traffic)
     }
     $operation = Invoke-CloudRunV2Request `
         -Method 'PATCH' `
@@ -1009,10 +1328,13 @@ function Invoke-CloudRunV2TrafficCas {
     $response = Wait-CloudRunV2Operation -InitialOperation $operation
     return Assert-CloudRunV2ServiceState `
         -Description $response `
-        -ExpectedTrafficRevision $TargetRevision `
+        -ExpectedStableRevision $StableRevision `
+        -ExpectedCandidateRevision $CandidateRevision `
         -ExpectedLatestCreatedRevision $ExpectedLatestCreatedRevision `
         -ExpectedLatestReadyRevisions $ExpectedLatestReadyRevisions `
-        -ExpectedUrl $ExpectedUrl
+        -ExpectedUrl $ExpectedUrl `
+        -ExpectedCandidateUrl $ExpectedCandidateUrl `
+        -RequireCandidateTag:$PreserveCandidateTag
 }
 
 function Get-EnabledSecretVersion {
@@ -1162,41 +1484,103 @@ function Get-ServiceRevisionName {
     return $revision
 }
 
-function Get-ExactPinnedTrafficRevision {
-    param([Parameter(Mandatory = $true)][pscustomobject]$Status)
+function Get-ExactPinnedTrafficState {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Status,
+        [AllowEmptyString()][string]$ExpectedCandidateRevision = '',
+        [switch]$RequireCandidateTag,
+        [switch]$AllowCandidateTag
+    )
     $traffic = Get-ObjectProperty -Object $Status -Name 'traffic'
     if ($traffic -isnot [System.Array]) {
         throw 'Cloud Run service traffic is not an exact JSON array'
     }
-    if ($traffic.Count -ne 1 -or $traffic[0] -isnot [pscustomobject]) {
-        throw 'Cloud Run service traffic is not one exact pinned revision'
-    }
-    $entry = $traffic[0]
-    $revision = Get-ObjectProperty -Object $entry -Name 'revisionName'
-    $percent = Get-ObjectProperty -Object $entry -Name 'percent'
-    $tag = Get-ObjectProperty -Object $entry -Name 'tag'
+    $candidateAllowed = $RequireCandidateTag -or $AllowCandidateTag
     if (
-        $revision -isnot [string] -or
-        $percent -isnot [long] -or
-        $percent -ne 100 -or
-        $null -ne $tag
+        $traffic.Count -lt 1 -or
+        $traffic.Count -gt $(if ($candidateAllowed) { 2 } else { 1 })
     ) {
-        throw 'Cloud Run service traffic is not one exact untagged numeric 100-percent revision'
+        throw 'Cloud Run service traffic is not the exact stable and owned-tag state'
     }
-    if (Test-ObjectProperty -Object $entry -Name 'latestRevision') {
-        $latestRevision = Get-ObjectProperty -Object $entry -Name 'latestRevision'
-        if (
-            $null -ne $latestRevision -and
-            ($latestRevision -isnot [bool] -or $latestRevision)
-        ) {
-            throw 'Cloud Run service traffic uses a floating or malformed latest revision target'
+    $revisionPattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
+    $stableRevision = ''
+    $candidateRevision = ''
+    $candidateUrl = ''
+    foreach ($entry in $traffic) {
+        if ($entry -isnot [pscustomobject]) {
+            throw 'Cloud Run service traffic contains a non-object target'
         }
+        $revision = Get-ObjectProperty -Object $entry -Name 'revisionName'
+        $hasPercent = Test-ObjectProperty -Object $entry -Name 'percent'
+        $percent = Get-ObjectProperty -Object $entry -Name 'percent'
+        $tag = Get-ObjectProperty -Object $entry -Name 'tag'
+        if (
+            $revision -isnot [string] -or
+            $revision -cnotmatch $revisionPattern -or
+            ($null -ne $tag -and $hasPercent -and $percent -isnot [long])
+        ) {
+            throw 'Cloud Run service traffic uses a malformed revision target'
+        }
+        if (Test-ObjectProperty -Object $entry -Name 'configurationName') {
+            $configurationName = Get-ObjectProperty -Object $entry -Name 'configurationName'
+            if ($null -ne $configurationName) {
+                throw 'Cloud Run service traffic uses a floating configuration target'
+            }
+        }
+        if (Test-ObjectProperty -Object $entry -Name 'latestRevision') {
+            $latestRevision = Get-ObjectProperty -Object $entry -Name 'latestRevision'
+            if (
+                $null -ne $latestRevision -and
+                ($latestRevision -isnot [bool] -or $latestRevision)
+            ) {
+                throw 'Cloud Run service traffic uses a floating or malformed latest revision target'
+            }
+        }
+        if ($null -eq $tag) {
+            $stableTargetUrl = Get-ObjectProperty -Object $entry -Name 'url'
+            if (
+                -not $hasPercent -or
+                $percent -isnot [long] -or
+                $percent -ne 100 -or
+                -not [string]::IsNullOrEmpty($stableRevision) -or
+                ($null -ne $stableTargetUrl -and -not [string]::IsNullOrEmpty([string]$stableTargetUrl))
+            ) {
+                throw 'Cloud Run service traffic does not have one pinned 100-percent stable target'
+            }
+            $stableRevision = $revision
+            continue
+        }
+        if (
+            -not $candidateAllowed -or
+            -not (Test-ExactString -Actual $tag -Expected $graphCandidateTag) -or
+            ($hasPercent -and ($percent -isnot [long] -or $percent -ne 0)) -or
+            -not [string]::IsNullOrEmpty($candidateRevision) -or
+            (
+                -not [string]::IsNullOrEmpty($ExpectedCandidateRevision) -and
+                -not (Test-ExactString -Actual $revision -Expected $ExpectedCandidateRevision)
+            )
+        ) {
+            throw 'Cloud Run service traffic contains an unowned or malformed candidate tag'
+        }
+        $candidateRevision = $revision
+        $stableUrl = Get-ObjectProperty -Object $Status -Name 'url'
+        $candidateUrl = Assert-CloudRunCandidateTagOrigin `
+            -Value (Get-ObjectProperty -Object $entry -Name 'url') `
+            -StableUrl $stableUrl `
+            -Context 'Cloud Run service candidate tag URL'
     }
-    $pattern = '^' + [regex]::Escape($service) + '-[0-9]{5}-[a-z0-9][a-z0-9-]*$'
-    if ($revision -cnotmatch $pattern) {
-        throw 'Cloud Run service traffic revision is outside the exact service scope'
+    if (
+        [string]::IsNullOrEmpty($stableRevision) -or
+        ($RequireCandidateTag -and [string]::IsNullOrEmpty($candidateRevision)) -or
+        (-not $candidateAllowed -and -not [string]::IsNullOrEmpty($candidateRevision))
+    ) {
+        throw 'Cloud Run service traffic does not match the exact owned candidate state'
     }
-    return $revision
+    return [pscustomobject]@{
+        StableRevision = $stableRevision
+        CandidateRevision = if ([string]::IsNullOrEmpty($candidateRevision)) { $null } else { $candidateRevision }
+        CandidateUrl = if ([string]::IsNullOrEmpty($candidateUrl)) { $null } else { $candidateUrl }
+    }
 }
 
 function Assert-AbsentOrEmptyArrayProperty {
@@ -1333,6 +1717,13 @@ function Assert-CandidateRevision {
         DB_NAME = $database
         DB_USER = $databaseUser
         INSTANCE_CONNECTION_NAME = $InstanceConnection
+        RAG_GRAPH_ENABLED = if ($EnableGraphAtlas) { 'true' } else { 'false' }
+    }
+    if ($EnableGraphAtlas) {
+        $expectedPlainEnvironment.Add(
+            'RAG_GRAPH_PROJECTION_SHA256',
+            [string]$graphProjection.ProjectionDigest
+        )
     }
     $expectedSecrets = [ordered]@{
         DB_PASSWORD = [ordered]@{ name = $dbSecret; key = $DbSecretVersion }
@@ -1407,6 +1798,284 @@ function Assert-CandidateRevision {
         ) {
             throw 'Cloud Run revision secret name or numeric version drifted'
         }
+    }
+}
+
+function Get-RevisionSmokeOracle {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][string]$Revision
+    )
+    $observation = Assert-ObservedResource `
+        -Description $Description `
+        -ExpectedName $Revision `
+        -Kind 'Cloud Run smoke oracle revision'
+    $spec = Get-ObjectProperty -Object $Description -Name 'spec'
+    $containers = Get-ObjectProperty -Object $spec -Name 'containers'
+    if (
+        $spec -isnot [pscustomobject] -or
+        $containers -isnot [System.Array] -or
+        $containers.Count -ne 1 -or
+        $containers[0] -isnot [pscustomobject]
+    ) {
+        throw 'Cloud Run smoke oracle revision does not have one exact container'
+    }
+    $container = $containers[0]
+    $image = Get-ObjectProperty -Object $container -Name 'image'
+    $expectedImagePattern = (
+        '^' + [regex]::Escape("${Region}-docker.pkg.dev/$ProjectId/$repository/demo@") +
+        '(?<digest>sha256:[0-9a-f]{64})$'
+    )
+    if (
+        $image -isnot [string] -or
+        $image -cnotmatch $expectedImagePattern
+    ) {
+        throw 'Cloud Run smoke oracle revision does not use an immutable image digest'
+    }
+    $imageDigest = [string]$Matches.digest
+
+    $environment = Get-ObjectProperty -Object $container -Name 'env'
+    if ($environment -isnot [System.Array]) {
+        throw 'Cloud Run smoke oracle revision environment is not an exact JSON array'
+    }
+    $graphEnvironment = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    $imageDigestEntry = $null
+    foreach ($entry in $environment) {
+        $name = Get-ObjectProperty -Object $entry -Name 'name'
+        if (
+            $entry -isnot [pscustomobject] -or
+            $name -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($name)
+        ) {
+            throw 'Cloud Run smoke oracle revision environment contains an invalid entry'
+        }
+        if (Test-ExactString -Actual $name -Expected 'RAG_IMAGE_DIGEST') {
+            if ($null -ne $imageDigestEntry) {
+                throw 'Cloud Run smoke oracle revision has duplicate image digest binding'
+            }
+            $imageDigestEntry = $entry
+        }
+        if ($name.StartsWith('RAG_GRAPH_', [System.StringComparison]::Ordinal)) {
+            if ($graphEnvironment.ContainsKey($name)) {
+                throw 'Cloud Run smoke oracle revision has duplicate graph binding'
+            }
+            $graphEnvironment.Add($name, $entry)
+        }
+    }
+    if ($null -eq $imageDigestEntry) {
+        throw 'Cloud Run smoke oracle revision is missing its image digest binding'
+    }
+    Assert-ExactObjectProperties `
+        -Object $imageDigestEntry `
+        -Names @('name', 'value') `
+        -Context 'Cloud Run smoke oracle image digest'
+    if (-not (Test-ExactString `
+        -Actual (Get-ObjectProperty -Object $imageDigestEntry -Name 'value') `
+        -Expected $imageDigest)) {
+        throw 'Cloud Run smoke oracle image digest binding drifted'
+    }
+    $allowedGraphNames = @('RAG_GRAPH_ENABLED', 'RAG_GRAPH_PROJECTION_SHA256')
+    foreach ($name in $graphEnvironment.Keys) {
+        if ($name -cnotin $allowedGraphNames) {
+            throw 'Cloud Run smoke oracle revision has an unsupported graph binding'
+        }
+    }
+    if (-not $graphEnvironment.ContainsKey('RAG_GRAPH_ENABLED')) {
+        if ($graphEnvironment.Count -ne 0) {
+            throw 'Cloud Run legacy smoke oracle has an incomplete graph binding'
+        }
+        return [pscustomobject]@{
+            Revision = $Revision
+            ImageDigest = $imageDigest
+            GraphMode = 'legacy'
+            ProjectionDigest = $null
+            AssetDigest = $null
+        }
+    }
+    $enabledEntry = $graphEnvironment['RAG_GRAPH_ENABLED']
+    Assert-ExactObjectProperties `
+        -Object $enabledEntry `
+        -Names @('name', 'value') `
+        -Context 'Cloud Run smoke oracle graph flag'
+    $enabledValue = Get-ObjectProperty -Object $enabledEntry -Name 'value'
+    if (Test-ExactString -Actual $enabledValue -Expected 'false') {
+        if ($graphEnvironment.Count -ne 1) {
+            throw 'Cloud Run disabled smoke oracle contains a projection digest'
+        }
+        return [pscustomobject]@{
+            Revision = $Revision
+            ImageDigest = $imageDigest
+            GraphMode = 'disabled'
+            ProjectionDigest = $null
+            AssetDigest = $null
+        }
+    }
+    if (-not (Test-ExactString -Actual $enabledValue -Expected 'true')) {
+        throw 'Cloud Run smoke oracle graph flag is not a literal lowercase Boolean'
+    }
+    if (
+        $graphEnvironment.Count -ne 2 -or
+        -not $graphEnvironment.ContainsKey('RAG_GRAPH_PROJECTION_SHA256')
+    ) {
+        throw 'Cloud Run enabled smoke oracle is missing the exact projection digest'
+    }
+    $digestEntry = $graphEnvironment['RAG_GRAPH_PROJECTION_SHA256']
+    Assert-ExactObjectProperties `
+        -Object $digestEntry `
+        -Names @('name', 'value') `
+        -Context 'Cloud Run smoke oracle projection digest'
+    if (-not (Test-ExactString `
+        -Actual (Get-ObjectProperty -Object $digestEntry -Name 'value') `
+        -Expected $packagedGraphProjectionSha256)) {
+        throw 'Cloud Run enabled smoke oracle projection digest is not packaged authority'
+    }
+    return [pscustomobject]@{
+        Revision = $Revision
+        ImageDigest = $imageDigest
+        GraphMode = 'enabled'
+        ProjectionDigest = $packagedGraphProjectionSha256
+        AssetDigest = $packagedGraphAssetSha256
+    }
+}
+
+function Invoke-DeploymentSmoke {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('prior', 'candidate', 'stable', 'rollback')]
+        [string]$Role,
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$Revision,
+        [Parameter(Mandatory = $true)][string]$ImageDigest,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('legacy', 'disabled', 'enabled')]
+        [string]$GraphMode,
+        [AllowNull()][string]$ProjectionDigest = $null,
+        [AllowNull()][string]$AssetDigest = $null
+    )
+    $arguments = @(
+        'run',
+        'python',
+        (Join-Path $repoRoot 'scripts/gcp/live-smoke.py'),
+        '--base-url', $BaseUrl,
+        '--expected-revision', $Revision,
+        '--expected-image-digest', $ImageDigest,
+        '--expected-graph-mode', $GraphMode,
+        '--access-code-env', 'RAG_DEMO_ACCESS_KEY'
+    )
+    if ($GraphMode -ceq 'enabled') {
+        if (
+            $ProjectionDigest -cnotmatch '^[0-9a-f]{64}$' -or
+            $AssetDigest -cnotmatch '^[0-9a-f]{64}$'
+        ) {
+            throw 'enabled deployment smoke requires exact graph digests'
+        }
+        $arguments += @(
+            '--expected-graph-projection-sha256', $ProjectionDigest,
+            '--expected-graph-asset-sha256', $AssetDigest
+        )
+    }
+    elseif (
+        -not [string]::IsNullOrEmpty($ProjectionDigest) -or
+        -not [string]::IsNullOrEmpty($AssetDigest)
+    ) {
+        throw 'deployment smoke forbids graph digests outside enabled mode'
+    }
+    $reportText = Invoke-Local `
+        -Executable 'uv' `
+        -Arguments $arguments `
+        -WorkingDirectory $repoRoot `
+        -Environment @{
+            RAG_DEMO_ACCESS_KEY = $operatorAccessCode
+            RAG_EXPECTED_PRIVATE_BUCKET = $bucket
+        } `
+        -TimeoutSeconds 1800
+    $report = ConvertFrom-ExactJsonObject `
+        -Text $reportText `
+        -Context "$Role deployment smoke"
+    Assert-ExactObjectProperties `
+        -Object $report `
+        -Names @('access_code', 'base_url', 'checks', 'passed', 'schema_version') `
+        -Context "$Role deployment smoke report"
+    $expectedCheckNames = @(
+        'authenticated_config',
+        'comedy_exact_three',
+        'deep_aces_go_places',
+        'deep_drunken_master',
+        'followup_inherits_comedy_and_excludes_prior',
+        'general_relevance_movie_cases',
+        'general_relevance_ood_cases',
+        'incorrect_access_code_rejected',
+        'known_unavailable_poster',
+        'known_unavailable_poster_card',
+        'login',
+        'logout',
+        'metadata_answer',
+        'out_of_domain_rejected',
+        'person_and_genre_exact_three',
+        'person_followup_excludes_prior',
+        'person_simplified_default_five',
+        'person_simplified_exact_three',
+        'person_traditional_default_five',
+        'person_traditional_exact_three',
+        'post_logout_chat_rejected',
+        'post_logout_config_rejected',
+        'poster_aces_go_places',
+        'poster_drunken_master',
+        'public_health',
+        'returned_posters',
+        's_tier_only_excludes_b_tier',
+        'tampered_session_cookie_rejected',
+        'unauthenticated_chat_rejected',
+        'unauthenticated_poster_rejected'
+    )
+    if ($GraphMode -ceq 'enabled') {
+        $expectedCheckNames += @(
+            'graph_auth_first',
+            'graph_available_poster',
+            'graph_exact_movie',
+            'graph_explanation_ordered',
+            'graph_paths',
+            'graph_person_name_only',
+            'graph_recommendations_deterministic',
+            'graph_simplified_collision',
+            'graph_three_hop_and_fourth_rejected',
+            'graph_unavailable_poster'
+        )
+    }
+    Assert-ExactObjectProperties `
+        -Object $report.checks `
+        -Names $expectedCheckNames `
+        -Context "$Role deployment smoke checks"
+    foreach ($property in @($report.checks.PSObject.Properties)) {
+        if ($property.Name -in @(
+            'general_relevance_movie_cases',
+            'general_relevance_ood_cases'
+        )) {
+            if ($property.Value -isnot [long] -or $property.Value -ne 20) {
+                throw "$Role deployment smoke did not complete the fixed golden cases"
+            }
+        }
+        elseif ($property.Value -isnot [bool] -or $property.Value -ne $true) {
+            throw "$Role deployment smoke contains an incomplete check"
+        }
+    }
+    if (
+        $report.passed -isnot [bool] -or
+        $report.passed -ne $true -or
+        $report.checks -isnot [pscustomobject] -or
+        -not (Test-ExactString -Actual $report.schema_version -Expected 'rag-demo-live-smoke/v1') -or
+        -not (Test-ExactString -Actual $report.access_code -Expected '[REDACTED]') -or
+        -not (Test-ExactString -Actual $report.base_url -Expected $BaseUrl)
+    ) {
+        throw "$Role deployment smoke did not return the exact passing report"
+    }
+    return [pscustomobject]@{
+        Role = $Role
+        Revision = $Revision
+        GraphMode = $GraphMode
+        Passed = $true
     }
 }
 
@@ -1521,6 +2190,29 @@ function Assert-NoActiveJobExecution {
     }
 }
 
+function Assert-ExistingJobIdentity {
+    param([Parameter(Mandatory = $true)][string]$JobName)
+    $description = Invoke-GcloudJson -Arguments @(
+        'run', 'jobs', 'describe', $JobName,
+        "--region=$Region",
+        "--project=$ProjectId"
+    ) -TimeoutSeconds 300
+    $metadata = Get-ObjectProperty -Object $description -Name 'metadata'
+    $labels = Get-ObjectProperty -Object $metadata -Name 'labels'
+    $namespace = Get-ObjectProperty -Object $metadata -Name 'namespace'
+    if (
+        (Test-ObjectProperty -Object $description -Name 'name') -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $description -Name 'apiVersion') -Expected 'run.googleapis.com/v1') -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $description -Name 'kind') -Expected 'Job') -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $metadata -Name 'name') -Expected $JobName) -or
+        $namespace -isnot [string] -or
+        $namespace -cnotin @($ProjectId, $projectNumber) -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $labels -Name 'cloud.googleapis.com/location') -Expected $Region)
+    ) {
+        throw 'pre-existing Cloud Run Job identity drifted from the exact deployment contract'
+    }
+}
+
 function Wait-JobExecution {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutionId,
@@ -1548,6 +2240,155 @@ function Wait-JobExecution {
             throw "Cloud Run Job execution $ExecutionId exceeded the controlled polling deadline"
         }
         Start-Sleep -Milliseconds $jobPollMilliseconds
+    }
+}
+
+function Get-GraphRuntimeSummary {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutionId,
+        [Parameter(Mandatory = $true)][string]$ProjectionDigest
+    )
+    $filter = (
+        'resource.type="cloud_run_job"' +
+        ' AND resource.labels.job_name="' + $job + '"' +
+        ' AND resource.labels.location="' + $Region + '"' +
+        ' AND resource.labels.project_id="' + $ProjectId + '"' +
+        ' AND labels."run.googleapis.com/execution_name"="' + $ExecutionId + '"' +
+        ' AND logName="projects/' + $ProjectId +
+            '/logs/run.googleapis.com%2Fstdout"' +
+        ' AND (jsonPayload.projection_id="' + $graphProjectionId + '"' +
+            ' OR textPayload=~"\\\"projection_id\\\":\\\"v1\\.2-kg1\\\"")'
+    )
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $entries = @(Invoke-GcloudArray -Arguments @(
+            'logging', 'read', $filter,
+            '--limit=2',
+            '--order=asc',
+            '--freshness=1d',
+            "--project=$ProjectId"
+        ) -TimeoutSeconds 300)
+        if ($entries.Count -gt 0) {
+            break
+        }
+        if ($stopwatch.Elapsed.TotalSeconds -ge $graphLogDeadlineSeconds) {
+            throw 'graph runtime summary was not observed for the exact execution'
+        }
+        Start-Sleep -Milliseconds $jobPollMilliseconds
+    }
+    if ($entries.Count -ne 1) {
+        throw 'graph runtime summary is missing or duplicated for the exact execution'
+    }
+    $entry = $entries[0]
+    $resource = Get-ObjectProperty -Object $entry -Name 'resource'
+    $resourceLabels = Get-ObjectProperty -Object $resource -Name 'labels'
+    $labels = Get-ObjectProperty -Object $entry -Name 'labels'
+    if (
+        $resource -isnot [pscustomobject] -or
+        $resourceLabels -isnot [pscustomobject] -or
+        $labels -isnot [pscustomobject] -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $resource -Name 'type') `
+            -Expected 'cloud_run_job') -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $resourceLabels -Name 'job_name') `
+            -Expected $job) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $resourceLabels -Name 'location') `
+            -Expected $Region) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $resourceLabels -Name 'project_id') `
+            -Expected $ProjectId) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $entry -Name 'logName') `
+            -Expected "projects/$ProjectId/logs/run.googleapis.com%2Fstdout") -or
+        -not (Test-ExactString `
+            -Actual (
+                Get-ObjectProperty `
+                    -Object $labels `
+                    -Name 'run.googleapis.com/execution_name'
+            ) `
+            -Expected $ExecutionId)
+    ) {
+        throw 'graph runtime log entry is outside the exact execution scope'
+    }
+    $hasJsonPayload = Test-ObjectProperty -Object $entry -Name 'jsonPayload'
+    $hasTextPayload = Test-ObjectProperty -Object $entry -Name 'textPayload'
+    if ($hasJsonPayload -eq $hasTextPayload) {
+        throw 'graph runtime summary log payload shape is ambiguous'
+    }
+    $summary = if ($hasJsonPayload) {
+        Get-ObjectProperty -Object $entry -Name 'jsonPayload'
+    }
+    else {
+        $textPayload = Get-ObjectProperty -Object $entry -Name 'textPayload'
+        if ($textPayload -isnot [string]) {
+            throw 'graph runtime summary text payload is invalid'
+        }
+        ConvertFrom-ExactJsonObject `
+            -Text $textPayload `
+            -Context 'graph runtime summary text payload'
+    }
+    Assert-ExactObjectProperties `
+        -Object $summary `
+        -Names @(
+            'active',
+            'alias_count',
+            'edge_count',
+            'entity_count',
+            'predicate_counts',
+            'projection_digest',
+            'projection_id',
+            'rag_release_id',
+            'run_id'
+        ) `
+        -Context 'graph runtime summary'
+    Assert-ExactObjectProperties `
+        -Object $summary.predicate_counts `
+        -Names @('ACTED_IN', 'DIRECTED_BY', 'HAS_GENRE', 'WRITTEN_BY') `
+        -Context 'graph runtime predicate counts'
+    if (
+        $summary.active -isnot [bool] -or
+        $summary.active -ne $true -or
+        $summary.alias_count -isnot [long] -or
+        $summary.alias_count -ne 14602 -or
+        $summary.edge_count -isnot [long] -or
+        $summary.edge_count -ne 32083 -or
+        $summary.entity_count -isnot [long] -or
+        $summary.entity_count -ne 10730 -or
+        $summary.predicate_counts.ACTED_IN -isnot [long] -or
+        $summary.predicate_counts.ACTED_IN -ne 13740 -or
+        $summary.predicate_counts.DIRECTED_BY -isnot [long] -or
+        $summary.predicate_counts.DIRECTED_BY -ne 5185 -or
+        $summary.predicate_counts.HAS_GENRE -isnot [long] -or
+        $summary.predicate_counts.HAS_GENRE -ne 6189 -or
+        $summary.predicate_counts.WRITTEN_BY -isnot [long] -or
+        $summary.predicate_counts.WRITTEN_BY -ne 6969 -or
+        $summary.run_id -isnot [string] -or
+        $summary.run_id -cnotmatch '^[0-9a-f]{32}$' -or
+        -not (Test-ExactString -Actual $summary.projection_id -Expected $graphProjectionId) -or
+        -not (Test-ExactString -Actual $summary.rag_release_id -Expected $releaseId) -or
+        -not (Test-ExactString `
+            -Actual $summary.projection_digest `
+            -Expected $ProjectionDigest)
+    ) {
+        throw 'graph runtime summary does not match the exact activated projection'
+    }
+    return [pscustomobject]@{
+        active = [bool]$summary.active
+        alias_count = [long]$summary.alias_count
+        edge_count = [long]$summary.edge_count
+        entity_count = [long]$summary.entity_count
+        predicate_counts = [ordered]@{
+            ACTED_IN = [long]$summary.predicate_counts.ACTED_IN
+            DIRECTED_BY = [long]$summary.predicate_counts.DIRECTED_BY
+            HAS_GENRE = [long]$summary.predicate_counts.HAS_GENRE
+            WRITTEN_BY = [long]$summary.predicate_counts.WRITTEN_BY
+        }
+        projection_digest = [string]$summary.projection_digest
+        projection_id = [string]$summary.projection_id
+        rag_release_id = [string]$summary.rag_release_id
+        run_id = [string]$summary.run_id
     }
 }
 
@@ -1634,6 +2475,563 @@ function Assert-ExactPosterAllowlist {
     return $resolvedDerivedRoot
 }
 
+function Assert-ContainedGraphProjection {
+    param([Parameter(Mandatory = $true)][System.IO.DirectoryInfo]$Directory)
+
+    if (-not $Directory.Exists) {
+        throw 'graph projection directory does not exist'
+    }
+    $resolvedRoot = (Resolve-Path -LiteralPath $repoRoot).Path.TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    )
+    $lexicalProjection = [System.IO.Path]::GetFullPath($Directory.FullName).TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    )
+    $containedPrefix = $resolvedRoot + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $lexicalProjection.StartsWith(
+        $containedPrefix,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )) {
+        throw 'graph projection directory must remain inside the implementation worktree'
+    }
+    $lexicalCursor = $lexicalProjection
+    while ($true) {
+        $lexicalItem = Get-Item -LiteralPath $lexicalCursor -Force
+        if (
+            ($lexicalItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+        ) {
+            throw 'graph projection path contains a reparse entry'
+        }
+        if ([string]::Equals(
+            $lexicalCursor,
+            $resolvedRoot,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            break
+        }
+        $lexicalParent = [System.IO.Path]::GetDirectoryName($lexicalCursor)
+        if ([string]::IsNullOrWhiteSpace($lexicalParent)) {
+            throw 'graph projection path escaped the implementation worktree'
+        }
+        $lexicalCursor = $lexicalParent
+    }
+    $resolvedProjection = (Resolve-Path -LiteralPath $Directory.FullName).Path.TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    )
+    if (-not $resolvedProjection.StartsWith(
+        $containedPrefix,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )) {
+        throw 'graph projection directory must remain inside the implementation worktree'
+    }
+
+    $cursor = $resolvedProjection
+    while ($true) {
+        $item = Get-Item -LiteralPath $cursor -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'graph projection path contains a reparse entry'
+        }
+        if ([string]::Equals(
+            $cursor,
+            $resolvedRoot,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            break
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($cursor)
+        if ([string]::IsNullOrWhiteSpace($parent)) {
+            throw 'graph projection path escaped the implementation worktree'
+        }
+        $cursor = $parent
+    }
+
+    $expectedNames = @(
+        'kg_aliases.jsonl',
+        'kg_edges.jsonl',
+        'kg_entities.jsonl',
+        'kg_projection_manifest.json'
+    )
+    $entries = @(Get-ChildItem -LiteralPath $resolvedProjection -Force)
+    if (
+        $entries.Count -ne $expectedNames.Count -or
+        (Compare-Object -CaseSensitive `
+            -ReferenceObject $expectedNames `
+            -DifferenceObject @($entries.Name | Sort-Object -CaseSensitive))
+    ) {
+        throw 'graph projection directory is not the exact four-file artifact set'
+    }
+    foreach ($entry in $entries) {
+        if (
+            $entry.PSIsContainer -or
+            ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+        ) {
+            throw 'graph projection directory contains a non-regular or reparse entry'
+        }
+    }
+
+    $manifestPath = Join-Path $resolvedProjection 'kg_projection_manifest.json'
+    $authorityPath = Join-Path `
+        $repoRoot `
+        'src/hk_movie_rag/authorities/kg_projection_v1_2_kg1.json'
+    $manifestBytes = [System.IO.File]::ReadAllBytes($manifestPath)
+    $authorityBytes = [System.IO.File]::ReadAllBytes($authorityPath)
+    if (-not [System.Linq.Enumerable]::SequenceEqual[byte](
+        $manifestBytes,
+        $authorityBytes
+    )) {
+        throw 'graph projection manifest bytes differ from the packaged authority'
+    }
+    $authority = ConvertFrom-ExactJsonObject `
+        -Text ([System.Text.Encoding]::UTF8.GetString($authorityBytes)) `
+        -Context 'packaged graph projection authority'
+    Assert-ExactObjectProperties `
+        -Object $authority `
+        -Names @(
+            'artifacts',
+            'expected_counts',
+            'movies_artifact_sha256',
+            'normalization_policy_sha256',
+            'projection_digest',
+            'projection_id',
+            'rag_config_sha256',
+            'rag_movie_set_sha256',
+            'rag_release_id',
+            'recommendation_policy_sha256',
+            'release_manifest_file_sha256',
+            'schema_version',
+            'upstream_source_manifest_sha256'
+        ) `
+        -Context 'packaged graph projection authority'
+    if (
+        -not (Test-ExactString -Actual $authority.projection_id -Expected $graphProjectionId) -or
+        -not (Test-ExactString -Actual $authority.rag_release_id -Expected $releaseId) -or
+        -not (Test-ExactString -Actual $authority.schema_version -Expected '1.0') -or
+        $authority.projection_digest -isnot [string] -or
+        -not (Test-ExactString `
+            -Actual $authority.projection_digest `
+            -Expected $packagedGraphProjectionSha256)
+    ) {
+        throw 'packaged graph projection identity is invalid'
+    }
+    Assert-ExactObjectProperties `
+        -Object $authority.expected_counts `
+        -Names @('aliases', 'edges', 'entities') `
+        -Context 'packaged graph expected counts'
+    $expectedCountContracts = [ordered]@{
+        aliases = [ordered]@{ genre = 33; movie = 8526; person = 6043; total = 14602 }
+        edges = [ordered]@{
+            ACTED_IN = 13740
+            DIRECTED_BY = 5185
+            HAS_GENRE = 6189
+            WRITTEN_BY = 6969
+            total = 32083
+        }
+        entities = [ordered]@{ genre = 33; movie = 4658; person = 6039; total = 10730 }
+    }
+    foreach ($section in $expectedCountContracts.GetEnumerator()) {
+        $actualSection = Get-ObjectProperty -Object $authority.expected_counts -Name $section.Key
+        Assert-ExactObjectProperties `
+            -Object $actualSection `
+            -Names @($section.Value.Keys) `
+            -Context "packaged graph $($section.Key) counts"
+        foreach ($count in $section.Value.GetEnumerator()) {
+            $actualCount = Get-ObjectProperty -Object $actualSection -Name $count.Key
+            if ($actualCount -isnot [long] -or $actualCount -ne $count.Value) {
+                throw 'packaged graph expected counts drifted'
+            }
+        }
+    }
+
+    $artifacts = Get-ObjectProperty -Object $authority -Name 'artifacts'
+    if ($artifacts -isnot [System.Array] -or $artifacts.Count -ne 3) {
+        throw 'packaged graph artifact authority is not an exact array'
+    }
+    $artifactByName = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($artifact in $artifacts) {
+        Assert-ExactObjectProperties `
+            -Object $artifact `
+            -Names @('path', 'row_count', 'sha256', 'size_bytes') `
+            -Context 'packaged graph artifact'
+        $name = Get-ObjectProperty -Object $artifact -Name 'path'
+        $rowCount = Get-ObjectProperty -Object $artifact -Name 'row_count'
+        $sha256 = Get-ObjectProperty -Object $artifact -Name 'sha256'
+        $sizeBytes = Get-ObjectProperty -Object $artifact -Name 'size_bytes'
+        if (
+            $name -isnot [string] -or
+            $name -notin @('kg_aliases.jsonl', 'kg_edges.jsonl', 'kg_entities.jsonl') -or
+            $artifactByName.ContainsKey($name) -or
+            $rowCount -isnot [long] -or
+            $sizeBytes -isnot [long] -or
+            $sizeBytes -lt 1 -or
+            $sha256 -isnot [string] -or
+            $sha256 -cnotmatch '^[0-9a-f]{64}$'
+        ) {
+            throw 'packaged graph artifact authority is invalid'
+        }
+        $artifactByName.Add($name, $artifact)
+    }
+    $expectedRows = @{
+        'kg_aliases.jsonl' = 14602
+        'kg_edges.jsonl' = 32083
+        'kg_entities.jsonl' = 10730
+    }
+    foreach ($name in $expectedRows.Keys) {
+        if (-not $artifactByName.ContainsKey($name)) {
+            throw 'packaged graph artifact authority is incomplete'
+        }
+        $artifact = $artifactByName[$name]
+        $path = Join-Path $resolvedProjection $name
+        if (
+            $artifact.row_count -ne $expectedRows[$name] -or
+            (Get-Item -LiteralPath $path).Length -ne $artifact.size_bytes -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                $artifact.sha256
+        ) {
+            throw 'graph projection artifact bytes differ from the packaged authority'
+        }
+    }
+    return [pscustomobject]@{
+        Directory = $resolvedProjection
+        ManifestPath = $manifestPath
+        ManifestSha256 = (
+            Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256
+        ).Hash.ToLowerInvariant()
+        ManifestSize = [int64]$manifestBytes.Length
+        ProjectionDigest = [string]$authority.projection_digest
+        Authority = $authority
+        Artifacts = $artifactByName
+    }
+}
+
+function Get-FileMd5Base64 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try {
+        return [Convert]::ToBase64String($md5.ComputeHash($stream))
+    }
+    finally {
+        $md5.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function New-GraphProjectionSnapshot {
+    param([Parameter(Mandatory = $true)][pscustomobject]$Projection)
+    $temporaryBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    )
+    $snapshot = Join-Path $temporaryBase "hk-rag-graph-$([Guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory -Path $snapshot
+    $snapshotItem = Get-Item -LiteralPath $snapshot -Force
+    if (
+        -not $snapshotItem.PSIsContainer -or
+        ($snapshotItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        [System.IO.Path]::GetDirectoryName($snapshot) -cne $temporaryBase -or
+        [System.IO.Path]::GetFileName($snapshot) -cnotmatch '^hk-rag-graph-[0-9a-f]{32}$'
+    ) {
+        throw 'graph projection snapshot failed its exact temporary boundary'
+    }
+    try {
+        foreach ($name in @(
+            'kg_aliases.jsonl',
+            'kg_edges.jsonl',
+            'kg_entities.jsonl',
+            'kg_projection_manifest.json'
+        )) {
+            Copy-Item `
+                -LiteralPath (Join-Path $Projection.Directory $name) `
+                -Destination (Join-Path $snapshot $name)
+        }
+        foreach ($name in @('kg_aliases.jsonl', 'kg_edges.jsonl', 'kg_entities.jsonl')) {
+            $authority = $Projection.Artifacts[$name]
+            $sourcePath = Join-Path $Projection.Directory $name
+            $snapshotPath = Join-Path $snapshot $name
+            foreach ($path in @($sourcePath, $snapshotPath)) {
+                if (
+                    (Get-Item -LiteralPath $path).Length -ne $authority.size_bytes -or
+                    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                        $authority.sha256
+                ) {
+                    throw 'graph projection changed before its immutable publication snapshot'
+                }
+            }
+        }
+        $snapshotManifest = Join-Path $snapshot 'kg_projection_manifest.json'
+        if (
+            (Get-FileHash -LiteralPath $Projection.ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                $Projection.ManifestSha256 -or
+            (Get-FileHash -LiteralPath $snapshotManifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+                $Projection.ManifestSha256
+        ) {
+            throw 'graph projection manifest changed before immutable publication'
+        }
+        $Projection | Add-Member -NotePropertyName SnapshotDirectory -NotePropertyValue $snapshot
+        return $Projection
+    }
+    catch {
+        Remove-Item -LiteralPath $snapshot -Recurse -Force
+        throw
+    }
+}
+
+function Remove-GraphProjectionSnapshot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $temporaryBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    )
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    $item = Get-Item -LiteralPath $resolved -Force
+    if (
+        -not $item.PSIsContainer -or
+        ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        [System.IO.Path]::GetDirectoryName($resolved) -cne $temporaryBase -or
+        [System.IO.Path]::GetFileName($resolved) -cnotmatch '^hk-rag-graph-[0-9a-f]{32}$'
+    ) {
+        throw 'graph projection snapshot cleanup failed its exact temporary boundary'
+    }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
+
+function Assert-ImmutableGraphObjectDescription {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][pscustomobject]$Spec,
+        [AllowEmptyString()][string]$ExpectedGeneration = ''
+    )
+    $actualSha256 = Get-ImmutableReleaseObjectSha256 -Description $Description
+    $rawGeneration = Get-ObjectProperty -Object $Description -Name 'generation'
+    $generationText = [string]$rawGeneration
+    $generation = 0L
+    $rawSize = Get-ObjectProperty -Object $Description -Name 'size'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'name') `
+            -Expected $Spec.ObjectName) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'bucket') `
+            -Expected $bucket) -or
+        $rawGeneration -isnot [string] -or
+        $generationText -cnotmatch '^[1-9][0-9]*$' -or
+        -not [int64]::TryParse($generationText, [ref]$generation) -or
+        $generation -lt 1 -or
+        (
+            -not [string]::IsNullOrEmpty($ExpectedGeneration) -and
+            -not (Test-ExactString -Actual $generationText -Expected $ExpectedGeneration)
+        ) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'md5_hash') `
+            -Expected $Spec.Md5Base64) -or
+        -not (Test-ExactString -Actual $actualSha256 -Expected $Spec.Sha256) -or
+        $rawSize -isnot [long] -or
+        $rawSize -ne $Spec.Size -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'content_type') `
+            -Expected $Spec.ContentType) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $Description -Name 'cache_control') `
+            -Expected 'private,no-store')
+    ) {
+        throw 'immutable graph object exists with different bytes or metadata'
+    }
+    return [pscustomobject]@{
+        ObjectName = $Spec.ObjectName
+        Generation = $generationText
+        Sha256 = $Spec.Sha256
+        Md5 = $Spec.Md5Base64
+        Size = $Spec.Size
+        ContentType = $Spec.ContentType
+        CacheControl = 'private,no-store'
+    }
+}
+
+function New-GraphObjectSpec {
+    param(
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][string]$ContentType,
+        [Parameter(Mandatory = $true)][pscustomobject]$Projection
+    )
+    if (-not (Test-ObjectProperty -Object $Projection -Name 'SnapshotDirectory')) {
+        throw 'graph projection publication requires a verified private snapshot'
+    }
+    $path = Join-Path $Projection.SnapshotDirectory $FileName
+    $artifact = if ($FileName -ceq 'kg_projection_manifest.json') {
+        $null
+    }
+    else {
+        $Projection.Artifacts[$FileName]
+    }
+    $expectedSha256 = if ($null -eq $artifact) {
+        $Projection.ManifestSha256
+    }
+    else {
+        [string]$artifact.sha256
+    }
+    $expectedSize = if ($null -eq $artifact) {
+        $Projection.ManifestSize
+    }
+    else {
+        [int64]$artifact.size_bytes
+    }
+    if (
+        (Get-Item -LiteralPath $path).Length -ne $expectedSize -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+            $expectedSha256
+    ) {
+        throw 'graph projection snapshot no longer matches packaged authority'
+    }
+    return [pscustomobject]@{
+        FileName = $FileName
+        LocalPath = $path
+        ObjectName = "$graphPrefix$FileName"
+        Uri = "gs://$bucket/$graphPrefix$FileName"
+        ContentType = $ContentType
+        Sha256 = $expectedSha256
+        Md5Base64 = Get-FileMd5Base64 -Path $path
+        Size = $expectedSize
+    }
+}
+
+function Publish-ImmutableGraphProjection {
+    param([Parameter(Mandatory = $true)][pscustomobject]$Projection)
+
+    # The explicit list is an authority: never inherit the manifest's lexical order.
+    $specs = @(
+        New-GraphObjectSpec `
+            -FileName 'kg_entities.jsonl' `
+            -ContentType 'application/x-ndjson' `
+            -Projection $Projection
+        New-GraphObjectSpec `
+            -FileName 'kg_aliases.jsonl' `
+            -ContentType 'application/x-ndjson' `
+            -Projection $Projection
+        New-GraphObjectSpec `
+            -FileName 'kg_edges.jsonl' `
+            -ContentType 'application/x-ndjson' `
+            -Projection $Projection
+        New-GraphObjectSpec `
+            -FileName 'kg_projection_manifest.json' `
+            -ContentType 'application/json' `
+            -Projection $Projection
+    )
+    $observed = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    $identities = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+
+    # First pass is read-only. A conflicting published manifest or child fails
+    # before any absent child can be created.
+    foreach ($spec in $specs) {
+        $description = Get-GcsObjectDescription -Uri $spec.Uri
+        $observed.Add($spec.FileName, $description)
+        if ($null -ne $description) {
+            $identity = Assert-ImmutableGraphObjectDescription `
+                -Description $description `
+                -Spec $spec
+            $identities.Add($spec.FileName, $identity)
+        }
+    }
+    $manifestExists = $null -ne $observed['kg_projection_manifest.json']
+    if ($manifestExists) {
+        foreach ($spec in $specs[0..2]) {
+            if ($null -eq $observed[$spec.FileName]) {
+                throw 'published graph manifest has an incomplete immutable artifact set'
+            }
+        }
+        foreach ($spec in $specs) {
+            $description = Get-GcsObjectDescription -Uri $spec.Uri
+            if ($null -eq $description) {
+                throw 'published graph projection changed during replay verification'
+            }
+            $identities[$spec.FileName] = Assert-ImmutableGraphObjectDescription `
+                -Description $description `
+                -Spec $spec `
+                -ExpectedGeneration $identities[$spec.FileName].Generation
+        }
+        return @($specs | ForEach-Object { $identities[$_.FileName] })
+    }
+
+    foreach ($spec in $specs[0..2]) {
+        if ($null -ne $observed[$spec.FileName]) {
+            continue
+        }
+        $createResult = Invoke-GcloudResult -Arguments @(
+            'storage', 'cp', $spec.LocalPath, $spec.Uri,
+            "--content-type=$($spec.ContentType)",
+            "--content-md5=$($spec.Md5Base64)",
+            '--cache-control=private,no-store',
+            "--custom-metadata=sha256=$($spec.Sha256)",
+            '--if-generation-match=0',
+            "--project=$ProjectId",
+            '--quiet'
+        ) -AllowFailure
+        $winner = Get-GcsObjectDescription -Uri $spec.Uri
+        if ($null -eq $winner) {
+            throw 'immutable graph object creation failed without a verifiable winner'
+        }
+        $identity = Assert-ImmutableGraphObjectDescription `
+            -Description $winner `
+            -Spec $spec
+        $observed[$spec.FileName] = $winner
+        $identities[$spec.FileName] = $identity
+        if ($createResult.ExitCode -ne 0) {
+            # Exact validation above is the only accepted generation-zero race winner.
+        }
+    }
+
+    # Re-read all children and pin their generations before publishing authority.
+    foreach ($spec in $specs[0..2]) {
+        $description = Get-GcsObjectDescription -Uri $spec.Uri
+        if ($null -eq $description) {
+            throw 'immutable graph child disappeared before manifest publication'
+        }
+        $identities[$spec.FileName] = Assert-ImmutableGraphObjectDescription `
+            -Description $description `
+            -Spec $spec `
+            -ExpectedGeneration $identities[$spec.FileName].Generation
+    }
+
+    $manifestSpec = $specs[3]
+    $manifestCreate = Invoke-GcloudResult -Arguments @(
+        'storage', 'cp', $manifestSpec.LocalPath, $manifestSpec.Uri,
+        '--content-type=application/json',
+        "--content-md5=$($manifestSpec.Md5Base64)",
+        '--cache-control=private,no-store',
+        "--custom-metadata=sha256=$($manifestSpec.Sha256)",
+        '--if-generation-match=0',
+        "--project=$ProjectId",
+        '--quiet'
+    ) -AllowFailure
+    $manifestDescription = Get-GcsObjectDescription -Uri $manifestSpec.Uri
+    if ($null -eq $manifestDescription) {
+        throw 'immutable graph manifest creation failed without a verifiable winner'
+    }
+    $identities[$manifestSpec.FileName] = Assert-ImmutableGraphObjectDescription `
+        -Description $manifestDescription `
+        -Spec $manifestSpec
+    if ($manifestCreate.ExitCode -ne 0) {
+        # Concurrent publication is accepted only after exact manifest validation.
+    }
+    # Final receipt evidence spans the manifest-last window: re-read every object
+    # at its pinned generation after the manifest winner is known.
+    foreach ($spec in $specs) {
+        $description = Get-GcsObjectDescription -Uri $spec.Uri
+        if ($null -eq $description) {
+            throw 'immutable graph projection changed after manifest publication'
+        }
+        $identities[$spec.FileName] = Assert-ImmutableGraphObjectDescription `
+            -Description $description `
+            -Spec $spec `
+            -ExpectedGeneration $identities[$spec.FileName].Generation
+    }
+    return @($specs | ForEach-Object { $identities[$_.FileName] })
+}
+
+$script:DeploymentStage = 'local_preflight'
 $trackedStatus = Invoke-Local -Executable 'git' -Arguments @(
     'status', '--porcelain', '--untracked-files=all'
 ) -WorkingDirectory $repoRoot
@@ -1643,6 +3041,61 @@ if (-not [string]::IsNullOrWhiteSpace($trackedStatus)) {
 $gitCommit = Get-ExactGitCommit
 $gitSha = $gitCommit.Substring(0, 12)
 
+$operatorAccessCode = [string]$env:RAG_DEMO_ACCESS_KEY
+if (
+    [string]::IsNullOrWhiteSpace($operatorAccessCode) -or
+    $operatorAccessCode.Length -gt 4096 -or
+    $operatorAccessCode -match '[\x00-\x1f\x7f]'
+) {
+    throw 'Apply requires RAG_DEMO_ACCESS_KEY in the operator environment'
+}
+
+$graphProjection = $null
+if ($EnableGraphAtlas) {
+    $script:DeploymentStage = 'graph_projection_verify'
+    $graphProjection = Assert-ContainedGraphProjection -Directory $GraphProjectionDirectory
+    $graphVerificationText = Invoke-Local -Executable 'uv' -Arguments @(
+        'run', 'hk-movie-rag', 'verify-kg-projection', $graphProjection.ManifestPath
+    ) -WorkingDirectory $repoRoot
+    $graphVerification = ConvertFrom-ExactJsonObject `
+        -Text $graphVerificationText `
+        -Context 'local graph projection verification'
+    Assert-ExactObjectProperties `
+        -Object $graphVerification `
+        -Names @(
+            'alias_count',
+            'edge_count',
+            'entity_count',
+            'projection_digest',
+            'projection_id',
+            'rag_release_id',
+            'valid'
+        ) `
+        -Context 'local graph projection verification'
+    if (
+        $graphVerification.valid -isnot [bool] -or
+        $graphVerification.valid -ne $true -or
+        $graphVerification.alias_count -isnot [long] -or
+        $graphVerification.alias_count -ne 14602 -or
+        $graphVerification.edge_count -isnot [long] -or
+        $graphVerification.edge_count -ne 32083 -or
+        $graphVerification.entity_count -isnot [long] -or
+        $graphVerification.entity_count -ne 10730 -or
+        -not (Test-ExactString `
+            -Actual $graphVerification.projection_digest `
+            -Expected $graphProjection.ProjectionDigest) -or
+        -not (Test-ExactString `
+            -Actual $graphVerification.projection_id `
+            -Expected $graphProjectionId) -or
+        -not (Test-ExactString `
+            -Actual $graphVerification.rag_release_id `
+            -Expected $releaseId)
+    ) {
+        throw 'local graph projection verification does not match packaged authority'
+    }
+}
+
+$script:DeploymentStage = 'rag_bundle_verify'
 $null = Invoke-Local -Executable 'uv' -Arguments @(
     'run', 'hk-movie-rag', 'verify-release',
     (Join-Path $resolvedSourceRoot 'data/release/v1.2/release_manifest.json')
@@ -1666,6 +3119,7 @@ $derivedRoot = Assert-ExactPosterAllowlist -RagBundlePath $ragBundlePath
 Assert-GitSourcePinned -ExpectedCommit $gitCommit
 
 # Capture a restorable, non-floating production state before any cloud mutation.
+$script:DeploymentStage = 'prior_state_capture'
 $priorServiceDescription = Invoke-GcloudObject -Arguments @(
     'run', 'services', 'describe', $service,
     "--region=$Region",
@@ -1673,7 +3127,11 @@ $priorServiceDescription = Invoke-GcloudObject -Arguments @(
 )
 $priorService = Assert-ServiceObservation -Description $priorServiceDescription
 $priorServiceUrl = $priorService.Url
-$priorRevision = Get-ExactPinnedTrafficRevision -Status $priorService.Status
+$priorTraffic = Get-ExactPinnedTrafficState `
+    -Status $priorService.Status `
+    -AllowCandidateTag
+$priorRevision = $priorTraffic.StableRevision
+$script:ReceiptPriorRevision = $priorRevision
 $priorLatestCreatedRevision = Get-ServiceRevisionName `
     -Status $priorService.Status `
     -Name 'latestCreatedRevisionName'
@@ -1686,19 +3144,53 @@ if (
 ) {
     throw 'Cloud Run prior ready revision is outside the captured serving/candidate set'
 }
-$capturedReusableCandidateV2 = $null
-if ($priorLatestCreatedRevision -cne $priorRevision) {
-    # A rerun may encounter the same verified no-traffic candidate. Capture its
-    # v2 etag before any mutation so reuse cannot hide a concurrent owner.
-    $capturedReusableCandidateV2 = Get-CloudRunV2ServiceState `
-        -ExpectedTrafficRevision $priorRevision `
-        -ExpectedLatestCreatedRevision $priorLatestCreatedRevision `
-        -ExpectedLatestReadyRevisions @(
-            $priorRevision,
-            $priorLatestCreatedRevision
-        ) `
+$capturedReusableCandidateRevision = [string]$priorTraffic.CandidateRevision
+$capturedReusableCandidateUrl = [string]$priorTraffic.CandidateUrl
+if (-not [string]::IsNullOrEmpty($capturedReusableCandidateRevision)) {
+    if (
+        $capturedReusableCandidateRevision -cne $priorLatestCreatedRevision -or
+        $capturedReusableCandidateRevision -ceq $priorRevision
+    ) {
+        throw 'Cloud Run owned candidate tag is not the exact latest created revision'
+    }
+    $capturedPriorV2 = Get-CloudRunV2ServiceState `
+        -ExpectedStableRevision $priorRevision `
+        -ExpectedCandidateRevision $capturedReusableCandidateRevision `
+        -ExpectedLatestCreatedRevision $capturedReusableCandidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $capturedReusableCandidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedCandidateUrl $capturedReusableCandidateUrl `
+        -RequireCandidateTag
+}
+else {
+    if ($priorLatestCreatedRevision -cne $priorRevision) {
+        throw 'Cloud Run has an untagged non-serving latest revision outside rollout ownership'
+    }
+    $capturedPriorV2 = Get-CloudRunV2ServiceState `
+        -ExpectedStableRevision $priorRevision `
+        -ExpectedLatestCreatedRevision $priorRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision) `
         -ExpectedUrl $priorServiceUrl
 }
+$priorRevisionDescription = Invoke-GcloudObject -Arguments @(
+    'run', 'revisions', 'describe', $priorRevision,
+    "--region=$Region",
+    "--project=$ProjectId"
+)
+$priorSmokeOracle = Get-RevisionSmokeOracle `
+    -Description $priorRevisionDescription `
+    -Revision $priorRevision
+$script:DeploymentStage = 'prior_stable_smoke'
+$priorSmoke = Invoke-DeploymentSmoke -Role 'prior' `
+    -BaseUrl $priorServiceUrl `
+    -Revision $priorSmokeOracle.Revision `
+    -ImageDigest $priorSmokeOracle.ImageDigest `
+    -GraphMode $priorSmokeOracle.GraphMode `
+    -ProjectionDigest $priorSmokeOracle.ProjectionDigest `
+    -AssetDigest $priorSmokeOracle.AssetDigest
+$script:ReceiptPriorSmokePassed = $true
+
+$script:DeploymentStage = 'cloud_preflight'
 $dbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
 $demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 
@@ -1716,6 +3208,7 @@ if (
 
 $manifestSha = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $bundleSha = (Get-FileHash -LiteralPath $ragBundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$script:DeploymentStage = 'immutable_release_upload'
 Assert-ImmutableReleaseObject `
     -LocalPath $manifestPath `
     -Uri "gs://$bucket/$manifestObject" `
@@ -1726,6 +3219,62 @@ Assert-ImmutableReleaseObject `
     -Uri "gs://$bucket/$bundleObject" `
     -ContentType 'application/x-ndjson' `
     -Sha256 $bundleSha
+$graphObjectIdentities = @()
+if ($EnableGraphAtlas) {
+    $script:DeploymentStage = 'immutable_graph_upload'
+    $graphPublicationSnapshot = New-GraphProjectionSnapshot -Projection $graphProjection
+    try {
+        $snapshotVerificationText = Invoke-Local -Executable 'uv' -Arguments @(
+            'run',
+            'hk-movie-rag',
+            'verify-kg-projection',
+            (Join-Path $graphPublicationSnapshot.SnapshotDirectory 'kg_projection_manifest.json')
+        ) -WorkingDirectory $repoRoot
+        $snapshotVerification = ConvertFrom-ExactJsonObject `
+            -Text $snapshotVerificationText `
+            -Context 'snapshotted graph projection verification'
+        Assert-ExactObjectProperties `
+            -Object $snapshotVerification `
+            -Names @(
+                'alias_count',
+                'edge_count',
+                'entity_count',
+                'projection_digest',
+                'projection_id',
+                'rag_release_id',
+                'valid'
+            ) `
+            -Context 'snapshotted graph projection verification'
+        if (
+            $snapshotVerification.valid -isnot [bool] -or
+            $snapshotVerification.valid -ne $true -or
+            $snapshotVerification.alias_count -isnot [long] -or
+            $snapshotVerification.alias_count -ne 14602 -or
+            $snapshotVerification.edge_count -isnot [long] -or
+            $snapshotVerification.edge_count -ne 32083 -or
+            $snapshotVerification.entity_count -isnot [long] -or
+            $snapshotVerification.entity_count -ne 10730 -or
+            -not (Test-ExactString `
+                -Actual $snapshotVerification.projection_digest `
+                -Expected $graphProjection.ProjectionDigest) -or
+            -not (Test-ExactString `
+                -Actual $snapshotVerification.projection_id `
+                -Expected $graphProjectionId) -or
+            -not (Test-ExactString `
+                -Actual $snapshotVerification.rag_release_id `
+                -Expected $releaseId)
+        ) {
+            throw 'snapshotted graph projection verification does not match authority'
+        }
+        $graphObjectIdentities = @(
+            Publish-ImmutableGraphProjection -Projection $graphPublicationSnapshot
+        )
+    }
+    finally {
+        Remove-GraphProjectionSnapshot -Path $graphPublicationSnapshot.SnapshotDirectory
+    }
+}
+$script:DeploymentStage = 'poster_upload_verify'
 $null = Invoke-Gcloud -Arguments @(
     'storage', 'rsync', $derivedRoot, "gs://$bucket/$posterPrefix",
     '--recursive',
@@ -1762,6 +3311,7 @@ if (Compare-Object -ReferenceObject $expectedPosterObjects -DifferenceObject @(
 
 $imageRepository = "$Region-docker.pkg.dev/$ProjectId/$repository/demo"
 $image = "$imageRepository`:$gitSha"
+$script:DeploymentStage = 'image_build'
 $temporaryBuildRoot = New-TemporaryBuildRoot
 try {
     $archivePath = Join-Path $temporaryBuildRoot 'committed-source.zip'
@@ -1803,6 +3353,10 @@ if ($instanceConnection -ne "$ProjectId`:$Region`:$instance") {
     throw 'Cloud SQL connection identity does not match the exact deployment contract'
 }
 
+$script:DeploymentStage = 'existing_job_identity'
+Assert-ExistingJobIdentity -JobName $job
+Assert-ExistingJobIdentity -JobName $posterVerifyJob
+
 $jobEnvironment = @(
     "DB_NAME=$database",
     "DB_USER=$databaseUser",
@@ -1811,6 +3365,8 @@ $jobEnvironment = @(
     'RAG_VERTEX_LOCATION=global'
 ) -join ','
 $manifestUri = "gs://$bucket/$manifestObject"
+$script:DeploymentStage = 'rag_ingest_job'
+Assert-NoActiveJobExecution -JobName $job
 $null = Invoke-Gcloud -Arguments @(
     'run', 'jobs', 'deploy', $job,
     '--image', $immutableImage,
@@ -1839,12 +3395,66 @@ $execution = Invoke-GcloudJson -Arguments @(
 $executionId = Get-ControlledExecutionId -Execution $execution -JobName $job
 $null = Wait-JobExecution -ExecutionId $executionId -JobName $job
 
+$graphExecutionId = $null
+$graphRuntimeSummary = $null
+if ($EnableGraphAtlas) {
+    $script:DeploymentStage = 'graph_activation_job'
+    $graphManifestUri = "gs://$bucket/${graphPrefix}kg_projection_manifest.json"
+    $graphJobEnvironment = @(
+        "DB_NAME=$database",
+        "DB_USER=$databaseUser",
+        "INSTANCE_CONNECTION_NAME=$instanceConnection",
+        "RAG_GCP_PROJECT_ID=$ProjectId",
+        "RAG_RELEASE_BUCKET=$bucket"
+    ) -join ','
+    Assert-NoActiveJobExecution -JobName $job
+    $null = Invoke-Gcloud -Arguments @(
+        'run', 'jobs', 'deploy', $job,
+        '--image', $immutableImage,
+        "--region=$Region",
+        "--service-account=$serviceAccount",
+        '--set-cloudsql-instances', $instanceConnection,
+        '--set-env-vars', $graphJobEnvironment,
+        '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
+        '--command=hk-movie-rag',
+        '--args', (
+            "ingest-kg-projection,$graphManifestUri," +
+            "--require-projection-id,$graphProjectionId," +
+            "--require-projection-sha256,$($graphProjection.ProjectionDigest)"
+        ),
+        '--tasks=1',
+        '--max-retries=0',
+        '--task-timeout=86400s',
+        '--cpu=2',
+        '--memory=2Gi',
+        "--project=$ProjectId",
+        '--quiet'
+    )
+    Assert-NoActiveJobExecution -JobName $job
+    $graphExecution = Invoke-GcloudJson -Arguments @(
+        'run', 'jobs', 'execute', $job,
+        "--region=$Region",
+        "--project=$ProjectId",
+        '--quiet'
+    )
+    $graphExecutionId = Get-ControlledExecutionId `
+        -Execution $graphExecution `
+        -JobName $job
+    $script:ReceiptGraphExecution = $graphExecutionId
+    $null = Wait-JobExecution -ExecutionId $graphExecutionId -JobName $job
+    $graphRuntimeSummary = Get-GraphRuntimeSummary `
+        -ExecutionId $graphExecutionId `
+        -ProjectionDigest $graphProjection.ProjectionDigest
+}
+
 $posterVerifyEnvironment = @(
     "DB_NAME=$database",
     "DB_USER=$databaseUser",
     "INSTANCE_CONNECTION_NAME=$instanceConnection",
     "GOOGLE_CLOUD_PROJECT=$ProjectId"
 ) -join ','
+$script:DeploymentStage = 'poster_verify_job'
+Assert-NoActiveJobExecution -JobName $posterVerifyJob
 $null = Invoke-Gcloud -Arguments @(
     'run', 'jobs', 'deploy', $posterVerifyJob,
     '--image', $immutableImage,
@@ -1890,38 +3500,60 @@ $serviceEnvironment = @(
     "RAG_IMAGE_DIGEST=$imageDigest",
     "DB_NAME=$database",
     "DB_USER=$databaseUser",
-    "INSTANCE_CONNECTION_NAME=$instanceConnection"
+    "INSTANCE_CONNECTION_NAME=$instanceConnection",
+    "RAG_GRAPH_ENABLED=$(if ($EnableGraphAtlas) { 'true' } else { 'false' })"
 ) -join ','
-$serviceDeployment = Invoke-GcloudObject -Arguments @(
-    'run', 'deploy', $service,
-    '--image', $immutableImage,
-    "--region=$Region",
-    "--service-account=$serviceAccount",
-    '--set-cloudsql-instances', $instanceConnection,
-    '--set-env-vars', $serviceEnvironment,
-    '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
-    '--no-invoker-iam-check',
-    '--port=8080',
-    '--cpu=1',
-    '--memory=1Gi',
-    '--concurrency=20',
-    '--min-instances=0',
-    '--max-instances=3',
-    '--timeout=300s',
-    '--no-traffic',
-    "--project=$ProjectId",
-    '--quiet'
-)
-$deploymentObservation = Assert-ServiceObservation `
-    -Description $serviceDeployment `
-    -ExpectedUrl $priorServiceUrl
-$candidateRevision = Get-ServiceRevisionName `
-    -Status $deploymentObservation.Status `
-    -Name 'latestCreatedRevisionName'
-if ($candidateRevision -ceq $priorRevision) {
-    throw 'Cloud Run deploy did not produce a distinct no-traffic candidate revision'
+if ($EnableGraphAtlas) {
+    $serviceEnvironment = (
+        $serviceEnvironment,
+        "RAG_GRAPH_PROJECTION_SHA256=$($graphProjection.ProjectionDigest)"
+    ) -join ','
 }
-$reusingCapturedCandidate = $candidateRevision -ceq $priorLatestCreatedRevision
+$candidateGraphMode = if ($EnableGraphAtlas) { 'enabled' } else { 'disabled' }
+$candidateProjectionDigest = if ($EnableGraphAtlas) {
+    [string]$graphProjection.ProjectionDigest
+}
+else { $null }
+$candidateAssetDigest = if ($EnableGraphAtlas) { $packagedGraphAssetSha256 } else { $null }
+$reusingCapturedCandidate = -not [string]::IsNullOrEmpty($capturedReusableCandidateRevision)
+
+$script:DeploymentStage = 'candidate_deploy'
+if ($reusingCapturedCandidate) {
+    $candidateRevision = $capturedReusableCandidateRevision
+}
+else {
+    $serviceDeployment = Invoke-GcloudObject -Arguments @(
+        'run', 'deploy', $service,
+        '--image', $immutableImage,
+        "--region=$Region",
+        "--service-account=$serviceAccount",
+        '--set-cloudsql-instances', $instanceConnection,
+        '--set-env-vars', $serviceEnvironment,
+        '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
+        '--no-invoker-iam-check',
+        '--port=8080',
+        '--cpu=1',
+        '--memory=1Gi',
+        '--concurrency=20',
+        '--min-instances=0',
+        '--max-instances=3',
+        '--timeout=300s',
+        '--no-traffic',
+        '--tag', $graphCandidateTag,
+        "--project=$ProjectId",
+        '--quiet'
+    )
+    $deploymentObservation = Assert-ServiceObservation `
+        -Description $serviceDeployment `
+        -ExpectedUrl $priorServiceUrl
+    $candidateRevision = Get-ServiceRevisionName `
+        -Status $deploymentObservation.Status `
+        -Name 'latestCreatedRevisionName'
+}
+if ($candidateRevision -ceq $priorRevision) {
+    throw 'Cloud Run candidate revision is not distinct from captured stable traffic'
+}
+$script:ReceiptCandidateRevision = $candidateRevision
 
 $candidateServiceDescription = Invoke-GcloudObject -Arguments @(
     'run', 'services', 'describe', $service,
@@ -1937,20 +3569,24 @@ $latestCreatedRevision = Get-ServiceRevisionName `
 $latestReadyRevision = Get-ServiceRevisionName `
     -Status $candidateService.Status `
     -Name 'latestReadyRevisionName'
+$candidateTraffic = Get-ExactPinnedTrafficState `
+    -Status $candidateService.Status `
+    -ExpectedCandidateRevision $candidateRevision `
+    -RequireCandidateTag
 if (
     $latestCreatedRevision -cne $candidateRevision -or
-    (
-        $latestReadyRevision -cne $priorRevision -and
-        $latestReadyRevision -cne $candidateRevision
-    )
+    ($latestReadyRevision -cne $priorRevision -and $latestReadyRevision -cne $candidateRevision) -or
+    $candidateTraffic.StableRevision -cne $priorRevision
 ) {
-    throw 'Cloud Run candidate service contains an unexpected created or ready revision'
+    throw 'Cloud Run candidate state changed the captured stable revision'
 }
-$unchangedPriorRevision = Get-ExactPinnedTrafficRevision -Status $candidateService.Status
-if ($unchangedPriorRevision -cne $priorRevision) {
-    throw 'Cloud Run no-traffic deploy changed the captured prior traffic'
+$candidateUrl = [string]$candidateTraffic.CandidateUrl
+if (
+    $reusingCapturedCandidate -and
+    -not (Test-ExactString -Actual $candidateUrl -Expected $capturedReusableCandidateUrl)
+) {
+    throw 'Cloud Run reusable candidate tag URL changed'
 }
-
 $candidateRevisionDescription = Invoke-GcloudObject -Arguments @(
     'run', 'revisions', 'describe', $candidateRevision,
     "--region=$Region",
@@ -1963,8 +3599,30 @@ Assert-CandidateRevision `
     -InstanceConnection $instanceConnection `
     -DbSecretVersion $dbSecretVersion `
     -DemoSecretVersion $demoSecretVersion
+$candidateV2 = Get-CloudRunV2ServiceState `
+    -ExpectedStableRevision $priorRevision `
+    -ExpectedCandidateRevision $candidateRevision `
+    -ExpectedLatestCreatedRevision $candidateRevision `
+    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+    -ExpectedUrl $priorServiceUrl `
+    -ExpectedCandidateUrl $candidateUrl `
+    -RequireCandidateTag `
+    -ExpectedEtag $(if ($reusingCapturedCandidate) { $capturedPriorV2.Etag } else { '' })
+if (-not (Test-ExactString -Actual $candidateV2.CandidateUrl -Expected $candidateUrl)) {
+    throw 'Cloud Run v1 and v2 candidate tag URLs disagree'
+}
 
-# Re-resolve immediately before promotion so a disabled/replaced version cannot receive traffic.
+$script:DeploymentStage = 'candidate_smoke'
+$candidateSmoke = Invoke-DeploymentSmoke -Role 'candidate' `
+    -BaseUrl $candidateUrl `
+    -Revision $candidateRevision `
+    -ImageDigest $imageDigest `
+    -GraphMode $candidateGraphMode `
+    -ProjectionDigest $candidateProjectionDigest `
+    -AssetDigest $candidateAssetDigest
+$script:ReceiptCandidateSmokePassed = $true
+
+# Re-resolve immutable ownership immediately before promotion.
 $freshDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
 $freshDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 if (
@@ -1973,171 +3631,264 @@ if (
 ) {
     throw 'deployment secret versions changed before candidate promotion'
 }
+$freshCandidateRevisionDescription = Invoke-GcloudObject -Arguments @(
+    'run', 'revisions', 'describe', $candidateRevision,
+    "--region=$Region",
+    "--project=$ProjectId"
+)
+Assert-CandidateRevision `
+    -Description $freshCandidateRevisionDescription `
+    -Revision $candidateRevision `
+    -ImmutableImage $immutableImage `
+    -InstanceConnection $instanceConnection `
+    -DbSecretVersion $dbSecretVersion `
+    -DemoSecretVersion $demoSecretVersion
+$prePromotionV2 = Get-CloudRunV2ServiceState `
+    -ExpectedStableRevision $priorRevision `
+    -ExpectedCandidateRevision $candidateRevision `
+    -ExpectedLatestCreatedRevision $candidateRevision `
+    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+    -ExpectedUrl $priorServiceUrl `
+    -ExpectedCandidateUrl $candidateUrl `
+    -RequireCandidateTag `
+    -ExpectedEtag $candidateV2.Etag
 
-$promotionOwned = $false
 $promotedEtag = ''
-try {
-    $expectedPrePromotionEtag = if ($reusingCapturedCandidate) {
-        if ($null -eq $capturedReusableCandidateV2) {
-            throw 'Cloud Run reusable candidate has no captured v2 ownership snapshot'
-        }
-        $capturedReusableCandidateV2.Etag
-    }
-    else {
-        ''
-    }
-    $prePromotionV2 = Get-CloudRunV2ServiceState `
-        -ExpectedTrafficRevision $priorRevision `
-        -ExpectedLatestCreatedRevision $candidateRevision `
-        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-        -ExpectedUrl $priorServiceUrl `
-        -ExpectedEtag $expectedPrePromotionEtag
-    $promotionCas = Invoke-CloudRunV2TrafficCas `
+$stableSmoke = $null
+$script:DeploymentStage = 'candidate_promotion'
+$promotionCas = Invoke-CloudRunV2TrafficCas `
         -ExpectedEtag $prePromotionV2.Etag `
-        -TargetRevision $candidateRevision `
-        -ExpectedLatestCreatedRevision $candidateRevision `
-        -ExpectedLatestReadyRevisions @($candidateRevision) `
-        -ExpectedUrl $priorServiceUrl
-    $promotedEtag = $promotionCas.Etag
-    $null = Get-CloudRunV2ServiceState `
-        -ExpectedTrafficRevision $candidateRevision `
+        -Transition 'promote' `
+        -StableRevision $candidateRevision `
+        -CandidateRevision $candidateRevision `
+        -PreserveCandidateTag `
         -ExpectedLatestCreatedRevision $candidateRevision `
         -ExpectedLatestReadyRevisions @($candidateRevision) `
         -ExpectedUrl $priorServiceUrl `
+        -ExpectedCandidateUrl $candidateUrl
+$promotedEtag = $promotionCas.Etag
+$null = Get-CloudRunV2ServiceState `
+        -ExpectedStableRevision $candidateRevision `
+        -ExpectedCandidateRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($candidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedCandidateUrl $candidateUrl `
+        -RequireCandidateTag `
         -ExpectedEtag $promotedEtag
-    $promotionOwned = $true
-
-    $postServiceDescription = Invoke-GcloudObject -Arguments @(
+$postServiceDescription = Invoke-GcloudObject -Arguments @(
         'run', 'services', 'describe', $service,
         "--region=$Region",
         "--project=$ProjectId"
     )
-    $postService = Assert-ServiceObservation `
+$postService = Assert-ServiceObservation `
         -Description $postServiceDescription `
         -ExpectedUrl $priorServiceUrl
-    $postCreatedRevision = Get-ServiceRevisionName `
+$postTraffic = Get-ExactPinnedTrafficState `
         -Status $postService.Status `
-        -Name 'latestCreatedRevisionName'
-    $postReadyRevision = Get-ServiceRevisionName `
-        -Status $postService.Status `
-        -Name 'latestReadyRevisionName'
-    $postTrafficRevision = Get-ExactPinnedTrafficRevision -Status $postService.Status
-    if (
-        $postCreatedRevision -cne $candidateRevision -or
-        $postReadyRevision -cne $candidateRevision -or
-        $postTrafficRevision -cne $candidateRevision
-    ) {
-        throw 'Cloud Run post-promotion state is not the exact candidate revision'
+        -ExpectedCandidateRevision $candidateRevision `
+        -RequireCandidateTag
+if (
+        $postTraffic.StableRevision -cne $candidateRevision -or
+        -not (Test-ExactString -Actual $postTraffic.CandidateUrl -Expected $candidateUrl)
+) {
+    throw 'Cloud Run promoted v1 traffic is outside the owned candidate state'
+}
+$script:ReceiptPromotionCompleted = $true
+$script:DeploymentStage = 'stable_smoke'
+try {
+    $stableSmoke = Invoke-DeploymentSmoke -Role 'stable' `
+        -BaseUrl $priorServiceUrl `
+        -Revision $candidateRevision `
+        -ImageDigest $imageDigest `
+        -GraphMode $candidateGraphMode `
+        -ProjectionDigest $candidateProjectionDigest `
+        -AssetDigest $candidateAssetDigest
+    $script:ReceiptStableSmokePassed = $true
+}
+catch {
+    $script:DeploymentStage = 'owned_rollback'
+    try {
+        $ownedPromotion = Get-CloudRunV2ServiceState `
+            -ExpectedStableRevision $candidateRevision `
+            -ExpectedCandidateRevision $candidateRevision `
+            -ExpectedLatestCreatedRevision $candidateRevision `
+            -ExpectedLatestReadyRevisions @($candidateRevision) `
+            -ExpectedUrl $priorServiceUrl `
+            -ExpectedCandidateUrl $candidateUrl `
+            -RequireCandidateTag `
+            -ExpectedEtag $promotedEtag
     }
-    $postRevisionDescription = Invoke-GcloudObject -Arguments @(
-        'run', 'revisions', 'describe', $candidateRevision,
+    catch {
+        $script:ReceiptRollbackStatus = 'skipped_ownership_drift'
+        throw 'owned rollback was skipped because service ownership drifted'
+    }
+    $script:ReceiptRollbackStatus = 'attempted'
+    # Exactly one rollback CAS is allowed and it always targets the captured prior revision.
+    $rollbackCas = Invoke-CloudRunV2TrafficCas `
+        -ExpectedEtag $ownedPromotion.Etag `
+        -Transition 'rollback' `
+        -StableRevision $priorRevision `
+        -CandidateRevision $candidateRevision `
+        -PreserveCandidateTag `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedCandidateUrl $candidateUrl
+    $script:DeploymentStage = 'rollback_smoke'
+    $rollbackSmoke = Invoke-DeploymentSmoke -Role 'rollback' `
+        -BaseUrl $priorServiceUrl `
+        -Revision $priorSmokeOracle.Revision `
+        -ImageDigest $priorSmokeOracle.ImageDigest `
+        -GraphMode $priorSmokeOracle.GraphMode `
+        -ProjectionDigest $priorSmokeOracle.ProjectionDigest `
+        -AssetDigest $priorSmokeOracle.AssetDigest
+    $script:ReceiptRollbackStatus = 'verified'
+    $script:DeploymentStage = 'rollback_tag_cleanup'
+    $rollbackOwned = Get-CloudRunV2ServiceState `
+        -ExpectedStableRevision $priorRevision `
+        -ExpectedCandidateRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedCandidateUrl $candidateUrl `
+        -RequireCandidateTag `
+        -ExpectedEtag $rollbackCas.Etag
+    $rollbackCleanup = Invoke-CloudRunV2TrafficCas `
+        -ExpectedEtag $rollbackOwned.Etag `
+        -Transition 'rollback_cleanup' `
+        -StableRevision $priorRevision `
+        -CandidateRevision $candidateRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+        -ExpectedUrl $priorServiceUrl
+    $null = Get-CloudRunV2ServiceState `
+        -ExpectedStableRevision $priorRevision `
+        -ExpectedLatestCreatedRevision $candidateRevision `
+        -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
+        -ExpectedUrl $priorServiceUrl `
+        -ExpectedEtag $rollbackCleanup.Etag
+    $rollbackCleanupServiceDescription = Invoke-GcloudObject -Arguments @(
+        'run', 'services', 'describe', $service,
         "--region=$Region",
         "--project=$ProjectId"
     )
-    Assert-CandidateRevision `
-        -Description $postRevisionDescription `
-        -Revision $candidateRevision `
-        -ImmutableImage $immutableImage `
-        -InstanceConnection $instanceConnection `
-        -DbSecretVersion $dbSecretVersion `
-        -DemoSecretVersion $demoSecretVersion
-    $null = Get-CloudRunV2ServiceState `
-        -ExpectedTrafficRevision $candidateRevision `
-        -ExpectedLatestCreatedRevision $candidateRevision `
-        -ExpectedLatestReadyRevisions @($candidateRevision) `
-        -ExpectedUrl $priorServiceUrl `
-        -ExpectedEtag $promotedEtag
+    $rollbackCleanupService = Assert-ServiceObservation `
+        -Description $rollbackCleanupServiceDescription `
+        -ExpectedUrl $priorServiceUrl
+    $rollbackCleanupTraffic = Get-ExactPinnedTrafficState `
+        -Status $rollbackCleanupService.Status
+    if ($rollbackCleanupTraffic.StableRevision -cne $priorRevision) {
+        throw 'Cloud Run rollback cleanup v1 state is not the captured prior revision'
+    }
+    $script:ReceiptRollbackStatus = 'verified_and_tag_removed'
+    $script:ReceiptTagCleanupCompleted = $true
+    $script:DeploymentStage = 'stable_smoke_failed_rolled_back'
+    throw 'stable candidate verification failed and the prior revision was restored'
 }
-catch {
-    $rollbackStatus = 'rollback_skipped_unowned'
-    if ($promotionOwned) {
-        $stillOwned = $false
-        try {
-            $null = Get-CloudRunV2ServiceState `
-                -ExpectedTrafficRevision $candidateRevision `
-                -ExpectedLatestCreatedRevision $candidateRevision `
-                -ExpectedLatestReadyRevisions @($candidateRevision) `
-                -ExpectedUrl $priorServiceUrl `
-                -ExpectedEtag $promotedEtag
-            $stillOwned = $true
+
+# This cleanup is intentionally outside the rollback catch. The candidate is
+# already healthy on the stable URL, so a tag-cleanup failure must not roll it back.
+$script:DeploymentStage = 'candidate_tag_cleanup'
+$cleanupOwned = Get-CloudRunV2ServiceState `
+    -ExpectedStableRevision $candidateRevision `
+    -ExpectedCandidateRevision $candidateRevision `
+    -ExpectedLatestCreatedRevision $candidateRevision `
+    -ExpectedLatestReadyRevisions @($candidateRevision) `
+    -ExpectedUrl $priorServiceUrl `
+    -ExpectedCandidateUrl $candidateUrl `
+    -RequireCandidateTag `
+    -ExpectedEtag $promotedEtag
+$cleanupCas = Invoke-CloudRunV2TrafficCas `
+    -ExpectedEtag $cleanupOwned.Etag `
+    -Transition 'cleanup' `
+    -StableRevision $candidateRevision `
+    -CandidateRevision $candidateRevision `
+    -ExpectedLatestCreatedRevision $candidateRevision `
+    -ExpectedLatestReadyRevisions @($candidateRevision) `
+    -ExpectedUrl $priorServiceUrl
+$null = Get-CloudRunV2ServiceState `
+    -ExpectedStableRevision $candidateRevision `
+    -ExpectedLatestCreatedRevision $candidateRevision `
+    -ExpectedLatestReadyRevisions @($candidateRevision) `
+    -ExpectedUrl $priorServiceUrl `
+    -ExpectedEtag $cleanupCas.Etag
+$cleanupServiceDescription = Invoke-GcloudObject -Arguments @(
+    'run', 'services', 'describe', $service,
+    "--region=$Region",
+    "--project=$ProjectId"
+)
+$cleanupService = Assert-ServiceObservation `
+    -Description $cleanupServiceDescription `
+    -ExpectedUrl $priorServiceUrl
+$cleanupTraffic = Get-ExactPinnedTrafficState -Status $cleanupService.Status
+if ($cleanupTraffic.StableRevision -cne $candidateRevision) {
+    throw 'Cloud Run cleanup v1 state is not the exact healthy candidate revision'
+}
+$script:ReceiptTagCleanupCompleted = $true
+
+$graphReceipt = if ($EnableGraphAtlas) {
+    [ordered]@{
+        enabled = $true
+        local_verification = [ordered]@{
+            projection_id = $graphProjectionId
+            projection_digest = $graphProjection.ProjectionDigest
+            entity_count = [long]$graphVerification.entity_count
+            alias_count = [long]$graphVerification.alias_count
+            edge_count = [long]$graphVerification.edge_count
         }
-        catch {
-            # Any state or etag drift belongs to another actor; never overwrite it.
-        }
-        if ($stillOwned) {
-            $rollbackStatus = 'rollback_failed_or_unverified'
-            try {
-                # At most one conditional rollback attempt is allowed.
-                $rollbackCas = Invoke-CloudRunV2TrafficCas `
-                    -ExpectedEtag $promotedEtag `
-                    -TargetRevision $priorRevision `
-                    -ExpectedLatestCreatedRevision $candidateRevision `
-                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                    -ExpectedUrl $priorServiceUrl
-                $null = Get-CloudRunV2ServiceState `
-                    -ExpectedTrafficRevision $priorRevision `
-                    -ExpectedLatestCreatedRevision $candidateRevision `
-                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                    -ExpectedUrl $priorServiceUrl `
-                    -ExpectedEtag $rollbackCas.Etag
-                $rollbackServiceDescription = Invoke-GcloudObject -Arguments @(
-                    'run', 'services', 'describe', $service,
-                    "--region=$Region",
-                    "--project=$ProjectId"
-                )
-                $rollbackService = Assert-ServiceObservation `
-                    -Description $rollbackServiceDescription `
-                    -ExpectedUrl $priorServiceUrl
-                $rollbackCreatedRevision = Get-ServiceRevisionName `
-                    -Status $rollbackService.Status `
-                    -Name 'latestCreatedRevisionName'
-                $rollbackReadyRevision = Get-ServiceRevisionName `
-                    -Status $rollbackService.Status `
-                    -Name 'latestReadyRevisionName'
-                $rollbackTrafficRevision = Get-ExactPinnedTrafficRevision `
-                    -Status $rollbackService.Status
-                if (
-                    $rollbackCreatedRevision -cne $candidateRevision -or
-                    (
-                        $rollbackReadyRevision -cne $priorRevision -and
-                        $rollbackReadyRevision -cne $candidateRevision
-                    ) -or
-                    $rollbackTrafficRevision -cne $priorRevision
-                ) {
-                    throw 'Cloud Run rollback state contains an unexpected revision'
-                }
-                $null = Get-CloudRunV2ServiceState `
-                    -ExpectedTrafficRevision $priorRevision `
-                    -ExpectedLatestCreatedRevision $candidateRevision `
-                    -ExpectedLatestReadyRevisions @($priorRevision, $candidateRevision) `
-                    -ExpectedUrl $priorServiceUrl `
-                    -ExpectedEtag $rollbackCas.Etag
-                $rollbackStatus = 'rollback_verified'
+        manifest_file_sha256 = $graphProjection.ManifestSha256
+        objects = @($graphObjectIdentities | ForEach-Object {
+            [ordered]@{
+                object_name = $_.ObjectName
+                generation = $_.Generation
+                sha256 = $_.Sha256
+                md5 = $_.Md5
+                size = $_.Size
+                content_type = $_.ContentType
+                cache_control = $_.CacheControl
             }
-            catch {
-                # Never retry a conditional rollback or expose HTTP, etag, or credential data.
-            }
+        })
+        activation = [ordered]@{
+            execution = $graphExecutionId
+            runtime_summary = $graphRuntimeSummary
         }
     }
-    throw "Cloud Run candidate promotion or post-verification failed; $rollbackStatus"
 }
-
-$serviceUrl = $priorServiceUrl
-$revision = $candidateRevision
-
+else {
+    [ordered]@{
+        enabled = $false
+        local_verification = $null
+        manifest_file_sha256 = $null
+        objects = @()
+        activation = $null
+    }
+}
+$script:DeploymentStage = 'completed'
+$operatorAccessCode = $null
 [ordered]@{
-    schema_version = 'rag-demo-deployment-result/v1'
+    schema_version = 'rag-demo-deployment-result/v2'
+    status = 'succeeded'
     project_id = $ProjectId
     region = $Region
     release_id = $releaseId
-    service_url = $serviceUrl
-    revision = $revision
-    image = $immutableImage
+    prior_revision = $priorRevision
+    prior_smoke = [ordered]@{
+        passed = $priorSmoke.Passed
+        revision = $priorRevision
+        graph_mode = $priorSmoke.GraphMode
+    }
+    revision = $candidateRevision
     image_digest = $imageDigest
     job_execution = $executionId
     poster_verify_execution = $posterVerifyExecutionId
     bundle_sha256 = $bundleSha
     manifest_sha256 = $manifestSha
     poster_object_count = 4545
-    access_code = '[SECRET_MANAGER:hk-rag-demo-key]'
-} | ConvertTo-Json -Depth 5 -Compress
+    graph_atlas = $graphReceipt
+    candidate_smoke = [ordered]@{ passed = $candidateSmoke.Passed; revision = $candidateRevision }
+    promotion = [ordered]@{ completed = $true; revision = $candidateRevision }
+    stable_smoke = [ordered]@{ passed = $stableSmoke.Passed; revision = $candidateRevision }
+    tag_cleanup = [ordered]@{ completed = $true; tag = $graphCandidateTag }
+    rollback = [ordered]@{ status = $script:ReceiptRollbackStatus }
+} | ConvertTo-Json -Depth 10 -Compress

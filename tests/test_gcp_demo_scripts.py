@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.cookiejar
 import importlib.util
@@ -36,19 +37,17 @@ PROVISION = ROOT / "scripts" / "gcp" / "provision-demo.ps1"
 DEPLOY = ROOT / "scripts" / "gcp" / "deploy-demo.ps1"
 SMOKE = ROOT / "scripts" / "gcp" / "live-smoke.py"
 GENERAL_RELEVANCE_GOLDEN = ROOT / "evals" / "general_relevance_golden.jsonl"
+PACKAGED_GRAPH_PROJECTION_SHA256 = (
+    "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b"
+)
 GENERAL_RELEVANCE_ROWS = tuple(
-    json.loads(line)
-    for line in GENERAL_RELEVANCE_GOLDEN.read_text(encoding="utf-8").splitlines()
+    json.loads(line) for line in GENERAL_RELEVANCE_GOLDEN.read_text(encoding="utf-8").splitlines()
 )
 GENERAL_RELEVANCE_MOVIE_QUESTIONS = frozenset(
-    str(row["question"])
-    for row in GENERAL_RELEVANCE_ROWS
-    if row["expected_domain"] == "movie"
+    str(row["question"]) for row in GENERAL_RELEVANCE_ROWS if row["expected_domain"] == "movie"
 )
 GENERAL_RELEVANCE_OOD_QUESTIONS = frozenset(
-    str(row["question"])
-    for row in GENERAL_RELEVANCE_ROWS
-    if row["expected_domain"] == "ood"
+    str(row["question"]) for row in GENERAL_RELEVANCE_ROWS if row["expected_domain"] == "ood"
 )
 GENERAL_RELEVANCE_MOVIE_CASE_BY_QUESTION = {
     str(row["question"]): str(row["case_id"])
@@ -318,7 +317,7 @@ def _provision_sql_admin_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
         server.server_close()
 
 
-def _run_plan(script: Path, tmp_path: Path) -> dict[str, Any]:
+def _run_plan(script: Path, tmp_path: Path, *extra_arguments: str) -> dict[str, Any]:
     before = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*"))
     result = subprocess.run(
         [
@@ -332,6 +331,7 @@ def _run_plan(script: Path, tmp_path: Path) -> dict[str, Any]:
             "motionexpaiweb",
             "-Region",
             "us-central1",
+            *extra_arguments,
             "-PlanOnly",
         ],
         cwd=tmp_path,
@@ -885,6 +885,12 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "destination_prefix": "rag/v1.2-demo-mvp1/",
         "immutable_create_only": True,
     }
+    assert first["source_workspace_mutations"] == {
+        "ignored_generated_roots": ["artifacts/", "assets/posters/"],
+        "default_bundle_directory": "artifacts/rag-demo/v1.2-demo-deploy/",
+        "derived_poster_directory": "assets/posters/derived/",
+        "governed_source_inputs_mutated": False,
+    }
     assert first["image_template"] == (
         "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo:<git-sha-12>"
     )
@@ -892,6 +898,7 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "verify_source_release",
         "build_and_verify_bundle",
         "validate_exact_poster_allowlist",
+        "smoke_prior_stable_before_mutation",
         "upload_private_release",
         "build_image",
         "deploy_ingest_job",
@@ -899,7 +906,11 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
         "require_zero_embedded_and_4664_skipped",
         "deploy_poster_verify_job",
         "execute_and_wait_poster_verify_job",
-        "deploy_access_gated_service",
+        "deploy_tagged_no_traffic_candidate",
+        "smoke_candidate_before_promotion",
+        "promote_with_etag_cas",
+        "smoke_stable_service",
+        "remove_owned_candidate_tag_with_etag_cas",
         "emit_redacted_result",
     ]
     assert first["cloud_run_job"] == "hk-movie-rag-ingest"
@@ -911,6 +922,332 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
     assert "RAG_DEMO_ACCESS_KEY=" not in serialized
     assert "DB_PASSWORD=" not in serialized
     assert "delete" not in serialized.lower()
+
+
+def test_deploy_plan_defaults_to_graph_disabled_and_forbids_a_projection_path(
+    tmp_path: Path,
+) -> None:
+    plan = _run_plan(DEPLOY, tmp_path)
+
+    assert plan["graph_atlas"] == {
+        "enabled": False,
+        "projection_id": None,
+        "destination_prefix": None,
+        "candidate_tag": "graph-atlas-candidate",
+        "publication": None,
+        "activation_job": None,
+        "service_binding": {
+            "RAG_GRAPH_ENABLED": "false",
+            "RAG_GRAPH_PROJECTION_SHA256": None,
+        },
+    }
+    result = subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(DEPLOY),
+            "-ProjectId",
+            "motionexpaiweb",
+            "-Region",
+            "us-central1",
+            "-GraphProjectionDirectory",
+            str(tmp_path / "absent-projection"),
+            "-PlanOnly",
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+    assert result.returncode != 0
+    assert "GraphProjectionDirectory is forbidden" in result.stderr
+
+
+def test_deploy_enabled_plan_accepts_an_absent_typed_projection_path_without_mutation(
+    tmp_path: Path,
+) -> None:
+    projection = tmp_path / "does-not-exist" / "v1.2-kg1-a"
+
+    plan = _run_plan(
+        DEPLOY,
+        tmp_path,
+        "-EnableGraphAtlas",
+        "-GraphProjectionDirectory",
+        str(projection),
+    )
+
+    assert not projection.exists()
+    assert plan["graph_atlas"] == {
+        "enabled": True,
+        "projection_id": "v1.2-kg1",
+        "destination_prefix": "graph/v1.2-kg1/",
+        "candidate_tag": "graph-atlas-candidate",
+        "publication": {
+            "ordered_objects": [
+                "kg_entities.jsonl",
+                "kg_aliases.jsonl",
+                "kg_edges.jsonl",
+                "kg_projection_manifest.json",
+            ],
+            "create_only": True,
+            "manifest_last": True,
+            "remote_byte_proof": "provider_md5_plus_sha256_metadata",
+            "cache_control": "private,no-store",
+        },
+        "activation_job": {
+            "name": "hk-movie-rag-ingest",
+            "max_retries": 0,
+            "args": [
+                "ingest-kg-projection",
+                "gs://motionexpaiweb-880586285913-hk-movie-rag-release/graph/v1.2-kg1/kg_projection_manifest.json",
+                "--require-projection-id",
+                "v1.2-kg1",
+                "--require-projection-sha256",
+                "<packaged-projection-digest>",
+            ],
+            "runtime_summary_source": "cloud_logging_exact_execution",
+        },
+        "service_binding": {
+            "RAG_GRAPH_ENABLED": "true",
+            "RAG_GRAPH_PROJECTION_SHA256": "<packaged-projection-digest>",
+        },
+    }
+    assert plan["steps"].index("verify_graph_projection") < plan["steps"].index(
+        "upload_graph_entities"
+    )
+    assert plan["steps"].index("upload_graph_entities") < plan["steps"].index(
+        "upload_graph_aliases"
+    )
+    assert plan["steps"].index("upload_graph_aliases") < plan["steps"].index("upload_graph_edges")
+    assert plan["steps"].index("upload_graph_edges") < plan["steps"].index(
+        "upload_graph_manifest_last"
+    )
+    assert plan["steps"].index("smoke_prior_stable_before_mutation") < plan["steps"].index(
+        "upload_graph_entities"
+    )
+    assert plan["steps"].index("smoke_candidate_before_promotion") < plan["steps"].index(
+        "promote_with_etag_cas"
+    )
+    assert plan["steps"].index("promote_with_etag_cas") < plan["steps"].index(
+        "smoke_stable_service"
+    )
+    assert plan["steps"].index("smoke_stable_service") < plan["steps"].index(
+        "remove_owned_candidate_tag_with_etag_cas"
+    )
+
+
+def _write_graph_preflight_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+    repo = tmp_path / "repo"
+    script_dir = repo / "scripts" / "gcp"
+    script_dir.mkdir(parents=True)
+    shutil.copy2(DEPLOY, script_dir / DEPLOY.name)
+    (repo / "config").mkdir()
+    (repo / "config" / "rag_demo.yaml").write_text("fixture: true\n", encoding="utf-8")
+    authority_dir = repo / "src" / "hk_movie_rag" / "authorities"
+    authority_dir.mkdir(parents=True)
+    projection = repo / "artifacts" / "kg" / "v1.2-kg1-a"
+    projection.mkdir(parents=True)
+    artifact_rows = {
+        "kg_entities.jsonl": b'{"entity":"fixture"}\n',
+        "kg_aliases.jsonl": b'{"alias":"fixture"}\n',
+        "kg_edges.jsonl": b'{"edge":"fixture"}\n',
+    }
+    artifact_counts = {
+        "kg_entities.jsonl": 10_730,
+        "kg_aliases.jsonl": 14_602,
+        "kg_edges.jsonl": 32_083,
+    }
+    for name, body in artifact_rows.items():
+        (projection / name).write_bytes(body)
+    authority = {
+        "artifacts": [
+            {
+                "path": name,
+                "row_count": artifact_counts[name],
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "size_bytes": len(body),
+            }
+            for name, body in sorted(artifact_rows.items())
+        ],
+        "expected_counts": {
+            "aliases": {"genre": 33, "movie": 8526, "person": 6043, "total": 14602},
+            "edges": {
+                "ACTED_IN": 13740,
+                "DIRECTED_BY": 5185,
+                "HAS_GENRE": 6189,
+                "WRITTEN_BY": 6969,
+                "total": 32083,
+            },
+            "entities": {"genre": 33, "movie": 4658, "person": 6039, "total": 10730},
+        },
+        "movies_artifact_sha256": "1" * 64,
+        "normalization_policy_sha256": "2" * 64,
+        "projection_digest": PACKAGED_GRAPH_PROJECTION_SHA256,
+        "projection_id": "v1.2-kg1",
+        "rag_config_sha256": "4" * 64,
+        "rag_movie_set_sha256": "5" * 64,
+        "rag_release_id": "v1.2-demo",
+        "recommendation_policy_sha256": "6" * 64,
+        "release_manifest_file_sha256": "7" * 64,
+        "schema_version": "1.0",
+        "upstream_source_manifest_sha256": "8" * 64,
+    }
+    authority_bytes = (
+        json.dumps(authority, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    (authority_dir / "kg_projection_v1_2_kg1.json").write_bytes(authority_bytes)
+    (projection / "kg_projection_manifest.json").write_bytes(authority_bytes)
+    source = repo / "governed-source"
+    source.mkdir()
+    (source / ".gitkeep").write_text("", encoding="utf-8")
+    (repo / ".gitignore").write_text("local-events.jsonl\n", encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "tests@example.invalid")
+    _git(repo, "config", "user.name", "tests")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fixture")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    local_log = repo / "local-events.jsonl"
+    fake_uv = bin_dir / "uv.ps1"
+    fake_uv.write_text(
+        "$entry = [ordered]@{ tool = 'uv'; args = @($args); "
+        "access_code = $env:RAG_DEMO_ACCESS_KEY; db_password = $env:DB_PASSWORD; "
+        "test_database_url = $env:HK_MOVIE_RAG_TEST_DATABASE_URL } "
+        "| ConvertTo-Json -Compress\n"
+        f"Add-Content -LiteralPath '{local_log}' -Value $entry\n"
+        "if ($args[0] -eq 'run' -and $args[1] -eq 'hk-movie-rag' -and "
+        "$args[2] -eq 'verify-kg-projection') {\n"
+        '  \'{"alias_count":14602,"edge_count":32083,"entity_count":10730,'
+        '"projection_digest":"' + PACKAGED_GRAPH_PROJECTION_SHA256 + '",'
+        '"projection_id":"v1.2-kg1","rag_release_id":"v1.2-demo",'
+        '"valid":true}\' | Write-Output\n'
+        "  exit 0\n"
+        "}\n"
+        "Write-Error 'fixture stops after graph verification'\n"
+        "exit 9\n",
+        encoding="utf-8",
+    )
+    gcloud_marker = tmp_path / "gcloud-called"
+    (bin_dir / "gcloud.ps1").write_text(
+        f"Set-Content -LiteralPath '{gcloud_marker}' -Value called\nexit 97\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["RAG_DEMO_ACCESS_KEY"] = "operator-only-test-key"
+    env["DB_PASSWORD"] = "database-canary-must-not-reach-child"
+    env["HK_MOVIE_RAG_TEST_DATABASE_URL"] = "postgresql://canary.invalid/test"
+    return script_dir / DEPLOY.name, source, projection, local_log, env
+
+
+def _run_graph_preflight_apply(
+    script: Path,
+    source: Path,
+    projection: Path,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            "-ProjectId",
+            "motionexpaiweb",
+            "-Region",
+            "us-central1",
+            "-SourceRoot",
+            str(source),
+            "-EnableGraphAtlas",
+            "-GraphProjectionDirectory",
+            str(projection),
+            "-Apply",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+    )
+
+
+def test_graph_apply_verifies_the_exact_contained_projection_before_cloud(
+    tmp_path: Path,
+) -> None:
+    script, source, projection, local_log, env = _write_graph_preflight_fixture(tmp_path)
+
+    result = _run_graph_preflight_apply(script, source, projection, env)
+
+    assert result.returncode != 0
+    events = [json.loads(line) for line in local_log.read_text(encoding="utf-8").splitlines()]
+    assert events[0] == {
+        "tool": "uv",
+        "args": [
+            "run",
+            "hk-movie-rag",
+            "verify-kg-projection",
+            str(projection / "kg_projection_manifest.json"),
+        ],
+        "access_code": None,
+        "db_password": None,
+        "test_database_url": None,
+    }
+    assert not (tmp_path / "gcloud-called").exists()
+
+
+@pytest.mark.parametrize("violation", ["outside", "extra", "authority-drift"])
+def test_graph_apply_rejects_projection_boundary_drift_before_any_child_process(
+    tmp_path: Path,
+    violation: str,
+) -> None:
+    script, source, projection, local_log, env = _write_graph_preflight_fixture(tmp_path)
+    if violation == "outside":
+        outside = tmp_path / "outside"
+        shutil.copytree(projection, outside)
+        projection = outside
+    elif violation == "extra":
+        (projection / "rogue.json").write_text("{}\n", encoding="utf-8")
+    else:
+        (projection / "kg_projection_manifest.json").write_text("{}\n", encoding="utf-8")
+
+    result = _run_graph_preflight_apply(script, source, projection, env)
+
+    assert result.returncode != 0
+    assert not local_log.exists()
+    assert not (tmp_path / "gcloud-called").exists()
+
+
+def test_graph_apply_rejects_a_contained_projection_directory_reparse_point(
+    tmp_path: Path,
+) -> None:
+    script, source, projection, local_log, env = _write_graph_preflight_fixture(tmp_path)
+    link = projection.parent / "v1.2-kg1-link"
+    try:
+        os.symlink(projection, link, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlink unavailable: {exc}")
+    repo = script.parents[2]
+    _git(repo, "add", str(link.relative_to(repo)))
+    _git(repo, "commit", "-m", "add reparse fixture")
+
+    result = _run_graph_preflight_apply(script, source, link, env)
+
+    assert result.returncode != 0
+    assert "reparse" in result.stderr.lower()
+    assert not local_log.exists()
+    assert not (tmp_path / "gcloud-called").exists()
 
 
 def test_artifact_describe_matches_current_sdk_parser_and_has_no_location_flag() -> None:
@@ -962,15 +1299,24 @@ def test_deploy_rejects_untracked_provenance_but_ignores_gitignored_outputs(
     (fake_bin / "gcloud.ps1").write_text("exit 99\n", encoding="utf-8")
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["RAG_DEMO_ACCESS_KEY"] = "provenance-test-access-code"
 
     dirty = _run_deploy_apply(script_dir / DEPLOY.name, source, env)
     assert dirty.returncode != 0
-    assert "clean worktree" in dirty.stderr
+    dirty_receipt = json.loads(dirty.stdout)
+    assert dirty_receipt["status"] == "failed"
+    assert dirty_receipt["stage"] == "local_preflight"
+    assert dirty_receipt["error_code"] == "deployment_local_preflight_failed"
+    assert dirty.stderr == ""
 
     rogue.unlink()
     ignored_only = _run_deploy_apply(script_dir / DEPLOY.name, source, env)
     assert ignored_only.returncode != 0
-    assert "clean worktree" not in ignored_only.stderr
+    ignored_receipt = json.loads(ignored_only.stdout)
+    assert ignored_receipt["status"] == "failed"
+    assert ignored_receipt["stage"] == "rag_bundle_verify"
+    assert ignored_receipt["error_code"] == "deployment_rag_bundle_verify_failed"
+    assert ignored_only.stderr == ""
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -1005,6 +1351,1198 @@ def _run_deploy_apply(
     )
 
 
+def _write_offline_deploy_fixture(
+    tmp_path: Path, *, graph_enabled: bool, scenario: str = "happy"
+) -> dict[str, Any]:
+    script, source, projection, _, env = _write_graph_preflight_fixture(tmp_path)
+    repo = script.parents[2]
+    (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname='fixture'\nversion='0'\n", encoding="utf-8"
+    )
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (repo / "src" / "fixture.py").write_text("FIXTURE = True\n", encoding="utf-8")
+    release = source / "data" / "release" / "v1.2"
+    release.mkdir(parents=True)
+    (release / "release_manifest.json").write_text("{}\n", encoding="utf-8")
+    with (repo / ".gitignore").open("a", encoding="utf-8") as stream:
+        stream.write("governed-source/artifacts/\ngoverned-source/assets/\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "complete offline fixture")
+
+    stable_revision = "hk-movie-rag-demo-00001-old"
+    candidate_revision = "hk-movie-rag-demo-00002-new"
+    stable_url = "https://hk-movie-rag-demo-fixture-uc.a.run.app"
+    candidate_url = f"https://graph-atlas-candidate---{stable_url.removeprefix('https://')}"
+    state_path = tmp_path / "offline-deploy-state.json"
+    state = {
+        "scenario": scenario,
+        "graph_enabled": graph_enabled,
+        "stable_revision": stable_revision,
+        "candidate_revision": candidate_revision,
+        "latest_revision": stable_revision,
+        "candidate_tag": False,
+        "stable_url": stable_url,
+        "candidate_url": candidate_url,
+        "etag": "fixture-etag-1",
+        "generation": 1,
+        "objects": {},
+        "object_describes": {},
+        "events": [],
+        "smokes": [],
+        "patches": [],
+        "patch_attempts": [],
+        "job_deploys": 0,
+        "job_executes": 0,
+        "job_execution_lists": 0,
+        "generation_zero_races": 0,
+        "v2_gets": 0,
+        "candidate_tag_name": "graph-atlas-candidate",
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    fake_driver = tmp_path / "bin" / "fake_deploy.py"
+    fake_driver.write_text(
+        r"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+STATE = Path(os.environ["FAKE_DEPLOY_STATE"])
+state = json.loads(STATE.read_text(encoding="utf-8"))
+args = sys.argv[2:]
+mode = sys.argv[1]
+BUCKET = "motionexpaiweb-880586285913-hk-movie-rag-release"
+PROJECT = "motionexpaiweb"
+PROJECT_NUMBER = "880586285913"
+REGION = "us-central1"
+SERVICE = "hk-movie-rag-demo"
+IMAGE_DIGEST = "sha256:" + "d" * 64
+PRIOR_DIGEST = "sha256:" + "e" * 64
+PROJECTION = "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b"
+ASSET = "6b366a8557116695ac8cfcccc998f36ffc8cef6135e12100db45fdb26f98f051"
+
+def save():
+    STATE.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+
+def event(tool, **values):
+    state["events"].append({"tool": tool, **values})
+    save()
+
+def option(name, default=None):
+    if name in args:
+        return args[args.index(name) + 1]
+    prefix = name + "="
+    for value in args:
+        if value.startswith(prefix):
+            return value[len(prefix):]
+    return default
+
+def uploaded_object(local, uri):
+    body = local.read_bytes()
+    object_name = uri.split(f"gs://{BUCKET}/", 1)[1]
+    metadata = option("--custom-metadata", "sha256=" + hashlib.sha256(body).hexdigest())
+    return {
+        "name": object_name, "bucket": BUCKET,
+        "generation": str(len(state["objects"]) + 1), "size": len(body),
+        "content_type": option("--content-type"),
+        "cache_control": option("--cache-control"),
+        "custom_fields": {"sha256": metadata.split("=", 1)[1]},
+        "md5_hash": option(
+            "--content-md5",
+            base64.b64encode(hashlib.md5(body).digest()).decode(),
+        ),
+    }
+
+def service_v1():
+    traffic = [{"revisionName": state["stable_revision"], "percent": 100}]
+    if state["candidate_tag"]:
+        traffic.append({
+            "revisionName": state["candidate_revision"],
+            "percent": 0,
+            "tag": state.get("candidate_tag_name", "graph-atlas-candidate"),
+            "url": state["candidate_url"],
+        })
+    return {
+        "metadata": {
+            "name": SERVICE,
+            "generation": state["generation"],
+            "annotations": {"run.googleapis.com/invoker-iam-disabled": "true"},
+        },
+        "status": {
+            "observedGeneration": state["generation"],
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "url": state["stable_url"],
+            "latestCreatedRevisionName": state["latest_revision"],
+            "latestReadyRevisionName": state["latest_revision"],
+            "traffic": traffic,
+        },
+    }
+
+def env_entries():
+    values = state.get("candidate_env", {})
+    entries = [{"name": key, "value": value} for key, value in values.items()]
+    for key, value in state.get("candidate_secrets", {}).items():
+        name, version = value.rsplit(":", 1)
+        entries.append({
+            "name": key,
+            "valueFrom": {"secretKeyRef": {"name": name, "key": version}},
+        })
+    return entries
+
+def revision_v1(name):
+    common = {
+        "metadata": {"name": name, "generation": 1},
+        "status": {
+            "observedGeneration": 1,
+            "conditions": [{"type": "Ready", "status": "True"}],
+        },
+    }
+    if name == state["stable_revision"] and name != state["candidate_revision"]:
+        common["spec"] = {"containers": [{
+            "image": f"{REGION}-docker.pkg.dev/{PROJECT}/hk-movie-rag/demo@{PRIOR_DIGEST}",
+            "env": [{"name": "RAG_IMAGE_DIGEST", "value": PRIOR_DIGEST}],
+        }]}
+        return common
+    common["metadata"]["annotations"] = {
+        "run.googleapis.com/cloudsql-instances": f"{PROJECT}:{REGION}:hk-movie-rag-pg",
+        "autoscaling.knative.dev/maxScale": "3",
+    }
+    common["spec"] = {
+        "serviceAccountName": f"hk-rag-runtime@{PROJECT}.iam.gserviceaccount.com",
+        "containerConcurrency": 20,
+        "timeoutSeconds": 300,
+        "containers": [{
+            "image": state.get("candidate_image"),
+            "resources": {"limits": {"cpu": "1", "memory": "1Gi"}},
+            "ports": [{"containerPort": 8080, "name": "http1"}],
+            "env": env_entries(),
+        }],
+    }
+    return common
+
+def write_bundle():
+    output = Path(option("--output"))
+    derived = Path(option("--source-root")) / "assets" / "posters" / "derived"
+    output.mkdir(parents=True, exist_ok=True)
+    derived.mkdir(parents=True, exist_ok=True)
+    body = b"x"
+    digest = hashlib.sha256(body).hexdigest()
+    rows = []
+    for index in range(4545):
+        movie_id = f"M{index:04d}"
+        (derived / f"{movie_id}.webp").write_bytes(body)
+        rows.append({
+            "record_kind": "poster", "movie_id": movie_id, "is_primary": True,
+            "quality_status": "machine_passed",
+            "derived_object_uri": f"assets/posters/derived/{movie_id}.webp",
+            "derived_mime_type": "image/webp", "derived_content_sha256": digest,
+            "derived_byte_length": 1,
+        })
+    for index in range(113):
+        rows.append({
+            "record_kind": "poster", "movie_id": f"U{index:04d}",
+            "is_primary": True, "quality_status": "unavailable",
+        })
+    (output / "rag_bundle.jsonl").write_text(
+        "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    (output / "rag_release_manifest.json").write_text("{}\n", encoding="utf-8")
+
+if mode == "uv":
+    event(
+        "uv",
+        args=args,
+        access_present=bool(os.environ.get("RAG_DEMO_ACCESS_KEY")),
+        database_present=any(os.environ.get(name) for name in (
+            "DB_PASSWORD", "DATABASE_URL", "HK_MOVIE_RAG_TEST_DATABASE_URL"
+        )),
+        private_bucket=os.environ.get("RAG_EXPECTED_PRIVATE_BUCKET"),
+    )
+    if args[:3] == ["run", "hk-movie-rag", "verify-kg-projection"]:
+        print(json.dumps({
+            "alias_count": 14602, "edge_count": 32083, "entity_count": 10730,
+            "projection_digest": PROJECTION, "projection_id": "v1.2-kg1",
+            "rag_release_id": "v1.2-demo", "valid": True,
+        }))
+    elif args[:3] == ["run", "hk-movie-rag", "verify-release"]:
+        pass
+    elif args[:3] == ["run", "hk-movie-rag", "build-rag-bundle"]:
+        write_bundle()
+    elif args[:3] == ["run", "hk-movie-rag", "verify-rag-bundle"]:
+        print(json.dumps({
+            "valid": True, "movie_count": 4658, "poster_row_count": 4658,
+            "primary_poster_row_count": 4658, "approved_poster_object_count": 4545,
+            "unavailable_poster_row_count": 113, "document_count": 2,
+            "pdf_passage_count": 6, "embedding_dimension": 768,
+            "embedding_model": "gemini-embedding-2",
+        }))
+    elif args[:2] == ["run", "python"]:
+        revision = option("--expected-revision")
+        base_url = option("--base-url")
+        if base_url == state["candidate_url"]:
+            role = "candidate"
+        elif revision == state["candidate_revision"]:
+            role = "stable"
+        elif state["patches"] and state["patches"][-1] == "rollback":
+            role = "rollback"
+        else:
+            role = "prior"
+        state["smokes"].append(role)
+        save()
+        if state["scenario"] == f"{role}_smoke_failure":
+            print("provider stderr contained ACCESS-CANARY and DATABASE-CANARY", file=sys.stderr)
+            raise SystemExit(19)
+        checks = {
+            name: (20 if name.startswith("general_relevance_") else True)
+            for name in [
+                "authenticated_config", "comedy_exact_three", "deep_aces_go_places",
+                "deep_drunken_master", "followup_inherits_comedy_and_excludes_prior",
+                "general_relevance_movie_cases", "general_relevance_ood_cases",
+                "incorrect_access_code_rejected", "known_unavailable_poster",
+                "known_unavailable_poster_card", "login", "logout", "metadata_answer",
+                "out_of_domain_rejected", "person_and_genre_exact_three",
+                "person_followup_excludes_prior", "person_simplified_default_five",
+                "person_simplified_exact_three", "person_traditional_default_five",
+                "person_traditional_exact_three", "post_logout_chat_rejected",
+                "post_logout_config_rejected", "poster_aces_go_places",
+                "poster_drunken_master", "public_health", "returned_posters",
+                "s_tier_only_excludes_b_tier", "tampered_session_cookie_rejected",
+                "unauthenticated_chat_rejected", "unauthenticated_poster_rejected",
+            ]
+        }
+        if option("--expected-graph-mode") == "enabled":
+            checks.update({name: True for name in [
+                "graph_auth_first", "graph_available_poster", "graph_exact_movie",
+                "graph_explanation_ordered", "graph_paths", "graph_person_name_only",
+                "graph_recommendations_deterministic", "graph_simplified_collision",
+                "graph_three_hop_and_fourth_rejected", "graph_unavailable_poster",
+            ]})
+        print(json.dumps({
+            "schema_version": "rag-demo-live-smoke/v1", "passed": True,
+            "access_code": "[REDACTED]", "base_url": base_url, "checks": checks,
+        }))
+    else:
+        print("unexpected fake uv invocation", file=sys.stderr)
+        raise SystemExit(98)
+    raise SystemExit(0)
+
+event(
+    "gcloud",
+    args=args,
+    secret_present=any(os.environ.get(name) for name in (
+        "RAG_DEMO_ACCESS_KEY", "DB_PASSWORD", "DATABASE_URL",
+        "HK_MOVIE_RAG_TEST_DATABASE_URL", "RAG_EXPECTED_PRIVATE_BUCKET",
+    )),
+)
+key = tuple(value for value in args if not value.startswith("--"))
+if args[:3] == ["storage", "objects", "describe"]:
+    uri = args[3]
+    count = state["object_describes"].get(uri, 0) + 1
+    state["object_describes"][uri] = count
+    value = state["objects"].get(uri)
+    if (
+        state["scenario"] == "final_graph_generation_drift"
+        and uri.endswith("/graph/v1.2-kg1/kg_entities.jsonl")
+        and count == 4
+        and value is not None
+    ):
+        value["generation"] = str(int(value["generation"]) + 100)
+        state["objects"][uri] = value
+    save()
+    if value is None:
+        print("404 not found", file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps(value))
+elif args[:2] == ["storage", "cp"]:
+    local = Path(args[2])
+    uri = args[3]
+    description = uploaded_object(local, uri)
+    if (
+        state["scenario"] in {
+            "generation_zero_race_exact", "generation_zero_race_mismatch"
+        }
+        and uri.endswith("/graph/v1.2-kg1/kg_entities.jsonl")
+        and state["generation_zero_races"] == 0
+    ):
+        state["generation_zero_races"] += 1
+        if state["scenario"] == "generation_zero_race_mismatch":
+            description["custom_fields"]["sha256"] = "0" * 64
+        state["objects"][uri] = description
+        save()
+        print("412 generation precondition failed", file=sys.stderr)
+        raise SystemExit(1)
+    state["objects"][uri] = description
+    save()
+elif args[:3] == ["storage", "buckets", "describe"]:
+    print(json.dumps({
+        "location": "US-CENTRAL1", "uniform_bucket_level_access": True,
+        "public_access_prevention": "enforced",
+    }))
+elif args[:2] == ["storage", "rsync"]:
+    pass
+elif args[:2] == ["storage", "ls"]:
+    print("\n".join(
+        f"gs://{BUCKET}/assets/posters/derived/M{index:04d}.webp"
+        for index in range(4545)
+    ))
+elif args[:2] == ["builds", "submit"]:
+    pass
+elif args[:5] == ["artifacts", "docker", "images", "describe", args[4]]:
+    print(json.dumps({"image_summary": {"digest": IMAGE_DIGEST}}))
+elif args[:3] == ["sql", "instances", "describe"]:
+    print(json.dumps({"connectionName": f"{PROJECT}:{REGION}:hk-movie-rag-pg"}))
+elif args[:3] == ["secrets", "versions", "list"]:
+    name = args[3]
+    print(json.dumps([{
+        "name": f"projects/880586285913/secrets/{name}/versions/1", "state": "ENABLED"
+    }]))
+elif args[:3] == ["run", "jobs", "describe"]:
+    job = args[3]
+    if state["scenario"] == "missing_ingest_job" and job == "hk-movie-rag-ingest":
+        print("404 not found", file=sys.stderr)
+        raise SystemExit(1)
+    if job in {"hk-movie-rag-ingest", "hk-movie-rag-poster-verify"}:
+        if state["scenario"] == "job_namespace_project_id":
+            namespace = PROJECT
+        elif state["scenario"] == "drifted_poster_job" and job == "hk-movie-rag-poster-verify":
+            namespace = "drifted-project"
+        elif state["scenario"] == "ambiguous_poster_job" and job == "hk-movie-rag-poster-verify":
+            namespace = [PROJECT_NUMBER, PROJECT]
+        else:
+            namespace = PROJECT_NUMBER
+        print(json.dumps({
+            "apiVersion": "run.googleapis.com/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": job,
+                "namespace": namespace,
+                "labels": {"cloud.googleapis.com/location": REGION},
+            },
+        }))
+    else:
+        print("404 not found", file=sys.stderr)
+        raise SystemExit(1)
+elif args[:5] == ["run", "jobs", "executions", "list", args[4]]:
+    state["job_execution_lists"] += 1
+    save()
+    active_list = (
+        int(state["scenario"].removeprefix("active_execution_"))
+        if state["scenario"].startswith("active_execution_")
+        else None
+    )
+    if (
+        active_list is not None
+        and state["job_execution_lists"] == active_list
+    ):
+        job = option("--job")
+        print(json.dumps([{
+            "name": f"projects/{PROJECT}/locations/{REGION}/jobs/{job}/executions/{job}-zzzzz",
+            "completionStatus": "EXECUTION_RUNNING",
+        }]))
+    else:
+        print("[]")
+elif args[:3] == ["run", "jobs", "deploy"]:
+    state["job_deploys"] += 1
+    save()
+elif args[:3] == ["run", "jobs", "execute"]:
+    state["job_executes"] += 1
+    save()
+    job = args[3]
+    if job == "hk-movie-rag-ingest":
+        suffix = "abcde" if state["job_executes"] == 1 else "fghij"
+    else:
+        suffix = "pqrst"
+    print(json.dumps({"name": f"{job}-{suffix}"}))
+elif args[:4] == ["run", "jobs", "executions", "describe"]:
+    print(json.dumps({"name": args[4], "completionStatus": "EXECUTION_SUCCEEDED"}))
+elif args[:2] == ["logging", "read"]:
+    execution = "hk-movie-rag-ingest-fghij"
+    print(json.dumps([{
+        "resource": {"type": "cloud_run_job", "labels": {
+            "job_name": "hk-movie-rag-ingest", "location": REGION, "project_id": PROJECT,
+        }},
+        "labels": {"run.googleapis.com/execution_name": execution},
+        "logName": f"projects/{PROJECT}/logs/run.googleapis.com%2Fstdout",
+        "jsonPayload": {
+            "active": True, "alias_count": 14602, "edge_count": 32083,
+            "entity_count": 10730,
+            "predicate_counts": {"ACTED_IN": 13740, "DIRECTED_BY": 5185,
+                                 "HAS_GENRE": 6189, "WRITTEN_BY": 6969},
+            "projection_digest": PROJECTION, "projection_id": "v1.2-kg1",
+            "rag_release_id": "v1.2-demo", "run_id": "a" * 32,
+        },
+    }]))
+elif args[:3] == ["run", "services", "describe"]:
+    print(json.dumps(service_v1()))
+elif args[:3] == ["run", "revisions", "describe"]:
+    print(json.dumps(revision_v1(args[3])))
+elif args[:2] == ["run", "deploy"]:
+    state["candidate_tag"] = True
+    state["latest_revision"] = state["candidate_revision"]
+    state["candidate_image"] = option("--image")
+    state["candidate_env"] = dict(
+        entry.split("=", 1) for entry in option("--set-env-vars").split(",")
+    )
+    state["candidate_secrets"] = dict(
+        entry.split("=", 1) for entry in option("--set-secrets").split(",")
+    )
+    save()
+    print(json.dumps(service_v1()))
+else:
+    print(json.dumps({"unexpected": args}), file=sys.stderr)
+    raise SystemExit(97)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    bin_dir = fake_driver.parent
+    (bin_dir / "uv.ps1").write_text(
+        f'& "{sys.executable}" "{fake_driver}" uv @args\nexit $LASTEXITCODE\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "gcloud.ps1").write_text(
+        f'& "{sys.executable}" "{fake_driver}" gcloud @args\nexit $LASTEXITCODE\n',
+        encoding="utf-8",
+    )
+    access_canary = "ACCESS-CANARY"
+    database_canary = "DATABASE-CANARY"
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["FAKE_DEPLOY_STATE"] = str(state_path)
+    env["RAG_DEMO_TEST_MODE"] = "offline-fake-gcloud"
+    env["RAG_DEMO_ACCESS_KEY"] = access_canary
+    env["DB_PASSWORD"] = database_canary
+    env["HK_MOVIE_RAG_TEST_DATABASE_URL"] = "postgresql://DATABASE-CANARY.invalid/test"
+    return {
+        "script": script,
+        "source": source,
+        "projection": projection,
+        "env": env,
+        "state": state_path,
+        "graph_enabled": graph_enabled,
+        "access_canary": access_canary,
+        "database_canary": database_canary,
+    }
+
+
+@contextmanager
+def _offline_cloud_run_v2_server(state_path: Path) -> Iterator[str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def _state(self) -> dict[str, Any]:
+            return json.loads(state_path.read_text(encoding="utf-8"))
+
+        def _write(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        @staticmethod
+        def _service(state: dict[str, Any]) -> dict[str, Any]:
+            service_name = (
+                "projects/motionexpaiweb/locations/us-central1/services/hk-movie-rag-demo"
+            )
+            traffic = [
+                {
+                    "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                    "revision": state["stable_revision"],
+                    "percent": 100,
+                }
+            ]
+            statuses = [dict(traffic[0], uri=state["stable_url"])]
+            if state["candidate_tag"]:
+                candidate = {
+                    "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                    "revision": state["candidate_revision"],
+                    "percent": 0,
+                    "tag": state.get("candidate_tag_name", "graph-atlas-candidate"),
+                }
+                traffic.append(candidate)
+                statuses.append(dict(candidate, uri=state["candidate_url"]))
+            return {
+                "name": service_name,
+                "generation": str(state["generation"]),
+                "observedGeneration": str(state["generation"]),
+                "etag": state["etag"],
+                "uri": state["stable_url"],
+                "latestCreatedRevision": f"{service_name}/revisions/{state['latest_revision']}",
+                "latestReadyRevision": f"{service_name}/revisions/{state['latest_revision']}",
+                "terminalCondition": {"state": "CONDITION_SUCCEEDED"},
+                "reconciling": False,
+                "traffic": traffic,
+                "trafficStatuses": statuses,
+            }
+
+        def do_GET(self) -> None:
+            state = self._state()
+            state["v2_gets"] += 1
+            if (
+                state["scenario"] == "etag_drift"
+                and state["candidate_tag"]
+                and state["v2_gets"] >= 2
+            ):
+                state["etag"] = "fixture-etag-drifted"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            self._write(200, self._service(state))
+
+        def do_PATCH(self) -> None:
+            state = self._state()
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            targets = body["traffic"]
+            stable = targets[0]["revision"]
+            preserve = len(targets) == 2
+            if preserve and stable == state["candidate_revision"]:
+                transition = "promote"
+            elif preserve:
+                transition = "rollback"
+            elif stable == state["candidate_revision"]:
+                transition = "cleanup"
+            else:
+                transition = "rollback_cleanup"
+            state["patch_attempts"].append(transition)
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            if body.get("etag") != state["etag"]:
+                self._write(409, {"error": "etag mismatch"})
+                return
+            if state["scenario"] == "cleanup_failure" and transition == "cleanup":
+                self._write(500, {"error": "controlled cleanup failure"})
+                return
+            state["patches"].append(transition)
+            state["stable_revision"] = stable
+            state["candidate_tag"] = preserve
+            state["generation"] += 1
+            state["etag"] = f"fixture-etag-{state['generation']}"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            self._write(
+                200,
+                {
+                    "name": (
+                        "projects/motionexpaiweb/locations/us-central1/operations/fixture-op-"
+                        + str(state["generation"])
+                    ),
+                    "done": True,
+                    "response": self._service(state),
+                },
+            )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}/"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def _run_offline_deploy_apply(fixture: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    with _offline_cloud_run_v2_server(fixture["state"]) as origin:
+        arguments = [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(fixture["script"]),
+            "-ProjectId",
+            "motionexpaiweb",
+            "-Region",
+            "us-central1",
+            "-SourceRoot",
+            str(fixture["source"]),
+            "-TestJobPollMilliseconds",
+            "1",
+            "-TestJobDeadlineSeconds",
+            "10",
+            "-TestCloudRunV2Origin",
+            origin,
+        ]
+        if fixture["graph_enabled"]:
+            arguments.extend(
+                [
+                    "-EnableGraphAtlas",
+                    "-GraphProjectionDirectory",
+                    str(fixture["projection"]),
+                ]
+            )
+        arguments.append("-Apply")
+        return subprocess.run(
+            arguments,
+            cwd=fixture["script"].parents[2],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=fixture["env"],
+            timeout=90,
+        )
+
+
+def _seed_reusable_candidate(fixture: dict[str, Any]) -> dict[str, Any]:
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    digest = "sha256:" + "d" * 64
+    state["candidate_tag"] = True
+    state["latest_revision"] = state["candidate_revision"]
+    state["candidate_image"] = (
+        "us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@" + digest
+    )
+    state["candidate_env"] = {
+        "GOOGLE_CLOUD_PROJECT": "motionexpaiweb",
+        "VERTEX_LOCATION": "global",
+        "RAG_RELEASE_ID": "v1.2-demo",
+        "RAG_EMBEDDING_MODEL": "gemini-embedding-2",
+        "RAG_EMBEDDING_DIMENSION": "768",
+        "RAG_GENERATION_MODEL": "gemini-3.5-flash-lite",
+        "RAG_RELEASE_BUCKET": "motionexpaiweb-880586285913-hk-movie-rag-release",
+        "RAG_RELEVANCE_POLICY_SHA256": (
+            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+        ),
+        "RAG_POSTER_AUTHORITY_SHA256": (
+            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+        ),
+        "RAG_IMAGE_DIGEST": digest,
+        "DB_NAME": "hk_movie_rag",
+        "DB_USER": "hk_rag_app",
+        "INSTANCE_CONNECTION_NAME": "motionexpaiweb:us-central1:hk-movie-rag-pg",
+        "RAG_GRAPH_ENABLED": "true",
+        "RAG_GRAPH_PROJECTION_SHA256": PACKAGED_GRAPH_PROJECTION_SHA256,
+    }
+    state["candidate_secrets"] = {
+        "DB_PASSWORD": "hk-rag-db-password:1",
+        "RAG_DEMO_ACCESS_KEY": "hk-rag-demo-key:1",
+    }
+    fixture["state"].write_text(json.dumps(state), encoding="utf-8")
+    return state
+
+
+def _offline_graph_object_description(
+    fixture: dict[str, Any],
+    file_name: str,
+    *,
+    generation: int,
+) -> tuple[str, dict[str, Any]]:
+    path = fixture["projection"] / file_name
+    body = path.read_bytes()
+    bucket = "motionexpaiweb-880586285913-hk-movie-rag-release"
+    object_name = f"graph/v1.2-kg1/{file_name}"
+    uri = f"gs://{bucket}/{object_name}"
+    return uri, {
+        "name": object_name,
+        "bucket": bucket,
+        "generation": str(generation),
+        "size": len(body),
+        "content_type": (
+            "application/json"
+            if file_name == "kg_projection_manifest.json"
+            else "application/x-ndjson"
+        ),
+        "cache_control": "private,no-store",
+        "custom_fields": {"sha256": hashlib.sha256(body).hexdigest()},
+        "md5_hash": base64.b64encode(hashlib.md5(body).digest()).decode(),
+    }
+
+
+def _seed_offline_graph_objects(
+    fixture: dict[str, Any],
+    file_names: tuple[str, ...],
+    *,
+    conflicting: bool = False,
+) -> None:
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    for generation, file_name in enumerate(file_names, start=10):
+        uri, description = _offline_graph_object_description(
+            fixture,
+            file_name,
+            generation=generation,
+        )
+        if conflicting:
+            description["custom_fields"]["sha256"] = "0" * 64
+        state["objects"][uri] = description
+    fixture["state"].write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_deploy_offline_apply_enabled_happy_path_is_ordered_and_redacted(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=True)
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "succeeded"
+    assert receipt["graph_atlas"]["enabled"] is True
+    assert receipt["graph_atlas"]["local_verification"] == {
+        "projection_id": "v1.2-kg1",
+        "projection_digest": PACKAGED_GRAPH_PROJECTION_SHA256,
+        "entity_count": 10730,
+        "alias_count": 14602,
+        "edge_count": 32083,
+    }
+    assert [item["object_name"] for item in receipt["graph_atlas"]["objects"]] == [
+        "graph/v1.2-kg1/kg_entities.jsonl",
+        "graph/v1.2-kg1/kg_aliases.jsonl",
+        "graph/v1.2-kg1/kg_edges.jsonl",
+        "graph/v1.2-kg1/kg_projection_manifest.json",
+    ]
+    assert receipt["graph_atlas"]["activation"]["execution"] == ("hk-movie-rag-ingest-fghij")
+    assert (
+        receipt["graph_atlas"]["activation"]["runtime_summary"]["projection_digest"]
+        == PACKAGED_GRAPH_PROJECTION_SHA256
+    )
+    assert receipt["promotion"] == {
+        "completed": True,
+        "revision": "hk-movie-rag-demo-00002-new",
+    }
+    assert receipt["stable_smoke"]["passed"] is True
+    assert receipt["tag_cleanup"] == {
+        "completed": True,
+        "tag": "graph-atlas-candidate",
+    }
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["smokes"] == ["prior", "candidate", "stable"]
+    assert state["patches"] == ["promote", "cleanup"]
+    assert state["stable_revision"] == "hk-movie-rag-demo-00002-new"
+    assert state["candidate_tag"] is False
+    events = state["events"]
+
+    def event_index(predicate: Any) -> int:
+        return next(index for index, event in enumerate(events) if predicate(event))
+
+    local_graph_verify = event_index(
+        lambda event: event["tool"] == "uv" and "verify-kg-projection" in event["args"]
+    )
+    prior_smoke = event_index(
+        lambda event: (
+            event["tool"] == "uv"
+            and event["args"][:2] == ["run", "python"]
+            and "hk-movie-rag-demo-00001-old" in event["args"]
+        )
+    )
+    first_release_create = event_index(
+        lambda event: event["tool"] == "gcloud" and event["args"][:2] == ["storage", "cp"]
+    )
+    graph_log = event_index(
+        lambda event: event["tool"] == "gcloud" and event["args"][:2] == ["logging", "read"]
+    )
+    service_deploy = event_index(
+        lambda event: event["tool"] == "gcloud" and event["args"][:2] == ["run", "deploy"]
+    )
+    candidate_smoke = event_index(
+        lambda event: (
+            event["tool"] == "uv"
+            and event["args"][:2] == ["run", "python"]
+            and state["candidate_url"] in event["args"]
+        )
+    )
+    assert local_graph_verify < prior_smoke < first_release_create < graph_log
+    assert graph_log < service_deploy < candidate_smoke
+    job_mutation_indexes = [
+        index
+        for index, event in enumerate(events)
+        if event["tool"] == "gcloud"
+        and event["args"][:3] in (["run", "jobs", "deploy"], ["run", "jobs", "execute"])
+    ]
+    assert len(job_mutation_indexes) == 6
+    for index in job_mutation_indexes:
+        mutation = events[index]
+        prior = events[index - 1]
+        assert prior["tool"] == "gcloud"
+        assert prior["args"][:4] == ["run", "jobs", "executions", "list"]
+        assert prior["args"][4] == f"--job={mutation['args'][3]}"
+    serialized = result.stdout + result.stderr + json.dumps(state)
+    assert fixture["access_canary"] not in serialized
+    assert fixture["database_canary"] not in serialized
+
+
+@pytest.mark.parametrize(
+    ("scenario", "described_jobs"),
+    [
+        ("missing_ingest_job", ["hk-movie-rag-ingest"]),
+        (
+            "drifted_poster_job",
+            ["hk-movie-rag-ingest", "hk-movie-rag-poster-verify"],
+        ),
+        (
+            "ambiguous_poster_job",
+            ["hk-movie-rag-ingest", "hk-movie-rag-poster-verify"],
+        ),
+    ],
+)
+def test_deploy_offline_apply_requires_exact_preexisting_job_identities_before_mutation(
+    tmp_path: Path,
+    scenario: str,
+    described_jobs: list[str],
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path,
+        graph_enabled=True,
+        scenario=scenario,
+    )
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == "existing_job_identity"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    observed_describes = [
+        event["args"][3]
+        for event in state["events"]
+        if event["tool"] == "gcloud" and event["args"][:3] == ["run", "jobs", "describe"]
+    ]
+    assert observed_describes == described_jobs
+    assert state["job_deploys"] == 0
+    assert state["job_executes"] == 0
+
+
+def test_deploy_offline_apply_accepts_v1_project_id_job_namespace(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path,
+        graph_enabled=True,
+        scenario="job_namespace_project_id",
+    )
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "succeeded"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["job_deploys"] == 3
+    assert state["job_executes"] == 3
+
+
+@pytest.mark.parametrize(
+    "file_name",
+    ["kg_entities.jsonl", "kg_projection_manifest.json"],
+)
+def test_deploy_offline_apply_conflicting_graph_object_prevents_all_graph_creates(
+    tmp_path: Path,
+    file_name: str,
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=True)
+    _seed_offline_graph_objects(fixture, (file_name,), conflicting=True)
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["stage"] == "immutable_graph_upload"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    graph_creates = [
+        event
+        for event in state["events"]
+        if event["tool"] == "gcloud"
+        and event["args"][:2] == ["storage", "cp"]
+        and "/graph/v1.2-kg1/" in event["args"][3]
+    ]
+    assert graph_creates == []
+    assert state["job_deploys"] == 0
+
+
+@pytest.mark.parametrize(
+    ("scenario", "should_succeed"),
+    [
+        ("generation_zero_race_exact", True),
+        ("generation_zero_race_mismatch", False),
+        ("final_graph_generation_drift", False),
+    ],
+)
+def test_deploy_offline_apply_generation_zero_race_and_final_reread_are_exact(
+    tmp_path: Path,
+    scenario: str,
+    should_succeed: bool,
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path,
+        graph_enabled=True,
+        scenario=scenario,
+    )
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert (result.returncode == 0) is should_succeed
+    receipt = json.loads(result.stdout)
+    if should_succeed:
+        assert receipt["status"] == "succeeded"
+    else:
+        assert receipt["status"] == "failed"
+        assert receipt["stage"] == "immutable_graph_upload"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    if scenario.startswith("generation_zero_race"):
+        assert state["generation_zero_races"] == 1
+    if not should_succeed:
+        assert state["job_deploys"] == 0
+
+
+def test_deploy_offline_apply_exact_graph_replay_creates_nothing(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=True)
+    graph_files = (
+        "kg_entities.jsonl",
+        "kg_aliases.jsonl",
+        "kg_edges.jsonl",
+        "kg_projection_manifest.json",
+    )
+    _seed_offline_graph_objects(fixture, graph_files)
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert not any(
+        event["tool"] == "gcloud"
+        and event["args"][:2] == ["storage", "cp"]
+        and "/graph/v1.2-kg1/" in event["args"][3]
+        for event in state["events"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("list_index", "expected_stage", "job_deploys", "job_executes"),
+    [
+        (1, "rag_ingest_job", 0, 0),
+        (2, "rag_ingest_job", 1, 0),
+        (3, "graph_activation_job", 1, 1),
+        (4, "graph_activation_job", 2, 1),
+        (5, "poster_verify_job", 2, 2),
+        (6, "poster_verify_job", 3, 2),
+    ],
+)
+def test_deploy_offline_apply_rejects_active_execution_before_every_job_mutation(
+    tmp_path: Path,
+    list_index: int,
+    expected_stage: str,
+    job_deploys: int,
+    job_executes: int,
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path,
+        graph_enabled=True,
+        scenario=f"active_execution_{list_index}",
+    )
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["stage"] == expected_stage
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["job_deploys"] == job_deploys
+    assert state["job_executes"] == job_executes
+    assert state["job_execution_lists"] == list_index
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_stage", "smokes", "patches", "attempts", "stable", "tagged"),
+    [
+        (
+            "candidate_smoke_failure",
+            "candidate_smoke",
+            ["prior", "candidate"],
+            [],
+            [],
+            "hk-movie-rag-demo-00001-old",
+            True,
+        ),
+        (
+            "stable_smoke_failure",
+            "stable_smoke_failed_rolled_back",
+            ["prior", "candidate", "stable", "rollback"],
+            ["promote", "rollback", "rollback_cleanup"],
+            ["promote", "rollback", "rollback_cleanup"],
+            "hk-movie-rag-demo-00001-old",
+            False,
+        ),
+        (
+            "cleanup_failure",
+            "candidate_tag_cleanup",
+            ["prior", "candidate", "stable"],
+            ["promote"],
+            ["promote", "cleanup"],
+            "hk-movie-rag-demo-00002-new",
+            True,
+        ),
+    ],
+)
+def test_deploy_offline_apply_failures_preserve_owned_transition_boundaries(
+    tmp_path: Path,
+    scenario: str,
+    expected_stage: str,
+    smokes: list[str],
+    patches: list[str],
+    attempts: list[str],
+    stable: str,
+    tagged: bool,
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=True, scenario=scenario)
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == expected_stage
+    assert set(receipt) == {
+        "schema_version",
+        "status",
+        "stage",
+        "error_code",
+        "release_id",
+        "graph_atlas_enabled",
+        "prior_revision",
+        "candidate_revision",
+        "graph_execution",
+        "prior_smoke_passed",
+        "candidate_smoke_passed",
+        "promotion_completed",
+        "stable_smoke_passed",
+        "tag_cleanup_completed",
+        "rollback_status",
+    }
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["smokes"] == smokes
+    assert state["patches"] == patches
+    assert state["patch_attempts"] == attempts
+    assert state["stable_revision"] == stable
+    assert state["candidate_tag"] is tagged
+    if scenario == "stable_smoke_failure":
+        assert receipt["rollback_status"] == "verified_and_tag_removed"
+        assert receipt["tag_cleanup_completed"] is True
+    else:
+        assert receipt["rollback_status"] == "not_used"
+    serialized = result.stdout + result.stderr
+    assert fixture["access_canary"] not in serialized
+    assert fixture["database_canary"] not in serialized
+
+
+def test_deploy_offline_apply_disabled_keeps_tagged_safety_without_graph_work(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=False)
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["graph_atlas"] == {
+        "enabled": False,
+        "local_verification": None,
+        "manifest_file_sha256": None,
+        "objects": [],
+        "activation": None,
+    }
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["patches"] == ["promote", "cleanup"]
+    assert state["smokes"] == ["prior", "candidate", "stable"]
+    assert state["candidate_env"]["RAG_GRAPH_ENABLED"] == "false"
+    assert "RAG_GRAPH_PROJECTION_SHA256" not in state["candidate_env"]
+    assert state["job_executes"] == 2
+    assert not any(
+        event["tool"] == "uv" and "verify-kg-projection" in event["args"]
+        for event in state["events"]
+    )
+    assert not any(
+        event["tool"] == "gcloud"
+        and ("logging" in event["args"] or "graph/v1.2-kg1" in " ".join(event["args"]))
+        for event in state["events"]
+    )
+
+
+def test_deploy_offline_apply_children_receive_only_the_smoke_access_secret(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path, graph_enabled=True, scenario="candidate_smoke_failure"
+    )
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    gcloud_events = [event for event in state["events"] if event["tool"] == "gcloud"]
+    uv_events = [event for event in state["events"] if event["tool"] == "uv"]
+    assert gcloud_events and all(event["secret_present"] is False for event in gcloud_events)
+    smoke_events = [event for event in uv_events if event["args"][:2] == ["run", "python"]]
+    ordinary_events = [event for event in uv_events if event not in smoke_events]
+    assert smoke_events and all(event["access_present"] is True for event in smoke_events)
+    assert all(event["private_bucket"].endswith("-hk-movie-rag-release") for event in smoke_events)
+    assert all(event["database_present"] is False for event in smoke_events)
+    assert ordinary_events and all(event["access_present"] is False for event in ordinary_events)
+    assert all(event["database_present"] is False for event in ordinary_events)
+    assert fixture["access_canary"] not in result.stdout + result.stderr
+    assert fixture["database_canary"] not in result.stdout + result.stderr
+
+
+def test_deploy_offline_apply_safe_rerun_reuses_the_owned_candidate(
+    tmp_path: Path,
+) -> None:
+    fixture = _write_offline_deploy_fixture(
+        tmp_path, graph_enabled=True, scenario="candidate_smoke_failure"
+    )
+    first = _run_offline_deploy_apply(fixture)
+    assert first.returncode == 1
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    state["scenario"] = "happy"
+    fixture["state"].write_text(json.dumps(state), encoding="utf-8")
+
+    rerun = _run_offline_deploy_apply(fixture)
+
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    deploy_calls = [
+        event
+        for event in state["events"]
+        if event["tool"] == "gcloud" and event["args"][:2] == ["run", "deploy"]
+    ]
+    assert len(deploy_calls) == 1
+    assert state["smokes"] == ["prior", "candidate", "prior", "candidate", "stable"]
+    assert state["patches"] == ["promote", "cleanup"]
+    assert state["candidate_tag"] is False
+
+
+@pytest.mark.parametrize("drift", ["image", "environment", "etag", "unowned_tag"])
+def test_deploy_offline_apply_rejects_unowned_reusable_candidate_drift(
+    tmp_path: Path, drift: str
+) -> None:
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=True)
+    state = _seed_reusable_candidate(fixture)
+    if drift == "image":
+        state["candidate_image"] = state["candidate_image"].replace("d" * 64, "c" * 64)
+    elif drift == "environment":
+        state["candidate_env"]["RAG_GRAPH_ENABLED"] = "false"
+    elif drift == "etag":
+        state["scenario"] = "etag_drift"
+    else:
+        state["candidate_tag_name"] = "not-owned"
+    fixture["state"].write_text(json.dumps(state), encoding="utf-8")
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["patch_attempts"] == []
+    assert "candidate" not in state["smokes"]
+    assert not any(
+        event["tool"] == "gcloud" and event["args"][:2] == ["run", "deploy"]
+        for event in state["events"]
+    )
+
+
 def test_powershell_scripts_parse_without_execution() -> None:
     for script in (PROVISION, DEPLOY):
         command = (
@@ -1026,9 +2564,7 @@ def test_powershell_scripts_parse_without_execution() -> None:
 def test_deploy_preflight_rejects_posters_above_the_serving_ceiling() -> None:
     """Breaks if deployment mutates cloud state before detecting an oversized poster."""
     source = DEPLOY.read_text(encoding="utf-8")
-    allowlist = source.split("function Assert-ExactPosterAllowlist", 1)[1].split(
-        "function ", 1
-    )[0]
+    allowlist = source.split("function Assert-ExactPosterAllowlist", 1)[1].split("function ", 1)[0]
 
     assert "[int64]$record.derived_byte_length -gt 16777216" in allowlist
     assert "$file.Length -gt 16777216" in allowlist
@@ -1097,6 +2633,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     session_token = "opaque-session-token-never-print"
     serving_revision = "hk-movie-rag-demo-00010-abc"
     image_digest = f"sha256:{'1' * 64}"
+    graph_enabled: ClassVar[bool] = False
+    graph_person_id = "person-name:62630d4373189c93198bfe2348f71812a1d495b0a582b66c6a52e97caf9fb51a"
+    private_bucket = "fixture-project-123-hk-movie-rag-release"
     unavailable_movie_id = "1970_MTXD_001"
     extra_recommendation: ClassVar[str | None] = None
     person_credit_mismatch: ClassVar[bool] = False
@@ -1119,6 +2658,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     null_poster_serves: ClassVar[bool] = False
     wrong_rights_status: ClassVar[bool] = False
     config_extra_secret: ClassVar[bool] = False
+    chat_extra_forbidden_key: ClassVar[bool] = False
+    session_extra_cookie_value: ClassVar[str | None] = None
+    duplicate_header_values: ClassVar[tuple[str, str] | None] = None
     accept_any_access_code: ClassVar[bool] = False
     wrong_code_sets_session_cookie: ClassVar[bool] = False
     accept_any_session_cookie: ClassVar[bool] = False
@@ -1176,6 +2718,17 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/duplicate-header":
+            body = b"ordinary response text"
+            self.send_response(200)
+            first, second = self.duplicate_header_values or ("ordinary-first", "ordinary-second")
+            self.send_header("X-Duplicate-Probe", first)
+            self.send_header("X-Duplicate-Probe", second)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/health" and self.redirect_health:
             self.send_response(302)
             self.send_header("Location", "/redirected-health")
@@ -1194,39 +2747,140 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             config: dict[str, Any] = {
-                    "access_mode": "restricted_demo",
-                    "rag_release_id": "v1.2-demo",
-                    "status": "active",
-                    "embedding_model": "gemini-embedding-2",
-                    "embedding_dimension": 768,
-                    "generation_model": "gemini-3.5-flash-lite",
-                    "relevance_policy_sha256": (
-                        "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
-                    ),
-                    "poster_authority_sha256": (
-                        "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
-                    ),
-                    "serving_revision": self.serving_revision,
-                    "image_digest": self.image_digest,
-                    "counts": {
-                        "movies": 4658,
-                        "media_assets": 4658,
-                        "metadata_passages": 4658,
-                        "movie_documents": 2,
-                        "pdf_passages": 6,
-                        "embeddings": 4664,
-                    },
-                    "facets": {
-                        "total": 4658,
-                        "tier_s": 50,
-                        "tier_a": 313,
-                        "tier_b": 4295,
-                        "pilot_movies": 24,
-                    },
-                }
+                "access_mode": "restricted_demo",
+                "rag_release_id": "v1.2-demo",
+                "status": "active",
+                "embedding_model": "gemini-embedding-2",
+                "embedding_dimension": 768,
+                "generation_model": "gemini-3.5-flash-lite",
+                "relevance_policy_sha256": (
+                    "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+                ),
+                "poster_authority_sha256": (
+                    "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+                ),
+                "serving_revision": self.serving_revision,
+                "image_digest": self.image_digest,
+                "graph_enabled": self.graph_enabled,
+                "counts": {
+                    "movies": 4658,
+                    "media_assets": 4658,
+                    "metadata_passages": 4658,
+                    "movie_documents": 2,
+                    "pdf_passages": 6,
+                    "embeddings": 4664,
+                },
+                "facets": {
+                    "total": 4658,
+                    "tier_s": 50,
+                    "tier_a": 313,
+                    "tier_b": 4295,
+                    "pilot_movies": 24,
+                },
+            }
+            if self.graph_enabled:
+                config.update(
+                    {
+                        "graph_projection_id": "v1.2-kg1",
+                        "graph_projection_sha256": "3" * 64,
+                        "graph_asset_sha256": "6" * 64,
+                    }
+                )
             if self.config_extra_secret:
                 config["database_password"] = "fixture-secret-must-not-leak"
             self._json(200, config)
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/graph/search":
+            if not self._authenticated():
+                self._json(401, {"detail": "authentication required", "request_id": "9" * 32})
+                return
+            if not self.graph_enabled:
+                self._json(404, {"detail": "graph not found", "request_id": "9" * 32})
+                return
+            query = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+            if query == "醉拳":
+                items = [
+                    self._graph_search_item(
+                        self._graph_entity("movie:1978_ZQ_001", "醉拳"),
+                        "exact_source_label",
+                        "醉拳",
+                    )
+                ]
+            elif query == "袁和平":
+                items = [
+                    self._graph_search_item(
+                        self._graph_entity(self.graph_person_id, "袁和平"),
+                        "exact_source_label",
+                        "袁和平",
+                    )
+                ]
+            elif query == "白发魔女传":
+                items = [
+                    self._graph_search_item(
+                        self._graph_entity("movie:1980_BFMNC_001", "白髮魔女傳"),
+                        "query_key",
+                        "白髮魔女傳",
+                        collision=True,
+                    ),
+                    self._graph_search_item(
+                        self._graph_entity("movie:1993_BFMNC_001", "白髮魔女傳"),
+                        "query_key",
+                        "白髮魔女傳",
+                        collision=True,
+                    ),
+                    self._graph_search_item(
+                        self._graph_entity("movie:1993_BFMNCII_001", "白髮魔女傳II"),
+                        "prefix",
+                        "白髮魔女傳II",
+                    ),
+                ]
+            elif query == "滿天星斗":
+                items = [
+                    self._graph_search_item(
+                        self._graph_entity("movie:1970_MTXD_001", "滿天星斗", poster=False),
+                        "exact_source_label",
+                        "滿天星斗",
+                    )
+                ]
+            else:
+                items = []
+            self._json(
+                200,
+                {**self._graph_binding(), "items": items, "next_cursor": None, "has_more": False},
+            )
+            return
+        if parsed.path.startswith("/api/graph/entities/"):
+            if not self._authenticated():
+                self._json(401, {"detail": "authentication required", "request_id": "9" * 32})
+                return
+            entity_id = urllib.parse.unquote(parsed.path.removeprefix("/api/graph/entities/"))
+            labels = {
+                "movie:1978_ZQ_001": "醉拳",
+                "movie:1982_ZJPD_001": "最佳拍檔",
+                "movie:1980_BFMNC_001": "白髮魔女傳",
+                "movie:1993_BFMNC_001": "白髮魔女傳",
+                "movie:1970_MTXD_001": "滿天星斗",
+                self.graph_person_id: "袁和平",
+                "genre:%E5%8B%95%E4%BD%9C": "動作",
+            }
+            if entity_id not in labels:
+                self._json(
+                    404,
+                    {**self._graph_binding(), "detail": "graph not found", "request_id": "8" * 32},
+                )
+                return
+            self._json(
+                200,
+                {
+                    **self._graph_binding(),
+                    "entity": self._graph_entity(
+                        entity_id,
+                        labels[entity_id],
+                        poster=entity_id != "movie:1970_MTXD_001",
+                    ),
+                },
+            )
             return
         if self.path.startswith("/api/posters/"):
             if not self._authenticated():
@@ -1240,7 +2894,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
             if poster is None and self.null_poster_serves:
                 poster = self.posters["1978_ZQ_001"]
             if poster is None:
-                self._json(404, {"detail": "not found"})
+                self._json(404, {"detail": "poster not found"})
                 return
             handler = type(self)
             handler.poster_request_headers.append(
@@ -1274,11 +2928,163 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         payload = json.loads(body or b"{}")
+        if self.path.startswith("/api/graph/"):
+            if not self._authenticated():
+                self._json(401, {"detail": "authentication required", "request_id": "9" * 32})
+                return
+            if not self.graph_enabled:
+                self._json(404, {"detail": "graph not found", "request_id": "9" * 32})
+                return
+            drunk = "movie:1978_ZQ_001"
+            person = self.graph_person_id
+            second = "movie:1982_ZJPD_001"
+            genre = "genre:%E5%8B%95%E4%BD%9C"
+            edge1, edge2, edge3 = "b" * 64, "c" * 64, "d" * 64
+            if self.path == "/api/graph/neighborhood":
+                path = payload.get("path", {})
+                entity_ids = path.get("entity_ids", []) if isinstance(path, dict) else []
+                if len(entity_ids) == 4:
+                    self._json(
+                        422,
+                        {
+                            **self._graph_binding(),
+                            "detail": "invalid graph request",
+                            "request_id": "7" * 32,
+                        },
+                    )
+                    return
+                expanded = payload.get("expanded_entity_id")
+                if expanded == drunk:
+                    groups = [
+                        {
+                            "entity": self._graph_entity(person, "袁和平"),
+                            "edges": [self._graph_edge(edge1, "DIRECTED_BY", drunk, person)],
+                        }
+                    ]
+                elif expanded == person:
+                    groups = [
+                        {
+                            "entity": self._graph_entity(second, "最佳拍檔"),
+                            "edges": [self._graph_edge(edge2, "DIRECTED_BY", second, person)],
+                        }
+                    ]
+                elif expanded == second:
+                    groups = [
+                        {
+                            "entity": self._graph_entity(genre, "動作"),
+                            "edges": [self._graph_edge(edge3, "HAS_GENRE", second, genre)],
+                        }
+                    ]
+                else:
+                    groups = []
+                self._json(
+                    200,
+                    {
+                        **self._graph_binding(),
+                        "origin_entity_id": payload.get("origin_entity_id"),
+                        "expanded_entity_id": expanded,
+                        "groups": groups,
+                        "next_cursor": None,
+                        "has_more": False,
+                    },
+                )
+                return
+            if self.path == "/api/graph/paths":
+                path_value = {
+                    "entities": [
+                        self._graph_entity(drunk, "醉拳"),
+                        self._graph_entity(person, "袁和平"),
+                        self._graph_entity(second, "最佳拍檔"),
+                    ],
+                    "edges": [
+                        self._graph_edge(edge1, "DIRECTED_BY", drunk, person),
+                        self._graph_edge(edge2, "DIRECTED_BY", second, person),
+                    ],
+                }
+                self._json(
+                    200,
+                    {
+                        **self._graph_binding(),
+                        "source_entity_id": drunk,
+                        "target_entity_id": second,
+                        "paths": [path_value],
+                        "incomplete": False,
+                    },
+                )
+                return
+            if self.path == "/api/graph/recommendations":
+                self._json(
+                    200,
+                    {
+                        **self._graph_binding(),
+                        "anchor_entity_id": drunk,
+                        "items": [
+                            {
+                                "entity": self._graph_entity(second, "最佳拍檔"),
+                                "graph_score": 5,
+                                "reasons": [
+                                    {
+                                        "component": "shared_director",
+                                        "contributors": [
+                                            {
+                                                "entity": self._graph_entity(person, "袁和平"),
+                                                "anchor_edge_id": edge1,
+                                                "candidate_edge_id": edge2,
+                                            }
+                                        ],
+                                        "additional_shared_count": 0,
+                                    }
+                                ],
+                                "semantic_distance": None,
+                            }
+                        ],
+                    },
+                )
+                return
+            if self.path == "/api/graph/explain":
+                citations = [
+                    {
+                        "citation_id": f"graph:{edge1}",
+                        "source_kind": "graph_edge",
+                        "edge_id": edge1,
+                        "predicate": "DIRECTED_BY",
+                        "subject_entity_id": drunk,
+                        "subject_label": "醉拳",
+                        "object_entity_id": person,
+                        "object_label": "袁和平",
+                        "source_movie_id": "1978_ZQ_001",
+                        "source_field": "director",
+                        "source_value_sha256": "1" * 64,
+                    },
+                    {
+                        "citation_id": f"graph:{edge2}",
+                        "source_kind": "graph_edge",
+                        "edge_id": edge2,
+                        "predicate": "DIRECTED_BY",
+                        "subject_entity_id": second,
+                        "subject_label": "最佳拍檔",
+                        "object_entity_id": person,
+                        "object_label": "袁和平",
+                        "source_movie_id": "1982_ZJPD_001",
+                        "source_field": "director",
+                        "source_value_sha256": "1" * 64,
+                    },
+                ]
+                citation_ids = [item["citation_id"] for item in citations]
+                self._json(
+                    200,
+                    {
+                        **self._graph_binding(),
+                        "answer_markdown": " ".join(f"[{item}]" for item in citation_ids),
+                        "citation_ids": citation_ids,
+                        "citations": citations,
+                        "path_entity_ids": [drunk, person, second],
+                        "path_edge_ids": [edge1, edge2],
+                    },
+                )
+                return
         if self.path == "/api/session":
-            if (
-                not self.accept_any_access_code
-                and payload.get("access_code") != self.access_code
-            ):
+            if not self.accept_any_access_code and payload.get("access_code") != self.access_code:
                 if self.wrong_code_sets_session_cookie:
                     self.send_response(401)
                     self.send_header(
@@ -1307,6 +3113,14 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 "Set-Cookie",
                 f"rag_demo_session={self.session_token}; {attributes}",
             )
+            if self.session_extra_cookie_value is not None:
+                self.send_header(
+                    "Set-Cookie",
+                    (
+                        f"ordinary_probe={self.session_extra_cookie_value}; "
+                        "Max-Age=60; Path=/; Secure"
+                    ),
+                )
             self.end_headers()
             return
         if self.path == "/api/chat":
@@ -1328,9 +3142,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                             "movie_id": "1978_ZQ_001",
                         }
                     ]
-                    response["movies"] = [
-                        {"movie_id": "1978_ZQ_001", "poster_url": None}
-                    ]
+                    response["movies"] = [{"movie_id": "1978_ZQ_001", "poster_url": None}]
                 self._json(200, response)
                 return
             if question in GENERAL_RELEVANCE_MOVIE_QUESTIONS:
@@ -1349,11 +3161,15 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._recommendations(movies)
                 return
             history = payload.get("history")
-            history_questions = [
-                str(exchange.get("question", ""))
-                for exchange in history
-                if isinstance(history, list) and isinstance(exchange, dict)
-            ] if isinstance(history, list) else []
+            history_questions = (
+                [
+                    str(exchange.get("question", ""))
+                    for exchange in history
+                    if isinstance(history, list) and isinstance(exchange, dict)
+                ]
+                if isinstance(history, list)
+                else []
+            )
             if "再推薦" in question and any(
                 "周星馳" in item or "周星驰" in item for item in history_questions
             ):
@@ -1509,53 +3325,53 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 "1978_ZQ_001": "醉拳",
                 "1982_ZJPD_001": "最佳拍檔",
             }[movie_id]
-            self._json(
-                200,
-                {
-                    "answer_markdown": f"{answer_text} [{citation_id}]",
-                    "citations": [
-                        {
-                            "citation_id": citation_id,
-                            "movie_id": movie_id,
-                            "movie_title": movie_title,
-                            "source_kind": kind,
-                            "page_number": page,
-                            "source_filename": source_filename,
-                            "excerpt": "受控摘錄",
-                        }
-                    ],
-                    "movies": [
-                        {
-                            "movie_id": movie_id,
-                            "chinese_title": movie_title,
-                            "english_title": "Fixture",
-                            "release_date": (
-                                "2000-01-01"
-                                if self.metadata_wrong_release_date
-                                else "1978-10-05"
-                                if movie_id == "1978_ZQ_001"
-                                else "2000-01-01"
-                            ),
-                            "director": (
-                                "錯誤導演"
-                                if self.metadata_wrong_director
-                                else "袁和平"
-                                if movie_id == "1978_ZQ_001"
-                                else "測試導演"
-                            ),
-                            "cast": "測試演員",
-                            "genre": "喜劇 / 動作",
-                            "tier": "S",
-                            "pilot_movie": False,
-                            "poster_url": (
-                                None
-                                if movie_id == self.unavailable_movie_id
-                                else f"/api/posters/{movie_id}"
-                            ),
-                        }
-                    ],
-                },
-            )
+            response = {
+                "answer_markdown": f"{answer_text} [{citation_id}]",
+                "citations": [
+                    {
+                        "citation_id": citation_id,
+                        "movie_id": movie_id,
+                        "movie_title": movie_title,
+                        "source_kind": kind,
+                        "page_number": page,
+                        "source_filename": source_filename,
+                        "excerpt": "受控摘錄",
+                    }
+                ],
+                "movies": [
+                    {
+                        "movie_id": movie_id,
+                        "chinese_title": movie_title,
+                        "english_title": "Fixture",
+                        "release_date": (
+                            "2000-01-01"
+                            if self.metadata_wrong_release_date
+                            else "1978-10-05"
+                            if movie_id == "1978_ZQ_001"
+                            else "2000-01-01"
+                        ),
+                        "director": (
+                            "錯誤導演"
+                            if self.metadata_wrong_director
+                            else "袁和平"
+                            if movie_id == "1978_ZQ_001"
+                            else "測試導演"
+                        ),
+                        "cast": "測試演員",
+                        "genre": "喜劇 / 動作",
+                        "tier": "S",
+                        "pilot_movie": False,
+                        "poster_url": (
+                            None
+                            if movie_id == self.unavailable_movie_id
+                            else f"/api/posters/{movie_id}"
+                        ),
+                    }
+                ],
+            }
+            if self.chat_extra_forbidden_key:
+                response["database_password"] = "ordinary-looking-value"
+            self._json(200, response)
             return
         self._json(404, {"detail": "not found"})
 
@@ -1632,12 +3448,10 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 "以下是單片觀察，不能證明七十年代功夫片的「常見」元素。"
             ),
             "cal-movie-05": (
-                "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，"
-                "不能概括全部香港電影。"
+                "目前深度文檔只能以《醉拳》為例，說明師徒關係如何表現，不能概括全部香港電影。"
             ),
             "cal-movie-06": (
-                "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，"
-                "不能概括全部港產片。"
+                "目前深度文檔只能以《最佳拍檔》為例，說明都市空間如何呈現，不能概括全部港產片。"
             ),
             "cal-movie-08": (
                 "在目前有深度文檔的電影中，《最佳拍檔》可被可靠確認為節奏明快的"
@@ -1698,20 +3512,12 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     "movie_id": movie_id,
                     "chinese_title": title,
                     "english_title": (
-                        "Drunken Master"
-                        if movie_id == "1978_ZQ_001"
-                        else "Aces Go Places"
+                        "Drunken Master" if movie_id == "1978_ZQ_001" else "Aces Go Places"
                     ),
-                    "release_date": (
-                        "1978-10-05" if movie_id == "1978_ZQ_001" else "1982-01-16"
-                    ),
+                    "release_date": ("1978-10-05" if movie_id == "1978_ZQ_001" else "1982-01-16"),
                     "director": "袁和平" if movie_id == "1978_ZQ_001" else "曾志偉",
                     "cast": "成龍、袁小田" if movie_id == "1978_ZQ_001" else "許冠傑、麥嘉",
-                    "genre": (
-                        "功夫 / 動作 / 喜劇"
-                        if movie_id == "1978_ZQ_001"
-                        else "動作 / 喜劇"
-                    ),
+                    "genre": ("功夫 / 動作 / 喜劇" if movie_id == "1978_ZQ_001" else "動作 / 喜劇"),
                     "tier": "S",
                     "pilot_movie": True,
                     "poster_url": f"/api/posters/{movie_id}",
@@ -1746,8 +3552,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         ]
         answer_lines = [
             (
-                "天氣很好。" if self.irrelevant_answer and index == 0 else
-                f"《{record['chinese_title']}》：符合受控推薦條件。"
+                "天氣很好。"
+                if self.irrelevant_answer and index == 0
+                else f"《{record['chinese_title']}》：符合受控推薦條件。"
             )
             + (
                 "[metadata:WRONG_MOVIE]"
@@ -1787,12 +3594,139 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         "pilot_movie": False,
                         "poster_url": poster,
                     }
-                    for record, (movie_id, genre, tier, poster) in zip(
-                        records, movies, strict=True
-                    )
+                    for record, (movie_id, genre, tier, poster) in zip(records, movies, strict=True)
                 ],
             },
         )
+
+    @staticmethod
+    def _graph_binding() -> dict[str, Any]:
+        return {
+            "projection_id": "v1.2-kg1",
+            "projection_digest": "3" * 64,
+            "rag_release_id": "v1.2-demo",
+        }
+
+    @classmethod
+    def _graph_entity(cls, entity_id: str, label: str, *, poster: bool = True) -> dict[str, Any]:
+        binding = cls._graph_binding()
+        if entity_id.startswith("movie:"):
+            bare = entity_id.removeprefix("movie:")
+            payload = {
+                "record_kind": "movie",
+                "movie_id": bare,
+                "chinese_title": label,
+                "english_title": "Fixture",
+                "release_date": "1978-10-05",
+                "production_region": "香港",
+                "director": "袁和平",
+                "screenwriter": "測試編劇",
+                "cast": "成龍、袁小田",
+                "genre": "動作 / 喜劇",
+                "runtime_minutes": "111",
+                "production_company": "測試公司",
+                "data_source": "governed fixture",
+            }
+            return {
+                **binding,
+                "entity_id": entity_id,
+                "entity_type": "movie",
+                "canonical_label": label,
+                "identity_status": "authoritative",
+                "identity_caveat": None,
+                "movie_payload_sha256": hashlib.sha256(
+                    json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                ).hexdigest(),
+                "evidence_set_sha256": None,
+                "aliases": [],
+                "movie_payload": payload,
+                "poster_url": f"/api/posters/{bare}" if poster else None,
+            }
+        is_person = entity_id.startswith("person-name:")
+        return {
+            **binding,
+            "entity_id": entity_id,
+            "entity_type": "person" if is_person else "genre",
+            "canonical_label": label,
+            "identity_status": "name_only" if is_person else "authoritative",
+            "identity_caveat": (
+                "Matched by exact governed credit name within this Release; "
+                "same-name people may be combined."
+                if is_person
+                else None
+            ),
+            "movie_payload_sha256": None,
+            "evidence_set_sha256": "e" * 64,
+            "aliases": [],
+            "movie_payload": None,
+            "poster_url": None,
+        }
+
+    @classmethod
+    def _graph_search_item(
+        cls,
+        entity: dict[str, Any],
+        match_kind: str,
+        alias: str,
+        *,
+        collision: bool = False,
+    ) -> dict[str, Any]:
+        bare_movie_id = entity["entity_id"].removeprefix("movie:")
+        source_field = {
+            "movie": "chinese_title",
+            "person": "director",
+            "genre": "genre",
+        }[entity["entity_type"]]
+        return {
+            "entity": entity,
+            "match_kind": match_kind,
+            "matched_aliases": [
+                {
+                    "source_label": alias,
+                    "source_fields": [source_field],
+                    "occurrence_count": 1,
+                    "source_movie_ids": [
+                        bare_movie_id if entity["entity_type"] == "movie" else "1978_ZQ_001"
+                    ],
+                    "evidence_set_sha256": "f" * 64,
+                }
+            ],
+            "simplified_collision": collision,
+        }
+
+    @classmethod
+    def _graph_edge(
+        cls,
+        edge_id: str,
+        predicate: str,
+        subject: str,
+        object_: str,
+    ) -> dict[str, Any]:
+        source_field = {
+            "DIRECTED_BY": "director",
+            "WRITTEN_BY": "screenwriter",
+            "ACTED_IN": "cast",
+            "HAS_GENRE": "genre",
+        }[predicate]
+        movie_id = (subject if subject.startswith("movie:") else object_).removeprefix("movie:")
+        return {
+            **cls._graph_binding(),
+            "edge_id": edge_id,
+            "predicate": predicate,
+            "subject_entity_id": subject,
+            "object_entity_id": object_,
+            "source_movie_id": movie_id,
+            "source_field": source_field,
+            "source_value_sha256": "1" * 64,
+            "occurrence_count": 1,
+            "edge_payload_sha256": "2" * 64,
+        }
 
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
@@ -1811,11 +3745,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
 
     def _authenticated(self) -> bool:
         raw_cookie = self.headers.get("Cookie", "")
-        assignments = [
-            part.partition("=")
-            for part in raw_cookie.split(";")
-            if part.strip()
-        ]
+        assignments = [part.partition("=") for part in raw_cookie.split(";") if part.strip()]
         session_assignments = [
             value.strip()
             for name, separator, value in assignments
@@ -1836,16 +3766,14 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         ):
             return True
         accepts_tampered = (
-            self.path == "/api/config" and self.accept_tampered_config_cookie
-            or self.path == "/api/chat" and self.accept_tampered_chat_cookie
+            self.path == "/api/config"
+            and self.accept_tampered_config_cookie
+            or self.path == "/api/chat"
+            and self.accept_tampered_chat_cookie
             or self.path.startswith("/api/posters/")
             and self.accept_tampered_poster_cookie
         )
-        if (
-            accepts_tampered
-            and session_value is not None
-            and session_value != self.session_token
-        ):
+        if accepts_tampered and session_value is not None and session_value != self.session_token:
             return True
         return session_value == self.session_token
 
@@ -2294,23 +4222,16 @@ def test_live_smoke_loads_only_the_pinned_20_movie_and_20_ood_golden_cases(
     assert frozenset(module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS) == (
         GENERAL_RELEVANCE_CONTROLLED_INSUFFICIENT_CASE_IDS
     )
-    assert frozenset(module._BOUNDED_PDF_MOVIE_CASE_IDS) == (
-        GENERAL_RELEVANCE_BOUNDED_PDF_CASE_IDS
-    )
+    assert frozenset(module._BOUNDED_PDF_MOVIE_CASE_IDS) == (GENERAL_RELEVANCE_BOUNDED_PDF_CASE_IDS)
     assert tuple(module._MOVIE_CASE_OUTCOMES.values()).count("structured") == 11
     assert tuple(module._MOVIE_CASE_OUTCOMES.values()).count("bounded_pdf") == 5
-    assert (
-        tuple(module._MOVIE_CASE_OUTCOMES.values()).count("controlled_insufficient")
-        == 4
-    )
+    assert tuple(module._MOVIE_CASE_OUTCOMES.values()).count("controlled_insufficient") == 4
     assert set(module._MOVIE_CASE_CONTRACTS).isdisjoint(
         module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS
     )
     assert set(module._MOVIE_CASE_CONTRACTS) | set(
         module._CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS
-    ) == {
-        case["case_id"] for case in cases if case["expected_domain"] == "movie"
-    }
+    ) == {case["case_id"] for case in cases if case["expected_domain"] == "movie"}
     tampered = tmp_path / "general_relevance_golden.jsonl"
     tampered.write_bytes(GENERAL_RELEVANCE_GOLDEN.read_bytes() + b"\n")
     with pytest.raises(module.SmokeFailure, match="golden artifact"):
@@ -2786,7 +4707,9 @@ def test_live_smoke_fetches_returned_posters_concurrently_with_isolated_mobile_r
     assert _SmokeHandler.poster_max_active == 2
     assert _SmokeHandler.poster_active == 0
     assert len(_SmokeHandler.poster_request_headers) == 2
-    assert all(cookie == cookie_header for cookie, _user_agent in _SmokeHandler.poster_request_headers)
+    assert all(
+        cookie == cookie_header for cookie, _user_agent in _SmokeHandler.poster_request_headers
+    )
     assert all(
         "iPhone" in user_agent and "Mobile" in user_agent
         for _cookie, user_agent in _SmokeHandler.poster_request_headers
@@ -2975,13 +4898,16 @@ def test_live_smoke_allows_repeated_page_citations_for_one_ordered_movie(
         request,
     )
 
-    assert module._chat(
-        urllib.request.build_opener(),
-        "http://localhost",
-        "question",
-        5,
-        session_cookie="rag_demo_session=fixture",
-    ) == payload
+    assert (
+        module._chat(
+            urllib.request.build_opener(),
+            "http://localhost",
+            "question",
+            5,
+            session_cookie="rag_demo_session=fixture",
+        )
+        == payload
+    )
 
 
 def test_live_smoke_recommendations_require_raw_one_to_one_citation_card_order() -> None:
@@ -3038,6 +4964,10 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setenv(
+                "RAG_EXPECTED_PRIVATE_BUCKET",
+                "fixture-project-123-hk-movie-rag-release",
+            )
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -3110,6 +5040,10 @@ def test_live_smoke_fails_closed_on_person_or_ood_contract_drift(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setenv(
+                "RAG_EXPECTED_PRIVATE_BUCKET",
+                "fixture-project-123-hk-movie-rag-release",
+            )
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -3319,6 +5253,10 @@ def test_live_smoke_fails_closed_on_auth_or_redirect_drift(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setenv(
+                "RAG_EXPECTED_PRIVATE_BUCKET",
+                "fixture-project-123-hk-movie-rag-release",
+            )
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -3359,6 +5297,10 @@ def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
     try:
         with _smoke_server() as base_url:
             monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setenv(
+                "RAG_EXPECTED_PRIVATE_BUCKET",
+                "fixture-project-123-hk-movie-rag-release",
+            )
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -3379,9 +5321,98 @@ def test_live_smoke_rejects_extra_config_key_without_leaking_its_value(
     captured = capsys.readouterr()
     report = json.loads(captured.out)
     assert exit_code == 1
-    assert report["error"] == "deployed config does not match the release contract"
+    assert report["error"] == "graph response crossed the public trust boundary"
     assert "fixture-secret-must-not-leak" not in captured.out + captured.err
     assert "database_password" not in captured.out + captured.err
+
+
+def test_live_smoke_uses_separate_exact_legacy_disabled_and_enabled_config_modes() -> None:
+    module_spec = importlib.util.spec_from_file_location("graph_mode_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    base = {
+        "access_mode": "restricted_demo",
+        "rag_release_id": "v1.2-demo",
+        "status": "active",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "generation_model": "gemini-3.5-flash-lite",
+        "relevance_policy_sha256": (
+            "5242afc5e5c91b74dd012b558ed5eb929f4acf78e98defe6d14bf4f7cce1a8c2"
+        ),
+        "poster_authority_sha256": (
+            "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4"
+        ),
+        "serving_revision": _SmokeHandler.serving_revision,
+        "image_digest": _SmokeHandler.image_digest,
+        "counts": {
+            "movies": 4658,
+            "media_assets": 4658,
+            "metadata_passages": 4658,
+            "movie_documents": 2,
+            "pdf_passages": 6,
+            "embeddings": 4664,
+        },
+        "facets": {
+            "total": 4658,
+            "tier_s": 50,
+            "tier_a": 313,
+            "tier_b": 4295,
+            "pilot_movies": 24,
+        },
+    }
+
+    def result(payload: dict[str, Any]) -> Any:
+        return module.HttpResult(
+            status=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(payload).encode(),
+        )
+
+    module._assert_config(
+        result(base),
+        expected_revision=_SmokeHandler.serving_revision,
+        expected_image_digest=_SmokeHandler.image_digest,
+        expected_graph_mode="legacy",
+        expected_graph_projection_sha256=None,
+        expected_graph_asset_sha256=None,
+    )
+    disabled = {**base, "graph_enabled": False}
+    module._assert_config(
+        result(disabled),
+        expected_revision=_SmokeHandler.serving_revision,
+        expected_image_digest=_SmokeHandler.image_digest,
+        expected_graph_mode="disabled",
+        expected_graph_projection_sha256=None,
+        expected_graph_asset_sha256=None,
+    )
+    enabled = {
+        **base,
+        "graph_enabled": True,
+        "graph_projection_id": "v1.2-kg1",
+        "graph_projection_sha256": "3" * 64,
+        "graph_asset_sha256": "6" * 64,
+    }
+    module._assert_config(
+        result(enabled),
+        expected_revision=_SmokeHandler.serving_revision,
+        expected_image_digest=_SmokeHandler.image_digest,
+        expected_graph_mode="enabled",
+        expected_graph_projection_sha256="3" * 64,
+        expected_graph_asset_sha256="6" * 64,
+    )
+    for payload, mode in ((base, "disabled"), (disabled, "legacy"), (enabled, "disabled")):
+        with pytest.raises(module.SmokeFailure):
+            module._assert_config(
+                result(payload),
+                expected_revision=_SmokeHandler.serving_revision,
+                expected_image_digest=_SmokeHandler.image_digest,
+                expected_graph_mode=mode,
+                expected_graph_projection_sha256=None,
+                expected_graph_asset_sha256=None,
+            )
 
 
 def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report(
@@ -3406,6 +5437,10 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     output = tmp_path / "nested" / "smoke.json"
     with _smoke_server() as base_url:
         monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+        monkeypatch.setenv(
+            "RAG_EXPECTED_PRIVATE_BUCKET",
+            "fixture-project-123-hk-movie-rag-release",
+        )
         monkeypatch.setattr(
             sys,
             "argv",
@@ -3483,3 +5518,685 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert "最近哪隻股票值得買？" in questions
     assert sum(question in GENERAL_RELEVANCE_MOVIE_QUESTIONS for question in questions) == 20
     assert sum(question in GENERAL_RELEVANCE_OOD_QUESTIONS for question in questions) == 20
+
+
+def test_live_smoke_enabled_mode_exercises_the_governed_graph_product_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module_spec = importlib.util.spec_from_file_location("enabled_graph_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    _SmokeHandler.graph_enabled = True
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setenv("RAG_DEMO_ACCESS_KEY", _SmokeHandler.access_code)
+            monkeypatch.setenv(
+                "RAG_EXPECTED_PRIVATE_BUCKET",
+                "fixture-project-123-hk-movie-rag-release",
+            )
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                    "--expected-graph-mode",
+                    "enabled",
+                    "--expected-graph-projection-sha256",
+                    "3" * 64,
+                    "--expected-graph-asset-sha256",
+                    "6" * 64,
+                ],
+            )
+            exit_code = module.main()
+    finally:
+        _SmokeHandler.graph_enabled = False
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert exit_code == 0, report
+    assert report["passed"] is True
+    assert report["checks"]["graph_exact_movie"] is True
+    assert report["checks"]["graph_person_name_only"] is True
+    assert report["checks"]["graph_three_hop_and_fourth_rejected"] is True
+    assert report["checks"]["graph_paths"] is True
+    assert report["checks"]["graph_recommendations_deterministic"] is True
+    assert report["checks"]["graph_simplified_collision"] is True
+    assert report["checks"]["graph_explanation_ordered"] is True
+    assert report["checks"]["graph_available_poster"] is True
+    assert report["checks"]["graph_unavailable_poster"] is True
+    assert report["checks"]["graph_auth_first"] is True
+
+
+def _load_live_smoke_module(name: str) -> Any:
+    module_spec = importlib.util.spec_from_file_location(name, SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def _public_alias(
+    label: str,
+    source_fields: list[str],
+    movie_ids: list[str],
+) -> dict[str, Any]:
+    return {
+        "source_label": label,
+        "source_fields": source_fields,
+        "occurrence_count": len(movie_ids),
+        "source_movie_ids": movie_ids,
+        "evidence_set_sha256": "f" * 64,
+    }
+
+
+def _canonical_movie_payload_sha256(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def test_live_smoke_graph_alias_scopes_and_movie_payload_digest_are_exact() -> None:
+    module = _load_live_smoke_module("graph_alias_scope_live_smoke")
+    digest = "3" * 64
+    movie = _SmokeHandler._graph_entity("movie:1978_ZQ_001", "醉拳")
+    movie["aliases"] = [_public_alias("醉拳", ["chinese_title"], ["1978_ZQ_001"])]
+    movie["movie_payload_sha256"] = _canonical_movie_payload_sha256(movie["movie_payload"])
+    person = _SmokeHandler._graph_entity(_SmokeHandler.graph_person_id, "袁和平")
+    person["aliases"] = [_public_alias("袁和平", ["director"], ["1978_ZQ_001"])]
+    genre = _SmokeHandler._graph_entity("genre:%E5%8B%95%E4%BD%9C", "動作")
+    genre["aliases"] = [_public_alias("動作", ["genre"], ["1978_ZQ_001"])]
+
+    module._assert_public_graph_entity(movie, digest)
+    module._assert_public_graph_entity(person, digest)
+    module._assert_public_graph_entity(genre, digest)
+
+    for entity, invalid_field in (
+        (movie, "director"),
+        (person, "chinese_title"),
+        (genre, "cast"),
+    ):
+        mutated = json.loads(json.dumps(entity))
+        mutated["aliases"][0]["source_fields"] = [invalid_field]
+        with pytest.raises(module.SmokeFailure):
+            module._assert_public_graph_entity(mutated, digest)
+
+    wrong_digest = json.loads(json.dumps(movie))
+    wrong_digest["movie_payload_sha256"] = "0" * 64
+    with pytest.raises(module.SmokeFailure):
+        module._assert_public_graph_entity(wrong_digest, digest)
+
+
+@pytest.mark.parametrize(
+    ("predicate", "subject", "object_"),
+    [
+        ("ACTED_IN", _SmokeHandler.graph_person_id, "movie:1978_ZQ_001"),
+        ("DIRECTED_BY", "movie:1978_ZQ_001", _SmokeHandler.graph_person_id),
+        ("WRITTEN_BY", "movie:1978_ZQ_001", _SmokeHandler.graph_person_id),
+        ("HAS_GENRE", "movie:1978_ZQ_001", "genre:%E5%8B%95%E4%BD%9C"),
+    ],
+)
+def test_live_smoke_graph_edge_predicates_enforce_direction_and_entity_kinds(
+    predicate: str,
+    subject: str,
+    object_: str,
+) -> None:
+    module = _load_live_smoke_module(f"graph_edge_{predicate.lower()}_live_smoke")
+    edge = _SmokeHandler._graph_edge("a" * 64, predicate, subject, object_)
+    module._assert_public_graph_edge(edge, "3" * 64)
+
+    reversed_edge = _SmokeHandler._graph_edge("b" * 64, predicate, object_, subject)
+    with pytest.raises(module.SmokeFailure):
+        module._assert_public_graph_edge(reversed_edge, "3" * 64)
+
+
+def test_live_smoke_graph_json_helpers_convert_non_objects_to_smoke_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_live_smoke_module("graph_mapping_guard_live_smoke")
+
+    class NonObjectResult:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {"content-type": "application/json"}
+        body = b"[]"
+
+        @staticmethod
+        def json() -> list[object]:
+            return []
+
+    result = NonObjectResult()
+    monkeypatch.setattr(module, "_request", lambda *args, **kwargs: result)
+    with pytest.raises(module.SmokeFailure):
+        module._graph_json(
+            object(),
+            "https://demo.example",
+            "GET",
+            "/api/graph/search",
+            1.0,
+            "rag_demo_session=session-canary",
+            "3" * 64,
+        )
+    with pytest.raises(module.SmokeFailure):
+        module._chat(
+            object(),
+            "https://demo.example",
+            "question",
+            1.0,
+            session_cookie="rag_demo_session=session-canary",
+        )
+    with pytest.raises(module.SmokeFailure):
+        module._assert_graph_error(result, 200, "ignored", binding=False)
+
+
+def test_live_smoke_trust_scanner_uses_high_confidence_markers_and_dynamic_canaries() -> None:
+    module = _load_live_smoke_module("graph_trust_scanner_live_smoke")
+    access_code = "dynamic-access-code-canary"
+    session_token = "dynamic-session-token-canary"
+    private_bucket = "fixture-project-123-hk-movie-rag-release"
+    safe = {
+        "answer_markdown": (
+            "An authorization update can mention a bearer role, a password scene, "
+            "or https://example.com without exposing a credential."
+        ),
+        "poster_url": "/api/posters/1978_ZQ_001",
+    }
+    module._assert_trust_safe(
+        safe,
+        dynamic_canaries=(access_code, session_token, private_bucket),
+    )
+
+    unsafe_values = (
+        {"database_password": "redacted-looking-but-forbidden"},
+        {"answer": "gs://private-release/object"},
+        {"answer": "Traceback (most recent call last): provider detail"},
+        {"answer": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature"},
+        {"answer": access_code},
+        {"answer": session_token},
+        {"answer": private_bucket},
+    )
+    for value in unsafe_values:
+        with pytest.raises(module.SmokeFailure):
+            module._assert_trust_safe(
+                value,
+                dynamic_canaries=(access_code, session_token, private_bucket),
+            )
+
+    result = module.HttpResult(
+        200,
+        {"content-type": "application/json", "x-probe": private_bucket},
+        b'{"status":"ok"}',
+    )
+    with pytest.raises(module.SmokeFailure):
+        module._assert_response_trust_safe(
+            result,
+            dynamic_canaries=(access_code, session_token, private_bucket),
+            allow_set_cookie=False,
+        )
+
+
+def test_live_smoke_auth_gate_probes_all_six_graph_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_live_smoke_module("graph_auth_six_routes_live_smoke")
+    observed: list[tuple[str, str]] = []
+
+    def reject(
+        opener: object,
+        base_url: str,
+        method: str,
+        path: str,
+        **kwargs: object,
+    ) -> Any:
+        del opener, base_url, kwargs
+        observed.append((method, path))
+        return module.HttpResult(
+            401,
+            {"content-type": "application/json"},
+            json.dumps({"detail": "authentication required", "request_id": "9" * 32}).encode(),
+        )
+
+    monkeypatch.setattr(module, "_request", reject)
+    module._assert_all_graph_routes_require_auth(
+        object(),
+        "https://demo.example",
+        1.0,
+    )
+
+    assert observed == [
+        ("GET", "/api/graph/search?q=%E9%86%89%E6%8B%B3&entity_type=movie&limit=20"),
+        ("GET", "/api/graph/entities/movie%3A1978_ZQ_001"),
+        ("POST", "/api/graph/neighborhood"),
+        ("POST", "/api/graph/paths"),
+        ("POST", "/api/graph/recommendations"),
+        ("POST", "/api/graph/explain"),
+    ]
+
+
+@pytest.mark.parametrize("path", ["/header-success", "/header-error"])
+def test_live_smoke_request_scans_raw_success_and_error_responses_for_dynamic_canaries(
+    path: str,
+) -> None:
+    module = _load_live_smoke_module(f"raw_trust_{path.removeprefix('/').replace('-', '_')}")
+    module._ACTIVE_TRUST_CANARIES = ("MiXeD Value, 123",)
+
+    with _smoke_server() as base_url, pytest.raises(module.SmokeFailure):
+        module._request(
+            urllib.request.build_opener(),
+            base_url,
+            "GET",
+            path,
+            timeout=5,
+        )
+
+
+def test_live_smoke_rejects_dynamic_canary_in_extra_set_cookie_header() -> None:
+    module = _load_live_smoke_module("extra_set_cookie_trust_live_smoke")
+    canary = "dynamic-extra-cookie-canary"
+    module._ACTIVE_TRUST_CANARIES = (canary,)
+    _SmokeHandler.session_extra_cookie_value = canary
+    try:
+        with _smoke_server() as base_url, pytest.raises(module.SmokeFailure):
+            module._request(
+                urllib.request.build_opener(),
+                base_url,
+                "POST",
+                "/api/session",
+                payload={"access_code": _SmokeHandler.access_code},
+                timeout=5,
+            )
+    finally:
+        _SmokeHandler.session_extra_cookie_value = None
+
+
+def test_live_smoke_rejects_canary_in_first_duplicate_response_header() -> None:
+    module = _load_live_smoke_module("duplicate_header_trust_live_smoke")
+    canary = "dynamic-first-header-canary"
+    module._ACTIVE_TRUST_CANARIES = (canary,)
+    _SmokeHandler.duplicate_header_values = (canary, "ordinary-second-value")
+    try:
+        with _smoke_server() as base_url, pytest.raises(module.SmokeFailure):
+            module._request(
+                urllib.request.build_opener(),
+                base_url,
+                "GET",
+                "/duplicate-header",
+                timeout=5,
+            )
+    finally:
+        _SmokeHandler.duplicate_header_values = None
+
+
+def test_live_smoke_rejects_forbidden_extra_key_in_decoded_chat_json() -> None:
+    module = _load_live_smoke_module("decoded_chat_trust_live_smoke")
+    _SmokeHandler.chat_extra_forbidden_key = True
+    try:
+        with _smoke_server() as base_url:
+            result = module._request(
+                urllib.request.build_opener(),
+                base_url,
+                "POST",
+                "/api/chat",
+                payload={"question": "醉拳是哪一年上映？"},
+                headers={"Cookie": f"rag_demo_session={_SmokeHandler.session_token}"},
+                timeout=5,
+            )
+            with pytest.raises(module.SmokeFailure):
+                result.json()
+    finally:
+        _SmokeHandler.chat_extra_forbidden_key = False
+
+
+def test_live_smoke_accepts_valid_session_cookie_and_ordinary_cookie_and_text() -> None:
+    module = _load_live_smoke_module("ordinary_cookie_trust_live_smoke")
+    module._ACTIVE_TRUST_CANARIES = (
+        _SmokeHandler.access_code,
+        _SmokeHandler.private_bucket,
+    )
+    _SmokeHandler.session_extra_cookie_value = "ordinary-preference"
+    _SmokeHandler.duplicate_header_values = (
+        "ordinary authorization word",
+        "https://example.com/ordinary",
+    )
+    try:
+        with _smoke_server() as base_url:
+            cookies = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+            login = module._request(
+                opener,
+                base_url,
+                "POST",
+                "/api/session",
+                payload={"access_code": _SmokeHandler.access_code},
+                timeout=5,
+            )
+            session_cookie = module._validated_session_cookie(
+                login,
+                cookies,
+                _SmokeHandler.access_code,
+            )
+            session_token = session_cookie.partition("=")[2]
+            module._ACTIVE_TRUST_CANARIES = (*module._ACTIVE_TRUST_CANARIES, session_token)
+            module._assert_validated_session_response_trust_safe(login, session_token)
+            result = module._request(
+                opener,
+                base_url,
+                "GET",
+                "/duplicate-header",
+                timeout=5,
+            )
+            assert result.body == b"ordinary response text"
+    finally:
+        _SmokeHandler.session_extra_cookie_value = None
+        _SmokeHandler.duplicate_header_values = None
+
+
+def test_live_smoke_recommendation_contract_enforces_caps_formula_order_and_bindings() -> None:
+    module = _load_live_smoke_module("graph_recommendation_contract_live_smoke")
+    digest = "3" * 64
+    anchor = "movie:1978_ZQ_001"
+
+    def item(movie_id: str, edge_digit: str) -> dict[str, Any]:
+        return {
+            "entity": _SmokeHandler._graph_entity(movie_id, movie_id),
+            "graph_score": 5,
+            "reasons": [
+                {
+                    "component": "shared_director",
+                    "contributors": [
+                        {
+                            "entity": _SmokeHandler._graph_entity(
+                                _SmokeHandler.graph_person_id,
+                                "袁和平",
+                            ),
+                            "anchor_edge_id": edge_digit * 64,
+                            "candidate_edge_id": chr(ord(edge_digit) + 1) * 64,
+                        }
+                    ],
+                    "additional_shared_count": 0,
+                }
+            ],
+            "semantic_distance": None,
+        }
+
+    response = {
+        **_SmokeHandler._graph_binding(),
+        "anchor_entity_id": anchor,
+        "items": [
+            item("movie:1982_ZJPD_001", "a"),
+            item("movie:1983_ABC_001", "c"),
+        ],
+    }
+    module._assert_graph_recommendation_contract(
+        response,
+        expected_digest=digest,
+        anchor_entity_id=anchor,
+        limit=8,
+    )
+
+    wrong_order = json.loads(json.dumps(response))
+    wrong_order["items"].reverse()
+    wrong_score = json.loads(json.dumps(response))
+    wrong_score["items"][0]["graph_score"] = 4
+    duplicate_binding = json.loads(json.dumps(response))
+    duplicate_binding["items"][0]["reasons"].append(
+        {
+            "component": "shared_screenwriter",
+            "contributors": [
+                {
+                    "entity": _SmokeHandler._graph_entity(
+                        "person-name:" + "7" * 64,
+                        "測試編劇",
+                    ),
+                    "anchor_edge_id": "a" * 64,
+                    "candidate_edge_id": "b" * 64,
+                }
+            ],
+            "additional_shared_count": 0,
+        }
+    )
+    over_limit = json.loads(json.dumps(response))
+    over_limit["items"] = [
+        item(f"movie:200{index}_FIXTURE_{index:03d}", hex(index + 1)[2:]) for index in range(9)
+    ]
+
+    for invalid in (wrong_order, wrong_score, duplicate_binding, over_limit):
+        with pytest.raises(module.SmokeFailure):
+            module._assert_graph_recommendation_contract(
+                invalid,
+                expected_digest=digest,
+                anchor_entity_id=anchor,
+                limit=8,
+            )
+
+
+def test_live_smoke_neighborhood_rejects_duplicate_edge_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_live_smoke_module("graph_neighborhood_duplicate_edge_live_smoke")
+    digest = "3" * 64
+    origin = "movie:1978_ZQ_001"
+    person = _SmokeHandler.graph_person_id
+    edge = _SmokeHandler._graph_edge("a" * 64, "DIRECTED_BY", origin, person)
+    response = {
+        **_SmokeHandler._graph_binding(),
+        "origin_entity_id": origin,
+        "expanded_entity_id": origin,
+        "groups": [
+            {
+                "entity": _SmokeHandler._graph_entity(person, "袁和平"),
+                "edges": [edge, json.loads(json.dumps(edge))],
+            }
+        ],
+        "next_cursor": None,
+        "has_more": False,
+    }
+    monkeypatch.setattr(module, "_graph_json", lambda *args, **kwargs: response)
+
+    with pytest.raises(module.SmokeFailure):
+        module._graph_neighborhood_pages(
+            object(),
+            "https://demo.example",
+            1.0,
+            "rag_demo_session=session-canary",
+            digest,
+            origin=origin,
+            expanded=origin,
+            entity_ids=[origin],
+            edge_ids=[],
+        )
+
+
+@pytest.mark.parametrize("reuse", ["prior_entity", "prior_edge"])
+def test_live_smoke_neighborhood_rejects_ids_already_in_the_supplied_path(
+    monkeypatch: pytest.MonkeyPatch, reuse: str
+) -> None:
+    module = _load_live_smoke_module(f"graph_neighborhood_{reuse}_live_smoke")
+    digest = "3" * 64
+    origin = "movie:1978_ZQ_001"
+    person = _SmokeHandler.graph_person_id
+    prior_edge = "a" * 64
+    if reuse == "prior_entity":
+        adjacent = origin
+        returned_edge = _SmokeHandler._graph_edge("b" * 64, "DIRECTED_BY", origin, person)
+    else:
+        adjacent = "movie:1982_ZJPD_001"
+        returned_edge = _SmokeHandler._graph_edge(prior_edge, "DIRECTED_BY", adjacent, person)
+    response = {
+        **_SmokeHandler._graph_binding(),
+        "origin_entity_id": origin,
+        "expanded_entity_id": person,
+        "groups": [
+            {
+                "entity": _SmokeHandler._graph_entity(adjacent, "重用節點"),
+                "edges": [returned_edge],
+            }
+        ],
+        "next_cursor": None,
+        "has_more": False,
+    }
+    monkeypatch.setattr(module, "_graph_json", lambda *args, **kwargs: response)
+
+    with pytest.raises(module.SmokeFailure):
+        module._graph_neighborhood_pages(
+            object(),
+            "https://demo.example",
+            1.0,
+            "rag_demo_session=session-canary",
+            digest,
+            origin=origin,
+            expanded=person,
+            entity_ids=[origin, person],
+            edge_ids=[prior_edge],
+        )
+
+
+def test_live_smoke_paths_require_the_exact_discovered_two_edge_path() -> None:
+    module = _load_live_smoke_module("graph_exact_discovered_path_live_smoke")
+    digest = "3" * 64
+    source = "movie:1978_ZQ_001"
+    middle = _SmokeHandler.graph_person_id
+    target = "movie:1982_ZJPD_001"
+    edge1 = "a" * 64
+    edge2 = "b" * 64
+
+    def response(via: str, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **_SmokeHandler._graph_binding(),
+            "source_entity_id": source,
+            "target_entity_id": target,
+            "paths": [
+                {
+                    "entities": [
+                        _SmokeHandler._graph_entity(source, "醉拳"),
+                        _SmokeHandler._graph_entity(
+                            via,
+                            "袁和平" if via.startswith("person-name:") else "動作",
+                        ),
+                        _SmokeHandler._graph_entity(target, "最佳拍檔"),
+                    ],
+                    "edges": [first, second],
+                }
+            ],
+            "incomplete": False,
+        }
+
+    discovered = response(
+        middle,
+        _SmokeHandler._graph_edge(edge1, "DIRECTED_BY", source, middle),
+        _SmokeHandler._graph_edge(edge2, "DIRECTED_BY", target, middle),
+    )
+    module._assert_graph_paths_contract(
+        discovered,
+        expected_digest=digest,
+        source_entity_id=source,
+        target_entity_id=target,
+        discovered_entity_ids=(source, middle, target),
+        discovered_edge_ids=(edge1, edge2),
+    )
+
+    genre = "genre:%E5%8B%95%E4%BD%9C"
+    alternate_only = response(
+        genre,
+        _SmokeHandler._graph_edge("c" * 64, "HAS_GENRE", source, genre),
+        _SmokeHandler._graph_edge("d" * 64, "HAS_GENRE", target, genre),
+    )
+    with pytest.raises(module.SmokeFailure):
+        module._assert_graph_paths_contract(
+            alternate_only,
+            expected_digest=digest,
+            source_entity_id=source,
+            target_entity_id=target,
+            discovered_entity_ids=(source, middle, target),
+            discovered_edge_ids=(edge1, edge2),
+        )
+
+
+def test_live_smoke_explanation_rejects_graph_citation_binding_drift() -> None:
+    module = _load_live_smoke_module("graph_explanation_binding_live_smoke")
+    digest = "3" * 64
+    source = "movie:1978_ZQ_001"
+    person = _SmokeHandler.graph_person_id
+    target = "movie:1982_ZJPD_001"
+    edge1 = "a" * 64
+    edge2 = "b" * 64
+
+    def citation(edge_id: str, movie: str, label: str) -> dict[str, Any]:
+        return {
+            "citation_id": f"graph:{edge_id}",
+            "source_kind": "graph_edge",
+            "edge_id": edge_id,
+            "predicate": "DIRECTED_BY",
+            "subject_entity_id": movie,
+            "subject_label": label,
+            "object_entity_id": person,
+            "object_label": "袁和平",
+            "source_movie_id": movie.removeprefix("movie:"),
+            "source_field": "director",
+            "source_value_sha256": "1" * 64,
+        }
+
+    citations = [citation(edge1, source, "醉拳"), citation(edge2, target, "最佳拍檔")]
+    response = {
+        **_SmokeHandler._graph_binding(),
+        "answer_markdown": f"證據 [{citations[0]['citation_id']}] 再到 [{citations[1]['citation_id']}]",
+        "citation_ids": [item["citation_id"] for item in citations],
+        "citations": citations,
+        "path_entity_ids": [source, person, target],
+        "path_edge_ids": [edge1, edge2],
+    }
+    module._assert_graph_explanation_contract(
+        response,
+        expected_digest=digest,
+        expected_entity_ids=(source, person, target),
+        expected_edge_ids=(edge1, edge2),
+    )
+
+    wrong_binding = json.loads(json.dumps(response))
+    wrong_binding["citations"][1]["source_movie_id"] = "1978_ZQ_001"
+    with pytest.raises(module.SmokeFailure):
+        module._assert_graph_explanation_contract(
+            wrong_binding,
+            expected_digest=digest,
+            expected_entity_ids=(source, person, target),
+            expected_edge_ids=(edge1, edge2),
+        )
+
+    self_consistent_relabel = json.loads(json.dumps(response))
+    self_consistent_relabel["citations"][1].update(
+        {
+            "subject_entity_id": "movie:1983_ABC_001",
+            "subject_label": "另一套電影",
+            "source_movie_id": "1983_ABC_001",
+        }
+    )
+    with pytest.raises(module.SmokeFailure):
+        module._assert_graph_explanation_contract(
+            self_consistent_relabel,
+            expected_digest=digest,
+            expected_entity_ids=(source, person, target),
+            expected_edge_ids=(edge1, edge2),
+        )

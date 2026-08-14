@@ -70,7 +70,7 @@ _CITATION_KEYS = frozenset(
         "excerpt",
     }
 )
-_CONFIG_KEYS = frozenset(
+_BASE_CONFIG_KEYS = frozenset(
     {
         "access_mode",
         "rag_release_id",
@@ -86,6 +86,131 @@ _CONFIG_KEYS = frozenset(
         "facets",
     }
 )
+_GRAPH_PROJECTION_ID = "v1.2-kg1"
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_GraphMode = Literal["legacy", "disabled", "enabled"]
+_EXPECTED_PRIVATE_BUCKET_ENV = "RAG_EXPECTED_PRIVATE_BUCKET"
+_PRIVATE_BUCKET = re.compile(r"^[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]$")
+_REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
+_PERSON_ENTITY_ID = re.compile(r"^person-name:[0-9a-f]{64}$")
+_EDGE_ID = re.compile(r"^[0-9a-f]{64}$")
+_GRAPH_BINDING_KEYS = {"projection_id", "projection_digest", "rag_release_id"}
+_GRAPH_ENTITY_KEYS = _GRAPH_BINDING_KEYS | {
+    "entity_id",
+    "entity_type",
+    "canonical_label",
+    "identity_status",
+    "identity_caveat",
+    "movie_payload_sha256",
+    "evidence_set_sha256",
+    "aliases",
+    "movie_payload",
+    "poster_url",
+}
+_GRAPH_EDGE_KEYS = _GRAPH_BINDING_KEYS | {
+    "edge_id",
+    "predicate",
+    "subject_entity_id",
+    "object_entity_id",
+    "source_movie_id",
+    "source_field",
+    "source_value_sha256",
+    "occurrence_count",
+    "edge_payload_sha256",
+}
+_MOVIE_PAYLOAD_KEYS = {
+    "record_kind",
+    "movie_id",
+    "chinese_title",
+    "english_title",
+    "release_date",
+    "production_region",
+    "director",
+    "screenwriter",
+    "cast",
+    "genre",
+    "runtime_minutes",
+    "production_company",
+    "data_source",
+}
+_ALIAS_KEYS = {
+    "source_label",
+    "source_fields",
+    "occurrence_count",
+    "source_movie_ids",
+    "evidence_set_sha256",
+}
+_ALIAS_SOURCE_FIELDS = frozenset(
+    {"chinese_title", "english_title", "director", "screenwriter", "cast", "genre"}
+)
+_ALIAS_FIELDS_BY_ENTITY_TYPE = {
+    "movie": frozenset({"chinese_title", "english_title"}),
+    "person": frozenset({"director", "screenwriter", "cast"}),
+    "genre": frozenset({"genre"}),
+}
+_GRAPH_PREDICATE_FIELDS = {
+    "DIRECTED_BY": "director",
+    "WRITTEN_BY": "screenwriter",
+    "ACTED_IN": "cast",
+    "HAS_GENRE": "genre",
+}
+_GRAPH_PREDICATE_ENDPOINT_TYPES = {
+    "ACTED_IN": ("person", "movie"),
+    "DIRECTED_BY": ("movie", "person"),
+    "HAS_GENRE": ("movie", "genre"),
+    "WRITTEN_BY": ("movie", "person"),
+}
+_TRUST_TEXT_FORBIDDEN = re.compile(
+    r"(?:(?:gs|gcs|s3|file)://|postgres(?:ql)?://|"
+    r"storage\.googleapis\.com|"
+    r"(?<![a-z0-9._-])[a-z0-9][a-z0-9._-]{0,40}-hk-movie-rag-release|"
+    r"cloud\s*sql|google\.api_core(?:\.|:)|psycopg(?:2)?(?:\.|:)|"
+    r"traceback\s*\(most recent call last\)|internal server error|"
+    r"authorization\s*:\s*(?:bearer|basic)\s+\S+|"
+    r"bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{20,}|"
+    r"\bselect\b[\s\S]{0,200}\bfrom\b|\binsert\s+into\b|"
+    r"\bupdate\s+[a-z_][a-z0-9_.]*\s+set\b|\bdelete\s+from\b|"
+    r"\b(?:create|alter|drop)\s+table\b|\b(?:pg_catalog|information_schema)\b|"
+    r"\b(?:kg_entities|kg_aliases|kg_edges|public\.)\b)",
+    re.IGNORECASE,
+)
+_TRUST_FORBIDDEN_KEYS = frozenset(
+    {
+        "access_code",
+        "access_token",
+        "api_key",
+        "authorization",
+        "bucket",
+        "client_secret",
+        "cookie",
+        "credential",
+        "credentials",
+        "database_password",
+        "db_password",
+        "google_api_key",
+        "password",
+        "private_key",
+        "refresh_token",
+        "secret",
+        "service_account_credentials",
+        "session_token",
+        "set_cookie",
+        "sql",
+    }
+)
+_TRUST_FORBIDDEN_KEY_SUFFIXES = (
+    "_access_token",
+    "_api_key",
+    "_bucket",
+    "_credentials",
+    "_password",
+    "_private_key",
+    "_refresh_token",
+    "_secret",
+    "_session_token",
+)
+_ACTIVE_TRUST_CANARIES: tuple[str, ...] = ()
 _GENERAL_RELEVANCE_GOLDEN_PATH = (
     Path(__file__).resolve().parents[2] / "evals" / "general_relevance_golden.jsonl"
 )
@@ -165,9 +290,7 @@ _CONTROLLED_INSUFFICIENT_MOVIE_CASE_IDS = tuple(
     if outcome == "controlled_insufficient"
 )
 _BOUNDED_PDF_MOVIE_CASE_IDS = tuple(
-    case_id
-    for case_id, outcome in _MOVIE_CASE_OUTCOMES.items()
-    if outcome == "bounded_pdf"
+    case_id for case_id, outcome in _MOVIE_CASE_OUTCOMES.items() if outcome == "bounded_pdf"
 )
 _IPHONE_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -246,6 +369,7 @@ class HttpResult:
     headers: Mapping[str, str]
     body: bytes
     set_cookie_headers: tuple[str, ...] = ()
+    header_items: tuple[tuple[str, str], ...] = ()
 
     def json(self) -> Mapping[str, Any]:
         try:
@@ -254,6 +378,7 @@ class HttpResult:
             raise SmokeFailure("response is not valid UTF-8 JSON") from exc
         if not isinstance(value, dict):
             raise SmokeFailure("response JSON is not an object")
+        _assert_trust_safe(value)
         return value
 
 
@@ -372,9 +497,7 @@ _MOVIE_CASE_CONTRACTS: dict[str, _MovieCaseContract] = {
     "hold-movie-01": _MovieCaseContract(
         (("武俠", "武侠"),), genre_all=("武俠",), year_from=1960, year_to=1979
     ),
-    "hold-movie-02": _MovieCaseContract(
-        (("愛情", "爱情", "戀愛", "恋爱"),), genre_all=("愛情",)
-    ),
+    "hold-movie-02": _MovieCaseContract((("愛情", "爱情", "戀愛", "恋爱"),), genre_all=("愛情",)),
     "hold-movie-03": _MovieCaseContract(
         (
             ("演員", "演员", "卡司"),
@@ -416,9 +539,7 @@ def _bounded_case_contract_is_exact(case_id: str) -> bool:
         or not contract.expected_movie_ids
         or len(contract.expected_movie_ids) != len(contract.expected_passage_ids)
         or len(set(contract.expected_movie_ids)) != len(contract.expected_movie_ids)
-        or len(set(contract.expected_passage_ids)) != len(
-            contract.expected_passage_ids
-        )
+        or len(set(contract.expected_passage_ids)) != len(contract.expected_passage_ids)
         or contract.expected_source_kind != "pdf_page"
         or contract.expected_movie_count != len(contract.expected_movie_ids)
     ):
@@ -457,9 +578,7 @@ def _load_general_relevance_golden(
             rows.append(cast(dict[str, str], value))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, SmokeFailure) as exc:
         raise SmokeFailure("general relevance golden artifact is invalid") from exc
-    movie_ids = tuple(
-        row["case_id"] for row in rows if row["expected_domain"] == "movie"
-    )
+    movie_ids = tuple(row["case_id"] for row in rows if row["expected_domain"] == "movie")
     ood_ids = tuple(row["case_id"] for row in rows if row["expected_domain"] == "ood")
     if (
         movie_ids != _GENERAL_RELEVANCE_MOVIE_CASE_IDS
@@ -477,8 +596,7 @@ def _load_general_relevance_golden(
         }
         or len(set(_MOVIE_CASE_CONTRACTS.values())) != len(_MOVIE_CASE_CONTRACTS)
         or not all(
-            _bounded_case_contract_is_exact(case_id)
-            for case_id in _BOUNDED_PDF_MOVIE_CASE_IDS
+            _bounded_case_contract_is_exact(case_id) for case_id in _BOUNDED_PDF_MOVIE_CASE_IDS
         )
     ):
         raise SmokeFailure("general relevance golden artifact is invalid")
@@ -490,6 +608,13 @@ def main() -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--expected-revision", required=True)
     parser.add_argument("--expected-image-digest", required=True)
+    parser.add_argument(
+        "--expected-graph-mode",
+        choices=("legacy", "disabled", "enabled"),
+        default="disabled",
+    )
+    parser.add_argument("--expected-graph-projection-sha256")
+    parser.add_argument("--expected-graph-asset-sha256")
     parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     parser.add_argument("--output", type=Path)
@@ -511,6 +636,12 @@ def main() -> int:
         access_code = os.environ.get(args.access_code_env)
         if not access_code:
             raise SmokeFailure("access-code environment variable is missing")
+        expected_private_bucket = os.environ.get(_EXPECTED_PRIVATE_BUCKET_ENV)
+        if (
+            not isinstance(expected_private_bucket, str)
+            or _PRIVATE_BUCKET.fullmatch(expected_private_bucket) is None
+        ):
+            raise SmokeFailure("private-bucket trust canary is missing or invalid")
         if not 0 < args.timeout_seconds <= 120:
             raise SmokeFailure("timeout must be between 0 and 120 seconds")
         if (
@@ -518,6 +649,20 @@ def main() -> int:
             or _IMAGE_DIGEST.fullmatch(args.expected_image_digest) is None
         ):
             raise SmokeFailure("expected deployment identity is invalid")
+        expected_graph_mode = cast(_GraphMode, args.expected_graph_mode)
+        if expected_graph_mode == "enabled":
+            if (
+                not isinstance(args.expected_graph_projection_sha256, str)
+                or _SHA256.fullmatch(args.expected_graph_projection_sha256) is None
+                or not isinstance(args.expected_graph_asset_sha256, str)
+                or _SHA256.fullmatch(args.expected_graph_asset_sha256) is None
+            ):
+                raise SmokeFailure("enabled graph identity is invalid")
+        elif (
+            args.expected_graph_projection_sha256 is not None
+            or args.expected_graph_asset_sha256 is not None
+        ):
+            raise SmokeFailure("graph digests are forbidden outside enabled mode")
         _execute(
             report["base_url"],
             access_code,
@@ -525,6 +670,10 @@ def main() -> int:
             checks,
             expected_revision=args.expected_revision,
             expected_image_digest=args.expected_image_digest,
+            expected_graph_mode=expected_graph_mode,
+            expected_graph_projection_sha256=args.expected_graph_projection_sha256,
+            expected_graph_asset_sha256=args.expected_graph_asset_sha256,
+            expected_private_bucket=expected_private_bucket,
         )
         report["passed"] = True
     except SmokeFailure as exc:
@@ -551,9 +700,65 @@ def _execute(
     *,
     expected_revision: str,
     expected_image_digest: str,
+    expected_graph_mode: _GraphMode = "disabled",
+    expected_graph_projection_sha256: str | None = None,
+    expected_graph_asset_sha256: str | None = None,
+    expected_private_bucket: str | None = None,
 ) -> None:
+    global _ACTIVE_TRUST_CANARIES
+    if (
+        not isinstance(expected_private_bucket, str)
+        or _PRIVATE_BUCKET.fullmatch(expected_private_bucket) is None
+    ):
+        raise SmokeFailure("private-bucket trust canary is missing or invalid")
+    previous_canaries = _ACTIVE_TRUST_CANARIES
+    _ACTIVE_TRUST_CANARIES = (access_code, expected_private_bucket)
+    try:
+        _execute_contract(
+            base_url,
+            access_code,
+            timeout,
+            checks,
+            expected_revision=expected_revision,
+            expected_image_digest=expected_image_digest,
+            expected_graph_mode=expected_graph_mode,
+            expected_graph_projection_sha256=expected_graph_projection_sha256,
+            expected_graph_asset_sha256=expected_graph_asset_sha256,
+        )
+    finally:
+        _ACTIVE_TRUST_CANARIES = previous_canaries
+
+
+def _execute_contract(
+    base_url: object,
+    access_code: str,
+    timeout: float,
+    checks: dict[str, bool | int],
+    *,
+    expected_revision: str,
+    expected_image_digest: str,
+    expected_graph_mode: _GraphMode = "disabled",
+    expected_graph_projection_sha256: str | None = None,
+    expected_graph_asset_sha256: str | None = None,
+) -> None:
+    global _ACTIVE_TRUST_CANARIES
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
+    if expected_graph_mode == "enabled":
+        checks.update(
+            {
+                "graph_auth_first": False,
+                "graph_available_poster": False,
+                "graph_exact_movie": False,
+                "graph_explanation_ordered": False,
+                "graph_paths": False,
+                "graph_person_name_only": False,
+                "graph_recommendations_deterministic": False,
+                "graph_simplified_collision": False,
+                "graph_three_hop_and_fourth_rejected": False,
+                "graph_unavailable_poster": False,
+            }
+        )
     public = _no_redirect_opener()
     health = _request(public, base_url, "GET", "/health", timeout=timeout)
     if health.status != 200 or health.json() != {"status": "ok"}:
@@ -583,6 +788,9 @@ def _execute(
         raise SmokeFailure("unauthenticated poster was not rejected")
     checks["unauthenticated_poster_rejected"] = True
 
+    if expected_graph_mode == "enabled":
+        _assert_all_graph_routes_require_auth(public, base_url, timeout)
+
     wrong_login = _request(
         public,
         base_url,
@@ -608,6 +816,11 @@ def _execute(
     if login.status != 204:
         raise SmokeFailure("demo login failed")
     session_cookie = _validated_session_cookie(login, cookies, access_code)
+    session_token = session_cookie.partition("=")[2]
+    if not session_token:
+        raise SmokeFailure("demo session cookie attributes are invalid")
+    _ACTIVE_TRUST_CANARIES = (*_ACTIVE_TRUST_CANARIES, session_token)
+    _assert_validated_session_response_trust_safe(login, session_token)
     checks["login"] = True
 
     config = _request(
@@ -622,11 +835,27 @@ def _execute(
         config,
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
+        expected_graph_mode=expected_graph_mode,
+        expected_graph_projection_sha256=expected_graph_projection_sha256,
+        expected_graph_asset_sha256=expected_graph_asset_sha256,
     )
     checks["authenticated_config"] = True
 
     _assert_tampered_session_rejected(public, base_url, session_cookie, timeout)
     checks["tampered_session_cookie_rejected"] = True
+
+    if expected_graph_mode == "enabled":
+        if expected_graph_projection_sha256 is None:
+            raise SmokeFailure("enabled graph identity is invalid")
+        _run_graph_product_gate(
+            authenticated,
+            base_url,
+            timeout,
+            session_cookie,
+            expected_graph_projection_sha256,
+            checks,
+        )
+        checks["graph_auth_first"] = True
 
     movie_case_count, ood_case_count = _run_general_relevance_gate(
         authenticated,
@@ -748,9 +977,7 @@ def _execute(
         session_cookie=session_cookie,
     )
     comedy_cards = _assert_structured_recommendation(comedy)
-    if len(comedy_cards) != 3 or any(
-        not _card_has_genre(card, "喜劇") for card in comedy_cards
-    ):
+    if len(comedy_cards) != 3 or any(not _card_has_genre(card, "喜劇") for card in comedy_cards):
         raise SmokeFailure("comedy recommendation contract failed")
     comedy_ordered_ids = [card["movie_id"] for card in comedy_cards]
     comedy_ids = {card["movie_id"] for card in comedy_cards}
@@ -917,6 +1144,9 @@ def _execute(
         final_config,
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
+        expected_graph_mode=expected_graph_mode,
+        expected_graph_projection_sha256=expected_graph_projection_sha256,
+        expected_graph_asset_sha256=expected_graph_asset_sha256,
     )
 
     logout = _request(
@@ -946,6 +1176,8 @@ def _execute(
     if post_logout_chat.status != 401:
         raise SmokeFailure("logout did not revoke chat access")
     checks["post_logout_chat_rejected"] = True
+    if expected_graph_mode == "enabled":
+        _assert_all_graph_routes_require_auth(public, base_url, timeout)
 
 
 def _run_general_relevance_gate(
@@ -974,9 +1206,7 @@ def _run_general_relevance_gate(
                     "citations": [],
                     "movies": [],
                 }:
-                    raise SmokeFailure(
-                        "general relevance controlled insufficiency contract failed"
-                    )
+                    raise SmokeFailure("general relevance controlled insufficiency contract failed")
                 movie_cases += 1
                 continue
             answer = _chat(
@@ -1010,9 +1240,7 @@ def _run_general_relevance_gate(
     return movie_cases, ood_cases
 
 
-def _assert_general_relevance_movie_case(
-    case_id: str, answer: Mapping[str, Any]
-) -> None:
+def _assert_general_relevance_movie_case(case_id: str, answer: Mapping[str, Any]) -> None:
     contract = _MOVIE_CASE_CONTRACTS.get(case_id)
     answer_markdown = answer.get("answer_markdown")
     movies = answer.get("movies")
@@ -1037,13 +1265,11 @@ def _assert_general_relevance_movie_case(
         not isinstance(citations, list)
         or any(not isinstance(citation, dict) for citation in citations)
         or tuple(movie.get("movie_id") for movie in movies) != contract.expected_movie_ids
-        or tuple(citation.get("movie_id") for citation in citations)
-        != contract.expected_movie_ids
+        or tuple(citation.get("movie_id") for citation in citations) != contract.expected_movie_ids
         or tuple(citation.get("citation_id") for citation in citations)
         != contract.expected_passage_ids
         or any(
-            citation.get("source_kind") != contract.expected_source_kind
-            for citation in citations
+            citation.get("source_kind") != contract.expected_source_kind for citation in citations
         )
     ):
         raise SmokeFailure("general relevance movie case contract failed")
@@ -1051,8 +1277,7 @@ def _assert_general_relevance_movie_case(
     for movie in movies:
         genres = _split_card_values(movie.get("genre"))
         title_text = "\n".join(
-            str(movie.get(field, ""))
-            for field in ("chinese_title", "english_title")
+            str(movie.get(field, "")) for field in ("chinese_title", "english_title")
         ).casefold()
         if (
             not set(contract.genre_all).issubset(genres)
@@ -1065,16 +1290,11 @@ def _assert_general_relevance_movie_case(
             )
             or (
                 contract.cast_any
-                and not set(contract.cast_any).intersection(
-                    _split_card_values(movie.get("cast"))
-                )
+                and not set(contract.cast_any).intersection(_split_card_values(movie.get("cast")))
             )
             or (
                 contract.title_terms_any
-                and not any(
-                    term.casefold() in title_text
-                    for term in contract.title_terms_any
-                )
+                and not any(term.casefold() in title_text for term in contract.title_terms_any)
             )
         ):
             raise SmokeFailure("general relevance movie case contract failed")
@@ -1128,11 +1348,7 @@ def _release_year(value: object) -> int | None:
 def _split_card_values(value: object) -> set[str]:
     if not isinstance(value, str):
         return set()
-    return {
-        item.strip()
-        for item in _CREDIT_SEPARATOR.split(value)
-        if item.strip()
-    }
+    return {item.strip() for item in _CREDIT_SEPARATOR.split(value) if item.strip()}
 
 
 def _card_has_genre(card: Mapping[str, object], required_genre: str) -> bool:
@@ -1178,25 +1394,41 @@ def _request(
     )
     try:
         with opener.open(request, timeout=timeout) as response:
-            return HttpResult(
+            result = HttpResult(
                 response.status,
                 _casefolded_headers(response.headers),
                 _read_bounded(response, max_body_bytes),
                 _set_cookie_header_values(response.headers),
+                _header_items(response.headers),
             )
     except urllib.error.HTTPError as exc:
-        return HttpResult(
+        result = HttpResult(
             exc.code,
             _casefolded_headers(cast(Mapping[str, str], exc.headers)),
             _read_bounded(exc, max_body_bytes),
             _set_cookie_header_values(exc.headers),
+            _header_items(exc.headers),
         )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SmokeFailure(f"HTTP request failed: {method} {path}") from exc
+    _assert_response_trust_safe(
+        result,
+        allow_set_cookie=path == "/api/session" and method in {"POST", "DELETE"},
+    )
+    return result
 
 
 def _casefolded_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {name.casefold(): value for name, value in headers.items()}
+
+
+def _header_items(headers: object) -> tuple[tuple[str, str], ...]:
+    raw_items = getattr(headers, "raw_items", None)
+    if callable(raw_items):
+        return tuple((str(name), str(value)) for name, value in raw_items())
+    if isinstance(headers, Mapping):
+        return tuple((str(name), str(value)) for name, value in headers.items())
+    raise SmokeFailure("HTTP response headers are invalid")
 
 
 def _set_cookie_header_values(headers: object) -> tuple[str, ...]:
@@ -1248,9 +1480,7 @@ def _sets_session_cookie(result: HttpResult) -> bool:
     )
 
 
-def _session_cookie_morsel(
-    result: HttpResult, failure_message: str
-) -> Morsel[str]:
+def _session_cookie_morsel(result: HttpResult, failure_message: str) -> Morsel[str]:
     session_morsels: list[Morsel[str]] = []
     session_assignments = 0
     for raw_cookie in _response_set_cookie_headers(result):
@@ -1306,9 +1536,7 @@ def _validated_session_cookie(
         raise SmokeFailure(failure_message)
 
     session_cookies = [
-        cookie
-        for cookie in cookies
-        if cookie.name == _SESSION_COOKIE_NAME and cookie.value
+        cookie for cookie in cookies if cookie.name == _SESSION_COOKIE_NAME and cookie.value
     ]
     if len(session_cookies) != 1:
         raise SmokeFailure(failure_message)
@@ -1375,11 +1603,7 @@ def _assert_logout_cookie(result: HttpResult) -> None:
         max_age = int(morsel["max-age"])
     except (TypeError, ValueError) as exc:
         raise SmokeFailure(failure_message) from exc
-    if (
-        morsel.value
-        or max_age != 0
-        or not _has_required_cookie_attributes(morsel)
-    ):
+    if morsel.value or max_age != 0 or not _has_required_cookie_attributes(morsel):
         raise SmokeFailure(failure_message)
 
 
@@ -1388,12 +1612,24 @@ def _assert_config(
     *,
     expected_revision: str,
     expected_image_digest: str,
+    expected_graph_mode: _GraphMode = "disabled",
+    expected_graph_projection_sha256: str | None = None,
+    expected_graph_asset_sha256: str | None = None,
 ) -> None:
     if result.status != 200:
         raise SmokeFailure("authenticated config request failed")
     value = result.json()
+    expected_keys = _BASE_CONFIG_KEYS
+    if expected_graph_mode in {"disabled", "enabled"}:
+        expected_keys = expected_keys | {"graph_enabled"}
+    if expected_graph_mode == "enabled":
+        expected_keys = expected_keys | {
+            "graph_asset_sha256",
+            "graph_projection_id",
+            "graph_projection_sha256",
+        }
     if (
-        set(value) != _CONFIG_KEYS
+        set(value) != expected_keys
         or value.get("access_mode") != "restricted_demo"
         or value.get("rag_release_id") != "v1.2-demo"
         or value.get("status") != "active"
@@ -1406,8 +1642,1139 @@ def _assert_config(
         or value.get("image_digest") != expected_image_digest
         or value.get("counts") != _EXPECTED_COUNTS
         or value.get("facets") != _EXPECTED_FACETS
+        or (expected_graph_mode == "disabled" and value.get("graph_enabled") is not False)
+        or (
+            expected_graph_mode == "enabled"
+            and (
+                value.get("graph_enabled") is not True
+                or value.get("graph_projection_id") != _GRAPH_PROJECTION_ID
+                or value.get("graph_projection_sha256") != expected_graph_projection_sha256
+                or value.get("graph_asset_sha256") != expected_graph_asset_sha256
+            )
+        )
     ):
         raise SmokeFailure("deployed config does not match the release contract")
+
+
+def _assert_trust_safe(
+    value: object,
+    *,
+    dynamic_canaries: tuple[str, ...] | None = None,
+) -> None:
+    canaries = _ACTIVE_TRUST_CANARIES if dynamic_canaries is None else dynamic_canaries
+    if isinstance(value, Mapping):
+        for key, nested in value.items():
+            if isinstance(key, str):
+                normalized_key = re.sub(r"[^a-z0-9]+", "_", key.casefold()).strip("_")
+                if normalized_key in _TRUST_FORBIDDEN_KEYS or any(
+                    normalized_key.endswith(suffix) for suffix in _TRUST_FORBIDDEN_KEY_SUFFIXES
+                ):
+                    raise SmokeFailure("graph response crossed the public trust boundary")
+                _assert_trust_safe(key, dynamic_canaries=canaries)
+            _assert_trust_safe(nested, dynamic_canaries=canaries)
+    elif isinstance(value, list):
+        for nested in value:
+            _assert_trust_safe(nested, dynamic_canaries=canaries)
+    elif isinstance(value, str) and (
+        any(canary and canary in value for canary in canaries)
+        or _TRUST_TEXT_FORBIDDEN.search(value)
+    ):
+        raise SmokeFailure("graph response crossed the public trust boundary")
+
+
+def _assert_response_trust_safe(
+    result: HttpResult,
+    *,
+    dynamic_canaries: tuple[str, ...] | None = None,
+    allow_set_cookie: bool,
+    validated_session_token: str | None = None,
+) -> None:
+    header_items = result.header_items or tuple(result.headers.items())
+    for key, value in header_items:
+        if allow_set_cookie and key.casefold() == "set-cookie":
+            _assert_set_cookie_trust_safe(
+                value,
+                dynamic_canaries=dynamic_canaries,
+                validated_session_token=validated_session_token,
+            )
+        else:
+            _assert_trust_safe({key: value}, dynamic_canaries=dynamic_canaries)
+    _assert_trust_safe(
+        result.body.decode("utf-8", errors="ignore"),
+        dynamic_canaries=dynamic_canaries,
+    )
+
+
+def _assert_set_cookie_trust_safe(
+    raw_cookie: str,
+    *,
+    dynamic_canaries: tuple[str, ...] | None,
+    validated_session_token: str | None,
+) -> None:
+    sanitized = raw_cookie
+    contains_session_assignment = re.search(
+        rf"(?i)\b{re.escape(_SESSION_COOKIE_NAME)}\s*=",
+        raw_cookie,
+    )
+    if validated_session_token and contains_session_assignment:
+        assignment = re.compile(
+            rf"(?i)(\b{re.escape(_SESSION_COOKIE_NAME)}\s*=\s*)"
+            rf"{re.escape(validated_session_token)}(?=\s*;|\s*$)"
+        )
+        sanitized, replacement_count = assignment.subn(r"\1[validated]", sanitized, count=1)
+        if replacement_count != 1:
+            raise SmokeFailure("demo session cookie attributes are invalid")
+    _assert_trust_safe(sanitized, dynamic_canaries=dynamic_canaries)
+
+    parsed = SimpleCookie()
+    try:
+        parsed.load(raw_cookie)
+    except CookieError as exc:
+        raise SmokeFailure("response Set-Cookie header is invalid") from exc
+    if not parsed:
+        raise SmokeFailure("response Set-Cookie header is invalid")
+    for name, morsel in parsed.items():
+        if (
+            validated_session_token
+            and name == _SESSION_COOKIE_NAME
+            and morsel.value == validated_session_token
+        ):
+            _assert_trust_safe(name, dynamic_canaries=dynamic_canaries)
+        else:
+            _assert_trust_safe(
+                {name: morsel.value},
+                dynamic_canaries=dynamic_canaries,
+            )
+
+
+def _assert_validated_session_response_trust_safe(
+    result: HttpResult,
+    session_token: str,
+) -> None:
+    if not session_token:
+        raise SmokeFailure("demo session cookie attributes are invalid")
+    _assert_response_trust_safe(
+        result,
+        allow_set_cookie=True,
+        validated_session_token=session_token,
+    )
+
+
+def _assert_graph_error(
+    result: HttpResult,
+    status: int,
+    detail: str,
+    *,
+    binding: bool,
+    expected_projection_digest: str | None = None,
+) -> None:
+    if result.status != status:
+        raise SmokeFailure("graph error status contract failed")
+    payload = result.json()
+    if not isinstance(payload, Mapping):
+        raise SmokeFailure("graph error body contract failed")
+    expected_keys = {"detail", "request_id"} | (_GRAPH_BINDING_KEYS if binding else set())
+    if (
+        set(payload) != expected_keys
+        or payload.get("detail") != detail
+        or not isinstance(payload.get("request_id"), str)
+        or _REQUEST_ID.fullmatch(payload["request_id"]) is None
+    ):
+        raise SmokeFailure("graph error body contract failed")
+    if binding:
+        if expected_projection_digest is None:
+            raise SmokeFailure("graph error binding expectation is invalid")
+        _assert_graph_binding(payload, expected_projection_digest)
+    _assert_trust_safe(payload)
+
+
+def _assert_all_graph_routes_require_auth(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+) -> None:
+    probes: tuple[tuple[str, str, Mapping[str, object] | None], ...] = (
+        (
+            "GET",
+            "/api/graph/search?q=%E9%86%89%E6%8B%B3&entity_type=movie&limit=20",
+            None,
+        ),
+        ("GET", "/api/graph/entities/movie%3A1978_ZQ_001", None),
+        ("POST", "/api/graph/neighborhood", {}),
+        ("POST", "/api/graph/paths", {}),
+        ("POST", "/api/graph/recommendations", {}),
+        ("POST", "/api/graph/explain", {}),
+    )
+    for method, path, payload in probes:
+        result = _request(
+            opener,
+            base_url,
+            method,
+            path,
+            payload=payload,
+            timeout=timeout,
+        )
+        _assert_graph_error(result, 401, "authentication required", binding=False)
+
+
+def _assert_graph_binding(payload: Mapping[str, Any], expected_digest: str) -> None:
+    if (
+        payload.get("projection_id") != _GRAPH_PROJECTION_ID
+        or payload.get("projection_digest") != expected_digest
+        or payload.get("rag_release_id") != "v1.2-demo"
+    ):
+        raise SmokeFailure("graph projection binding contract failed")
+
+
+def _graph_json(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    method: str,
+    path: str,
+    timeout: float,
+    session_cookie: str,
+    expected_digest: str,
+    *,
+    payload: Mapping[str, object] | None = None,
+) -> Mapping[str, Any]:
+    result = _request(
+        opener,
+        base_url,
+        method,
+        path,
+        payload=payload,
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
+    if result.status != 200:
+        raise SmokeFailure("authenticated graph request failed")
+    value = result.json()
+    if not isinstance(value, Mapping):
+        raise SmokeFailure("authenticated graph response is not an object")
+    _assert_graph_binding(value, expected_digest)
+    _assert_trust_safe(value)
+    return value
+
+
+def _valid_graph_entity_id(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value.startswith("movie:"):
+        return _valid_movie_id(value.removeprefix("movie:"))
+    if _PERSON_ENTITY_ID.fullmatch(value) is not None:
+        return True
+    if value.startswith("genre:"):
+        encoded = value.removeprefix("genre:")
+        return bool(encoded) and re.fullmatch(r"(?:%[0-9A-F]{2})+", encoded) is not None
+    return False
+
+
+def _graph_entity_type(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if value.startswith("movie:"):
+        return "movie"
+    if value.startswith("person-name:"):
+        return "person"
+    if value.startswith("genre:"):
+        return "genre"
+    return None
+
+
+def _assert_graph_alias(alias: object, entity_type: str) -> None:
+    if not isinstance(alias, dict) or set(alias) != _ALIAS_KEYS:
+        raise SmokeFailure("graph alias contract failed")
+    source_fields = alias.get("source_fields")
+    movie_ids = alias.get("source_movie_ids")
+    if (
+        not isinstance(alias.get("source_label"), str)
+        or not alias["source_label"]
+        or not isinstance(source_fields, list)
+        or not source_fields
+        or entity_type not in _ALIAS_FIELDS_BY_ENTITY_TYPE
+        or any(item not in _ALIAS_FIELDS_BY_ENTITY_TYPE[entity_type] for item in source_fields)
+        or len(set(source_fields)) != len(source_fields)
+        or not isinstance(alias.get("occurrence_count"), int)
+        or isinstance(alias.get("occurrence_count"), bool)
+        or alias["occurrence_count"] < 1
+        or not isinstance(movie_ids, list)
+        or not movie_ids
+        or any(not _valid_movie_id(item) for item in movie_ids)
+        or len(set(movie_ids)) != len(movie_ids)
+        or not isinstance(alias.get("evidence_set_sha256"), str)
+        or _SHA256.fullmatch(alias["evidence_set_sha256"]) is None
+    ):
+        raise SmokeFailure("graph alias contract failed")
+
+
+def _assert_public_graph_entity(
+    entity: object,
+    expected_digest: str,
+) -> Mapping[str, Any]:
+    if not isinstance(entity, dict) or set(entity) != _GRAPH_ENTITY_KEYS:
+        raise SmokeFailure("graph entity contract failed")
+    _assert_graph_binding(entity, expected_digest)
+    entity_id = entity.get("entity_id")
+    entity_type = entity.get("entity_type")
+    aliases = entity.get("aliases")
+    if (
+        not _valid_graph_entity_id(entity_id)
+        or entity_type not in {"movie", "person", "genre"}
+        or not isinstance(entity.get("canonical_label"), str)
+        or not entity["canonical_label"]
+        or not isinstance(aliases, list)
+        or len(aliases) > 128
+    ):
+        raise SmokeFailure("graph entity contract failed")
+    for alias in aliases:
+        _assert_graph_alias(alias, str(entity_type))
+    if entity_type == "movie":
+        bare = str(entity_id).removeprefix("movie:")
+        movie_payload = entity.get("movie_payload")
+        poster_url = entity.get("poster_url")
+        if (
+            not isinstance(movie_payload, dict)
+            or set(movie_payload) != _MOVIE_PAYLOAD_KEYS
+            or movie_payload.get("record_kind") != "movie"
+            or movie_payload.get("movie_id") != bare
+            or any(not isinstance(item, str) for item in movie_payload.values())
+            or entity.get("identity_status") != "authoritative"
+            or entity.get("identity_caveat") is not None
+            or entity.get("evidence_set_sha256") is not None
+            or not isinstance(entity.get("movie_payload_sha256"), str)
+            or _SHA256.fullmatch(entity["movie_payload_sha256"]) is None
+            or entity["movie_payload_sha256"]
+            != hashlib.sha256(
+                json.dumps(
+                    movie_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            or poster_url not in {None, f"/api/posters/{bare}"}
+        ):
+            raise SmokeFailure("graph movie entity contract failed")
+    else:
+        is_person = entity_type == "person"
+        expected_caveat = (
+            "Matched by exact governed credit name within this Release; "
+            "same-name people may be combined."
+            if is_person
+            else None
+        )
+        if (
+            entity.get("identity_status") != ("name_only" if is_person else "authoritative")
+            or entity.get("identity_caveat") != expected_caveat
+            or entity.get("movie_payload") is not None
+            or entity.get("movie_payload_sha256") is not None
+            or entity.get("poster_url") is not None
+            or not isinstance(entity.get("evidence_set_sha256"), str)
+            or _SHA256.fullmatch(entity["evidence_set_sha256"]) is None
+        ):
+            raise SmokeFailure("graph non-movie entity contract failed")
+    return entity
+
+
+def _assert_public_graph_edge(
+    edge: object,
+    expected_digest: str,
+) -> Mapping[str, Any]:
+    if not isinstance(edge, dict) or set(edge) != _GRAPH_EDGE_KEYS:
+        raise SmokeFailure("graph edge contract failed")
+    _assert_graph_binding(edge, expected_digest)
+    predicate = edge.get("predicate")
+    subject = edge.get("subject_entity_id")
+    object_ = edge.get("object_entity_id")
+    if (
+        predicate not in _GRAPH_PREDICATE_FIELDS
+        or not _valid_graph_entity_id(subject)
+        or not _valid_graph_entity_id(object_)
+        or (_graph_entity_type(subject), _graph_entity_type(object_))
+        != _GRAPH_PREDICATE_ENDPOINT_TYPES[predicate]
+        or edge.get("source_field") != _GRAPH_PREDICATE_FIELDS[predicate]
+        or not isinstance(edge.get("edge_id"), str)
+        or _EDGE_ID.fullmatch(edge["edge_id"]) is None
+        or not _valid_movie_id(edge.get("source_movie_id"))
+        or not isinstance(edge.get("source_value_sha256"), str)
+        or _SHA256.fullmatch(edge["source_value_sha256"]) is None
+        or not isinstance(edge.get("edge_payload_sha256"), str)
+        or _SHA256.fullmatch(edge["edge_payload_sha256"]) is None
+        or not isinstance(edge.get("occurrence_count"), int)
+        or isinstance(edge.get("occurrence_count"), bool)
+        or edge["occurrence_count"] < 1
+    ):
+        raise SmokeFailure("graph edge contract failed")
+    movie_entity = subject if str(subject).startswith("movie:") else object_
+    if edge["source_movie_id"] != str(movie_entity).removeprefix("movie:"):
+        raise SmokeFailure("graph edge source contract failed")
+    return edge
+
+
+def _graph_search(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    query: str,
+    timeout: float,
+    session_cookie: str,
+    expected_digest: str,
+) -> Mapping[str, Any]:
+    path = "/api/graph/search?" + urllib.parse.urlencode(
+        {"q": query, "entity_type": "movie" if query != "袁和平" else "person", "limit": 20}
+    )
+    value = _graph_json(
+        opener,
+        base_url,
+        "GET",
+        path,
+        timeout,
+        session_cookie,
+        expected_digest,
+    )
+    if set(value) != _GRAPH_BINDING_KEYS | {"items", "next_cursor", "has_more"}:
+        raise SmokeFailure("graph search response contract failed")
+    items = value.get("items")
+    if (
+        not isinstance(items, list)
+        or len(items) > 20
+        or value.get("has_more") is not (value.get("next_cursor") is not None)
+    ):
+        raise SmokeFailure("graph search pagination contract failed")
+    entity_ids: set[str] = set()
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"entity", "match_kind", "matched_aliases", "simplified_collision"}
+            or item.get("match_kind")
+            not in {"exact_source_label", "query_key", "prefix", "contained"}
+            or not isinstance(item.get("matched_aliases"), list)
+            or not isinstance(item.get("simplified_collision"), bool)
+        ):
+            raise SmokeFailure("graph search item contract failed")
+        entity = _assert_public_graph_entity(item["entity"], expected_digest)
+        if entity["entity_id"] in entity_ids:
+            raise SmokeFailure("graph search returned duplicate entities")
+        entity_ids.add(entity["entity_id"])
+        for alias in item["matched_aliases"]:
+            _assert_graph_alias(alias, str(entity["entity_type"]))
+    return value
+
+
+def _select_exact_search_item(
+    response: Mapping[str, Any],
+    label: str,
+    match_kind: str,
+) -> Mapping[str, Any]:
+    items = response.get("items")
+    if not isinstance(items, list):
+        raise SmokeFailure("graph search items are missing")
+    matches = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and item.get("match_kind") == match_kind
+        and isinstance(item.get("entity"), dict)
+        and item["entity"].get("canonical_label") == label
+        and any(
+            isinstance(alias, dict) and alias.get("source_label") == label
+            for alias in item.get("matched_aliases", [])
+        )
+    ]
+    if len(matches) != 1:
+        raise SmokeFailure("governed exact graph search identity is ambiguous")
+    return matches[0]
+
+
+def _graph_neighborhood_pages(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+    expected_digest: str,
+    *,
+    origin: str,
+    expanded: str,
+    entity_ids: list[str],
+    edge_ids: list[str],
+) -> list[Mapping[str, Any]]:
+    if (
+        not entity_ids
+        or len(entity_ids) != len(edge_ids) + 1
+        or entity_ids[0] != origin
+        or entity_ids[-1] != expanded
+        or len(set(entity_ids)) != len(entity_ids)
+        or len(set(edge_ids)) != len(edge_ids)
+        or any(not _valid_graph_entity_id(entity_id) for entity_id in entity_ids)
+        or any(_EDGE_ID.fullmatch(edge_id) is None for edge_id in edge_ids)
+    ):
+        raise SmokeFailure("graph neighborhood supplied path contract failed")
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_entities: set[str] = set(entity_ids)
+    seen_edges: set[str] = set(edge_ids)
+    groups: list[Mapping[str, Any]] = []
+    predicates = ["ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY"]
+    for _ in range(4):
+        value = _graph_json(
+            opener,
+            base_url,
+            "POST",
+            "/api/graph/neighborhood",
+            timeout,
+            session_cookie,
+            expected_digest,
+            payload={
+                "origin_entity_id": origin,
+                "expanded_entity_id": expanded,
+                "path": {"entity_ids": entity_ids, "edge_ids": edge_ids},
+                "predicates": predicates,
+                "page_size": 30,
+                "cursor": cursor,
+            },
+        )
+        if set(value) != _GRAPH_BINDING_KEYS | {
+            "origin_entity_id",
+            "expanded_entity_id",
+            "groups",
+            "next_cursor",
+            "has_more",
+        }:
+            raise SmokeFailure("graph neighborhood response contract failed")
+        page_groups = value.get("groups")
+        next_cursor = value.get("next_cursor")
+        if (
+            value.get("origin_entity_id") != origin
+            or value.get("expanded_entity_id") != expanded
+            or not isinstance(page_groups, list)
+            or len(page_groups) > 30
+            or value.get("has_more") is not (next_cursor is not None)
+        ):
+            raise SmokeFailure("graph neighborhood pagination contract failed")
+        for group in page_groups:
+            if not isinstance(group, dict) or set(group) != {"entity", "edges"}:
+                raise SmokeFailure("graph neighborhood group contract failed")
+            entity = _assert_public_graph_entity(group["entity"], expected_digest)
+            adjacent_id = str(entity["entity_id"])
+            edges = group.get("edges")
+            if (
+                adjacent_id in seen_entities
+                or not isinstance(edges, list)
+                or not 1 <= len(edges) <= 4
+            ):
+                raise SmokeFailure("graph neighborhood group contract failed")
+            seen_entities.add(adjacent_id)
+            for edge in edges:
+                validated = _assert_public_graph_edge(edge, expected_digest)
+                validated_edge_id = str(validated["edge_id"])
+                if validated_edge_id in seen_edges or {
+                    validated["subject_entity_id"],
+                    validated["object_entity_id"],
+                } != {expanded, adjacent_id}:
+                    raise SmokeFailure("graph neighborhood edge endpoint contract failed")
+                seen_edges.add(validated_edge_id)
+            groups.append(group)
+        if next_cursor is None:
+            return groups
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            raise SmokeFailure("graph neighborhood cursor contract failed")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    raise SmokeFailure("graph neighborhood pagination exceeded its bounded smoke limit")
+
+
+def _assert_graph_recommendation_contract(
+    recommendations: Mapping[str, Any],
+    *,
+    expected_digest: str,
+    anchor_entity_id: str,
+    limit: int,
+) -> list[Mapping[str, Any]]:
+    _assert_graph_binding(recommendations, expected_digest)
+    if (
+        set(recommendations) != _GRAPH_BINDING_KEYS | {"anchor_entity_id", "items"}
+        or recommendations.get("anchor_entity_id") != anchor_entity_id
+        or not 1 <= limit <= 8
+    ):
+        raise SmokeFailure("graph recommendation response contract failed")
+    recommendation_items = recommendations.get("items")
+    if (
+        not isinstance(recommendation_items, list)
+        or not recommendation_items
+        or len(recommendation_items) > limit
+    ):
+        raise SmokeFailure("graph recommendation candidates are missing")
+
+    component_contract = {
+        "shared_director": (5, 1, "person"),
+        "shared_screenwriter": (4, 1, "person"),
+        "shared_cast": (2, 3, "person"),
+        "shared_genre": (1, 2, "genre"),
+    }
+    component_order = tuple(component_contract)
+    seen_candidates: set[str] = set()
+    prior_order_key: tuple[int, bytes] | None = None
+    validated_items: list[Mapping[str, Any]] = []
+    for item in recommendation_items:
+        if not isinstance(item, dict) or set(item) != {
+            "entity",
+            "graph_score",
+            "reasons",
+            "semantic_distance",
+        }:
+            raise SmokeFailure("graph recommendation item contract failed")
+        candidate = _assert_public_graph_entity(item["entity"], expected_digest)
+        candidate_id = str(candidate["entity_id"])
+        reasons = item.get("reasons")
+        graph_score = item.get("graph_score")
+        if (
+            candidate["entity_type"] != "movie"
+            or candidate_id == anchor_entity_id
+            or candidate_id in seen_candidates
+            or item.get("semantic_distance") is not None
+            or not isinstance(graph_score, int)
+            or isinstance(graph_score, bool)
+            or not 1 <= graph_score <= 17
+            or not isinstance(reasons, list)
+            or not reasons
+            or len(reasons) > len(component_order)
+        ):
+            raise SmokeFailure("graph recommendation candidate contract failed")
+        order_key = (-graph_score, candidate_id.encode("utf-8"))
+        if prior_order_key is not None and order_key <= prior_order_key:
+            raise SmokeFailure("graph recommendation order contract failed")
+        prior_order_key = order_key
+        seen_candidates.add(candidate_id)
+
+        score = 0
+        last_component_index = -1
+        evidence_edges: set[str] = set()
+        for reason in reasons:
+            if not isinstance(reason, dict) or set(reason) != {
+                "component",
+                "contributors",
+                "additional_shared_count",
+            }:
+                raise SmokeFailure("graph recommendation reason contract failed")
+            component = reason.get("component")
+            contributors = reason.get("contributors")
+            additional = reason.get("additional_shared_count")
+            if component not in component_contract:
+                raise SmokeFailure("graph recommendation reason contract failed")
+            component_index = component_order.index(component)
+            weight, cap, expected_type = component_contract[component]
+            if (
+                component_index <= last_component_index
+                or not isinstance(contributors, list)
+                or not 1 <= len(contributors) <= cap
+                or not isinstance(additional, int)
+                or isinstance(additional, bool)
+                or not 0 <= additional <= 4657
+            ):
+                raise SmokeFailure("graph recommendation reason contract failed")
+            last_component_index = component_index
+            contributor_ids: set[str] = set()
+            for contributor in contributors:
+                if not isinstance(contributor, dict) or set(contributor) != {
+                    "entity",
+                    "anchor_edge_id",
+                    "candidate_edge_id",
+                }:
+                    raise SmokeFailure("graph recommendation contributor contract failed")
+                contributor_entity = _assert_public_graph_entity(
+                    contributor["entity"], expected_digest
+                )
+                anchor_edge = contributor.get("anchor_edge_id")
+                candidate_edge = contributor.get("candidate_edge_id")
+                contributor_id = str(contributor_entity["entity_id"])
+                if (
+                    contributor_entity["entity_type"] != expected_type
+                    or not isinstance(anchor_edge, str)
+                    or not isinstance(candidate_edge, str)
+                    or _EDGE_ID.fullmatch(anchor_edge) is None
+                    or _EDGE_ID.fullmatch(candidate_edge) is None
+                    or anchor_edge == candidate_edge
+                    or contributor_id in contributor_ids
+                    or anchor_edge in evidence_edges
+                    or candidate_edge in evidence_edges
+                ):
+                    raise SmokeFailure("graph recommendation contributor contract failed")
+                contributor_ids.add(contributor_id)
+                evidence_edges.update((anchor_edge, candidate_edge))
+            score += weight * min(len(contributors) + additional, cap)
+        if graph_score != score:
+            raise SmokeFailure("graph recommendation score contract failed")
+        validated_items.append(item)
+    return validated_items
+
+
+def _assert_graph_paths_contract(
+    paths: Mapping[str, Any],
+    *,
+    expected_digest: str,
+    source_entity_id: str,
+    target_entity_id: str,
+    discovered_entity_ids: tuple[str, str, str],
+    discovered_edge_ids: tuple[str, str],
+) -> list[Mapping[str, Any]]:
+    _assert_graph_binding(paths, expected_digest)
+    if set(paths) != _GRAPH_BINDING_KEYS | {
+        "source_entity_id",
+        "target_entity_id",
+        "paths",
+        "incomplete",
+    }:
+        raise SmokeFailure("graph paths response contract failed")
+    path_items = paths.get("paths")
+    if (
+        paths.get("source_entity_id") != source_entity_id
+        or paths.get("target_entity_id") != target_entity_id
+        or not isinstance(paths.get("incomplete"), bool)
+        or not isinstance(path_items, list)
+        or not 1 <= len(path_items) <= 20
+    ):
+        raise SmokeFailure("graph paths endpoint contract failed")
+
+    identities: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    validated_items: list[Mapping[str, Any]] = []
+    for path_item in path_items:
+        if not isinstance(path_item, dict) or set(path_item) != {"entities", "edges"}:
+            raise SmokeFailure("graph path item contract failed")
+        entities = path_item.get("entities")
+        edges = path_item.get("edges")
+        if (
+            not isinstance(entities, list)
+            or not isinstance(edges, list)
+            or len(entities) != 3
+            or len(edges) != 2
+        ):
+            raise SmokeFailure("graph path shape contract failed")
+        entity_ids = [
+            str(_assert_public_graph_entity(item, expected_digest)["entity_id"])
+            for item in entities
+        ]
+        path_edge_ids = [
+            str(_assert_public_graph_edge(item, expected_digest)["edge_id"]) for item in edges
+        ]
+        if (
+            entity_ids[0] != source_entity_id
+            or entity_ids[-1] != target_entity_id
+            or len(set(entity_ids)) != len(entity_ids)
+            or len(set(path_edge_ids)) != len(path_edge_ids)
+            or any(
+                {edge["subject_entity_id"], edge["object_entity_id"]}
+                != {entity_ids[index], entity_ids[index + 1]}
+                for index, edge in enumerate(edges)
+            )
+        ):
+            raise SmokeFailure("graph path continuity contract failed")
+        identity = (tuple(entity_ids), tuple(path_edge_ids))
+        if identity in identities:
+            raise SmokeFailure("graph paths returned duplicates")
+        identities.add(identity)
+        validated_items.append(path_item)
+    if (discovered_entity_ids, discovered_edge_ids) not in identities:
+        raise SmokeFailure("graph paths omitted the discovered two-edge path")
+    return validated_items
+
+
+def _assert_graph_explanation_contract(
+    explanation: Mapping[str, Any],
+    *,
+    expected_digest: str,
+    expected_entity_ids: tuple[str, str, str],
+    expected_edge_ids: tuple[str, str],
+) -> None:
+    _assert_graph_binding(explanation, expected_digest)
+    if set(explanation) != _GRAPH_BINDING_KEYS | {
+        "answer_markdown",
+        "citation_ids",
+        "citations",
+        "path_entity_ids",
+        "path_edge_ids",
+    }:
+        raise SmokeFailure("graph explanation response contract failed")
+    citation_ids = explanation.get("citation_ids")
+    citations = explanation.get("citations")
+    answer_markdown = explanation.get("answer_markdown")
+    if (
+        explanation.get("path_entity_ids") != list(expected_entity_ids)
+        or explanation.get("path_edge_ids") != list(expected_edge_ids)
+        or not isinstance(citation_ids, list)
+        or not 1 <= len(citation_ids) <= 11
+        or len(set(citation_ids)) != len(citation_ids)
+        or not isinstance(citations, list)
+        or len(citations) != len(citation_ids)
+        or not isinstance(answer_markdown, str)
+        or not answer_markdown.strip()
+        or citation_ids != [item.get("citation_id") for item in citations if isinstance(item, dict)]
+        or _INLINE_CITATION.findall(answer_markdown) != citation_ids
+    ):
+        raise SmokeFailure("graph explanation citation contract failed")
+
+    graph_edge_ids: list[str] = []
+    graph_citation_index = 0
+    for citation in citations:
+        if not isinstance(citation, dict):
+            raise SmokeFailure("graph explanation citation schema failed")
+        source_kind = citation.get("source_kind")
+        if source_kind == "graph_edge":
+            if set(citation) != {
+                "citation_id",
+                "source_kind",
+                "edge_id",
+                "predicate",
+                "subject_entity_id",
+                "subject_label",
+                "object_entity_id",
+                "object_label",
+                "source_movie_id",
+                "source_field",
+                "source_value_sha256",
+            }:
+                raise SmokeFailure("graph explanation edge citation contract failed")
+            edge_id = citation.get("edge_id")
+            predicate = citation.get("predicate")
+            subject = citation.get("subject_entity_id")
+            object_ = citation.get("object_entity_id")
+            if (
+                not isinstance(edge_id, str)
+                or _EDGE_ID.fullmatch(edge_id) is None
+                or citation.get("citation_id") != f"graph:{edge_id}"
+                or predicate not in _GRAPH_PREDICATE_FIELDS
+                or not _valid_graph_entity_id(subject)
+                or not _valid_graph_entity_id(object_)
+                or (_graph_entity_type(subject), _graph_entity_type(object_))
+                != _GRAPH_PREDICATE_ENDPOINT_TYPES[predicate]
+                or citation.get("source_field") != _GRAPH_PREDICATE_FIELDS[predicate]
+                or not isinstance(citation.get("subject_label"), str)
+                or not citation["subject_label"]
+                or not isinstance(citation.get("object_label"), str)
+                or not citation["object_label"]
+                or citation.get("source_movie_id")
+                != (
+                    str(subject if str(subject).startswith("movie:") else object_).removeprefix(
+                        "movie:"
+                    )
+                )
+                or not isinstance(citation.get("source_value_sha256"), str)
+                or _SHA256.fullmatch(citation["source_value_sha256"]) is None
+                or graph_citation_index >= len(expected_edge_ids)
+                or {subject, object_}
+                != {
+                    expected_entity_ids[graph_citation_index],
+                    expected_entity_ids[graph_citation_index + 1],
+                }
+            ):
+                raise SmokeFailure("graph explanation edge citation contract failed")
+            graph_edge_ids.append(edge_id)
+            graph_citation_index += 1
+        elif source_kind in {"movie_metadata", "pdf_page"}:
+            if set(citation) != {
+                "citation_id",
+                "source_kind",
+                "movie_id",
+                "page_number",
+                "source_filename",
+            }:
+                raise SmokeFailure("graph explanation passage citation contract failed")
+            movie_id = citation.get("movie_id")
+            if source_kind == "movie_metadata":
+                valid_passage = (
+                    _valid_movie_id(movie_id)
+                    and citation.get("citation_id") == f"metadata:{movie_id}"
+                    and citation.get("page_number") is None
+                    and citation.get("source_filename") is None
+                )
+            else:
+                valid_passage = _valid_pdf_citation_binding(
+                    citation.get("citation_id"),
+                    movie_id,
+                    citation.get("page_number"),
+                    citation.get("source_filename"),
+                )
+            if not valid_passage:
+                raise SmokeFailure("graph explanation passage citation contract failed")
+        else:
+            raise SmokeFailure("graph explanation citation schema failed")
+    if graph_edge_ids != list(expected_edge_ids):
+        raise SmokeFailure("graph explanation edge order contract failed")
+
+
+def _run_graph_product_gate(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    timeout: float,
+    session_cookie: str,
+    expected_digest: str,
+    checks: dict[str, bool | int],
+) -> None:
+    movie_search = _graph_search(opener, base_url, "醉拳", timeout, session_cookie, expected_digest)
+    movie_item = _select_exact_search_item(movie_search, "醉拳", "exact_source_label")
+    movie = _assert_public_graph_entity(movie_item["entity"], expected_digest)
+    movie_id = str(movie["entity_id"])
+    detail = _graph_json(
+        opener,
+        base_url,
+        "GET",
+        "/api/graph/entities/" + urllib.parse.quote(movie_id, safe=":%"),
+        timeout,
+        session_cookie,
+        expected_digest,
+    )
+    if set(detail) != _GRAPH_BINDING_KEYS | {"entity"}:
+        raise SmokeFailure("graph entity detail contract failed")
+    detail_entity = _assert_public_graph_entity(detail["entity"], expected_digest)
+    if detail_entity != movie or detail_entity.get("poster_url") != "/api/posters/1978_ZQ_001":
+        raise SmokeFailure("governed movie detail identity failed")
+    _assert_expected_posters(
+        base_url,
+        (movie_id.removeprefix("movie:"),),
+        timeout,
+        session_cookie,
+    )
+    checks["graph_available_poster"] = True
+    checks["graph_exact_movie"] = True
+
+    person_search = _graph_search(
+        opener, base_url, "袁和平", timeout, session_cookie, expected_digest
+    )
+    person_item = _select_exact_search_item(person_search, "袁和平", "exact_source_label")
+    person = _assert_public_graph_entity(person_item["entity"], expected_digest)
+    person_id = str(person["entity_id"])
+    if _PERSON_ENTITY_ID.fullmatch(person_id) is None:
+        raise SmokeFailure("governed person identity is invalid")
+    person_detail = _graph_json(
+        opener,
+        base_url,
+        "GET",
+        "/api/graph/entities/" + urllib.parse.quote(person_id, safe=":"),
+        timeout,
+        session_cookie,
+        expected_digest,
+    )
+    if set(person_detail) != _GRAPH_BINDING_KEYS | {"entity"}:
+        raise SmokeFailure("graph person detail contract failed")
+    if _assert_public_graph_entity(person_detail["entity"], expected_digest) != person:
+        raise SmokeFailure("governed person detail identity failed")
+    checks["graph_person_name_only"] = True
+
+    first_groups = _graph_neighborhood_pages(
+        opener,
+        base_url,
+        timeout,
+        session_cookie,
+        expected_digest,
+        origin=movie_id,
+        expanded=movie_id,
+        entity_ids=[movie_id],
+        edge_ids=[],
+    )
+    first_edges = [
+        edge
+        for group in first_groups
+        if group["entity"]["entity_id"] == person_id
+        for edge in group["edges"]
+        if edge["predicate"] == "DIRECTED_BY"
+    ]
+    if len(first_edges) != 1:
+        raise SmokeFailure("governed director relationship was not unique")
+    edge1 = str(first_edges[0]["edge_id"])
+    second_groups = _graph_neighborhood_pages(
+        opener,
+        base_url,
+        timeout,
+        session_cookie,
+        expected_digest,
+        origin=movie_id,
+        expanded=person_id,
+        entity_ids=[movie_id, person_id],
+        edge_ids=[edge1],
+    )
+    second_options = sorted(
+        (
+            str(group["entity"]["entity_id"]),
+            str(edge["edge_id"]),
+        )
+        for group in second_groups
+        if group["entity"]["entity_type"] == "movie" and group["entity"]["entity_id"] != movie_id
+        for edge in group["edges"]
+    )
+    if not second_options:
+        raise SmokeFailure("governed second movie relationship is missing")
+    second_movie_id, edge2 = second_options[0]
+    third_groups = _graph_neighborhood_pages(
+        opener,
+        base_url,
+        timeout,
+        session_cookie,
+        expected_digest,
+        origin=movie_id,
+        expanded=second_movie_id,
+        entity_ids=[movie_id, person_id, second_movie_id],
+        edge_ids=[edge1, edge2],
+    )
+    third_options = sorted(
+        (str(group["entity"]["entity_id"]), str(edge["edge_id"]))
+        for group in third_groups
+        if group["entity"]["entity_id"] not in {movie_id, person_id, second_movie_id}
+        for edge in group["edges"]
+    )
+    if not third_options:
+        raise SmokeFailure("governed three-edge path is missing")
+    third_entity_id, edge3 = third_options[0]
+    fourth = _request(
+        opener,
+        base_url,
+        "POST",
+        "/api/graph/neighborhood",
+        payload={
+            "origin_entity_id": movie_id,
+            "expanded_entity_id": third_entity_id,
+            "path": {
+                "entity_ids": [movie_id, person_id, second_movie_id, third_entity_id],
+                "edge_ids": [edge1, edge2, edge3],
+            },
+            "predicates": ["ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY"],
+            "page_size": 30,
+            "cursor": None,
+        },
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
+    _assert_graph_error(
+        fourth,
+        422,
+        "invalid graph request",
+        binding=True,
+        expected_projection_digest=expected_digest,
+    )
+    checks["graph_three_hop_and_fourth_rejected"] = True
+
+    paths = _graph_json(
+        opener,
+        base_url,
+        "POST",
+        "/api/graph/paths",
+        timeout,
+        session_cookie,
+        expected_digest,
+        payload={
+            "source_entity_id": movie_id,
+            "target_entity_id": second_movie_id,
+            "max_depth": 3,
+            "max_paths": 20,
+        },
+    )
+    _assert_graph_paths_contract(
+        paths,
+        expected_digest=expected_digest,
+        source_entity_id=movie_id,
+        target_entity_id=second_movie_id,
+        discovered_entity_ids=(movie_id, person_id, second_movie_id),
+        discovered_edge_ids=(edge1, edge2),
+    )
+    checks["graph_paths"] = True
+
+    recommendation_body = {
+        "anchor_entity_id": movie_id,
+        "path": None,
+        "required_entity_ids": [],
+        "release_year_min": None,
+        "release_year_max": None,
+        "data_tiers": [],
+        "preference": "",
+        "limit": 8,
+        "excluded_movie_entity_ids": [],
+    }
+    recommendation_values = [
+        _graph_json(
+            opener,
+            base_url,
+            "POST",
+            "/api/graph/recommendations",
+            timeout,
+            session_cookie,
+            expected_digest,
+            payload=recommendation_body,
+        )
+        for _ in range(2)
+    ]
+    if recommendation_values[0] != recommendation_values[1]:
+        raise SmokeFailure("graph recommendations are not deterministic")
+    recommendations = recommendation_values[0]
+    _assert_graph_recommendation_contract(
+        recommendations,
+        expected_digest=expected_digest,
+        anchor_entity_id=movie_id,
+        limit=8,
+    )
+    checks["graph_recommendations_deterministic"] = True
+
+    collision = _graph_search(
+        opener, base_url, "白发魔女传", timeout, session_cookie, expected_digest
+    )
+    exact_collision = [item for item in collision["items"] if item["match_kind"] == "query_key"]
+    if (
+        len(exact_collision) != 2
+        or {item["entity"]["entity_id"] for item in exact_collision}
+        != {"movie:1980_BFMNC_001", "movie:1993_BFMNC_001"}
+        or any(
+            item["entity"]["canonical_label"] != "白髮魔女傳"
+            or item["simplified_collision"] is not True
+            for item in exact_collision
+        )
+    ):
+        raise SmokeFailure("simplified graph alias collision contract failed")
+    checks["graph_simplified_collision"] = True
+
+    explanation = _graph_json(
+        opener,
+        base_url,
+        "POST",
+        "/api/graph/explain",
+        timeout,
+        session_cookie,
+        expected_digest,
+        payload={
+            "question": "醉拳與這部電影透過袁和平有什麼受管治關係？",
+            "path_entity_ids": [movie_id, person_id, second_movie_id],
+            "path_edge_ids": [edge1, edge2],
+        },
+    )
+    _assert_graph_explanation_contract(
+        explanation,
+        expected_digest=expected_digest,
+        expected_entity_ids=(movie_id, person_id, second_movie_id),
+        expected_edge_ids=(edge1, edge2),
+    )
+    checks["graph_explanation_ordered"] = True
+
+    unavailable_search = _graph_search(
+        opener, base_url, "滿天星斗", timeout, session_cookie, expected_digest
+    )
+    unavailable_item = _select_exact_search_item(
+        unavailable_search, "滿天星斗", "exact_source_label"
+    )
+    unavailable_entity = _assert_public_graph_entity(unavailable_item["entity"], expected_digest)
+    unavailable_id = str(unavailable_entity["entity_id"])
+    if unavailable_entity.get("poster_url") is not None:
+        raise SmokeFailure("unavailable graph poster state is invalid")
+    unavailable_poster = _request(
+        opener,
+        base_url,
+        "GET",
+        "/api/posters/" + urllib.parse.quote(unavailable_id.removeprefix("movie:"), safe=""),
+        headers={"Cookie": session_cookie},
+        timeout=timeout,
+    )
+    if (
+        unavailable_poster.status != 404
+        or unavailable_poster.json() != {"detail": "poster not found"}
+        or "location" in unavailable_poster.headers
+    ):
+        raise SmokeFailure("unavailable graph poster endpoint contract failed")
+    checks["graph_unavailable_poster"] = True
 
 
 def _chat(
@@ -1431,6 +2798,8 @@ def _chat(
     if result.status != 200:
         raise SmokeFailure("authenticated chat request failed")
     value = result.json()
+    if not isinstance(value, Mapping):
+        raise SmokeFailure("chat response is not an object")
     if not isinstance(value.get("answer_markdown"), str) or not value["answer_markdown"].strip():
         raise SmokeFailure("chat answer is empty")
     if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
@@ -1578,9 +2947,7 @@ def _assert_returned_posters(
             raise SmokeFailure("returned poster URL is invalid")
         poster_paths.append(expected_url)
         expected_available.append(poster_url is not None)
-    results = _parallel_mobile_poster_requests(
-        base_url, poster_paths, timeout, session_cookie
-    )
+    results = _parallel_mobile_poster_requests(base_url, poster_paths, timeout, session_cookie)
     for available, result in zip(expected_available, results, strict=True):
         if available:
             _assert_webp_response(result)
@@ -1661,8 +3028,7 @@ def _movie_cards(answer: Mapping[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(citations, list):
         raise SmokeFailure("recommendation citation/card evidence is missing")
     citation_movie_ids = [
-        citation.get("movie_id") if isinstance(citation, dict) else None
-        for citation in citations
+        citation.get("movie_id") if isinstance(citation, dict) else None for citation in citations
     ]
     if citation_movie_ids != [card["movie_id"] for card in cards]:
         raise SmokeFailure("recommendation citation/card equality failed")
@@ -1716,21 +3082,13 @@ def _assert_person_recommendation(
     for card in cards:
         cast_value = card.get("cast")
         cast_credits = (
-            {
-                credit.strip()
-                for credit in _CREDIT_SEPARATOR.split(cast_value)
-                if credit.strip()
-            }
+            {credit.strip() for credit in _CREDIT_SEPARATOR.split(cast_value) if credit.strip()}
             if isinstance(cast_value, str)
             else set()
         )
         director_value = card.get("director")
         director_credits = (
-            {
-                credit.strip()
-                for credit in _CREDIT_SEPARATOR.split(director_value)
-                if credit.strip()
-            }
+            {credit.strip() for credit in _CREDIT_SEPARATOR.split(director_value) if credit.strip()}
             if isinstance(director_value, str)
             else set()
         )
@@ -1738,8 +3096,7 @@ def _assert_person_recommendation(
             allow_director and _CANONICAL_CHOW_NAME in director_credits
         )
         if not person_matches or (
-            required_genre is not None
-            and not _card_has_genre(card, required_genre)
+            required_genre is not None and not _card_has_genre(card, required_genre)
         ):
             raise SmokeFailure(failure_message)
     return cards
@@ -1749,9 +3106,7 @@ def _assert_known_metadata_answer(answer: Mapping[str, Any]) -> None:
     answer_markdown = answer.get("answer_markdown")
     movies = answer.get("movies")
     answer_prose = (
-        _INLINE_CITATION.sub("", answer_markdown)
-        if isinstance(answer_markdown, str)
-        else ""
+        _INLINE_CITATION.sub("", answer_markdown) if isinstance(answer_markdown, str) else ""
     )
     if (
         not isinstance(answer_markdown, str)
@@ -1838,13 +3193,8 @@ def _assert_expected_posters(
 ) -> None:
     if any(not _valid_movie_id(movie_id) for movie_id in movie_ids):
         raise SmokeFailure("poster expectation movie ID is invalid")
-    paths = [
-        f"/api/posters/{urllib.parse.quote(movie_id, safe='')}"
-        for movie_id in movie_ids
-    ]
-    results = _parallel_mobile_poster_requests(
-        base_url, paths, timeout, session_cookie
-    )
+    paths = [f"/api/posters/{urllib.parse.quote(movie_id, safe='')}" for movie_id in movie_ids]
+    results = _parallel_mobile_poster_requests(base_url, paths, timeout, session_cookie)
     for movie_id, result in zip(movie_ids, results, strict=True):
         expected = _EXPECTED_POSTERS.get(movie_id)
         if expected is None:
