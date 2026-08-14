@@ -1111,6 +1111,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     comedy_without_returned_poster: ClassVar[bool] = False
     followup_non_exact_genre: ClassVar[bool] = False
     person_non_exact_genre: ClassVar[bool] = False
+    person_history_carryover: ClassVar[bool] = False
     metadata_answer_missing_year: ClassVar[bool] = False
     metadata_answer_missing_director: ClassVar[bool] = False
     metadata_wrong_release_date: ClassVar[bool] = False
@@ -1158,6 +1159,11 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         "CHOW_COMEDY_001": _webp_bytes((128, 0, 255)),
         "CHOW_COMEDY_002": _webp_bytes((192, 0, 255)),
         "CHOW_COMEDY_003": _webp_bytes((255, 0, 255)),
+        "CHOW_ACTION_001": _webp_bytes((32, 128, 255)),
+        "CHOW_ACTION_002": _webp_bytes((64, 160, 255)),
+        "CHOW_ACTION_003": _webp_bytes((96, 192, 255)),
+        "CHOW_ACTION_004": _webp_bytes((128, 224, 255)),
+        "CHOW_ACTION_005": _webp_bytes((160, 255, 255)),
         "GOLDEN_MOVIE_001": _webp_bytes((96, 96, 96)),
     }
 
@@ -1480,6 +1486,36 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         ("1982_ZJPD_001", "喜劇 / 動作", "S", "/api/posters/1982_ZJPD_001"),
                         ("2016_SFB_001", "喜劇", "B", None),
                     ]
+                )
+                return
+            if question == "王家卫的电影":
+                self._recommendations(
+                    [
+                        ("WONG_001", "劇情", "S", None),
+                        ("WONG_002", "愛情", "A", None),
+                        ("WONG_003", "犯罪", "A", None),
+                        ("WONG_004", "劇情", "B", None),
+                        ("WONG_005", "愛情", "B", None),
+                    ],
+                    director="王家衛",
+                )
+                return
+            if question == "周星驰的动作喜剧":
+                is_wang_history = history_questions == ["王家卫的电影"]
+                movies = [
+                    ("CHOW_ACTION_001", "動作 / 喜劇", "S", "/api/posters/CHOW_ACTION_001"),
+                    ("CHOW_ACTION_002", "動作 / 喜劇", "A", "/api/posters/CHOW_ACTION_002"),
+                    ("CHOW_ACTION_003", "動作 / 喜劇", "A", "/api/posters/CHOW_ACTION_003"),
+                    ("CHOW_ACTION_004", "動作 / 喜劇", "B", "/api/posters/CHOW_ACTION_004"),
+                    ("CHOW_ACTION_005", "動作 / 喜劇", "B", "/api/posters/CHOW_ACTION_005"),
+                ]
+                self._recommendations(
+                    movies,
+                    cast=(
+                        "王家衛"
+                        if self.person_history_carryover and is_wang_history
+                        else "周星馳、吳孟達"
+                    ),
                 )
                 return
             if ("周星馳" in question or "周星驰" in question) and "喜劇" in question:
@@ -3955,16 +3991,17 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
 @pytest.mark.parametrize(
     ("scenario", "expected_error"),
     [
-        ("person_credit_mismatch", "person-qualified recommendation contract failed"),
+        ("person_credit_mismatch", "person recommendation contract failed"),
         ("person_followup_overlap", "person history follow-up contract failed"),
-        ("person_genre_mismatch", "person and genre recommendation contract failed"),
+        ("person_genre_mismatch", "person recommendation contract failed"),
         ("comedy_non_exact_genre", "comedy recommendation contract failed"),
         (
             "comedy_without_returned_poster",
             "comedy recommendation contract failed",
         ),
         ("followup_non_exact_genre", "history follow-up contract failed"),
-        ("person_non_exact_genre", "person and genre recommendation contract failed"),
+        ("person_non_exact_genre", "person recommendation contract failed"),
+        ("person_history_carryover", "person recommendation contract failed"),
         ("metadata_answer_missing_year", "known metadata answer contract failed"),
         ("metadata_answer_missing_director", "known metadata answer contract failed"),
         ("metadata_wrong_release_date", "known metadata answer contract failed"),
@@ -4364,7 +4401,9 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
         "poster_aces_go_places": True,
         "poster_drunken_master": True,
         "person_and_genre_exact_three": True,
+        "person_action_comedy_exact_five": True,
         "person_followup_excludes_prior": True,
+        "person_history_reset_action_comedy_exact_five": True,
         "person_simplified_exact_three": True,
         "person_simplified_default_five": True,
         "person_traditional_exact_three": True,
@@ -4384,6 +4423,14 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert _SmokeHandler.requested_posters.count("1978_ZQ_001") == 9
     assert _SmokeHandler.requested_posters.count("1982_ZJPD_001") == 7
     assert _SmokeHandler.requested_posters.count(_SmokeHandler.unavailable_movie_id) == 1
+    for movie_id in (
+        "CHOW_ACTION_001",
+        "CHOW_ACTION_002",
+        "CHOW_ACTION_003",
+        "CHOW_ACTION_004",
+        "CHOW_ACTION_005",
+    ):
+        assert _SmokeHandler.requested_posters.count(movie_id) == 2
     questions = [str(request.get("question", "")) for request in _SmokeHandler.chat_requests]
     assert "推荐3部周星驰主演的电影。" in questions
     assert "推薦3部周星馳主演的電影。" in questions
@@ -4391,6 +4438,8 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert "推薦周星馳的好電影" in questions
     assert "再推薦3部，不要重複。" in questions
     assert "推薦3部周星馳主演的喜劇電影。" in questions
+    assert "王家卫的电影" in questions
+    assert questions.count("周星驰的动作喜剧") == 2
     assert "最近哪隻股票值得買？" in questions
     assert "請問一下醉拳的導演是誰？" in questions
     assert "錯體追擊組合中誰是導演？" in questions
@@ -4400,3 +4449,21 @@ def test_live_smoke_executes_full_contract_and_atomically_writes_redacted_report
     assert "《英雄》這本書值得讀嗎？" in questions
     assert sum(question in GENERAL_RELEVANCE_MOVIE_QUESTIONS for question in questions) == 20
     assert sum(question in GENERAL_RELEVANCE_OOD_QUESTIONS for question in questions) == 20
+    history_bearing_action_comedy = next(
+        request
+        for request in _SmokeHandler.chat_requests
+        if request.get("question") == "周星驰的动作喜剧" and request.get("history")
+    )
+    assert history_bearing_action_comedy["history"] == [
+        {
+            "question": "王家卫的电影",
+            "answer": (
+                "《測試電影 WONG_001》：符合受控推薦條件。[metadata:WONG_001]\n"
+                "《測試電影 WONG_002》：符合受控推薦條件。[metadata:WONG_002]\n"
+                "《測試電影 WONG_003》：符合受控推薦條件。[metadata:WONG_003]\n"
+                "《測試電影 WONG_004》：符合受控推薦條件。[metadata:WONG_004]\n"
+                "《測試電影 WONG_005》：符合受控推薦條件。[metadata:WONG_005]"
+            ),
+            "movie_ids": ["WONG_001", "WONG_002", "WONG_003", "WONG_004", "WONG_005"],
+        }
+    ]

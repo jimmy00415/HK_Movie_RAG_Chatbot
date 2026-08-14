@@ -1279,9 +1279,10 @@ def _execute(
     )
     _assert_person_recommendation(
         person_default_simplified,
+        expected_person="周星馳",
+        allowed_roles=("cast", "director"),
+        required_genres=frozenset(),
         expected_count=5,
-        allow_director=True,
-        failure_message="person-qualified recommendation contract failed",
     )
     checks["person_simplified_default_five"] = True
 
@@ -1295,9 +1296,10 @@ def _execute(
     )
     _assert_person_recommendation(
         person_default_traditional,
+        expected_person="周星馳",
+        allowed_roles=("cast", "director"),
+        required_genres=frozenset(),
         expected_count=5,
-        allow_director=True,
-        failure_message="person-qualified recommendation contract failed",
     )
     checks["person_traditional_default_five"] = True
 
@@ -1311,8 +1313,10 @@ def _execute(
     )
     _assert_person_recommendation(
         person_simplified,
+        expected_person="周星馳",
+        allowed_roles=("cast",),
+        required_genres=frozenset(),
         expected_count=3,
-        failure_message="person-qualified recommendation contract failed",
     )
     checks["person_simplified_exact_three"] = True
 
@@ -1325,11 +1329,14 @@ def _execute(
         session_cookie=session_cookie,
         authorities=authorities,
     )
-    person_traditional_cards = _assert_person_recommendation(
+    _assert_person_recommendation(
         person_traditional,
+        expected_person="周星馳",
+        allowed_roles=("cast",),
+        required_genres=frozenset(),
         expected_count=3,
-        failure_message="person-qualified recommendation contract failed",
     )
+    person_traditional_cards = _assert_structured_recommendation(person_traditional)
     checks["person_traditional_exact_three"] = True
 
     person_ordered_ids = [card["movie_id"] for card in person_traditional_cards]
@@ -1349,11 +1356,14 @@ def _execute(
         session_cookie=session_cookie,
         authorities=authorities,
     )
-    person_followup_cards = _assert_person_recommendation(
+    _assert_person_recommendation(
         person_followup,
+        expected_person="周星馳",
+        allowed_roles=("cast",),
+        required_genres=frozenset(),
         expected_count=3,
-        failure_message="person history follow-up contract failed",
     )
+    person_followup_cards = _assert_structured_recommendation(person_followup)
     if person_ids.intersection(card["movie_id"] for card in person_followup_cards):
         raise SmokeFailure("person history follow-up contract failed")
     checks["person_followup_excludes_prior"] = True
@@ -1368,11 +1378,71 @@ def _execute(
     )
     _assert_person_recommendation(
         person_comedy,
+        expected_person="周星馳",
+        allowed_roles=("cast",),
+        required_genres=frozenset({"喜劇"}),
         expected_count=3,
-        required_genre="喜劇",
-        failure_message="person and genre recommendation contract failed",
     )
     checks["person_and_genre_exact_three"] = True
+
+    person_action_comedy_question = "周星驰的动作喜剧"
+    person_action_comedy = _chat(
+        authenticated,
+        base_url,
+        person_action_comedy_question,
+        timeout,
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_person_recommendation(
+        person_action_comedy,
+        expected_person="周星馳",
+        allowed_roles=("cast", "director"),
+        required_genres=frozenset({"動作", "喜劇"}),
+        expected_count=5,
+    )
+    checks["person_action_comedy_exact_five"] = True
+
+    wang_kar_wai_question = "王家卫的电影"
+    wang_kar_wai = _chat(
+        authenticated,
+        base_url,
+        wang_kar_wai_question,
+        timeout,
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_person_recommendation(
+        wang_kar_wai,
+        expected_person="王家衛",
+        allowed_roles=("cast", "director"),
+        required_genres=frozenset(),
+        expected_count=5,
+    )
+    wang_kar_wai_cards = _assert_structured_recommendation(wang_kar_wai)
+    person_action_comedy_after_wang = _chat(
+        authenticated,
+        base_url,
+        person_action_comedy_question,
+        timeout,
+        history=[
+            {
+                "question": wang_kar_wai_question,
+                "answer": str(wang_kar_wai["answer_markdown"]),
+                "movie_ids": [card["movie_id"] for card in wang_kar_wai_cards],
+            }
+        ],
+        session_cookie=session_cookie,
+        authorities=authorities,
+    )
+    _assert_person_recommendation(
+        person_action_comedy_after_wang,
+        expected_person="周星馳",
+        allowed_roles=("cast", "director"),
+        required_genres=frozenset({"動作", "喜劇"}),
+        expected_count=5,
+    )
+    checks["person_history_reset_action_comedy_exact_five"] = True
 
     s_tier = _chat(
         authenticated,
@@ -2541,44 +2611,23 @@ def _assert_structured_recommendation(
 def _assert_person_recommendation(
     answer: Mapping[str, Any],
     *,
+    expected_person: str,
+    allowed_roles: tuple[str, ...],
+    required_genres: frozenset[str],
     expected_count: int,
-    failure_message: str,
-    required_genre: str | None = None,
-    allow_director: bool = False,
-) -> list[dict[str, Any]]:
+) -> None:
     cards = _assert_structured_recommendation(answer)
     if len(cards) != expected_count:
-        raise SmokeFailure(failure_message)
+        raise SmokeFailure("person recommendation contract failed")
     for card in cards:
-        cast_value = card.get("cast")
-        cast_credits = (
-            {
-                credit.strip()
-                for credit in _CREDIT_SEPARATOR.split(cast_value)
-                if credit.strip()
-            }
-            if isinstance(cast_value, str)
-            else set()
-        )
-        director_value = card.get("director")
-        director_credits = (
-            {
-                credit.strip()
-                for credit in _CREDIT_SEPARATOR.split(director_value)
-                if credit.strip()
-            }
-            if isinstance(director_value, str)
-            else set()
-        )
-        person_matches = _CANONICAL_CHOW_NAME in cast_credits or (
-            allow_director and _CANONICAL_CHOW_NAME in director_credits
-        )
-        if not person_matches or (
-            required_genre is not None
-            and not _card_has_genre(card, required_genre)
+        if (
+            not any(
+                expected_person in _split_card_values(card.get(role))
+                for role in allowed_roles
+            )
+            or not required_genres.issubset(_split_card_values(card.get("genre")))
         ):
-            raise SmokeFailure(failure_message)
-    return cards
+            raise SmokeFailure("person recommendation contract failed")
 
 
 def _assert_known_metadata_answer(answer: Mapping[str, Any]) -> None:
@@ -2751,7 +2800,9 @@ def _empty_checks() -> dict[str, bool | int]:
         "poster_aces_go_places": False,
         "poster_drunken_master": False,
         "person_and_genre_exact_three": False,
+        "person_action_comedy_exact_five": False,
         "person_followup_excludes_prior": False,
+        "person_history_reset_action_comedy_exact_five": False,
         "person_simplified_exact_three": False,
         "person_simplified_default_five": False,
         "person_traditional_exact_three": False,

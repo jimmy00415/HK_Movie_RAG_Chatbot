@@ -79,6 +79,12 @@ conversation exchanges, bounded to 12,000 total history characters; history is n
 profile or durable user memory. Cards expose a same-origin poster path only when the governed row
 is approved, otherwise `poster_url` is `null`.
 
+Natural one-person movie requests are resolved from the active Release credit lexicon before
+retrieval. A complete current-person request resets an earlier person context, while a true
+continuation may inherit it. Adjacent genres are conjunctive: `周星驰的动作喜剧` requires both `動作`
+and `喜劇`, not either genre alone. Unknown, multiple, or exclusionary person requests fail closed;
+no name is a runtime allowlist.
+
 ### Query relevance and grounded-answer contract
 
 Before embedding, a deterministic positive domain gate accepts only a release movie title/person,
@@ -236,7 +242,7 @@ legacy claim, both R2 ingestion executions, and poster-verification Job all succ
 not delete resources, weaken bucket IAM, or make GCS public.
 
 The service rollout is candidate acceptance, not an immediate traffic switch. Cloud Run creates
-`accept-<git-sha-12>` on the new revision with `--no-traffic`, verifies the distinct candidate URL,
+`a-<sha8>-<64-bit nonce>` on the new revision with `--no-traffic`, verifies the distinct candidate URL,
 and runs the authenticated smoke against that URL. Only an exact Cloud Run v2 state and ETag may be
 compare-and-swap promoted to 100% while retaining the tag. The stable service URL must then pass the
 same authenticated revision/image/manifest smoke before a second ETag-conditional update removes
@@ -304,8 +310,12 @@ citation, substantive comedy-mechanism terms, and the verified poster response. 
 also gates a natural short-title director question, a context-sensitive HK-variant title, deterministic
 movie-ID-only clarification for the Simplified `《证人》` alias, and explicit short-title/book OOD
 controls. It requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
-prior IDs, S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null
-behavior. The URL is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,
+  prior IDs, both the standalone `周星驰的动作喜剧` query and the `王家卫的电影` then
+  history-bearing `周星驰的动作喜剧` reset sequence. Each action-comedy response must contain five
+  ordered metadata citations/cards, canonical `周星馳` credit, and both `動作` and `喜劇` on every
+  card; every available returned poster is authenticated and checked at the same origin. It also requires
+  S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null behavior. The URL
+  is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,
 poster verification, candidate/stable smokes, conditional promotion, and tag cleanup all pass.
 
 This remains a demo-to-MVP acceptance slice, not production readiness: access is a shared demo
