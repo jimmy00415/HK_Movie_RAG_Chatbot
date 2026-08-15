@@ -83,6 +83,7 @@ _RECOMMENDATION_COMPONENTS = {
 }
 _GRAPH_PROJECTION_ID = "v1.2-kg1"
 _GRAPH_RELEASE_ID = "v1.2-demo"
+_FIRST_LOAD_CLAIM_TIMEOUT_SECONDS = 1_800
 _UNSAFE_PUBLIC_SCHEME_RE = re.compile(r"(?i)(?:postgres(?:ql)?|gcs|gs|s3a?|abfss?|wasbs?|file)://")
 _OBJECT_STORAGE_URI_RE = re.compile(
     r"(?:https?://)?(?:[a-z0-9.-]+\.)?storage\.(?:googleapis|cloud\.google)\.com(?:[/:]|$)"
@@ -2086,22 +2087,60 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 if state.status == "loading":
                     cursor.execute(
                         """
-                        /* kg:check_running_first_load */
-                        SELECT run_id
+                        /* kg:select_running_first_load_claims */
+                        SELECT run_id,
+                               created_at <= now() - (%s * interval '1 second')
+                                   AS reclaimable
                         FROM ingestion_runs
                         WHERE release_id = %s AND projection_id = %s
                           AND run_kind = 'kg_projection' AND status = 'running'
                           AND run_id <> %s
-                        ORDER BY run_id
+                        ORDER BY created_at, run_id
                         FOR UPDATE
-                        LIMIT 1
                         """,
-                        (projection.rag_release_id, projection.projection_id, run_id),
+                        (
+                            _FIRST_LOAD_CLAIM_TIMEOUT_SECONDS,
+                            projection.rag_release_id,
+                            projection.projection_id,
+                            run_id,
+                        ),
                     )
-                    if cursor.fetchone() is not None:
+                    running_claims = cursor.fetchall()
+                    if len(running_claims) > 1:
+                        raise GraphConflictError(
+                            "multiple graph projection first-load runs are running"
+                        )
+                    if running_claims and running_claims[0][1] is not True:
                         raise GraphConflictError(
                             "a graph projection first-load run is already running"
                         )
+                    if running_claims:
+                        stale_run_id = running_claims[0][0]
+                        if not isinstance(stale_run_id, str):
+                            raise GraphDatabaseError(
+                                "running graph projection claim identity is invalid"
+                            )
+                        cursor.execute(
+                            """
+                            /* kg:supersede_stale_first_load */
+                            UPDATE ingestion_runs
+                            SET status = 'failed',
+                                error_summary = 'STALE_FIRST_LOAD_SUPERSEDED',
+                                completed_at = now()
+                            WHERE release_id = %s AND run_id = %s
+                              AND projection_id = %s
+                              AND run_kind = 'kg_projection' AND status = 'running'
+                            """,
+                            (
+                                projection.rag_release_id,
+                                stale_run_id,
+                                projection.projection_id,
+                            ),
+                        )
+                        if cursor.rowcount != 1:
+                            raise GraphConflictError(
+                                "stale graph projection first-load run cannot be superseded"
+                            )
                 cursor.execute(
                     """
                     /* kg:insert_run */
@@ -2189,6 +2228,20 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
             values = _projection_insert_values(projection, manifest)
             if not _projection_metadata_matches(projection_row, values):
                 raise GraphConflictError("stored projection metadata conflicts with verified input")
+
+            cursor.execute(
+                """
+                /* kg:lock_projection_run_owner */
+                SELECT status
+                FROM ingestion_runs
+                WHERE release_id = %s AND projection_id = %s AND run_id = %s
+                  AND run_kind = 'kg_projection'
+                FOR UPDATE
+                """,
+                (projection.rag_release_id, projection.projection_id, run_id),
+            )
+            if cursor.fetchone() != ("running",):
+                raise GraphConflictError("graph ingestion run is not the current running owner")
 
             cursor.execute(
                 """

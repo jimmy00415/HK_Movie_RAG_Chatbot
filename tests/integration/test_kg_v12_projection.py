@@ -9,7 +9,11 @@ from typing import Any
 import pyarrow.parquet as pq
 import pytest
 
-from hk_movie_rag.kg_bundle import GRAPH_ARTIFACT_NAMES, build_graph_projection
+from hk_movie_rag.kg_bundle import (
+    GRAPH_ARTIFACT_NAMES,
+    build_graph_projection,
+    verify_graph_projection,
+)
 from hk_movie_rag.kg_canonical import normalize_source_label, split_source_value
 from hk_movie_rag.kg_policy import load_graph_normalization_policy
 
@@ -17,6 +21,30 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAG_CONFIG = PROJECT_ROOT / "config" / "rag_demo.yaml"
 NORMALIZATION_POLICY = PROJECT_ROOT / "config" / "kg" / "normalization.v1.json"
 RECOMMENDATION_POLICY = PROJECT_ROOT / "config" / "kg" / "recommendation.v1.json"
+PACKAGED_AUTHORITY = (
+    PROJECT_ROOT / "src" / "hk_movie_rag" / "authorities" / "kg_projection_v1_2_kg1.json"
+)
+EXPECTED_PROJECTION_DIGEST = "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b"
+EXPECTED_ARTIFACTS = [
+    {
+        "path": "kg_aliases.jsonl",
+        "row_count": 14602,
+        "sha256": "2fc3a211e12fb002e7dcf3bbe416e19fc196dd89d45b5d9e1892dd8c2026ec59",
+        "size_bytes": 14470601,
+    },
+    {
+        "path": "kg_edges.jsonl",
+        "row_count": 32083,
+        "sha256": "dd15f266060ad86cec3856ec27fcdd908c5a2e6b5a77eea75bfeeffd6741456e",
+        "size_bytes": 18503150,
+    },
+    {
+        "path": "kg_entities.jsonl",
+        "row_count": 10730,
+        "sha256": "58d0cc52c0a2a7428d62ee26f2ee7870d04afb9319b5363dde3245c253b1f201",
+        "size_bytes": 3785102,
+    },
+]
 
 
 def test_real_v12_projection_matches_governed_authority(tmp_path: Path) -> None:
@@ -33,7 +61,21 @@ def test_real_v12_projection_matches_governed_authority(tmp_path: Path) -> None:
     for name in GRAPH_ARTIFACT_NAMES:
         assert (first.output_dir / name).read_bytes() == (second.output_dir / name).read_bytes()
 
+    authority_bytes = PACKAGED_AUTHORITY.read_bytes()
+    assert first.manifest_bytes == authority_bytes
+    assert second.manifest_bytes == authority_bytes
+    first_verified = verify_graph_projection(
+        first.manifest_path, expected_authority_path=PACKAGED_AUTHORITY
+    )
+    second_verified = verify_graph_projection(
+        second.manifest_path, expected_authority_path=PACKAGED_AUTHORITY
+    )
+    assert first_verified.projection_digest == EXPECTED_PROJECTION_DIGEST
+    assert second_verified.projection_digest == EXPECTED_PROJECTION_DIGEST
+
     manifest = json.loads(first.manifest_bytes)
+    assert manifest["projection_digest"] == EXPECTED_PROJECTION_DIGEST
+    assert manifest["artifacts"] == EXPECTED_ARTIFACTS
     assert (
         manifest["release_manifest_file_sha256"]
         == "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"

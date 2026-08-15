@@ -21,15 +21,33 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from psycopg import connect
 from psycopg.types.json import Jsonb
 
 import hk_movie_rag.kg_db as kg_db_module
-from hk_movie_rag.kg_canonical import genre_entity_id, normalize_query_key, person_entity_id
-from hk_movie_rag.kg_db import GraphBinding, GraphRepository, GraphValidationError
+from hk_movie_rag.kg_bundle import (
+    VerifiedGraphProjection,
+    build_graph_projection,
+    verify_graph_projection,
+)
+from hk_movie_rag.kg_canonical import (
+    canonical_json_bytes,
+    genre_entity_id,
+    normalize_query_key,
+    person_entity_id,
+)
+from hk_movie_rag.kg_db import (
+    GraphBinding,
+    GraphConflictError,
+    GraphProjectionStats,
+    GraphRepository,
+    GraphValidationError,
+)
 from hk_movie_rag.kg_policy import load_graph_normalization_policy_bytes
-from hk_movie_rag.kg_projection import derive_graph_projection
+from hk_movie_rag.kg_projection import MOVIE_FIELDS, derive_graph_projection
 from hk_movie_rag.kg_types import GraphOccurrenceRecord, GraphProjectionRecords
 from hk_movie_rag.rag_payload import build_rag_movie_record, rag_movie_payload_sha256
 
@@ -56,6 +74,8 @@ _MIGRATION_NAMES = (
     "0003_poster_byte_ceiling.sql",
     "0004_knowledge_graph.sql",
 )
+_NORMALIZATION_POLICY_PATH = _ROOT / "config" / "kg" / "normalization.v1.json"
+_RECOMMENDATION_POLICY_PATH = _ROOT / "config" / "kg" / "recommendation.v1.json"
 _POLICY = load_graph_normalization_policy_bytes(
     files("hk_movie_rag.policies").joinpath("kg_normalization_v1.json").read_bytes()
 )
@@ -321,7 +341,9 @@ def _projection_counts(records: GraphProjectionRecords) -> dict[str, object]:
     }
 
 
-def _apply_migrations_and_fixture(connection: Any) -> GraphProjectionRecords:
+def _apply_migrations_and_fixture(
+    connection: Any, *, include_graph: bool = True
+) -> GraphProjectionRecords:
     records = derive_graph_projection(
         _MOVIE_ROWS,
         projection_id=_BINDING.projection_id,
@@ -466,6 +488,8 @@ def _apply_migrations_and_fixture(connection: Any) -> GraphProjectionRecords:
                     _vector(1.0, 0.0),
                 ),
             )
+            if not include_graph:
+                return records
             cursor.execute(
                 """
                 INSERT INTO kg_projections(
@@ -572,6 +596,73 @@ def _apply_migrations_and_fixture(connection: Any) -> GraphProjectionRecords:
                 "ANALYZE kg_projections; ANALYZE kg_entities; ANALYZE kg_aliases; ANALYZE kg_edges"
             )
     return records
+
+
+def _build_dynamically_authorized_projection(
+    tmp_path: Path,
+) -> tuple[VerifiedGraphProjection, Path]:
+    source_root = tmp_path / "source"
+    release_dir = source_root / "data" / "release" / "v1.2"
+    release_dir.mkdir(parents=True)
+    movies_path = release_dir / "movies.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            list(_MOVIE_ROWS), schema=pa.schema([(name, pa.string()) for name in MOVIE_FIELDS])
+        ),
+        movies_path,
+    )
+    movies_bytes = movies_path.read_bytes()
+    release_manifest = {
+        "artifacts": [
+            {
+                "relative_path": "data/release/v1.2/movies.parquet",
+                "row_count": len(_MOVIE_ROWS),
+                "schema_path": "schemas/movie.schema.json",
+                "sha256": hashlib.sha256(movies_bytes).hexdigest(),
+                "size_bytes": len(movies_bytes),
+            }
+        ],
+        "expected_counts": {
+            "audit_rows": 0,
+            "pilot_movies": 0,
+            "quarantine_movies": 0,
+            "release_movies": len(_MOVIE_ROWS),
+            "tier_counts": {},
+        },
+        "poster_state_counts": {
+            "content_conflict": 0,
+            "machine_passed": 0,
+            "missing": 0,
+            "placeholder": 0,
+        },
+        "release_version": "v1.2",
+        "source_generated_at": "2000-01-01T00:00:00+00:00",
+        "source_manifest_sha256": "a" * 64,
+    }
+    release_manifest_path = release_dir / "release_manifest.json"
+    release_manifest_path.write_bytes(canonical_json_bytes(release_manifest) + b"\n")
+    rag_config = tmp_path / "rag_demo.yaml"
+    rag_config.write_text(
+        'schema_version: "1.1"\n'
+        f"rag_release_id: {_BINDING.rag_release_id}\n"
+        "parent_release_manifest_sha256: "
+        f"{hashlib.sha256(release_manifest_path.read_bytes()).hexdigest()}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = build_graph_projection(
+        source_root,
+        rag_config,
+        _NORMALIZATION_POLICY_PATH,
+        _RECOMMENDATION_POLICY_PATH,
+        tmp_path / "bundle",
+    )
+    authority_path = tmp_path / "dynamic-authority.json"
+    authority_path.write_bytes(result.manifest_bytes)
+    return (
+        verify_graph_projection(result.manifest_path, expected_authority_path=authority_path),
+        authority_path,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2079,6 +2170,188 @@ def _assert_task7_reads_and_explains(
     assert len(task7_binding_calls) == 10
     for call in task7_binding_calls:
         _assert_binding_plan(_explain(recording.inner, call))
+
+
+class _RollbackLifecycleProof(Exception):
+    pass
+
+
+def test_real_postgresql_16_projection_lifecycle_recovers_a_stale_first_load(
+    disposable_database_url: str,
+    tmp_path: Path,
+) -> None:
+    guarded_database = _guarded_database_name(disposable_database_url)
+    projection, authority_path = _build_dynamically_authorized_projection(tmp_path)
+    records = derive_graph_projection(
+        _MOVIE_ROWS,
+        projection_id=projection.projection_id,
+        rag_release_id=projection.rag_release_id,
+        policy=_POLICY,
+    )
+    predicate_counts: Counter[str] = Counter(item.predicate for item in records.edges)
+    stats = GraphProjectionStats(
+        entity_count=len(records.entities),
+        alias_count=len(records.aliases),
+        edge_count=len(records.edges),
+        predicate_counts={
+            predicate: predicate_counts[predicate]
+            for predicate in ("ACTED_IN", "DIRECTED_BY", "HAS_GENRE", "WRITTEN_BY")
+        },
+    )
+
+    with connect(disposable_database_url) as connection:
+        _assert_runtime_before_migration(connection, guarded_database)
+        try:
+            with connection.transaction():
+                _apply_migrations_and_fixture(connection, include_graph=False)
+                with connection.cursor() as cursor:
+                    cursor.execute("SAVEPOINT kg_lifecycle_baseline")
+
+                repository = GraphRepository(connection, authority_path=authority_path)
+                repository.begin_projection(projection, "run-failure")
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE movies SET payload_sha256 = %s "
+                        "WHERE release_id = %s AND movie_id = %s",
+                        ("0" * 64, projection.rag_release_id, _MOVIE_ROWS[0]["movie_id"]),
+                    )
+                with pytest.raises(GraphValidationError, match="movie.*digest|movie-set"):
+                    repository.load_and_activate_projection(projection, "run-failure")
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT status, actual_counts FROM kg_projections WHERE projection_id = %s",
+                        (projection.projection_id,),
+                    )
+                    assert cursor.fetchone() == ("loading", None)
+                    cursor.execute(
+                        "SELECT (SELECT count(*) FROM kg_entities), "
+                        "(SELECT count(*) FROM kg_aliases), "
+                        "(SELECT count(*) FROM kg_edges)"
+                    )
+                    assert cursor.fetchone() == (0, 0, 0)
+
+                repository.fail_projection_ingestion(
+                    projection.projection_id,
+                    projection.rag_release_id,
+                    "run-failure",
+                    "PARENT_MOVIE_DIGEST_MISMATCH",
+                )
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT projection.status, run.status, run.error_summary "
+                        "FROM kg_projections AS projection "
+                        "JOIN ingestion_runs AS run "
+                        "ON run.projection_id = projection.projection_id "
+                        "AND run.release_id = projection.rag_release_id "
+                        "WHERE projection.projection_id = %s AND run.run_id = %s",
+                        (projection.projection_id, "run-failure"),
+                    )
+                    assert cursor.fetchone() == (
+                        "failed",
+                        "failed",
+                        "PARENT_MOVIE_DIGEST_MISMATCH",
+                    )
+                    cursor.execute("ROLLBACK TO SAVEPOINT kg_lifecycle_baseline")
+                    cursor.execute("RELEASE SAVEPOINT kg_lifecycle_baseline")
+
+                repository.begin_projection(projection, "run-stranded")
+                with pytest.raises(GraphConflictError, match="first-load.*running|already running"):
+                    repository.begin_projection(projection, "run-fresh-rejected")
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE ingestion_runs "
+                        "SET created_at = now() - interval '1801 seconds' "
+                        "WHERE release_id = %s AND run_id = %s",
+                        (projection.rag_release_id, "run-stranded"),
+                    )
+
+                recovered = repository.begin_projection(projection, "run-recovery")
+                assert recovered.status == "loading"
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT run_id, status, error_summary "
+                        "FROM ingestion_runs WHERE release_id = %s "
+                        "AND run_id IN (%s, %s) ORDER BY run_id",
+                        (projection.rag_release_id, "run-stranded", "run-recovery"),
+                    )
+                    assert cursor.fetchall() == [
+                        ("run-recovery", "running", None),
+                        ("run-stranded", "failed", "STALE_FIRST_LOAD_SUPERSEDED"),
+                    ]
+
+                with pytest.raises(GraphConflictError, match="owner|running"):
+                    repository.load_and_activate_projection(projection, "run-stranded")
+                with pytest.raises(GraphConflictError, match="cannot be marked failed"):
+                    repository.fail_projection_ingestion(
+                        projection.projection_id,
+                        projection.rag_release_id,
+                        "run-stranded",
+                        "STALE_WORKER_FAILURE",
+                    )
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT status FROM kg_projections WHERE projection_id = %s",
+                        (projection.projection_id,),
+                    )
+                    assert cursor.fetchone() == ("loading",)
+
+                activated = repository.load_and_activate_projection(projection, "run-recovery")
+                assert activated.status == "active"
+                repository.finish_projection_run("run-recovery", stats)
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT activated_at, "
+                        "(SELECT count(*) FROM kg_entities), "
+                        "(SELECT count(*) FROM kg_aliases), "
+                        "(SELECT count(*) FROM kg_edges) "
+                        "FROM kg_projections WHERE projection_id = %s",
+                        (projection.projection_id,),
+                    )
+                    first_receipt = cursor.fetchone()
+                assert first_receipt is not None
+                assert first_receipt[1:] == (
+                    len(records.entities),
+                    len(records.aliases),
+                    len(records.edges),
+                )
+
+                replay_begin = repository.begin_projection(projection, "run-replay")
+                assert replay_begin.status == "active"
+                replayed = repository.load_and_activate_projection(projection, "run-replay")
+                assert replayed == activated
+                repository.finish_projection_run("run-replay", stats)
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT activated_at, "
+                        "(SELECT count(*) FROM kg_entities), "
+                        "(SELECT count(*) FROM kg_aliases), "
+                        "(SELECT count(*) FROM kg_edges) "
+                        "FROM kg_projections WHERE projection_id = %s",
+                        (projection.projection_id,),
+                    )
+                    assert cursor.fetchone() == first_receipt
+                    cursor.execute(
+                        "SELECT run_id, status FROM ingestion_runs "
+                        "WHERE release_id = %s AND run_id IN (%s, %s, %s) ORDER BY run_id",
+                        (
+                            projection.rag_release_id,
+                            "run-stranded",
+                            "run-recovery",
+                            "run-replay",
+                        ),
+                    )
+                    assert cursor.fetchall() == [
+                        ("run-recovery", "complete"),
+                        ("run-replay", "complete"),
+                        ("run-stranded", "failed"),
+                    ]
+                raise _RollbackLifecycleProof
+        except _RollbackLifecycleProof:
+            pass
+
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT to_regclass('public.rag_releases')")
+            assert cursor.fetchone() == (None,)
 
 
 def test_real_postgresql_16_pgvector_graph_reads_and_plans(

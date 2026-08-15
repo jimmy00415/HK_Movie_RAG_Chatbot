@@ -81,6 +81,7 @@ class ScriptedConnection:
     movie_rows: list[tuple[str, str, Mapping[str, object]]] = field(default_factory=list)
     projection_row: tuple[object, ...] | None = None
     run_statuses: dict[tuple[str, str], tuple[str, str | None]] = field(default_factory=dict)
+    reclaimable_runs: set[tuple[str, str]] = field(default_factory=set)
     run_receipts: dict[tuple[str, str], tuple[int, object]] = field(default_factory=dict)
     failure_operation: str | None = None
     finish_candidates: list[tuple[object, ...]] | None = None
@@ -96,6 +97,7 @@ class ScriptedConnection:
         tuple[
             tuple[object, ...] | None,
             dict[tuple[str, str], tuple[str, str | None]],
+            set[tuple[str, str]],
             dict[tuple[str, str], tuple[int, object]],
         ]
         | None
@@ -107,13 +109,19 @@ class ScriptedConnection:
         self._snapshot = (
             copy.deepcopy(self.projection_row),
             copy.deepcopy(self.run_statuses),
+            copy.deepcopy(self.reclaimable_runs),
             copy.deepcopy(self.run_receipts),
         )
         try:
             yield self
         except Exception:
             assert self._snapshot is not None
-            self.projection_row, self.run_statuses, self.run_receipts = self._snapshot
+            (
+                self.projection_row,
+                self.run_statuses,
+                self.reclaimable_runs,
+                self.run_receipts,
+            ) = self._snapshot
             self.rollbacks += 1
             raise
         finally:
@@ -157,6 +165,18 @@ class ScriptedCursor:
                 str(projection_id),
                 "failed:PROJECTION_METADATA_CONFLICT",
             )
+        elif self.operation == "supersede_stale_first_load":
+            release_id, run_id, projection_id = map(str, self.params)
+            key = (release_id, run_id)
+            if key not in self.connection.reclaimable_runs or self.connection.run_statuses.get(
+                key
+            ) != (projection_id, "running"):
+                self.rowcount = 0
+            else:
+                self.connection.run_statuses[key] = (
+                    projection_id,
+                    "failed:STALE_FIRST_LOAD_SUPERSEDED",
+                )
         elif self.operation == "activate_projection":
             assert self.connection.projection_row is not None
             actual_counts, projection_id, release_id, digest = self.params
@@ -264,6 +284,13 @@ class ScriptedCursor:
                 ),
                 None,
             )
+        if self.operation == "lock_projection_run_owner":
+            release_id, projection_id, run_id = map(str, self.params)
+            value = self.connection.run_statuses.get((release_id, run_id))
+            if value is None or value[0] != projection_id:
+                return None
+            status = value[1]
+            return ("failed" if status and status.startswith("failed:") else status,)
         if self.operation == "select_run_after_begin":
             run_release_value, run_id_value = self.params
             value = self.connection.run_statuses.get((str(run_release_value), str(run_id_value)))
@@ -290,6 +317,25 @@ class ScriptedCursor:
             return list(self.connection.query_rows[self.operation])
         if self.operation == "lock_movies":
             return list(self.connection.movie_rows)
+        if self.operation == "select_running_first_load_claims":
+            timeout_seconds, release_id, projection_id, run_id = self.params
+            assert timeout_seconds == 1_800
+            running_claims: list[tuple[object, ...]] = [
+                (
+                    candidate_run_id,
+                    (str(candidate_release_id), str(candidate_run_id))
+                    in self.connection.reclaimable_runs,
+                )
+                for (candidate_release_id, candidate_run_id), (
+                    candidate_projection_id,
+                    status,
+                ) in self.connection.run_statuses.items()
+                if candidate_release_id == str(release_id)
+                and candidate_projection_id == str(projection_id)
+                and candidate_run_id != str(run_id)
+                and status == "running"
+            ]
+            return sorted(running_claims)
         if self.operation == "lock_completed_run_for_finish_confirmation":
             (run_id,) = map(str, self.params)
             row = self.connection.projection_row
@@ -906,11 +952,12 @@ def test_activation_orders_timeout_advisory_and_exact_locks(
     repository.begin_projection(projection, "run-order")
     connection.calls.clear()
     repository.load_and_activate_projection(projection, "run-order")
-    assert [call.operation for call in connection.calls[:5]] == [
+    assert [call.operation for call in connection.calls[:6]] == [
         "set_timeout",
         "advisory_lock",
         "lock_parent",
         "lock_projection",
+        "lock_projection_run_owner",
         "lock_movies",
     ]
     assert connection.calls[0].params == ()
@@ -918,6 +965,7 @@ def test_activation_orders_timeout_advisory_and_exact_locks(
     assert connection.calls[1].params == ("v1.2-kg1",)
     assert connection.calls[2].params == ("v1.2-demo",)
     assert connection.calls[3].params == ("v1.2-kg1", "v1.2-demo")
+    assert connection.calls[4].params == ("v1.2-demo", "v1.2-kg1", "run-order")
 
 
 @pytest.mark.parametrize(
@@ -1079,6 +1127,70 @@ def test_loading_projection_allows_only_one_distinct_running_first_attempt(
     replay = repository.begin_projection(projection, "run-second-load")
     assert replay.status == "active"
     assert connection.run_statuses[("v1.2-demo", "run-second-load")][1] == "running"
+
+
+def test_stale_loading_claim_is_atomically_superseded_by_a_new_owner(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    repository.begin_projection(projection, "run-stranded")
+    connection.reclaimable_runs.add(("v1.2-demo", "run-stranded"))
+
+    recovered = repository.begin_projection(projection, "run-recovery")
+
+    assert recovered.status == "loading"
+    assert connection.projection_row is not None
+    assert connection.projection_row[13] == "loading"
+    assert connection.run_statuses[("v1.2-demo", "run-stranded")] == (
+        "v1.2-kg1",
+        "failed:STALE_FIRST_LOAD_SUPERSEDED",
+    )
+    assert connection.run_statuses[("v1.2-demo", "run-recovery")] == (
+        "v1.2-kg1",
+        "running",
+    )
+    claim = next(
+        call
+        for call in connection.calls
+        if call.operation == "select_running_first_load_claims"
+        and call.params[-1] == "run-recovery"
+    )
+    assert "created_at <= now() - (%s * interval '1 second')" in claim.sql
+    assert claim.params == (1_800, "v1.2-demo", "v1.2-kg1", "run-recovery")
+    supersede = next(
+        call for call in connection.calls if call.operation == "supersede_stale_first_load"
+    )
+    assert "STALE_FIRST_LOAD_SUPERSEDED" in supersede.sql
+
+
+def test_superseded_first_load_run_cannot_load_or_fail_the_recovery_owner(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    repository.begin_projection(projection, "run-stranded")
+    connection.reclaimable_runs.add(("v1.2-demo", "run-stranded"))
+    repository.begin_projection(projection, "run-recovery")
+
+    connection.calls.clear()
+    with pytest.raises(GraphConflictError, match="owner|running"):
+        repository.load_and_activate_projection(projection, "run-stranded")
+    assert not any(call.operation == "lock_movies" for call in connection.calls)
+
+    with pytest.raises(GraphConflictError, match="cannot be marked failed"):
+        repository.fail_projection_ingestion(
+            "v1.2-kg1", "v1.2-demo", "run-stranded", "STALE_WORKER_FAILURE"
+        )
+    assert connection.projection_row is not None
+    assert connection.projection_row[13] == "loading"
+    assert connection.run_statuses[("v1.2-demo", "run-recovery")] == (
+        "v1.2-kg1",
+        "running",
+    )
+
+    activated = repository.load_and_activate_projection(projection, "run-recovery")
+    assert activated.status == "active"
 
 
 def test_active_projection_missing_a_stored_row_conflicts_before_any_insert(
