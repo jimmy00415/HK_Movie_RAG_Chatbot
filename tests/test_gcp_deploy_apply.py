@@ -900,6 +900,162 @@ def require_separate_argv(flag):
         raise SystemExit(9)
     return args[args.index(flag) + 1]
 
+def deployed_job_description(job_name):
+    deploys = [
+        event["args"]
+        for event in prior
+        if event["tool"] == "gcloud"
+        and event["args"][:4] == ["run", "jobs", "deploy", job_name]
+    ]
+    if not deploys:
+        return None
+    phase = (
+        "poster"
+        if job_name == "hk-movie-rag-poster-verify"
+        else "graph" if len(deploys) == 2 else "ingest"
+    )
+    if phase == "ingest":
+        plain_env = {
+            "DB_NAME": "hk_movie_rag",
+            "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": instance_connection,
+            "RAG_GCP_PROJECT_ID": project,
+            "RAG_VERTEX_LOCATION": "global",
+        }
+        command_args = [
+            "ingest-rag-bundle", manifest_uri,
+            "--require-existing-active", "--require-embedded", "0",
+            "--require-skipped", "4664",
+        ]
+    elif phase == "graph":
+        plain_env = {
+            "DB_NAME": "hk_movie_rag",
+            "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": instance_connection,
+            "RAG_GCP_PROJECT_ID": project,
+            "RAG_RELEASE_BUCKET": bucket,
+        }
+        command_args = [
+            "ingest-kg-projection",
+            f"gs://{bucket}/graph/v1.2-kg1/kg_projection_manifest.json",
+            "--require-projection-id", "v1.2-kg1",
+            "--require-projection-sha256",
+            "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b",
+        ]
+    else:
+        plain_env = {
+            "DB_NAME": "hk_movie_rag",
+            "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": instance_connection,
+            "GOOGLE_CLOUD_PROJECT": project,
+        }
+        command_args = [
+            "verify-poster-fleet", "--release-id", "v1.2-demo",
+            "--bucket", bucket, "--workers", "16",
+        ]
+    environment = [
+        {"name": name, "value": value} for name, value in plain_env.items()
+    ] + [{
+        "name": "DB_PASSWORD",
+        "valueFrom": {"secretKeyRef": {"name": "hk-rag-db-password", "key": "5"}},
+    }]
+    generation = len(deploys) + 1
+    container = {
+        "image": immutable_image,
+        "command": ["hk-movie-rag"],
+        "args": command_args,
+        "env": environment,
+        "resources": {"limits": {"cpu": "2", "memory": "2Gi"}},
+    }
+    task_spec = {
+        "containers": [container],
+        "maxRetries": 0,
+        "serviceAccountName": service_account,
+        "timeoutSeconds": 86400,
+    }
+    execution_spec = {
+        "parallelism": 1,
+        "taskCount": 1,
+        "template": {"spec": task_spec},
+    }
+    value = {
+        "apiVersion": "run.googleapis.com/v1",
+        "kind": "Job",
+        "metadata": {
+            "generation": generation,
+            "name": job_name,
+            "namespace": "880586285913",
+            "labels": {"cloud.googleapis.com/location": "us-central1"},
+        },
+        "spec": {"template": {
+            "metadata": {"annotations": {
+                "run.googleapis.com/cloudsql-instances": instance_connection,
+            }},
+            "spec": execution_spec,
+        }},
+        "status": {
+            "observedGeneration": generation,
+            "conditions": [{"type": "Ready", "status": "True"}],
+        },
+    }
+    drift_phase = scenario.split("-", 3)[2] if scenario.startswith("job-spec-") else None
+    drift = scenario.split("-", 3)[3] if scenario.startswith("job-spec-") else None
+    if drift_phase == phase:
+        if drift == "name":
+            value["metadata"]["name"] = "other-job"
+        elif drift == "project":
+            value["metadata"]["namespace"] = "other-project"
+        elif drift == "location":
+            value["metadata"]["labels"]["cloud.googleapis.com/location"] = "europe-west1"
+        elif drift == "image":
+            container["image"] = immutable_image.replace("a" * 64, "b" * 64)
+        elif drift == "service-account":
+            task_spec["serviceAccountName"] = "other@motionexpaiweb.iam.gserviceaccount.com"
+        elif drift == "cloudsql":
+            value["spec"]["template"]["metadata"]["annotations"][
+                "run.googleapis.com/cloudsql-instances"
+            ] = "motionexpaiweb:us-central1:other"
+        elif drift == "command":
+            container["command"] = ["python"]
+        elif drift == "args-order":
+            container["args"] = list(reversed(command_args))
+        elif drift == "task-count":
+            execution_spec["taskCount"] = 2
+        elif drift == "parallelism":
+            execution_spec["parallelism"] = 2
+        elif drift == "retry":
+            task_spec["maxRetries"] = 1
+        elif drift == "timeout":
+            task_spec["timeoutSeconds"] = "86399"
+        elif drift == "resources":
+            container["resources"]["limits"] = {"cpu": "1", "memory": "1Gi"}
+        elif drift == "containers":
+            task_spec["containers"].append(dict(container))
+        elif drift == "env-missing":
+            container["env"] = environment[1:]
+        elif drift == "env-extra":
+            container["env"].append({"name": "EXTRA", "value": "forbidden"})
+        elif drift == "env-duplicate":
+            container["env"].append(dict(environment[0]))
+        elif drift == "secret-latest":
+            environment[-1]["valueFrom"]["secretKeyRef"]["key"] = "latest"
+        elif drift == "extra-secret":
+            container["env"].append({
+                "name": "EXTRA_SECRET",
+                "valueFrom": {"secretKeyRef": {"name": "other", "key": "1"}},
+            })
+        elif drift == "env-from":
+            container["envFrom"] = [{"secretRef": {"name": "forbidden"}}]
+        elif drift == "volume":
+            task_spec["volumes"] = [{"name": "forbidden"}]
+        elif drift == "mount":
+            container["volumeMounts"] = [{"name": "forbidden", "mountPath": "/x"}]
+        elif drift == "generation":
+            value["status"]["observedGeneration"] = generation - 1
+        elif drift == "ready":
+            value["status"]["conditions"][0]["status"] = "False"
+    return value
+
 if key[:4] == ("artifacts", "docker", "images", "describe") and any(
     item.startswith("--location") for item in args
 ):
@@ -1025,7 +1181,7 @@ elif key[:3] == ("run", "jobs", "describe"):
     job_name = key[3]
     if job_name not in {"hk-movie-rag-ingest", "hk-movie-rag-poster-verify"}:
         raise SystemExit(9)
-    value = {
+    value = deployed_job_description(job_name) or {
         "apiVersion": "run.googleapis.com/v1",
         "kind": "Job",
         "metadata": {
@@ -2136,6 +2292,31 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
         "hk-movie-rag-ingest",
         "hk-movie-rag-poster-verify",
     ]
+    deploy_indexes = [
+        index for index, call in enumerate(gcloud_calls) if call[:3] == ["run", "jobs", "deploy"]
+    ]
+    assert len(deploy_indexes) == 2
+    for deploy_index in deploy_indexes:
+        deploy_call = gcloud_calls[deploy_index]
+        job_name = deploy_call[3]
+        describe_index = next(
+            index
+            for index in range(deploy_index + 1, len(gcloud_calls))
+            if gcloud_calls[index][:4] == ["run", "jobs", "describe", job_name]
+        )
+        active_check_index = next(
+            index
+            for index in range(describe_index + 1, len(gcloud_calls))
+            if gcloud_calls[index][:4] == ["run", "jobs", "executions", "list"]
+            and f"--job={job_name}" in gcloud_calls[index]
+        )
+        execute_index = next(
+            index
+            for index in range(active_check_index + 1, len(gcloud_calls))
+            if gcloud_calls[index][:4] == ["run", "jobs", "execute", job_name]
+        )
+        assert deploy_index < describe_index < active_check_index < execute_index
+        assert "--parallelism=1" in deploy_call
     for execute_call in execute_calls:
         job_name = execute_call[3]
         execution_list_index = next(
@@ -2203,6 +2384,90 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
         assert event["local_credential_present"] is False
     assert all(not any(event["child_secret_presence"].values()) for event in ordinary_events)
     assert all(event["local_credential_present"] is False for event in ordinary_events)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_stage", "prior_execute_count"),
+    [
+        ("job-spec-ingest-name", "rag_ingest_job", 0),
+        ("job-spec-ingest-project", "rag_ingest_job", 0),
+        ("job-spec-ingest-location", "rag_ingest_job", 0),
+        ("job-spec-ingest-image", "rag_ingest_job", 0),
+        ("job-spec-ingest-service-account", "rag_ingest_job", 0),
+        ("job-spec-ingest-cloudsql", "rag_ingest_job", 0),
+        ("job-spec-ingest-command", "rag_ingest_job", 0),
+        ("job-spec-ingest-args-order", "rag_ingest_job", 0),
+        ("job-spec-ingest-task-count", "rag_ingest_job", 0),
+        ("job-spec-ingest-parallelism", "rag_ingest_job", 0),
+        ("job-spec-ingest-retry", "rag_ingest_job", 0),
+        ("job-spec-ingest-timeout", "rag_ingest_job", 0),
+        ("job-spec-ingest-resources", "rag_ingest_job", 0),
+        ("job-spec-ingest-containers", "rag_ingest_job", 0),
+        ("job-spec-ingest-env-missing", "rag_ingest_job", 0),
+        ("job-spec-ingest-env-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-env-duplicate", "rag_ingest_job", 0),
+        ("job-spec-ingest-secret-latest", "rag_ingest_job", 0),
+        ("job-spec-ingest-extra-secret", "rag_ingest_job", 0),
+        ("job-spec-ingest-env-from", "rag_ingest_job", 0),
+        ("job-spec-ingest-volume", "rag_ingest_job", 0),
+        ("job-spec-ingest-mount", "rag_ingest_job", 0),
+        ("job-spec-ingest-generation", "rag_ingest_job", 0),
+        ("job-spec-ingest-ready", "rag_ingest_job", 0),
+        ("job-spec-graph-env-missing", "graph_activation_job", 1),
+        ("job-spec-poster-args-order", "poster_verify_job", 2),
+    ],
+)
+def test_post_deploy_job_observation_rejects_every_runtime_drift_before_execution(
+    deploy_fixture: dict[str, object],
+    scenario: str,
+    expected_stage: str,
+    prior_execute_count: int,
+) -> None:
+    """Breaks if a deployed Job can execute before its observed v1 spec is proven exact."""
+    result, events = _run_apply(deploy_fixture, scenario, graph_enabled=True)
+
+    assert result.returncode != 0
+    receipt = json.loads(result.stdout)
+    assert receipt == {
+        "schema_version": "rag-demo-deployment-result/v2",
+        "status": "failed",
+        "stage": expected_stage,
+        "error_code": f"deployment_{expected_stage}_failed",
+        "release_id": "v1.2-demo",
+        "graph_atlas_enabled": True,
+        "prior_revision": _OLD_REVISION,
+        "candidate_revision": None,
+        "graph_execution": (
+            "hk-movie-rag-ingest-fghij" if expected_stage == "poster_verify_job" else None
+        ),
+        "prior_smoke_passed": True,
+        "candidate_smoke_passed": False,
+        "promotion_completed": False,
+        "stable_smoke_passed": False,
+        "tag_cleanup_completed": False,
+        "rollback_status": "not_used",
+    }
+    assert result.stderr == ""
+    serialized = result.stdout + result.stderr
+    assert _ACCESS_CANARY not in serialized
+    assert _DATABASE_CANARY not in serialized
+    calls = [event["args"] for event in events if event["tool"] == "gcloud"]
+    executes = [call for call in calls if call[:3] == ["run", "jobs", "execute"]]
+    assert len(executes) == prior_execute_count
+    mismatched_job = (
+        "hk-movie-rag-poster-verify"
+        if expected_stage == "poster_verify_job"
+        else "hk-movie-rag-ingest"
+    )
+    deploy_index = max(
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["run", "jobs", "deploy", mismatched_job]
+    )
+    assert calls[deploy_index + 1][:4] == ["run", "jobs", "describe", mismatched_job]
+    assert not any(
+        call[:4] == ["run", "jobs", "execute", mismatched_job] for call in calls[deploy_index + 1 :]
+    )
 
 
 def test_full_fake_deploy_apply_graph_enabled_uses_exact_projection_and_activation(

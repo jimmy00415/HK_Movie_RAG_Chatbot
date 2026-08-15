@@ -2190,6 +2190,30 @@ function Assert-NoActiveJobExecution {
     }
 }
 
+function Assert-CloudRunJobIdentity {
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Description,
+        [Parameter(Mandatory = $true)][string]$JobName,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    $metadata = Get-ObjectProperty -Object $description -Name 'metadata'
+    $labels = Get-ObjectProperty -Object $metadata -Name 'labels'
+    $namespace = Get-ObjectProperty -Object $metadata -Name 'namespace'
+    if (
+        (Test-ObjectProperty -Object $Description -Name 'name') -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $Description -Name 'apiVersion') -Expected 'run.googleapis.com/v1') -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $Description -Name 'kind') -Expected 'Job') -or
+        $metadata -isnot [pscustomobject] -or
+        $labels -isnot [pscustomobject] -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $metadata -Name 'name') -Expected $JobName) -or
+        $namespace -isnot [string] -or
+        $namespace -cnotin @($ProjectId, $projectNumber) -or
+        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $labels -Name 'cloud.googleapis.com/location') -Expected $Region)
+    ) {
+        throw "$Context identity drifted from the exact deployment contract"
+    }
+}
+
 function Assert-ExistingJobIdentity {
     param([Parameter(Mandatory = $true)][string]$JobName)
     $description = Invoke-GcloudJson -Arguments @(
@@ -2197,19 +2221,204 @@ function Assert-ExistingJobIdentity {
         "--region=$Region",
         "--project=$ProjectId"
     ) -TimeoutSeconds 300
-    $metadata = Get-ObjectProperty -Object $description -Name 'metadata'
-    $labels = Get-ObjectProperty -Object $metadata -Name 'labels'
-    $namespace = Get-ObjectProperty -Object $metadata -Name 'namespace'
+    Assert-CloudRunJobIdentity `
+        -Description $description `
+        -JobName $JobName `
+        -Context 'pre-existing Cloud Run Job'
+}
+
+function Test-ExactStringArray {
+    param(
+        [AllowNull()][object]$Actual,
+        [Parameter(Mandatory = $true)][string[]]$Expected
+    )
+    if ($Actual -isnot [System.Array] -or $Actual.Count -ne $Expected.Count) {
+        return $false
+    }
+    for ($index = 0; $index -lt $Expected.Count; $index += 1) {
+        if (-not (Test-ExactString -Actual $Actual[$index] -Expected $Expected[$index])) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Assert-ObservedJobDeployment {
+    param(
+        [Parameter(Mandatory = $true)][string]$JobName,
+        [Parameter(Mandatory = $true)][string]$ImmutableImage,
+        [Parameter(Mandatory = $true)][string]$InstanceConnection,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$ExpectedPlainEnvironment,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedArguments,
+        [Parameter(Mandatory = $true)][string]$DbSecretVersion
+    )
+    $description = Invoke-GcloudJson -Arguments @(
+        'run', 'jobs', 'describe', $JobName,
+        "--region=$Region",
+        "--project=$ProjectId"
+    ) -TimeoutSeconds 300
+    Assert-CloudRunJobIdentity `
+        -Description $description `
+        -JobName $JobName `
+        -Context 'deployed Cloud Run Job'
+    $null = Assert-ObservedResource `
+        -Description $description `
+        -ExpectedName $JobName `
+        -Kind 'deployed Cloud Run Job'
+
+    $spec = Get-ObjectProperty -Object $description -Name 'spec'
+    $jobTemplate = Get-ObjectProperty -Object $spec -Name 'template'
+    $jobTemplateMetadata = Get-ObjectProperty -Object $jobTemplate -Name 'metadata'
+    $annotations = Get-ObjectProperty -Object $jobTemplateMetadata -Name 'annotations'
+    $executionSpec = Get-ObjectProperty -Object $jobTemplate -Name 'spec'
+    $taskTemplate = Get-ObjectProperty -Object $executionSpec -Name 'template'
+    $taskSpec = Get-ObjectProperty -Object $taskTemplate -Name 'spec'
     if (
-        (Test-ObjectProperty -Object $description -Name 'name') -or
-        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $description -Name 'apiVersion') -Expected 'run.googleapis.com/v1') -or
-        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $description -Name 'kind') -Expected 'Job') -or
-        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $metadata -Name 'name') -Expected $JobName) -or
-        $namespace -isnot [string] -or
-        $namespace -cnotin @($ProjectId, $projectNumber) -or
-        -not (Test-ExactString -Actual (Get-ObjectProperty -Object $labels -Name 'cloud.googleapis.com/location') -Expected $Region)
+        $spec -isnot [pscustomobject] -or
+        $jobTemplate -isnot [pscustomobject] -or
+        $jobTemplateMetadata -isnot [pscustomobject] -or
+        $annotations -isnot [pscustomobject] -or
+        $executionSpec -isnot [pscustomobject] -or
+        $taskTemplate -isnot [pscustomobject] -or
+        $taskSpec -isnot [pscustomobject] -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $annotations -Name 'run.googleapis.com/cloudsql-instances') `
+            -Expected $InstanceConnection) -or
+        (Test-ObjectProperty -Object $annotations -Name 'run.googleapis.com/secrets') -or
+        (Get-ObjectProperty -Object $executionSpec -Name 'taskCount') -isnot [long] -or
+        (Get-ObjectProperty -Object $executionSpec -Name 'taskCount') -ne 1 -or
+        (Get-ObjectProperty -Object $executionSpec -Name 'parallelism') -isnot [long] -or
+        (Get-ObjectProperty -Object $executionSpec -Name 'parallelism') -ne 1 -or
+        (Get-ObjectProperty -Object $taskSpec -Name 'maxRetries') -isnot [long] -or
+        (Get-ObjectProperty -Object $taskSpec -Name 'maxRetries') -ne 0 -or
+        (Get-ObjectProperty -Object $taskSpec -Name 'timeoutSeconds') -isnot [long] -or
+        (Get-ObjectProperty -Object $taskSpec -Name 'timeoutSeconds') -ne 86400 -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $taskSpec -Name 'serviceAccountName') `
+            -Expected $serviceAccount)
     ) {
-        throw 'pre-existing Cloud Run Job identity drifted from the exact deployment contract'
+        throw 'deployed Cloud Run Job runtime template drifted from the exact contract'
+    }
+    Assert-AbsentOrEmptyArrayProperty `
+        -Object $taskSpec `
+        -Name 'volumes' `
+        -Context 'deployed Cloud Run Job volumes'
+    $containers = Get-ObjectProperty -Object $taskSpec -Name 'containers'
+    if (
+        $containers -isnot [System.Array] -or
+        $containers.Count -ne 1 -or
+        $containers[0] -isnot [pscustomobject]
+    ) {
+        throw 'deployed Cloud Run Job does not have exactly one container'
+    }
+    $container = $containers[0]
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $container -Name 'image') `
+            -Expected $ImmutableImage) -or
+        -not (Test-ExactStringArray `
+            -Actual (Get-ObjectProperty -Object $container -Name 'command') `
+            -Expected @('hk-movie-rag')) -or
+        -not (Test-ExactStringArray `
+            -Actual (Get-ObjectProperty -Object $container -Name 'args') `
+            -Expected $ExpectedArguments)
+    ) {
+        throw 'deployed Cloud Run Job image, command, or ordered arguments drifted'
+    }
+    Assert-AbsentOrEmptyArrayProperty `
+        -Object $container `
+        -Name 'envFrom' `
+        -Context 'deployed Cloud Run Job envFrom'
+    Assert-AbsentOrEmptyArrayProperty `
+        -Object $container `
+        -Name 'volumeMounts' `
+        -Context 'deployed Cloud Run Job volume mounts'
+
+    $resources = Get-ObjectProperty -Object $container -Name 'resources'
+    Assert-ExactObjectProperties `
+        -Object $resources `
+        -Names @('limits') `
+        -Context 'deployed Cloud Run Job resources'
+    $limits = Get-ObjectProperty -Object $resources -Name 'limits'
+    Assert-ExactObjectProperties `
+        -Object $limits `
+        -Names @('cpu', 'memory') `
+        -Context 'deployed Cloud Run Job resource limits'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $limits -Name 'cpu') `
+            -Expected '2') -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $limits -Name 'memory') `
+            -Expected '2Gi')
+    ) {
+        throw 'deployed Cloud Run Job CPU or memory limit drifted'
+    }
+
+    $environment = Get-ObjectProperty -Object $container -Name 'env'
+    if (
+        $environment -isnot [System.Array] -or
+        $environment.Count -ne ($ExpectedPlainEnvironment.Count + 1)
+    ) {
+        throw 'deployed Cloud Run Job environment does not have the exact allowlist count'
+    }
+    $actualEnvironment = [System.Collections.Generic.Dictionary[string, object]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($entry in $environment) {
+        $name = Get-ObjectProperty -Object $entry -Name 'name'
+        if (
+            $entry -isnot [pscustomobject] -or
+            $name -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($name) -or
+            $actualEnvironment.ContainsKey($name)
+        ) {
+            throw 'deployed Cloud Run Job environment contains an invalid or duplicate variable'
+        }
+        $actualEnvironment.Add($name, $entry)
+    }
+    foreach ($expected in $ExpectedPlainEnvironment.GetEnumerator()) {
+        if (-not $actualEnvironment.ContainsKey([string]$expected.Key)) {
+            throw 'deployed Cloud Run Job is missing a fixed plain environment variable'
+        }
+        $entry = $actualEnvironment[[string]$expected.Key]
+        Assert-ExactObjectProperties `
+            -Object $entry `
+            -Names @('name', 'value') `
+            -Context "deployed Cloud Run Job plain environment $($expected.Key)"
+        if (-not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $entry -Name 'value') `
+            -Expected ([string]$expected.Value))) {
+            throw 'deployed Cloud Run Job plain environment contract drifted'
+        }
+    }
+    if (-not $actualEnvironment.ContainsKey('DB_PASSWORD')) {
+        throw 'deployed Cloud Run Job is missing DB_PASSWORD'
+    }
+    $secretEntry = $actualEnvironment['DB_PASSWORD']
+    Assert-ExactObjectProperties `
+        -Object $secretEntry `
+        -Names @('name', 'valueFrom') `
+        -Context 'deployed Cloud Run Job DB_PASSWORD environment'
+    $valueFrom = Get-ObjectProperty -Object $secretEntry -Name 'valueFrom'
+    Assert-ExactObjectProperties `
+        -Object $valueFrom `
+        -Names @('secretKeyRef') `
+        -Context 'deployed Cloud Run Job DB_PASSWORD valueFrom'
+    $secretKeyRef = Get-ObjectProperty -Object $valueFrom -Name 'secretKeyRef'
+    Assert-ExactObjectProperties `
+        -Object $secretKeyRef `
+        -Names @('name', 'key') `
+        -Context 'deployed Cloud Run Job DB_PASSWORD secretKeyRef'
+    $secretVersion = Get-ObjectProperty -Object $secretKeyRef -Name 'key'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $secretKeyRef -Name 'name') `
+            -Expected $dbSecret) -or
+        -not (Test-ExactString -Actual $secretVersion -Expected $DbSecretVersion) -or
+        $secretVersion -cnotmatch '^[1-9][0-9]*$'
+    ) {
+        throw 'deployed Cloud Run Job DB_PASSWORD secret reference drifted'
     }
 }
 
@@ -3365,6 +3574,15 @@ $jobEnvironment = @(
     'RAG_VERTEX_LOCATION=global'
 ) -join ','
 $manifestUri = "gs://$bucket/$manifestObject"
+$jobArguments = @(
+    'ingest-rag-bundle',
+    $manifestUri,
+    '--require-existing-active',
+    '--require-embedded',
+    '0',
+    '--require-skipped',
+    '4664'
+)
 $script:DeploymentStage = 'rag_ingest_job'
 Assert-NoActiveJobExecution -JobName $job
 $null = Invoke-Gcloud -Arguments @(
@@ -3376,8 +3594,9 @@ $null = Invoke-Gcloud -Arguments @(
     '--set-env-vars', $jobEnvironment,
     '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
     '--command=hk-movie-rag',
-    '--args', "ingest-rag-bundle,$manifestUri,--require-existing-active,--require-embedded,0,--require-skipped,4664",
+    '--args', ($jobArguments -join ','),
     '--tasks=1',
+    '--parallelism=1',
     '--max-retries=0',
     '--task-timeout=86400s',
     '--cpu=2',
@@ -3385,6 +3604,19 @@ $null = Invoke-Gcloud -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
+Assert-ObservedJobDeployment `
+    -JobName $job `
+    -ImmutableImage $immutableImage `
+    -InstanceConnection $instanceConnection `
+    -ExpectedPlainEnvironment ([ordered]@{
+        DB_NAME = $database
+        DB_USER = $databaseUser
+        INSTANCE_CONNECTION_NAME = $instanceConnection
+        RAG_GCP_PROJECT_ID = $ProjectId
+        RAG_VERTEX_LOCATION = 'global'
+    }) `
+    -ExpectedArguments $jobArguments `
+    -DbSecretVersion $dbSecretVersion
 Assert-NoActiveJobExecution -JobName $job
 $execution = Invoke-GcloudJson -Arguments @(
     'run', 'jobs', 'execute', $job,
@@ -3407,6 +3639,14 @@ if ($EnableGraphAtlas) {
         "RAG_GCP_PROJECT_ID=$ProjectId",
         "RAG_RELEASE_BUCKET=$bucket"
     ) -join ','
+    $graphJobArguments = @(
+        'ingest-kg-projection',
+        $graphManifestUri,
+        '--require-projection-id',
+        $graphProjectionId,
+        '--require-projection-sha256',
+        [string]$graphProjection.ProjectionDigest
+    )
     Assert-NoActiveJobExecution -JobName $job
     $null = Invoke-Gcloud -Arguments @(
         'run', 'jobs', 'deploy', $job,
@@ -3417,12 +3657,9 @@ if ($EnableGraphAtlas) {
         '--set-env-vars', $graphJobEnvironment,
         '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
         '--command=hk-movie-rag',
-        '--args', (
-            "ingest-kg-projection,$graphManifestUri," +
-            "--require-projection-id,$graphProjectionId," +
-            "--require-projection-sha256,$($graphProjection.ProjectionDigest)"
-        ),
+        '--args', ($graphJobArguments -join ','),
         '--tasks=1',
+        '--parallelism=1',
         '--max-retries=0',
         '--task-timeout=86400s',
         '--cpu=2',
@@ -3430,6 +3667,19 @@ if ($EnableGraphAtlas) {
         "--project=$ProjectId",
         '--quiet'
     )
+    Assert-ObservedJobDeployment `
+        -JobName $job `
+        -ImmutableImage $immutableImage `
+        -InstanceConnection $instanceConnection `
+        -ExpectedPlainEnvironment ([ordered]@{
+            DB_NAME = $database
+            DB_USER = $databaseUser
+            INSTANCE_CONNECTION_NAME = $instanceConnection
+            RAG_GCP_PROJECT_ID = $ProjectId
+            RAG_RELEASE_BUCKET = $bucket
+        }) `
+        -ExpectedArguments $graphJobArguments `
+        -DbSecretVersion $dbSecretVersion
     Assert-NoActiveJobExecution -JobName $job
     $graphExecution = Invoke-GcloudJson -Arguments @(
         'run', 'jobs', 'execute', $job,
@@ -3453,6 +3703,15 @@ $posterVerifyEnvironment = @(
     "INSTANCE_CONNECTION_NAME=$instanceConnection",
     "GOOGLE_CLOUD_PROJECT=$ProjectId"
 ) -join ','
+$posterVerifyArguments = @(
+    'verify-poster-fleet',
+    '--release-id',
+    $releaseId,
+    '--bucket',
+    $bucket,
+    '--workers',
+    '16'
+)
 $script:DeploymentStage = 'poster_verify_job'
 Assert-NoActiveJobExecution -JobName $posterVerifyJob
 $null = Invoke-Gcloud -Arguments @(
@@ -3464,8 +3723,9 @@ $null = Invoke-Gcloud -Arguments @(
     '--set-env-vars', $posterVerifyEnvironment,
     '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
     '--command=hk-movie-rag',
-    '--args', "verify-poster-fleet,--release-id,$releaseId,--bucket,$bucket,--workers,16",
+    '--args', ($posterVerifyArguments -join ','),
     '--tasks=1',
+    '--parallelism=1',
     '--max-retries=0',
     '--task-timeout=86400s',
     '--cpu=2',
@@ -3473,6 +3733,18 @@ $null = Invoke-Gcloud -Arguments @(
     "--project=$ProjectId",
     '--quiet'
 )
+Assert-ObservedJobDeployment `
+    -JobName $posterVerifyJob `
+    -ImmutableImage $immutableImage `
+    -InstanceConnection $instanceConnection `
+    -ExpectedPlainEnvironment ([ordered]@{
+        DB_NAME = $database
+        DB_USER = $databaseUser
+        INSTANCE_CONNECTION_NAME = $instanceConnection
+        GOOGLE_CLOUD_PROJECT = $ProjectId
+    }) `
+    -ExpectedArguments $posterVerifyArguments `
+    -DbSecretVersion $dbSecretVersion
 Assert-NoActiveJobExecution -JobName $posterVerifyJob
 $posterVerifyExecution = Invoke-GcloudJson -Arguments @(
     'run', 'jobs', 'execute', $posterVerifyJob,

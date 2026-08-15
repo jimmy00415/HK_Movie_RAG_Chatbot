@@ -1524,6 +1524,96 @@ def revision_v1(name):
     }
     return common
 
+def job_v1(name):
+    deploys = [
+        item["args"]
+        for item in state["events"]
+        if item["tool"] == "gcloud"
+        and item["args"][:4] == ["run", "jobs", "deploy", name]
+    ]
+    if not deploys:
+        return None
+    phase = (
+        "poster"
+        if name == "hk-movie-rag-poster-verify"
+        else "graph" if len(deploys) == 2 else "ingest"
+    )
+    connection = f"{PROJECT}:{REGION}:hk-movie-rag-pg"
+    if phase == "ingest":
+        plain_env = {
+            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": connection,
+            "RAG_GCP_PROJECT_ID": PROJECT, "RAG_VERTEX_LOCATION": "global",
+        }
+        command_args = [
+            "ingest-rag-bundle",
+            f"gs://{BUCKET}/rag/v1.2-demo-mvp1/rag_release_manifest.json",
+            "--require-existing-active", "--require-embedded", "0",
+            "--require-skipped", "4664",
+        ]
+    elif phase == "graph":
+        plain_env = {
+            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": connection,
+            "RAG_GCP_PROJECT_ID": PROJECT, "RAG_RELEASE_BUCKET": BUCKET,
+        }
+        command_args = [
+            "ingest-kg-projection",
+            f"gs://{BUCKET}/graph/v1.2-kg1/kg_projection_manifest.json",
+            "--require-projection-id", "v1.2-kg1",
+            "--require-projection-sha256", PROJECTION,
+        ]
+    else:
+        plain_env = {
+            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
+            "INSTANCE_CONNECTION_NAME": connection,
+            "GOOGLE_CLOUD_PROJECT": PROJECT,
+        }
+        command_args = [
+            "verify-poster-fleet", "--release-id", "v1.2-demo",
+            "--bucket", BUCKET, "--workers", "16",
+        ]
+    generation = len(deploys) + 1
+    return {
+        "apiVersion": "run.googleapis.com/v1",
+        "kind": "Job",
+        "metadata": {
+            "generation": generation, "name": name, "namespace": PROJECT_NUMBER,
+            "labels": {"cloud.googleapis.com/location": REGION},
+        },
+        "spec": {"template": {
+            "metadata": {"annotations": {
+                "run.googleapis.com/cloudsql-instances": connection,
+            }},
+            "spec": {
+                "parallelism": 1, "taskCount": 1,
+                "template": {"spec": {
+                    "containers": [{
+                        "image": f"{REGION}-docker.pkg.dev/{PROJECT}/hk-movie-rag/demo@{IMAGE_DIGEST}",
+                        "command": ["hk-movie-rag"], "args": command_args,
+                        "env": [
+                            {"name": key, "value": value}
+                            for key, value in plain_env.items()
+                        ] + [{
+                            "name": "DB_PASSWORD",
+                            "valueFrom": {"secretKeyRef": {
+                                "name": "hk-rag-db-password", "key": "1",
+                            }},
+                        }],
+                        "resources": {"limits": {"cpu": "2", "memory": "2Gi"}},
+                    }],
+                    "maxRetries": 0,
+                    "serviceAccountName": f"hk-rag-runtime@{PROJECT}.iam.gserviceaccount.com",
+                    "timeoutSeconds": 86400,
+                }},
+            },
+        }},
+        "status": {
+            "observedGeneration": generation,
+            "conditions": [{"type": "Ready", "status": "True"}],
+        },
+    }
+
 def write_bundle():
     output = Path(option("--output"))
     derived = Path(option("--source-root")) / "assets" / "posters" / "derived"
@@ -1715,7 +1805,7 @@ elif args[:3] == ["run", "jobs", "describe"]:
             namespace = [PROJECT_NUMBER, PROJECT]
         else:
             namespace = PROJECT_NUMBER
-        print(json.dumps({
+        print(json.dumps(job_v1(job) or {
             "apiVersion": "run.googleapis.com/v1",
             "kind": "Job",
             "metadata": {
@@ -2160,6 +2250,36 @@ def test_deploy_offline_apply_enabled_happy_path_is_ordered_and_redacted(
         assert prior["tool"] == "gcloud"
         assert prior["args"][:4] == ["run", "jobs", "executions", "list"]
         assert prior["args"][4] == f"--job={mutation['args'][3]}"
+    job_deploy_indexes = [
+        index
+        for index, event in enumerate(events)
+        if event["tool"] == "gcloud" and event["args"][:3] == ["run", "jobs", "deploy"]
+    ]
+    assert len(job_deploy_indexes) == 3
+    for deploy_index in job_deploy_indexes:
+        deploy = events[deploy_index]
+        job = deploy["args"][3]
+        describe_index = next(
+            index
+            for index in range(deploy_index + 1, len(events))
+            if events[index]["tool"] == "gcloud"
+            and events[index]["args"][:4] == ["run", "jobs", "describe", job]
+        )
+        active_index = next(
+            index
+            for index in range(describe_index + 1, len(events))
+            if events[index]["tool"] == "gcloud"
+            and events[index]["args"][:4] == ["run", "jobs", "executions", "list"]
+            and events[index]["args"][4] == f"--job={job}"
+        )
+        execute_index = next(
+            index
+            for index in range(active_index + 1, len(events))
+            if events[index]["tool"] == "gcloud"
+            and events[index]["args"][:4] == ["run", "jobs", "execute", job]
+        )
+        assert deploy_index < describe_index < active_index < execute_index
+        assert "--parallelism=1" in deploy["args"]
     serialized = result.stdout + result.stderr + json.dumps(state)
     assert fixture["access_canary"] not in serialized
     assert fixture["database_canary"] not in serialized
