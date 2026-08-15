@@ -1859,8 +1859,27 @@ def test_cloud_run_v2_origin_override_requires_the_exact_offline_fixture_sentine
         exact_v2_test_sentinel=False,
     )
     assert result.returncode != 0
-    assert not result.stdout.strip()
+    assert json.loads(result.stdout) == {
+        "schema_version": "rag-demo-deployment-result/v2",
+        "status": "failed",
+        "stage": "apply_initialization",
+        "error_code": "deployment_apply_initialization_failed",
+        "release_id": "v1.2-demo",
+        "graph_atlas_enabled": False,
+        "prior_revision": None,
+        "candidate_revision": None,
+        "graph_execution": None,
+        "prior_smoke_passed": False,
+        "candidate_smoke_passed": False,
+        "promotion_completed": False,
+        "stable_smoke_passed": False,
+        "tag_cleanup_completed": False,
+        "rollback_status": "not_used",
+    }
     assert not events
+    assert result.stderr == ""
+    assert _TEST_BEARER not in result.stdout
+    assert "fixture-etag" not in result.stdout
     assert _TEST_BEARER not in result.stderr
     assert "fixture-etag" not in result.stderr
 
@@ -2001,16 +2020,36 @@ def test_deploy_rejects_tracked_and_staged_dirt_before_archive(tmp_path: Path) -
             timeout=30,
         )
 
+    expected_failure = {
+        "schema_version": "rag-demo-deployment-result/v2",
+        "status": "failed",
+        "stage": "local_preflight",
+        "error_code": "deployment_local_preflight_failed",
+        "release_id": "v1.2-demo",
+        "graph_atlas_enabled": False,
+        "prior_revision": None,
+        "candidate_revision": None,
+        "graph_execution": None,
+        "prior_smoke_passed": False,
+        "candidate_smoke_passed": False,
+        "promotion_completed": False,
+        "stable_smoke_passed": False,
+        "tag_cleanup_completed": False,
+        "rollback_status": "not_used",
+    }
+
     config.write_text("fixture: tracked-dirty\n", encoding="utf-8")
     tracked = run()
     assert tracked.returncode != 0
-    assert "clean worktree" in tracked.stderr
+    assert json.loads(tracked.stdout) == expected_failure
+    assert tracked.stderr == ""
     assert not marker.exists()
 
     _git(repo, "add", str(config.relative_to(repo)))
     staged = run()
     assert staged.returncode != 0
-    assert "clean worktree" in staged.stderr
+    assert json.loads(staged.stdout) == expected_failure
+    assert staged.stderr == ""
     assert not marker.exists()
 
 
@@ -3013,7 +3052,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             "ca99a5c04d8e61029f58e90cb3017730dc2b3511361834d7a0cf4860b54005e4,"
             "RAG_IMAGE_DIGEST=sha256:" + "a" * 64 + ","
             "DB_NAME=hk_movie_rag,DB_USER=hk_rag_app,"
-            f"INSTANCE_CONNECTION_NAME={connection}"
+            f"INSTANCE_CONNECTION_NAME={connection},RAG_GRAPH_ENABLED=false"
         ),
         "--set-secrets": ("DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"),
     }
