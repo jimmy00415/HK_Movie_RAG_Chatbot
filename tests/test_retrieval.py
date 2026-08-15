@@ -447,9 +447,16 @@ def test_polite_negative_person_grammar_is_exclusionary(question: str) -> None:
     assert plan_recommendation(question, ()) is None
 
 
-def test_simultaneous_actor_and_director_roles_are_explicitly_conflicting() -> None:
-    """Breaks if two explicit roles are weakened to actor-or-director retrieval."""
-    question = "推薦周星馳主演和導演的電影"
+@pytest.mark.parametrize(
+    "connector",
+    ("和", "與", "与", "及", "跟", "或", "、", "，", ",", "以及", "或者", "兼", "兼任"),
+)
+@pytest.mark.parametrize("possessive", ("", "的"))
+def test_all_role_coordination_connectors_are_explicitly_conflicting(
+    connector: str, possessive: str
+) -> None:
+    """Breaks if a coordinated actor/director request becomes role=None retrieval."""
+    question = f"推薦周星馳主演{connector}導演{possessive}電影"
 
     shape = retrieval.parse_person_query_shape(question)
 
@@ -459,6 +466,38 @@ def test_simultaneous_actor_and_director_roles_are_explicitly_conflicting() -> N
     assert shape.role_conflict is True
     assert shape.exclusionary is False
     assert plan_recommendation(question, ()) is None
+
+
+def test_simplified_role_aliases_are_canonicalized_before_conflict_parsing() -> None:
+    """Breaks if simplified actor/director words bypass the conflict boundary."""
+    question = "推荐周星驰演员或导演电影"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role is None
+    assert shape.role_conflict is True
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    ("roles", "expected_role"),
+    (("主演和演員", "actor"), ("導演或執導", "director")),
+)
+def test_synonymous_coordinated_roles_remain_one_role(
+    roles: str, expected_role: str
+) -> None:
+    """Breaks if synonymous role wording is mislabeled as actor/director conflict."""
+    question = f"推薦周星馳{roles}的電影"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role == expected_role
+    assert shape.role_conflict is False
+    assert plan_recommendation(question, ()) is not None
 
 
 def test_every_bounded_release_credit_survives_person_catalog_compilation() -> None:
@@ -658,6 +697,48 @@ def test_person_switch_inherits_filters_without_excluding_prior_person_movies() 
     assert plan.tier == "S"
     assert (plan.year_from, plan.year_to) == (1980, 1989)
     assert plan.excluded_movie_ids == ()
+
+
+def test_successful_person_switch_bounds_next_exclusions_and_context() -> None:
+    """Breaks if replay exposes the pre-switch person's IDs or text to a follow-up."""
+    old_person = "推薦1部1980年代S級周星馳主演的喜劇電影"
+    person_switch = "換成1部成龍主演的電影"
+    current = "還有別的嗎？"
+    history = (
+        ConversationExchange(old_person, "第一輪。", ("old-chow",)),
+        ConversationExchange(person_switch, "第二輪。", ("old-jackie",)),
+    )
+
+    plan = plan_recommendation(current, history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.requested_count == 1
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-jackie",)
+    assert plan.context_text == f"{person_switch}\n{current}"
+
+
+def test_zero_card_person_switch_does_not_replace_the_last_successful_chain() -> None:
+    """Breaks if an unsuccessful switch hides the last successful person's history."""
+    old_person = "推薦1部1980年代S級周星馳主演的喜劇電影"
+    failed_switch = "換成1部山田太郎主演的電影"
+    current = "還有別的嗎？"
+    history = (
+        ConversationExchange(old_person, "第一輪。", ("old-chow",)),
+        ConversationExchange(failed_switch, "沒有結果。", ()),
+    )
+
+    plan = plan_recommendation(current, history)
+
+    assert plan is not None
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-chow",)
+    assert plan.context_text == f"{old_person}\n{current}"
 
 
 def test_current_person_with_continuation_vocabulary_owns_complete_turn() -> None:

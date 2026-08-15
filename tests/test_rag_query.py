@@ -3835,16 +3835,30 @@ def test_polite_exclusionary_person_forms_stop_before_every_downstream_boundary(
     assert generator.calls == []
 
 
-def test_simultaneous_actor_and_director_roles_clarify_before_resolution() -> None:
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦周星馳主演或導演的電影",
+        "推薦周星馳主演或者導演的電影",
+        "推薦周星馳主演和導演電影",
+        "推薦周星馳主演、導演電影",
+        "推薦周星馳演員兼導演電影",
+    ),
+)
+def test_simultaneous_actor_and_director_roles_clarify_before_resolution(
+    question: str,
+) -> None:
     """Breaks if conflicting role constraints are weakened to actor-or-director."""
-    question = "推薦周星馳主演和導演的電影"
     service, repository, embedder, generator = _service([], "must not be used", ())
 
     result = service.answer(question)
 
-    assert "只指定導演或演員" in result.answer_markdown
-    assert result.citations == ()
-    assert result.movies == ()
+    assert result == ChatAnswer(
+        answer_markdown="目前不支援同時指定演員與導演角色；請只指定導演或演員後再試。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.explicit_target_calls == []
     assert repository.person_resolution_calls == []
     assert repository.recommendation_calls == []
     assert repository.deep_recommendation_calls == []
@@ -4168,6 +4182,63 @@ def test_new_successful_person_reset_replaces_old_identity_exclusions_and_contex
     assert (plan.year_from, plan.year_to) == (None, None)
     assert plan.excluded_movie_ids == ("new-yamada",)
     assert plan.context_text == f"{new_yamada}\n{current}"
+
+
+def test_successful_person_switch_bounds_followup_identity_exclusions_and_context() -> None:
+    """Breaks if a follow-up replays the pre-switch person as active context."""
+    current = "還有別的嗎？"
+    old_chow = "推薦1部1980年代S級周星馳主演的喜劇電影"
+    switch_jackie = "換成1部成龍主演的電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    repository.person_resolutions[old_chow] = ("周星馳", "actor")
+    repository.person_resolutions[switch_jackie] = ("成龍", "actor")
+    history = (
+        ConversationExchange(old_chow, "第一輪。", ("old-chow",)),
+        ConversationExchange(switch_jackie, "第二輪。", ("old-jackie",)),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, switch_jackie),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+    assert plan.requested_count == 1
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-jackie",)
+    assert plan.context_text == f"{switch_jackie}\n{current}"
+
+
+def test_zero_card_person_switch_keeps_the_last_successful_person_active() -> None:
+    """Breaks if a failed person switch replaces the successful identity boundary."""
+    current = "還有別的嗎？"
+    old_chow = "推薦1部1980年代S級周星馳主演的喜劇電影"
+    failed_switch = "換成1部山田太郎主演的電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    repository.person_resolutions[old_chow] = ("周星馳", "actor")
+    repository.person_resolutions[failed_switch] = ("山田太郎", "actor")
+    history = (
+        ConversationExchange(old_chow, "第一輪。", ("old-chow",)),
+        ConversationExchange(failed_switch, "沒有結果。", ()),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, old_chow),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("周星馳", "actor")
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-chow",)
+    assert plan.context_text == f"{old_chow}\n{current}"
 
 
 def test_generic_history_shape_false_positive_does_not_become_a_person() -> None:
@@ -5830,6 +5901,33 @@ def test_successful_deep_reset_starts_a_new_active_chain() -> None:
     assert (plan.year_from, plan.year_to) == (1990, 1999)
     assert plan.excluded_movie_ids == ("new-deep",)
     assert plan.context_text == f"{new_success}\n{current}"
+
+
+def test_deep_followup_bounds_exclusions_and_context_at_successful_person_switch() -> None:
+    """Breaks if deep planning reintroduces IDs or prompt text from before a switch."""
+    old_chow = "推薦1部1980年代S級周星馳主演的攝影出色喜劇電影"
+    switch_jackie = "換成1部成龍主演的攝影出色電影"
+    current = "再推薦1部攝影出色的電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    repository.person_resolutions[switch_jackie] = ("成龍", "actor")
+    history = (
+        ConversationExchange(old_chow, "第一輪。", ("old-chow",)),
+        ConversationExchange(switch_jackie, "第二輪。", ("old-jackie",)),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, switch_jackie),
+    ]
+    plan = repository.deep_recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-jackie",)
+    assert plan.context_text == f"{switch_jackie}\n{current}"
 
 
 @pytest.mark.parametrize(

@@ -208,6 +208,13 @@ _PERSON_NAME_CANDIDATE_TEXT = (
 _PERSON_NAME_CANDIDATE_PATTERN = re.compile(rf"^{_PERSON_NAME_CANDIDATE_TEXT}$")
 _PERSON_COORDINATION_TOKEN = r"(?:以及|或者|[、，,和與与及跟或])"
 _PERSON_COORDINATION_PATTERN = re.compile(_PERSON_COORDINATION_TOKEN)
+_PERSON_ROLE_TOKEN = r"(?:主演|演員|導演|執導)"
+_PERSON_ROLE_COORDINATION_TOKEN = rf"(?:兼任|兼|{_PERSON_COORDINATION_TOKEN})"
+_PERSON_ROLE_CONFLICT_PATTERN = re.compile(
+    rf"^(?P<names>[\u3400-\u9fff、，,]+?)(?P<first>{_PERSON_ROLE_TOKEN})"
+    rf"{_PERSON_ROLE_COORDINATION_TOKEN}(?P<second>{_PERSON_ROLE_TOKEN})(?:的)?"
+    r"(?=[\u3400-\u9fff0-9]{0,12}(?:電影|影片|作品))"
+)
 _PERSON_COORDINATED_NAME_TEXT = (
     rf"(?:(?!的)[\u3400-\u9fff]){{2,{_PERSON_NAME_MAX_CJK_CHARACTERS}}}"
 )
@@ -730,6 +737,7 @@ def plan_recommendation(
         if semantic_current.continuation
         else ()
     )
+    exclusion_context_chain = _recommendation_exclusion_context_chain(active_chain)
     previous = (
         _effective_recommendation_constraints(active_chain)
         if semantic_current.continuation
@@ -750,13 +758,16 @@ def plan_recommendation(
         excluded_movie_ids = tuple(
             dict.fromkeys(
                 movie_id
-                for exchange in active_chain
+                for exchange in exclusion_context_chain
                 for movie_id in exchange.movie_ids
             )
         )
     context_text = (
         "\n".join(
-            [*(exchange.question.strip() for exchange in active_chain), normalized]
+            [
+                *(exchange.question.strip() for exchange in exclusion_context_chain),
+                normalized,
+            ]
         )
         if semantic_current.continuation
         else normalized
@@ -826,6 +837,24 @@ def _latest_successful_recommendation_chain(
         else:
             chain = [exchange]
     return tuple(chain)
+
+
+def _recommendation_exclusion_context_chain(
+    active_chain: Sequence[ConversationExchange],
+) -> tuple[ConversationExchange, ...]:
+    """Bound exclusions and prompt context at the latest successful person switch."""
+    boundary = 0
+    for index, exchange in enumerate(active_chain):
+        shape = parse_person_query_shape(exchange.question)
+        if (
+            shape is not None
+            and shape.transition == "switch"
+            and len(shape.candidate_names) == 1
+            and not shape.exclusionary
+            and not shape.role_conflict
+        ):
+            boundary = index
+    return tuple(active_chain[boundary:])
 
 
 def _effective_recommendation_constraints(
@@ -956,6 +985,8 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     if normalized.startswith("換成"):
         transition = "switch"
         normalized = normalized.removeprefix("換成").lstrip()
+        if (count_match := _COUNT_PATTERN.match(normalized)) is not None:
+            normalized = normalized[count_match.end() :].lstrip()
     elif normalized.startswith("那") and normalized.endswith("呢"):
         transition = "switch"
         normalized = normalized[1:-1].strip()
@@ -1005,13 +1036,7 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
 def _person_query_name_segment(
     normalized: str, transition: Literal["new", "switch"]
 ) -> tuple[str, PersonRole | None, bool]:
-    conflicting_role_match = re.match(
-        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
-        r"(?P<first>主演|演員|導演|執導)"
-        r"(?:以及|兼任|[、和與及跟兼])"
-        r"(?P<second>主演|演員|導演|執導)的",
-        normalized,
-    )
+    conflicting_role_match = _PERSON_ROLE_CONFLICT_PATTERN.match(normalized)
     if conflicting_role_match is not None:
         roles = {
             role
