@@ -65,14 +65,13 @@ function safeRequestId(payload) {
 
 async function parseJsonResponse(response) {
   const status = Number.isInteger(response?.status) ? response.status : 0;
-  if (status === 204) return null;
-
   let text;
   try {
     text = await response.text();
   } catch {
     throw new ApiError(status, "invalid_response");
   }
+  if (status === 204) return null;
   let payload;
   try {
     payload = JSON.parse(text);

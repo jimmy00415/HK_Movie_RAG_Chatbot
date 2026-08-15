@@ -766,6 +766,22 @@ test("API client returns 204 and JSON but converts every non-JSON body to a safe
   );
 });
 
+test("API client drains a successful 204 session response exactly once before returning null", async () => {
+  const { createApiClient } = await import("../src/hk_movie_rag/static/api.js");
+  let bodyReads = 0;
+  const api = createApiClient(async () => ({
+    ok: true,
+    status: 204,
+    async text() {
+      bodyReads += 1;
+      return "";
+    },
+  }));
+
+  assert.equal(await api.createSession("governed-demo"), null);
+  assert.equal(bodyReads, 1);
+});
+
 test("API client rejects noncanonical entity and poster IDs before constructing paths", async () => {
   const { createApiClient } = await import("../src/hk_movie_rag/static/api.js");
   let requests = 0;
