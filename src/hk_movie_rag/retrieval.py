@@ -62,6 +62,49 @@ _AMBIGUOUS_STANDALONE_GENRES = frozenset(
         "新聞",
     }
 )
+_CJK_BARE_MOVIE_CATALOG_TERMS = tuple(
+    sorted(
+        {
+            "香港",
+            "港產",
+            "華語",
+            "中國",
+            "台灣",
+            "亞洲",
+            "經典",
+            *(
+                alias
+                for _, aliases in _GENRE_ALIASES
+                for alias in aliases
+                if re.fullmatch(r"[\u3400-\u9fff]{1,8}", alias) is not None
+            ),
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_CJK_BARE_MOVIE_CATALOG_PATTERN = re.compile(
+    rf"^(?:{'|'.join(map(re.escape, _CJK_BARE_MOVIE_CATALOG_TERMS))})+"
+    r"(?:電影|影片|港片)$"
+)
+_ENGLISH_BARE_MOVIE_CATALOG_TERMS = tuple(
+    sorted(
+        {
+            alias.casefold()
+            for _, aliases in _GENRE_ALIASES
+            for alias in aliases
+            if re.fullmatch(r"[a-z][a-z -]{0,32}", alias, re.IGNORECASE) is not None
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_ENGLISH_BARE_MOVIE_CATALOG_PATTERN = re.compile(
+    rf"^(?:{'|'.join(map(re.escape, _ENGLISH_BARE_MOVIE_CATALOG_TERMS))})"
+    rf"(?:\s*(?:and|or|/|,)\s*(?:{'|'.join(map(re.escape, _ENGLISH_BARE_MOVIE_CATALOG_TERMS))}))*"
+    r"\s+(?:movies?|films?)$",
+    re.IGNORECASE,
+)
 _RECOMMENDATION_WORDS = (
     "推薦",
     "推荐",
@@ -120,8 +163,12 @@ _CONTINUATION_WORDS = (
     "换成",
     "換一",
     "换一",
+    "更多",
+    "另一部",
+    "另一些",
     "more",
     "another",
+    "other",
     "different ones",
 )
 _DEEP_ANALYSIS_WORDS = (
@@ -188,6 +235,15 @@ _ACTOR_ROLE_WORDS = (
     "演員",
     "演员",
     "主演",
+    "出演",
+    "出演過",
+    "出演过",
+    "參演",
+    "参演",
+    "參演過",
+    "参演过",
+    "演過",
+    "演过",
     "actor",
     "actress",
     "cast",
@@ -208,12 +264,137 @@ _PERSON_NAME_CANDIDATE_TEXT = (
 _PERSON_NAME_CANDIDATE_PATTERN = re.compile(rf"^{_PERSON_NAME_CANDIDATE_TEXT}$")
 _PERSON_COORDINATION_TOKEN = r"(?:以及|或者|[、，,和與与及跟或])"
 _PERSON_COORDINATION_PATTERN = re.compile(_PERSON_COORDINATION_TOKEN)
-_PERSON_ROLE_TOKEN = r"(?:主演|演員|導演|執導)"
+_PERSON_ACTOR_ROLE_TOKEN = (
+    r"(?:出演過|出演过|參演過|参演过|演過|演过|主演|演員|出演|參演|参演)"
+)
+_PERSON_ROLE_TOKEN = rf"(?:{_PERSON_ACTOR_ROLE_TOKEN}|導演|執導)"
+_QUERY_ROLE_NORMALIZATION_PATTERN = re.compile(
+    r"出演過|出演过|出演|參演過|参演过|參演|参演|演過|演过"
+)
+_QUERY_ROLE_NORMALIZATION = {
+    "出演過": "出演過",
+    "出演过": "出演過",
+    "出演": "出演",
+    "參演過": "參演過",
+    "参演过": "參演過",
+    "參演": "參演",
+    "参演": "參演",
+    "演過": "演過",
+    "演过": "演過",
+}
 _PERSON_ROLE_COORDINATION_TOKEN = rf"(?:兼任|兼|{_PERSON_COORDINATION_TOKEN})"
 _PERSON_ROLE_CONFLICT_PATTERN = re.compile(
-    rf"^(?P<names>[\u3400-\u9fff、，,]+?)(?P<first>{_PERSON_ROLE_TOKEN})"
-    rf"{_PERSON_ROLE_COORDINATION_TOKEN}(?P<second>{_PERSON_ROLE_TOKEN})(?:的)?"
+    rf"^(?P<names>[\u3400-\u9fff、，,]+?)(?:既(?:是)?)?"
+    rf"(?P<first>{_PERSON_ROLE_TOKEN})"
+    rf"(?:又(?:是)?|{_PERSON_ROLE_COORDINATION_TOKEN})"
+    rf"(?P<second>{_PERSON_ROLE_TOKEN})(?:的)?"
     r"(?=[\u3400-\u9fff0-9]{0,12}(?:電影|影片|作品))"
+)
+_CJK_PERSON_ROLE_MENTION_PATTERN = re.compile(
+    rf"(?:^|[\s，,、和與与及跟或]|(?:是|由))"
+    rf"(?P<name>{_PERSON_NAME_CANDIDATE_TEXT})\s*"
+    rf"(?P<role>{_PERSON_ROLE_TOKEN})"
+)
+_ENGLISH_PERSON_CATALOG_NAME_TEXT = (
+    r"(?:[a-z][a-z'.-]+(?:\s+[a-z][a-z'.-]+){1,3}?|[\u3400-\u9fff]{2,7})"
+)
+_ENGLISH_PERSON_CATALOG_CONSTRAINT_STARTER = (
+    r"(?:and|or|from|in|during|after|since|before|between)"
+)
+_ENGLISH_PERSON_CATALOG_NAME_BOUNDARY = (
+    rf"(?=$|[.!?,;:]|\s+{_ENGLISH_PERSON_CATALOG_CONSTRAINT_STARTER}\b)"
+)
+_ENGLISH_EXPLICIT_PERSON_CATALOG_PATTERNS = (
+    re.compile(
+        r"(?<![a-z0-9])(?:movies?|films?)\s+"
+        r"(?:starring|directed\s+by)\s+"
+        rf"(?P<name>{_ENGLISH_PERSON_CATALOG_NAME_TEXT})"
+        rf"{_ENGLISH_PERSON_CATALOG_NAME_BOUNDARY}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?:which|what|show\s+me|list(?:\s+me)?)?\s*"
+        r"(?:movies?|films?)\s+(?:that\s+)?"
+        r"(?:star|stars|starring|directed\s+by)\s+"
+        rf"(?P<name>{_ENGLISH_PERSON_CATALOG_NAME_TEXT})"
+        rf"{_ENGLISH_PERSON_CATALOG_NAME_BOUNDARY}",
+        re.IGNORECASE,
+    ),
+)
+_ENGLISH_TENTATIVE_PERSON_CATALOG_PATTERNS = (
+    re.compile(
+        r"(?<![a-z0-9])(?:which|what|show\s+me|list(?:\s+me)?)?\s*"
+        r"(?:movies?|films?)\s+(?:that\s+)?"
+        r"(?:feature|features|featuring|with)\s+"
+        rf"(?P<name>{_ENGLISH_PERSON_CATALOG_NAME_TEXT})"
+        rf"{_ENGLISH_PERSON_CATALOG_NAME_BOUNDARY}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:(?i:show\s+me|list(?:\s+me)?)\s+)?"
+        r"(?P<name>[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){1,3})"
+        r"\s+(?i:movies?|films?)"
+        r"(?![a-z0-9])",
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?:show\s+me|list(?:\s+me)?|with)\s+"
+        r"(?P<name>[a-z][a-z'.-]+(?:\s+[a-z][a-z'.-]+){1,3})"
+        r"\s+(?:movies?|films?)(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?P<name>[a-z][a-z'.-]+(?:\s+[a-z][a-z'.-]+){1,3})"
+        r"\s+(?:movies?|films?)\s*[.!?]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?:more|other|another)\s+"
+        r"(?P<name>[a-z][a-z'.-]+(?:\s+[a-z][a-z'.-]+){1,3})"
+        r"\s+(?:movies?|films?)(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+)
+_ENGLISH_PERSON_CATALOG_CONTINUATION_SHELL_PATTERN = re.compile(
+    r"^\s*(?:(?:show\s+me|recommend|suggest)\s+(?:\d+\s+)?)?"
+    r"(?:more|other|another)\s+",
+    re.IGNORECASE,
+)
+_ENGLISH_COORDINATED_PERSON_CATALOG_PATTERN = re.compile(
+    r"(?<![a-z0-9])(?:movies?|films?)\s+(?:that\s+)?"
+    r"(?:star|stars|starring|directed\s+by)\s+"
+    rf"(?P<first>{_ENGLISH_PERSON_CATALOG_NAME_TEXT})\s+(?:and|or|&)\s+"
+    rf"(?P<second>{_ENGLISH_PERSON_CATALOG_NAME_TEXT})"
+    r"(?=$|[.!?,;:])",
+    re.IGNORECASE,
+)
+_CJK_PERSON_CATALOG_SUFFIX_PATTERN = re.compile(
+    rf"(?:^|[\s，,、和與与及跟])(?P<name>{_PERSON_NAME_CANDIDATE_TEXT})"
+    r"(?:的)?(?:電影|影片|作品)(?=$|[\s。！？!?，,、:：;；.])"
+)
+_CJK_PERSON_CATALOG_CONTINUATION_PREFIX_PATTERN = re.compile(
+    r"^(?P<prefix>還有|还有|再來些?|再来些?|再推薦|再推荐|"
+    r"更多|別的|别的|其他|換成|换成|換一(?:部|套|齣|出)?|"
+    r"换一(?:部|套|齣|出)?)\s*"
+)
+_GENERIC_CJK_CONTINUATION_LEAD_PATTERN = re.compile(
+    r"^(?:(?:請|请|麻煩|麻烦)\s*)?"
+    r"(?:(?:再(?:推薦|推荐|推介|建議|建议))\s*"
+    r"(?:(?:\d{1,4}|[一二兩两三四五六七八九十幾几]+)\s*)?"
+    r"(?:部|套|齣|出)?\s*[，,]?\s*|"
+    r"(?:還有|还有|再來|再来|給我|给我|來點|来点|"
+    r"換成|换成|換一(?:部)?|换一(?:部)?|有|換|换)\s*)"
+)
+_GENERIC_CJK_CONTINUATION_CORE_PATTERN = re.compile(
+    r"(?:(?:別的|别的|其他的?|更多)(?:電影|电影|影片|作品)?"
+    r"(?:還有|还有)?(?:嗎|吗|呢)?(?:也可以)?|另一部|另一些)"
+)
+_CJK_PERSON_CATALOG_DISCOVERY_SUFFIX_PATTERN = re.compile(
+    rf"^(?P<name>{_PERSON_NAME_CANDIDATE_TEXT})"
+    r"(?:還有|还有|有)(?:什麼|什么|哪些)"
+    r"(?:電影|影片|作品)$"
+)
+_CJK_CATALOG_COUNT_CANDIDATE_PATTERN = re.compile(
+    r"[一二兩两三四五六七八九十百千\d]+(?:部|套|齣|出)?"
 )
 _PERSON_COORDINATED_NAME_TEXT = (
     rf"(?:(?!的)[\u3400-\u9fff]){{2,{_PERSON_NAME_MAX_CJK_CHARACTERS}}}"
@@ -226,7 +407,7 @@ _PERSON_COORDINATED_CATALOG_PATTERN = re.compile(
 _PERSON_REPEATED_POSSESSIVE_PATTERN = re.compile(
     rf"(?:^|{_PERSON_COORDINATION_TOKEN})\s*"
     rf"(?P<name>{_PERSON_NAME_CANDIDATE_TEXT}?)\s*"
-    r"(?P<role>主演|演員|導演|執導)?的"
+    rf"(?P<role>{_PERSON_ROLE_TOKEN})?的"
     r"(?=[\u3400-\u9fff0-9]{0,12}(?:電影|影片|作品))"
 )
 _PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
@@ -234,13 +415,13 @@ _PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
 _PERSON_EXCLUSION_PREFIX_PATTERN = re.compile(
     r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
     r"(?:(?:幫我|給我)\s*)?"
-    r"(?:(?:不想看)|(?:不要)(?:\s*(?:推薦|推介|建議|想看|想找))?"
+    r"(?:(?:不想看|唔想睇|唔想看)|(?:不要)(?:\s*(?:推薦|推介|建議|想看|想找))?"
     r"|(?:別要)|(?:別)(?:\s*(?:推薦|推介|建議|想看|想找))"
     r"|(?:除了|排除))\s*"
 )
 _PERSON_RECOMMENDATION_PREFIX_PATTERN = re.compile(
     r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
-    r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議|想看|想找)\s*"
+    r"(?:(?:幫我|給我)\s*)?(?:我\s*)?(?:推薦|推介|建議|想看|想找)\s*"
 )
 _PERSON_TRAILING_RECOMMENDATION_PATTERN = re.compile(
     r"(?:[，,；;]\s*)(?:推薦|推介|建議)\s*"
@@ -248,7 +429,212 @@ _PERSON_TRAILING_RECOMMENDATION_PATTERN = re.compile(
     r"(?:部|套|齣|出)?$"
 )
 _PERSON_TRAILING_EXCLUSION_PATTERN = re.compile(
-    r"(?:[，,、]\s*)?(?:不要|別要|除了|排除)(?P<names>[\u3400-\u9fff、，,和與及跟或]+)$"
+    r"(?:(?:[，,、]\s*)?(?:不想看|不要|別要|除了|排除)"
+    r"|(?:[，,、]\s*)別)"
+    r"(?P<names>[\u3400-\u9fff、，,和與及跟或]+)$"
+)
+_PERSON_BARE_TRAILING_EXCLUSION_PATTERN = re.compile(
+    r"^別(?P<names>[\u3400-\u9fff、，,和與及跟或]+)$"
+)
+_DEDUPLICATION_TERM_TEXT = (
+    r"(?:(?:(?:和|與|与|跟)?(?:前面|剛才|刚才|之前)(?:的)?"
+    r"(?:一樣|一样|同樣|同样|相同))|"
+    r"(?:重複|重复|重覆|一樣|一样|同樣|同样|相同)(?:的)?|"
+    r"同一(?:部|套|齣))"
+    r"(?:電影|影片|作品|片)?(?:推薦|推介|建議)?"
+)
+_DEDUPLICATION_TERM_PATTERN = re.compile(rf"^{_DEDUPLICATION_TERM_TEXT}$")
+_CJK_DEDUPLICATION_REQUEST_PATTERN = re.compile(
+    r"(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+    r"(?:(?:幫我|給我)\s*)?"
+    r"(?:不想看|不要|別要|別|唔好|勿)"
+    r"(?:\s*(?:再)?(?:推薦|推介|建議))?\s*"
+    rf"{_DEDUPLICATION_TERM_TEXT}"
+    r"(?=$|[\s。！？!?，,、:：;；.])"
+)
+_CJK_HISTORY_DEDUPLICATION_REQUEST_PATTERN = re.compile(
+    r"(?:不要|別|别|唔好)\s*(?:給|给)?\s*(?:"
+    r"(?:重複|重复|重覆)(?:\s*之前的?)?"
+    r"|(?:再來|再来)?(?:一樣|一样|同樣|同样|相同)的?"
+    r"|(?:剛才|刚才|之前)(?:那些|這些|这些|那幾部|那几部))"
+    r"(?=$|[\s。！？!?，,、:：;；.])"
+)
+_ENGLISH_DEDUPLICATION_REQUEST_PATTERN = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:no|not|without|avoid(?:ing)?)\s+(?:any\s+)?"
+    r"(?:duplicates?|repeats?|the\s+same(?:\s+(?:movies?|films?|ones?))?)"
+    r"|none\s+of\s+the\s+same"
+    r"|(?:do\s+not|don't)\s+repeat"
+    r"|not\s+the\s+same(?:\s+(?:movies?|films?|ones?))?\s+as\s+before"
+    r"|none\s+from\s+before"
+    r"|different\s+from\s+(?:your\s+)?previous\s+(?:picks?|choices?|movies?|films?)"
+    r")"
+    r"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_DEDUPLICATION_REQUEST_PATTERNS = (
+    _CJK_DEDUPLICATION_REQUEST_PATTERN,
+    _CJK_HISTORY_DEDUPLICATION_REQUEST_PATTERN,
+    _ENGLISH_DEDUPLICATION_REQUEST_PATTERN,
+)
+_GENERIC_CJK_RECOMMENDATION_SHELL_PATTERN = re.compile(
+    r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+    r"(?:(?:幫我)?(?:再)?給(?:我)?|(?:再)?(?:推薦|推介|建議))\s*"
+    r"(?:(?:\d{1,4}|[一二兩两三四五六七八九十幾几]+)\s*)?"
+    r"(?:部|套|齣|出)?\s*(?:電影|影片|作品|片)?\s*"
+    r"(?:新的?|其他)?$"
+)
+_NEGATIVE_RECOMMENDATION_FILTER_CLAUSE_PATTERNS = (
+    re.compile(
+        r"(?P<marker>不想(?:看|要)|唔想(?:睇|看|要)|不要|別要|排除|除了|"
+        r"唔好|冇|(?<!有)(?:沒有|没有)|不含|不帶|不带|拒絕|拒绝|"
+        r"遠離|远离|討厭|讨厌|不鍾意|不钟意|唔鍾意|唔钟意|"
+        r"不(?:太)?喜歡|不(?:太)?喜欢|唔睇|"
+        r"不是|不包括|避免|避開|不用|不必|無需|无需|無須|无须|"
+        r"毋須|毋须|唔使|唔駛|沒必要|没必要|"
+        r"不(?:再)?(?:推薦|推介|建議))\s*"
+        r"(?:(?:(?:再)?(?:推薦|推介|建議)|想看|看|睇)\s*)?"
+        r"(?P<clause>[^。！？!?，,、:：;；.\r\n]{1,48})"
+    ),
+    re.compile(
+        r"(?:^|[\s。！？!?，,、:：;；.])(?P<marker>別)(?!的|個|个)\s*"
+        r"(?:(?:(?:再)?(?:推薦|推介|建議)|想看|看)\s*)?"
+        r"(?P<clause>[^。！？!?，,、:：;；.\r\n]{1,48})"
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?P<marker>(?:i\s+)?(?:dislike|hate|detest)|"
+        r"do\s+not|don't|should\s+not|shouldn't|"
+        r"cannot|can't|no\s+more|no|not|"
+        r"without|exclude|excluding|avoid|ban|never|"
+        r"(?:stay|steer|keep)\s+(?:clear|away)\s+from|steer\s+clear\s+of|"
+        r"anything\s+but|except|sans|barring|apart\s+from|"
+        r"with\s+the\s+exception\s+of|other\s+than|skip|free\s+of)\s+"
+        r"(?:(?:recommend|suggest|watch)(?:ing)?\s+)?(?:be\s+|include\s+|contain\s+)?"
+        r"(?:any\s+)?"
+        r"(?P<clause>[^.!?,;:\r\n]{1,48})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?P<marker>leave)\s+"
+        r"(?P<clause>[^.!?,;:\r\n]{1,48}?)\s+out(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<marker>非)\s*"
+        r"(?P<clause>[^。！？!?，,、:：;；.\r\n]{1,48})"
+    ),
+    re.compile(
+        r"(?:^|[\s。！？!?，,、:：;；.])"
+        r"(?P<clause>[^。！？!?，,、:：;；.\r\n]{1,48}?)\s*(?:的)?"
+        r"(?P<marker>除外|不要|唔好)"
+        r"(?=$|[\s。！？!?，,、:：;；.])"
+    ),
+)
+_NEGATIVE_OUTPUT_INSTRUCTION_PATTERNS = (
+    re.compile(
+        r"(?:不要|別|别|唔好)\s*(?:廢話|废话|說|説|说)(?:太多)?"
+        r"|(?:不用|無需|无需|無須|无须|毋須|毋须)\s*"
+        r"(?:介紹|介绍)(?:劇情|剧情|情節|情节)"
+        r"|(?:不用|無需|无需|無須|无须|毋須|毋须)\s*"
+        r"(?:說明|説明|说明|解釋|解释)(?:原因|理由)?"
+    ),
+    re.compile(
+        r"(?:不要|別|唔好|無需|毋須|不用)\s*"
+        r"(?:(?:太|過|过)?多\s*)?"
+        r"(?:劇透|解釋|解释|說明|说明|展開|展开|詳細|详细|"
+        r"多?(?:講|说|說|説)|長篇大論|长篇大论|"
+        r"講(?:結局|劇情)|透露(?:結局|劇情))"
+    ),
+    re.compile(
+        r"(?:不用|無需|无需|無須|无须|毋須|毋须)\s*"
+        r"(?:太\s*)?(?:詳細|详细|多(?:講|说|說|説))"
+    ),
+    re.compile(
+        r"(?:不用|不必|無需|无需|無須|无须|毋須|毋须|"
+        r"唔使|唔駛|沒必要|没必要)\s*"
+        r"(?:介紹|介绍|理由|原因)"
+        r"(?=$|[\s。！？!?，,、:：;；.])"
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?:"
+        r"(?:no|without)\s+(?:plot\s+)?spoilers?"
+        r"|(?:do\s+not|don't)\s+spoil(?:\s+(?:it|them))?"
+        r"|(?:do\s+not|don't)\s+explain"
+        r"|(?:do\s+not|don't)\s+elaborate"
+        r"|no\s+(?:long\s+)?explanations?"
+        r"|no\s+commentary"
+        r"|no\s+(?:extra\s+)?details?"
+        r"|(?:do\s+not|don't)\s+give(?:\s+me)?\s+"
+        r"(?:any\s+)?(?:details?|an?\s+essay)"
+        r"|without\s+(?:the\s+)?(?:long\s+)?(?:explanation|details?)"
+        r"|skip\s+(?:the\s+)?(?:explanation|details?|intro(?:duction)?)"
+        r")(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:只|僅|仅)?\s*(?:列|列出|顯示|显示|給出|给出|要)\s*"
+        r"(?:電影|电影|影片)?\s*(?:片名|名稱|名称)"
+    ),
+)
+_NEGATIVE_POLARITY_SURFACE_PATTERN = re.compile(
+    r"(?:不(?:想(?:看|要)?|要|看|(?:太)?喜歡|(?:太)?喜欢|考慮|考虑|包括|含|是|用|"
+    r"推薦|推荐|推介|建議|建议)|(?:別|别)(?!的|個|个)|無|无|勿|免|"
+    r"避免|避開|避开|不帶|不带|拒絕|拒绝|遠離|远离|"
+    r"討厭|讨厌|不鍾意|不钟意|唔鍾意|唔钟意|"
+    r"冇|(?<!有)(?:沒有|没有)|"
+    r"除(?:了)?|除外|去掉|剔除|以外|之外|唔好|唔要|唔睇|唔想(?:睇|看|要))"
+    r"|(?<![a-z0-9])(?:do\s+not|don't|does\s+not|doesn't|should\s+not|"
+    r"shouldn't|cannot|can't|is\s+not|isn't|"
+    r"are\s+not|aren't|no|not|without|avoid(?:ing)?|except|exclude|excluding|"
+    r"skip|omit|minus|ban|never|steer\s+clear\s+of|"
+    r"(?:stay|steer|keep)\s+(?:clear|away)\s+from|dislike|hate|detest|"
+    r"anything\s+but|other\s+than|free\s+of|sans|barring|apart\s+from|"
+    r"with\s+the\s+exception\s+of|"
+    r"leave(?:\s+[^.!?,;:\r\n]{1,48})?\s+out)"
+    r"(?![a-z0-9])"
+    r"|(?<![a-z0-9])non-(?=[a-z])|(?<=[a-z])-free(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_NEUTRAL_PREFERENCE_PATTERNS = (
+    re.compile(
+        r"(?<![a-z0-9])no\s+(?:(?:specific|particular)\s+)?"
+        r"(?:preference|genre)s?(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:沒有|没有|無|无)\s*(?:特別|特别|特定)?\s*"
+        r"(?:類型|类型)?偏好"
+    ),
+    re.compile(r"(?:不限|不限定)\s*(?:類型|类型)"),
+)
+_STRUCTURED_NEGATIVE_PREFIX_PATTERN = re.compile(
+    r"(?:^|[\s。！？!?，,、:：;；.])非\s*"
+)
+_EXPLANATORY_NEGATION_PATTERN = re.compile(
+    r"(?:為什麼|为什么|為何|何以|點解|点解|why\b|how\s+come\b)",
+    re.IGNORECASE,
+)
+_DEDUPLICATION_HISTORY_REFERENCE_PATTERN = re.compile(
+    r"(?:再|前面|剛才|刚才|之前|上一(?:輪|轮)|還有|还有|"
+    r"(?<![a-z0-9])(?:more|again|previous|before|none\s+from\s+before|"
+    r"different\s+from\s+(?:your\s+)?previous\s+(?:picks?|choices?|movies?|films?)|"
+    r"same\s+ones?\s+as\s+before)"
+    r"(?![a-z0-9]))",
+    re.IGNORECASE,
+)
+_NEGATIVE_FILTER_SCOPE_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:任何|任意|所有|全部|更多)\s*|"
+    r"(?:香港(?:電影|影片)?|港產(?:電影|影片)?|港片)\s*|"
+    r"(?:any|all|more|hong\s+kong|hk|movies?|films?)\s+)+",
+    re.IGNORECASE,
+)
+_NEGATIVE_SELECTION_REQUEST_PREFIX_PATTERN = re.compile(
+    r"(?:(?:i)(?:\s+(?:really|just))?|please|pls|我|請|请)?",
+    re.IGNORECASE,
+)
+_NEGATIVE_SELECTION_CLAUSE_LEAD_IN_PATTERN = re.compile(
+    r"^(?:want|to\s+watch|to\s+see)\s+",
+    re.IGNORECASE,
 )
 _GENRE_ALTERNATIVE_OPERATOR_PATTERN = re.compile(
     r"(?:或(?:者)?|還是|(?<![a-z])or(?![a-z]))", re.IGNORECASE
@@ -268,6 +654,9 @@ _PERSON_REGION_OR_TOPIC_QUALIFIERS = frozenset(
         "演員",
         "主演",
         "導演",
+        "出演",
+        "參演",
+        "演過",
         "女性",
         "攝影",
         "哪些",
@@ -277,7 +666,44 @@ _PERSON_REGION_OR_TOPIC_QUALIFIERS = frozenset(
         "想找",
         "經典",
         "代表",
+        "關於",
+        "关于",
+        "適合",
+        "适合",
+        "全家",
+        "觀看",
+        "观看",
+        "新浪潮",
+        "高分",
+        "冷門",
+        "冷门",
+        "好看",
+        "值得看",
+        "最近",
+        "這部",
+        "这部",
+        "該部",
+        "该部",
+        "是誰",
+        "是谁",
+        "哪年",
+        "哪一年",
+        "何年",
+        "上映",
+        "哪種",
+        "哪种",
+        "類型",
+        "类型",
+        "片長",
+        "片长",
+        "多久",
     }
+)
+_TENTATIVE_CJK_CATALOG_DESCRIPTORS = frozenset(
+    {"新浪潮", "高分", "冷門", "冷门", "好看", "值得看", "最近"}
+)
+_TENTATIVE_CJK_CATALOG_BLOCKERS = (
+    _PERSON_REGION_OR_TOPIC_QUALIFIERS - _TENTATIVE_CJK_CATALOG_DESCRIPTORS
 )
 _COUNT_PATTERN = re.compile(
     r"(?P<count>\d{1,4}|[一二兩两三四五六七八九十]+)\s*(?:部|套|齣|出)"
@@ -303,6 +729,11 @@ _AFTER_YEAR_PATTERNS = (
 _BEFORE_YEAR_PATTERNS = (
     re.compile(r"(?P<year>(?:18|19|20)\d{2})\s*年?\s*(?:以前|之前|或以前)"),
     re.compile(r"(?i)before\s*(?P<year>(?:18|19|20)\d{2})"),
+)
+_BETWEEN_YEAR_PATTERN = re.compile(
+    r"(?i)(?<![a-z0-9])between\s+"
+    r"(?P<start>(?:18|19|20)\d{2})\s+and\s+"
+    r"(?P<end>(?:18|19|20)\d{2})(?!\d)"
 )
 _DECADE_PATTERNS = (
     re.compile(r"(?P<decade>(?:18|19|20)\d0)\s*年?代"),
@@ -721,25 +1152,61 @@ def plan_bounded_analysis(question: str) -> BoundedAnalysisPlan | None:
 
 
 def plan_recommendation(
-    question: str, history: Sequence[ConversationExchange]
+    question: str,
+    history: Sequence[ConversationExchange],
+    *,
+    _preserve_complete_current_person_continuation: bool = False,
+    _force_current_reset: bool = False,
+    _force_person_catalog_intent: bool = False,
+    _authority_confirmed_continuations: frozenset[ConversationExchange] = frozenset(),
+    _authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
 ) -> RecommendationPlan | None:
     """Create one deterministic structured-retrieval plan, or keep generic retrieval."""
     normalized = question.strip()
     if not normalized:
         return None
+    if has_unsupported_negative_recommendation_filter(
+        normalized
+    ) or has_unmodeled_negative_recommendation_condition(normalized):
+        return None
     bounded_history = tuple(history)[-4:]
     current = _question_constraints(normalized)
+    if _force_person_catalog_intent:
+        current = replace(current, recommendation_intent=True)
     if current.deep_analysis_intent:
         return None
-    semantic_current = _semantic_question_constraints(current)
+    semantic_current = (
+        replace(current, continuation=False)
+        if _force_current_reset
+        else current
+        if _preserve_complete_current_person_continuation
+        else _semantic_question_constraints(current)
+    )
     active_chain = (
-        _latest_successful_recommendation_chain(bounded_history)
+        _latest_successful_recommendation_chain(
+            bounded_history,
+            authority_confirmed_continuations=_authority_confirmed_continuations,
+            authority_confirmed_resets=_authority_confirmed_resets,
+        )
         if semantic_current.continuation
         else ()
     )
-    exclusion_context_chain = _recommendation_exclusion_context_chain(active_chain)
+    if (
+        not _force_current_reset
+        and deduplication_requires_successful_history(normalized)
+        and not active_chain
+    ):
+        return None
+    exclusion_context_chain = _recommendation_exclusion_context_chain(
+        active_chain,
+        authority_confirmed_continuations=_authority_confirmed_continuations,
+    )
     previous = (
-        _effective_recommendation_constraints(active_chain)
+        _effective_recommendation_constraints(
+            active_chain,
+            authority_confirmed_continuations=_authority_confirmed_continuations,
+            authority_confirmed_resets=_authority_confirmed_resets,
+        )
         if semantic_current.continuation
         else None
     )
@@ -752,6 +1219,8 @@ def plan_recommendation(
     continuation = semantic_current.continuation
     excluded_movie_ids: tuple[str, ...] = ()
     if continuation and not (
+        not _preserve_complete_current_person_continuation
+        and
         current.person_query_shape is not None
         and current.person_query_shape.transition == "switch"
     ):
@@ -808,14 +1277,21 @@ def _semantic_question_constraints(
 
 def _latest_successful_recommendation_chain(
     history: Sequence[ConversationExchange],
+    *,
+    authority_confirmed_continuations: frozenset[
+        ConversationExchange
+    ] = frozenset(),
+    authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
 ) -> tuple[ConversationExchange, ...]:
     """Return the one active recommendation chain of successful history turns."""
     chain: list[ConversationExchange] = []
     for exchange in history:
         if not exchange.movie_ids:
             continue
-        constraints = _semantic_question_constraints(
-            _question_constraints(exchange.question)
+        constraints = _history_exchange_constraints(
+            exchange,
+            authority_confirmed_continuations=authority_confirmed_continuations,
+            authority_confirmed_resets=authority_confirmed_resets,
         )
         shape = constraints.person_query_shape
         has_positive_person_shape = bool(
@@ -824,27 +1300,196 @@ def _latest_successful_recommendation_chain(
             and not shape.exclusionary
             and not shape.role_conflict
         )
+        folded_question = exchange.question.casefold()
+        has_explicit_recommendation_surface = bool(
+            any(
+                word in folded_question
+                for word in (*_RECOMMENDATION_WORDS, *_DISCOVERY_WORDS)
+            )
+            or has_controlled_movie_list_intent(exchange.question)
+        )
+        is_tentative_catalog_turn = has_tentative_person_catalog_intent(
+            exchange.question
+        )
+        is_detail_turn = bool(
+            _is_bounded_movie_detail_history_question(exchange.question)
+            and not is_tentative_catalog_turn
+        )
+        is_bounded_catalog_fragment = _is_bounded_movie_catalog_history_question(
+            exchange.question,
+            constraints,
+        )
         is_recommendation_turn = bool(
-            constraints.recommendation_intent
-            or has_positive_person_shape
-            or (constraints.continuation and chain)
+            not is_detail_turn
+            and (
+                exchange in authority_confirmed_continuations
+                or exchange in authority_confirmed_resets
+                or
+                has_explicit_recommendation_surface
+                or (len(exchange.movie_ids) > 1 and constraints.recommendation_intent)
+                or is_tentative_catalog_turn
+                or is_bounded_catalog_fragment
+                or (
+                    has_positive_person_shape
+                    and shape is not None
+                    and (
+                        _is_bare_person_history_shape(exchange.question, shape)
+                        or constraints.complete_current_person
+                    )
+                )
+                or (constraints.continuation and chain)
+            )
         )
         if not is_recommendation_turn:
             continue
         if constraints.continuation:
             if chain:
                 chain.append(exchange)
+            elif has_explicit_recommendation_surface:
+                chain = [exchange]
         else:
             chain = [exchange]
     return tuple(chain)
 
 
+def _history_exchange_constraints(
+    exchange: ConversationExchange,
+    *,
+    authority_confirmed_continuations: frozenset[
+        ConversationExchange
+    ] = frozenset(),
+    authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
+) -> _QuestionConstraints:
+    constraints = _question_constraints(exchange.question)
+    if exchange in authority_confirmed_continuations:
+        return replace(
+            constraints,
+            continuation=True,
+            recommendation_intent=True,
+        )
+    if exchange in authority_confirmed_resets:
+        return replace(
+            constraints,
+            continuation=False,
+            recommendation_intent=True,
+        )
+    return _semantic_question_constraints(constraints)
+
+
+def _is_bare_person_history_shape(
+    question: str, shape: PersonQueryShape
+) -> bool:
+    if len(shape.candidate_names) != 1:
+        return False
+    normalized = normalize_query_text(question).strip()
+    if normalized != shape.candidate_names[0]:
+        return False
+    return not any(
+        marker in normalized
+        for marker in (
+            "哪年",
+            "哪一年",
+            "上映",
+            "是誰",
+            "是谁",
+            "甚麼",
+            "什么",
+            "哪種",
+            "哪种",
+            "類型",
+            "类型",
+            "好看",
+            "講什麼",
+            "讲什么",
+        )
+    )
+
+
+def _is_bounded_movie_detail_history_question(question: str) -> bool:
+    canonical = normalize_query_text(question)
+    has_referential_detail = bool(
+        re.search(
+            r"(?:你|您)?(?:剛才|刚才|之前|上一(?:輪|轮))"
+            r"(?:所)?(?:推薦|推荐|推介|建議|建议)的"
+            r"|(?:上(?:一)?輪|上(?:一)?轮)?第[一二兩两三四五六七八九十\d]+部",
+            canonical,
+        )
+    )
+    if has_referential_detail:
+        return True
+    if re.search(
+        r"(?:它|他|她|這部|这部|那部|這一部|这一部|上一部)"
+        r".{0,8}(?:演員|演员|誰主演|谁主演|誰演|谁演|導演|导演)",
+        canonical,
+    ) is not None:
+        return True
+    has_detail_marker = any(
+        marker in canonical
+        for marker in (
+            "是誰",
+            "是谁",
+            "哪年",
+            "哪一年",
+            "何年",
+            "上映",
+            "哪種",
+            "哪种",
+            "甚麼類型",
+            "什么类型",
+            "類型的電影",
+            "类型的电影",
+            "講什麼",
+            "讲什么",
+            "好看",
+            "值得看",
+            "片長",
+            "片长",
+            "多久",
+        )
+    )
+    if not has_detail_marker:
+        return False
+    has_explicit_request = any(
+        word in canonical.casefold()
+        for word in (*_RECOMMENDATION_WORDS, *_DISCOVERY_WORDS)
+    )
+    return not has_explicit_request
+
+
+def _is_bounded_movie_catalog_history_question(
+    question: str,
+    constraints: _QuestionConstraints,
+) -> bool:
+    """Recognize a successful standalone catalog surface during history replay.
+
+    Conversation history intentionally carries no trusted route label.  Keep this
+    fallback limited to complete, modeled genre/region catalog fragments so a
+    one-card title/detail answer cannot replace the active recommendation chain.
+    """
+    if constraints.deep_analysis_intent or constraints.person_query_shape is not None:
+        return False
+    canonical = _strip_bounded_output_directives(
+        normalize_query_text(question)
+    ).strip(_PERSON_QUERY_PUNCTUATION)
+    if not canonical:
+        return False
+    if _CJK_BARE_MOVIE_CATALOG_PATTERN.fullmatch(canonical) is not None:
+        return True
+    return _ENGLISH_BARE_MOVIE_CATALOG_PATTERN.fullmatch(canonical) is not None
+
+
 def _recommendation_exclusion_context_chain(
     active_chain: Sequence[ConversationExchange],
+    *,
+    authority_confirmed_continuations: frozenset[
+        ConversationExchange
+    ] = frozenset(),
 ) -> tuple[ConversationExchange, ...]:
     """Bound exclusions and prompt context at the latest successful person switch."""
     boundary = 0
     for index, exchange in enumerate(active_chain):
+        if exchange in authority_confirmed_continuations:
+            continue
         shape = parse_person_query_shape(exchange.question)
         if (
             shape is not None
@@ -861,11 +1506,21 @@ def _effective_recommendation_constraints(
     history: Sequence[ConversationExchange],
     *,
     include_deep_analysis: bool = False,
+    authority_confirmed_continuations: frozenset[
+        ConversationExchange
+    ] = frozenset(),
+    authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
 ) -> _QuestionConstraints | None:
     effective: _QuestionConstraints | None = None
-    for exchange in _latest_successful_recommendation_chain(history):
-        constraints = _semantic_question_constraints(
-            _question_constraints(exchange.question)
+    for exchange in _latest_successful_recommendation_chain(
+        history,
+        authority_confirmed_continuations=authority_confirmed_continuations,
+        authority_confirmed_resets=authority_confirmed_resets,
+    ):
+        constraints = _history_exchange_constraints(
+            exchange,
+            authority_confirmed_continuations=authority_confirmed_continuations,
+            authority_confirmed_resets=authority_confirmed_resets,
         )
         if constraints.deep_analysis_intent and not include_deep_analysis:
             continue
@@ -953,7 +1608,32 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     """Compile a bounded Chinese person-selection phrase without resolving credits."""
     if not isinstance(question, str) or not question.strip():
         return None
-    normalized = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    if _is_generic_cjk_continuation_surface(question):
+        return None
+    normalized = _strip_bounded_output_directives(
+        normalize_query_text(question)
+    ).strip(_PERSON_QUERY_PUNCTUATION)
+    normalized = normalized.strip(_PERSON_QUERY_PUNCTUATION)
+    if _CJK_DEDUPLICATION_REQUEST_PATTERN.fullmatch(normalized) is not None:
+        return None
+    if has_recommendation_deduplication_request(normalized):
+        dedup_remainder = _strip_deduplication_requests(normalized).strip(
+            _PERSON_QUERY_PUNCTUATION
+        )
+        if (
+            not dedup_remainder
+            or _GENERIC_CJK_RECOMMENDATION_SHELL_PATTERN.fullmatch(
+                dedup_remainder
+            )
+            is not None
+        ):
+            return None
+    had_continuation_shell = bool(
+        _CJK_PERSON_CATALOG_CONTINUATION_PREFIX_PATTERN.match(normalized)
+    )
+    normalized, transition = _strip_cjk_person_catalog_continuation_shell(
+        normalized
+    )
     exclusionary = False
     exclusion_match = _PERSON_EXCLUSION_PREFIX_PATTERN.match(normalized)
     if exclusion_match is not None:
@@ -966,22 +1646,32 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
                 exclusionary = True
                 normalized = normalized.removeprefix(prefix).lstrip()
                 break
+    if (count_match := _COUNT_PATTERN.match(normalized)) is not None:
+        normalized = normalized[count_match.end() :].lstrip()
     normalized = _PERSON_TRAILING_RECOMMENDATION_PATTERN.sub("", normalized).strip(
         _PERSON_QUERY_PUNCTUATION
     )
 
     trailing_exclusion_names: tuple[str, ...] = ()
     trailing_exclusion_match = _PERSON_TRAILING_EXCLUSION_PATTERN.search(normalized)
-    if trailing_exclusion_match is not None:
-        exclusionary = True
-        trailing_exclusion_names = _validated_person_candidate_names(
-            trailing_exclusion_match.group("names")
+    if trailing_exclusion_match is None and had_continuation_shell:
+        trailing_exclusion_match = _PERSON_BARE_TRAILING_EXCLUSION_PATTERN.fullmatch(
+            normalized
         )
+    if trailing_exclusion_match is not None:
+        trailing_names_text = trailing_exclusion_match.group("names")
+        is_deduplication_modifier = (
+            _DEDUPLICATION_TERM_PATTERN.fullmatch(trailing_names_text) is not None
+        )
+        if not is_deduplication_modifier:
+            exclusionary = True
+            trailing_exclusion_names = _validated_person_candidate_names(
+                trailing_names_text
+            )
         normalized = normalized[: trailing_exclusion_match.start()].rstrip(
             _PERSON_QUERY_PUNCTUATION
         )
 
-    transition: Literal["new", "switch"] = "new"
     if normalized.startswith("換成"):
         transition = "switch"
         normalized = normalized.removeprefix("換成").lstrip()
@@ -1033,6 +1723,30 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     )
 
 
+def _strip_cjk_person_catalog_continuation_shell(
+    text: str,
+) -> tuple[str, Literal["new", "switch"]]:
+    """Strip one bounded continuation shell without changing person identity text."""
+    match = _CJK_PERSON_CATALOG_CONTINUATION_PREFIX_PATTERN.match(text)
+    if match is None:
+        return text, "new"
+    prefix = match.group("prefix")
+    transition: Literal["new", "switch"] = (
+        "switch" if prefix.startswith(("換", "换")) else "new"
+    )
+    remainder = text[match.end() :].lstrip()
+    if (count_match := _COUNT_PATTERN.match(remainder)) is not None:
+        remainder = remainder[count_match.end() :].lstrip()
+    return remainder, transition
+
+
+def _is_generic_cjk_continuation_surface(question: str) -> bool:
+    """Recognize reference-only CJK follow-ups that cannot own a person name."""
+    canonical = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    canonical = _GENERIC_CJK_CONTINUATION_LEAD_PATTERN.sub("", canonical, count=1)
+    return _GENERIC_CJK_CONTINUATION_CORE_PATTERN.fullmatch(canonical) is not None
+
+
 def _person_query_name_segment(
     normalized: str, transition: Literal["new", "switch"]
 ) -> tuple[str, PersonRole | None, bool]:
@@ -1051,20 +1765,23 @@ def _person_query_name_segment(
             next(iter(roles)) if len(roles) == 1 else None,
             len(roles) > 1,
         )
-    coordinated_catalog_match = _PERSON_COORDINATED_CATALOG_PATTERN.fullmatch(normalized)
-    if coordinated_catalog_match is not None:
-        return coordinated_catalog_match.group("names"), None, False
     role_match = re.match(
-        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
-        r"(?P<role>主演|演員|導演|執導)的",
+        rf"^(?P<names>[\u3400-\u9fff、，,和與及跟或]{{2,{_PERSON_NAME_MAX_CJK_CHARACTERS}}}?)"
+        rf"(?P<role>{_PERSON_ROLE_TOKEN})"
+        r"(?:的|(?=[\u3400-\u9fff0-9]{0,12}(?:電影|影片|作品)))",
         normalized,
     )
-    if role_match is not None:
+    if role_match is not None and _is_person_name_candidate(
+        role_match.group("names")
+    ):
         return (
             role_match.group("names"),
             infer_person_role(role_match.group("role")),
             False,
         )
+    coordinated_catalog_match = _PERSON_COORDINATED_CATALOG_PATTERN.fullmatch(normalized)
+    if coordinated_catalog_match is not None:
+        return coordinated_catalog_match.group("names"), None, False
     possessive_boundary = normalized.rfind("的")
     if possessive_boundary > 0:
         return normalized[:possessive_boundary], None, False
@@ -1131,6 +1848,17 @@ def _is_person_name_candidate(candidate: str) -> bool:
     return not any(genre in candidate for genre, _ in _GENRE_ALIASES)
 
 
+def _is_tentative_cjk_person_catalog_candidate(candidate: str) -> bool:
+    """Keep bare ``X電影`` Release-resolvable without granting person ownership."""
+    if _PERSON_NAME_CANDIDATE_PATTERN.fullmatch(candidate) is None:
+        return False
+    if candidate.casefold().startswith(_CONTINUATION_WORDS):
+        return False
+    if any(qualifier in candidate for qualifier in _TENTATIVE_CJK_CATALOG_BLOCKERS):
+        return False
+    return not any(genre in candidate for genre, _ in _GENRE_ALIASES)
+
+
 def _is_complete_person_movie_request(
     shape: PersonQueryShape,
     genres: tuple[str, ...],
@@ -1146,17 +1874,19 @@ def _is_complete_person_movie_request(
 
 
 def _question_constraints(question: str) -> _QuestionConstraints:
-    folded = question.casefold()
-    canonical = _QUERY_CONVERTER.convert(question).casefold()
-    structured_policy = _structured_query_policy(question)
-    person_query_shape = parse_person_query_shape(question)
-    count_match = _COUNT_PATTERN.search(question)
+    routing_question = _strip_bounded_output_directives(question)
+    folded = routing_question.casefold()
+    canonical = _QUERY_CONVERTER.convert(routing_question).casefold()
+    structured_policy = _structured_query_policy(routing_question)
+    person_query_shape = parse_person_query_shape(routing_question)
+    count_source = _strip_deduplication_requests(canonical)
+    count_match = _COUNT_PATTERN.search(count_source)
     if count_match is None:
         count_match = next(
             (
                 match
                 for pattern in _ENGLISH_COUNT_PATTERNS
-                if (match := pattern.search(question)) is not None
+                if (match := pattern.search(routing_question)) is not None
             ),
             None,
         )
@@ -1181,20 +1911,26 @@ def _question_constraints(question: str) -> _QuestionConstraints:
             person_genres_any = genres
         else:
             person_genres_all = genres
-    tier_match = _TIER_PATTERN.search(question)
+    tier_match = _TIER_PATTERN.search(routing_question)
     tier = tier_match.group("tier").upper() if tier_match else None
-    year_from, year_to, has_year_constraint = _year_constraints(question)
+    year_from, year_to, has_year_constraint = _year_constraints(routing_question)
     diversify_decades = any(
         phrase in folded
         for phrase in ("不同年代", "跨年代", "different decades", "across decades")
     )
-    continuation = any(word in folded for word in _CONTINUATION_WORDS) or bool(
-        person_query_shape is not None and person_query_shape.transition == "switch"
+    generic_cjk_continuation = _is_generic_cjk_continuation_surface(routing_question)
+    continuation = (
+        _has_continuation_surface(folded)
+        or has_recommendation_deduplication_request(canonical)
+        or generic_cjk_continuation
+        or bool(
+            person_query_shape is not None and person_query_shape.transition == "switch"
+        )
     )
     has_recommendation_word = any(
         word in folded for word in (*_RECOMMENDATION_WORDS, *_DISCOVERY_WORDS)
     )
-    has_list_word = has_controlled_movie_list_intent(question)
+    has_list_word = has_controlled_movie_list_intent(routing_question)
     has_movie_word = any(word in folded for word in _MOVIE_WORDS)
     has_work_word = "作品" in canonical
     has_filter = bool(
@@ -1207,7 +1943,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or has_year_constraint
         or diversify_decades
     )
-    deep_analysis_intent = has_deep_analysis_intent(question)
+    deep_analysis_intent = has_deep_analysis_intent(routing_question)
     has_single_positive_person_shape = bool(
         person_query_shape is not None
         and len(person_query_shape.candidate_names) == 1
@@ -1234,6 +1970,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or (continuation and (has_movie_word or has_filter))
         or structured_policy.force_recommendation
         or has_positive_person_selection
+        or generic_cjk_continuation
     )
     if person_query_shape is not None and (
         len(person_query_shape.candidate_names) != 1
@@ -1330,6 +2067,27 @@ def _contains_alias(text: str, alias: str) -> bool:
     return alias in text
 
 
+def _has_continuation_surface(text: str) -> bool:
+    folded = text.casefold()
+    return any(
+        _contains_alias(folded, word.casefold()) for word in _CONTINUATION_WORDS
+    )
+
+
+def _strip_bounded_output_directives(text: str) -> str:
+    stripped = text
+    for pattern in _NEGATIVE_OUTPUT_INSTRUCTION_PATTERNS:
+        stripped = pattern.sub("", stripped)
+    return stripped
+
+
+def _strip_neutral_preference_statements(text: str) -> str:
+    stripped = text
+    for pattern in _NEUTRAL_PREFERENCE_PATTERNS:
+        stripped = pattern.sub("", stripped)
+    return stripped
+
+
 def has_deep_analysis_intent(question: str) -> bool:
     """Return whether the question asks for evidence beyond structured metadata."""
     folded_question = question.casefold()
@@ -1414,6 +2172,185 @@ def has_explicit_recommendation_intent(question: str) -> bool:
     return any(word in folded for word in _RECOMMENDATION_WORDS)
 
 
+def _strip_english_person_catalog_continuation_shell(text: str) -> str:
+    return _ENGLISH_PERSON_CATALOG_CONTINUATION_SHELL_PATTERN.sub("", text, count=1)
+
+
+def has_explicit_person_catalog_intent(question: str) -> bool:
+    """Recognize a bounded movie-catalog request that explicitly names a person.
+
+    This owns only the route shape.  The active Release repository remains the
+    sole authority for whether the candidate is one exact person identity.
+    """
+    if not isinstance(question, str) or not question.strip():
+        return False
+    canonical = _strip_bounded_output_directives(
+        normalize_query_text(question)
+    ).strip(_PERSON_QUERY_PUNCTUATION)
+    catalog_canonical = _strip_english_person_catalog_continuation_shell(canonical)
+    shape = parse_person_query_shape(canonical)
+    if (
+        shape is not None
+        and len(shape.candidate_names) == 1
+        and not shape.exclusionary
+        and not shape.role_conflict
+        and shape.role is not None
+    ):
+        return True
+    for pattern in _ENGLISH_EXPLICIT_PERSON_CATALOG_PATTERNS:
+        match = pattern.search(catalog_canonical)
+        if match is not None and _is_person_catalog_candidate(match.group("name")):
+            return True
+    has_catalog_surface = bool(
+        any(word in canonical.casefold() for word in _MOVIE_WORDS)
+        and (
+            any(word in canonical.casefold() for word in _LIST_WORDS)
+            or any(word in canonical.casefold() for word in _RECOMMENDATION_WORDS)
+            or any(word in canonical.casefold() for word in _DISCOVERY_WORDS)
+            or any(
+                word in canonical.casefold()
+                for word in (*_ACTOR_ROLE_WORDS, *_DIRECTOR_ROLE_WORDS)
+            )
+        )
+    )
+    if not has_catalog_surface:
+        return False
+    for match in _CJK_PERSON_ROLE_MENTION_PATTERN.finditer(canonical):
+        if _is_person_name_candidate(match.group("name")):
+            return True
+    return False
+
+
+def has_tentative_person_catalog_intent(question: str) -> bool:
+    """Recognize a bare name-before-movie shape requiring Release confirmation."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    if _is_generic_cjk_continuation_surface(question):
+        return False
+    canonical = _strip_bounded_output_directives(
+        normalize_query_text(question)
+    ).strip(_PERSON_QUERY_PUNCTUATION)
+    if has_explicit_person_catalog_intent(canonical):
+        return False
+    catalog_canonical = _strip_english_person_catalog_continuation_shell(canonical)
+    for pattern in _ENGLISH_TENTATIVE_PERSON_CATALOG_PATTERNS:
+        match = pattern.search(catalog_canonical)
+        if match is not None and _is_person_catalog_candidate(match.group("name")):
+            return True
+    cjk_catalog_text = re.sub(r"(?:嗎|吗|呢)$", "", canonical)
+    cjk_catalog_text, _ = _strip_cjk_person_catalog_continuation_shell(
+        cjk_catalog_text
+    )
+    for match in _CJK_PERSON_CATALOG_SUFFIX_PATTERN.finditer(cjk_catalog_text):
+        candidate = match.group("name")
+        if (
+            _is_tentative_cjk_person_catalog_candidate(candidate)
+            and _CJK_CATALOG_COUNT_CANDIDATE_PATTERN.fullmatch(candidate) is None
+            and not any(
+                term in candidate
+                for term in (
+                    "比較",
+                    "对比",
+                    "推薦",
+                    "推介",
+                    "建議",
+                    "建议",
+                    "介紹",
+                    "介绍",
+                    "哪些",
+                    "更多",
+                    "其他",
+                )
+            )
+        ):
+            return True
+    discovery_match = _CJK_PERSON_CATALOG_DISCOVERY_SUFFIX_PATTERN.fullmatch(
+        cjk_catalog_text
+    )
+    return bool(
+        discovery_match is not None
+        and _is_tentative_cjk_person_catalog_candidate(
+            discovery_match.group("name")
+        )
+    )
+
+
+def has_person_catalog_continuation_shell(question: str) -> bool:
+    """Return whether a leading shell asks to continue within a named catalog."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    canonical = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    cjk_match = _CJK_PERSON_CATALOG_CONTINUATION_PREFIX_PATTERN.match(canonical)
+    if cjk_match is not None:
+        prefix = cjk_match.group("prefix")
+        return not prefix.startswith(("換", "换"))
+    return bool(
+        re.match(
+            r"(?i)^\s*(?:(?:show\s+me|recommend|suggest)\s+"
+            r"(?:\d+\s+)?)?(?:more|other|another)\b",
+            question,
+        )
+    )
+
+
+def has_multiple_person_catalog_intent(question: str) -> bool:
+    """Own bounded coordinated English people before generic vector routing."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    canonical = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
+    match = _ENGLISH_COORDINATED_PERSON_CATALOG_PATTERN.search(canonical)
+    if match is None:
+        return False
+    first = match.group("first").strip()
+    second = match.group("second").strip()
+    return bool(
+        _is_person_catalog_candidate(first)
+        and _is_person_catalog_candidate(second)
+        and normalize_query_text(first).casefold()
+        != normalize_query_text(second).casefold()
+    )
+
+
+def _is_person_catalog_candidate(candidate: str) -> bool:
+    if re.fullmatch(r"[\u3400-\u9fff]{2,7}", candidate) is not None:
+        return _is_person_name_candidate(candidate)
+    return _is_english_person_catalog_candidate(candidate)
+
+
+def _is_english_person_catalog_candidate(candidate: str) -> bool:
+    tokens = tuple(token.casefold() for token in re.findall(r"[A-Za-z]+", candidate))
+    if not 2 <= len(tokens) <= 4:
+        return False
+    stopwords = {
+        "about",
+        "action",
+        "and",
+        "another",
+        "any",
+        "comedy",
+        "compare",
+        "different",
+        "drama",
+        "film",
+        "films",
+        "horror",
+        "list",
+        "me",
+        "more",
+        "movie",
+        "movies",
+        "other",
+        "recommend",
+        "show",
+        "suggest",
+        "the",
+        "these",
+        "those",
+        "with",
+    }
+    return not any(token in stopwords for token in tokens)
+
+
 def _count_value(raw: str) -> int:
     if raw.isascii() and raw.isdigit():
         return int(raw)
@@ -1428,6 +2365,10 @@ def _count_value(raw: str) -> int:
 
 
 def _year_constraints(question: str) -> tuple[int | None, int | None, bool]:
+    if match := _BETWEEN_YEAR_PATTERN.search(question):
+        start = int(match.group("start"))
+        end = int(match.group("end"))
+        return min(start, end), max(start, end), True
     for pattern in _AFTER_YEAR_PATTERNS:
         if match := pattern.search(question):
             return int(match.group("year")), None, True
@@ -1456,7 +2397,19 @@ def normalize_title_text(text: str) -> str:
 
 def normalize_query_text(text: str) -> str:
     """Convert only user query text to governed Hong Kong traditional characters."""
-    return _QUERY_CONVERTER.convert(text)
+    # OpenCC's HK phrase table can rewrite the boundary ``一出演`` as
+    # ``一齣演``.  That is correct for a counter but corrupts real Release
+    # credits ending in ``一`` (for example ``中井貴一出演過``).  Convert the
+    # non-role slices independently and restore only the explicitly governed
+    # role lexemes.
+    parts = _QUERY_ROLE_NORMALIZATION_PATTERN.split(text)
+    roles = _QUERY_ROLE_NORMALIZATION_PATTERN.findall(text)
+    normalized: list[str] = []
+    for index, part in enumerate(parts):
+        normalized.append(_QUERY_CONVERTER.convert(part))
+        if index < len(roles):
+            normalized.append(_QUERY_ROLE_NORMALIZATION[roles[index]])
+    return "".join(normalized)
 
 
 _TITLE_CONTEXT_TERMS = (
@@ -1577,6 +2530,8 @@ _TITLE_RIGHT_CONTEXT_PREFIXES = (
     "谁演的",
     "這部",
     "这部",
+    "該部",
+    "该部",
     "透過",
     "通过",
     "使用",
@@ -1604,6 +2559,10 @@ _TITLE_REQUEST_LEAD_IN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _TRIMMED_TITLE_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
+_EXACT_TITLE_RECOMMENDATION_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+    r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議)\s*$"
+)
 _NONMOVIE_OBJECT_TERMS = (
     "電子遊戲",
     "电子游戏",
@@ -1657,6 +2616,251 @@ def has_explicit_nonmovie_object_term(question: str) -> bool:
         return False
     normalized = normalize_title_text(normalize_query_text(question))
     return _has_normalized_nonmovie_object_term(normalized)
+
+
+def has_recommendation_deduplication_request(question: str) -> bool:
+    """Return whether one bounded no-repeat recommendation modifier is present."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    canonical = normalize_query_text(question).casefold()
+    return any(pattern.search(canonical) for pattern in _DEDUPLICATION_REQUEST_PATTERNS)
+
+
+def deduplication_requires_successful_history(question: str) -> bool:
+    """Require prior cards when no-repeat wording is itself a continuation request."""
+    if not has_recommendation_deduplication_request(question):
+        return False
+    canonical = normalize_query_text(question).casefold()
+    stripped = canonical.strip(_PERSON_QUERY_PUNCTUATION)
+    remainder = _strip_deduplication_requests(canonical).strip(
+        _PERSON_QUERY_PUNCTUATION
+    )
+    return bool(
+        _DEDUPLICATION_HISTORY_REFERENCE_PATTERN.search(canonical) is not None
+        or
+        _has_continuation_surface(canonical)
+        or not remainder
+        or _GENERIC_CJK_RECOMMENDATION_SHELL_PATTERN.fullmatch(remainder)
+        is not None
+        or any(
+            pattern.fullmatch(stripped)
+            for pattern in _DEDUPLICATION_REQUEST_PATTERNS
+        )
+    )
+
+
+def _strip_deduplication_requests(text: str) -> str:
+    stripped = text
+    for pattern in _DEDUPLICATION_REQUEST_PATTERNS:
+        stripped = pattern.sub("", stripped)
+    return stripped
+
+
+def has_unsupported_negative_recommendation_filter(question: str) -> bool:
+    """Reject negative structured filters until exclusion predicates are modeled."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    if _is_generic_cjk_continuation_surface(question):
+        return False
+    canonical = _negative_recommendation_analysis_text(question)
+    if not canonical:
+        return False
+    if _is_bare_tentative_copular_person_catalog(canonical):
+        return False
+    has_recommendation_context = _has_bounded_recommendation_context(canonical)
+    has_comparison_context = _has_bounded_comparison_context(canonical)
+    if not (has_recommendation_context or has_comparison_context):
+        return False
+    if (
+        has_recommendation_context
+        and _question_has_governed_structured_filter(canonical)
+        and (
+            _NEGATIVE_POLARITY_SURFACE_PATTERN.search(canonical) is not None
+            or _STRUCTURED_NEGATIVE_PREFIX_PATTERN.search(canonical) is not None
+        )
+    ):
+        return True
+    for pattern in _NEGATIVE_RECOMMENDATION_FILTER_CLAUSE_PATTERNS:
+        for match in pattern.finditer(canonical):
+            marker = match.group("marker").strip().casefold()
+            if (
+                not has_recommendation_context
+                and marker in {"不是", "非", "not"}
+            ):
+                continue
+            clause = match.group("clause").strip()
+            if _DEDUPLICATION_TERM_PATTERN.fullmatch(clause) is not None:
+                continue
+            if _negative_clause_is_structured_filter(clause):
+                return True
+    return False
+
+
+def has_unmodeled_negative_recommendation_condition(question: str) -> bool:
+    """Fail closed for explicit negative recommendation clauses without a typed model."""
+    if not isinstance(question, str) or not question.strip():
+        return False
+    if _is_generic_cjk_continuation_surface(question):
+        return False
+    canonical = _negative_recommendation_analysis_text(question)
+    if not canonical:
+        return False
+    if _is_bare_tentative_copular_person_catalog(canonical):
+        return False
+    has_recommendation_context = _has_bounded_recommendation_context(canonical)
+    has_comparison_context = _has_bounded_comparison_context(canonical)
+    if not (has_recommendation_context or has_comparison_context):
+        return False
+    if (
+        has_recommendation_context
+        and _NEGATIVE_POLARITY_SURFACE_PATTERN.search(canonical) is not None
+        and not _question_has_governed_structured_filter(canonical)
+    ):
+        return True
+    for pattern in _NEGATIVE_RECOMMENDATION_FILTER_CLAUSE_PATTERNS:
+        for match in pattern.finditer(canonical):
+            if has_recommendation_deduplication_request(match.group(0)):
+                continue
+            clause = match.group("clause").strip()
+            if not clause:
+                continue
+            marker = match.group("marker").strip().casefold()
+            if (
+                not has_recommendation_context
+                and marker in {"不是", "非", "not"}
+            ):
+                continue
+            if clause:
+                return True
+    return False
+
+
+def _negative_recommendation_analysis_text(question: str) -> str:
+    canonical = normalize_query_text(question).casefold()
+    canonical = _strip_deduplication_requests(canonical)
+    canonical = _strip_bounded_output_directives(canonical)
+    canonical = _strip_neutral_preference_statements(canonical)
+    shape = parse_person_query_shape(question)
+    if (
+        shape is not None
+        and len(shape.candidate_names) == 1
+        and not shape.exclusionary
+        and not shape.role_conflict
+    ):
+        governed_name = normalize_query_text(shape.candidate_names[0]).casefold()
+        canonical = canonical.replace(governed_name, "", 1)
+    return " ".join(
+        segment.strip()
+        for segment in re.split(r"[。！？!?，,；;\r\n]+", canonical)
+        if segment.strip()
+        and _EXPLANATORY_NEGATION_PATTERN.search(segment) is None
+    )
+
+
+def _is_bare_tentative_copular_person_catalog(canonical: str) -> bool:
+    """Leave a whole bare ``不是…電影`` candidate to Release identity authority."""
+    return bool(
+        re.match(r"^(?:不是|非)", canonical)
+        and has_tentative_person_catalog_intent(canonical)
+        and not any(
+            word in canonical
+            for word in (
+                *_RECOMMENDATION_WORDS,
+                *_DISCOVERY_WORDS,
+                *_LIST_WORDS,
+            )
+        )
+        and not _has_continuation_surface(canonical)
+    )
+
+
+def _has_bounded_recommendation_context(canonical: str) -> bool:
+    return (
+        has_explicit_person_catalog_intent(canonical)
+        or has_tentative_person_catalog_intent(canonical)
+        or _has_bounded_negative_selection_target(canonical)
+        or any(
+            word in canonical
+            for word in (
+                *_RECOMMENDATION_WORDS,
+                *_DISCOVERY_WORDS,
+                *_LIST_WORDS,
+            )
+        )
+        or _has_continuation_surface(canonical)
+    )
+
+
+def _has_bounded_negative_selection_target(canonical: str) -> bool:
+    """Recognize a request-shaped negative target without treating facts as filters."""
+    for pattern in _NEGATIVE_RECOMMENDATION_FILTER_CLAUSE_PATTERNS:
+        for match in pattern.finditer(canonical):
+            prefix = canonical[: match.start()].strip(
+                " \t\r\n。！？!?，,、:：;；."
+            )
+            if (
+                prefix
+                and _NEGATIVE_SELECTION_REQUEST_PREFIX_PATTERN.fullmatch(prefix)
+                is None
+            ):
+                continue
+            clause = _NEGATIVE_SELECTION_CLAUSE_LEAD_IN_PATTERN.sub(
+                "", match.group("clause").strip()
+            )
+            if not clause:
+                continue
+            if (
+                _negative_clause_is_structured_filter(clause)
+                or has_explicit_person_catalog_intent(clause)
+                or has_tentative_person_catalog_intent(clause)
+            ):
+                return True
+    return False
+
+
+def _has_bounded_comparison_context(canonical: str) -> bool:
+    return any(word in canonical for word in ("比較", "对比", "compare"))
+
+
+def _question_has_governed_structured_filter(canonical: str) -> bool:
+    if any(
+        _contains_alias(canonical, alias.casefold())
+        for _, aliases in _GENRE_ALIASES
+        for alias in aliases
+    ):
+        return True
+    return bool(
+        _TIER_PATTERN.search(canonical) is not None
+        or _year_constraints(canonical)[2]
+    )
+
+
+def _negative_clause_is_structured_filter(clause: str) -> bool:
+    governed_clause = _NEGATIVE_FILTER_SCOPE_PREFIX_PATTERN.sub("", clause.strip())
+    if any(
+        _clause_starts_with_alias(governed_clause, alias.casefold())
+        for _, aliases in _GENRE_ALIASES
+        for alias in aliases
+    ):
+        return True
+    year_clause = re.sub(
+        r"^(?:(?:movies?|films?)\s+)?(?:from\s+(?:the\s+)?)?",
+        "",
+        governed_clause,
+        flags=re.IGNORECASE,
+    )
+    return bool(
+        _TIER_PATTERN.match(governed_clause) is not None
+        or _year_constraints(year_clause)[2]
+    )
+
+
+def _clause_starts_with_alias(clause: str, alias: str) -> bool:
+    if not clause.startswith(alias):
+        return False
+    if not alias or not alias[-1].isascii() or len(clause) == len(alias):
+        return True
+    return not clause[len(alias)].isascii() or not clause[len(alias)].isalnum()
 
 
 def explicit_movie_id_intent_position(question: str, movie_id: str) -> int:
@@ -1912,11 +3116,24 @@ def _explicit_title_spans(
         prefix = normalized_question[:position]
         suffix = normalized_question[end:]
         bounded_lead_in = _has_conversational_title_lead_in(prefix)
+        exact_recommendation_remainder = bool(
+            not suffix.strip(_TRIMMED_TITLE_PUNCTUATION)
+            and _EXACT_TITLE_RECOMMENDATION_PREFIX_PATTERN.fullmatch(
+                prefix.strip(_TRIMMED_TITLE_PUNCTUATION)
+            )
+            is not None
+        )
+        exact_conversational_remainder = bool(
+            bounded_lead_in
+            and not suffix.strip(_TRIMMED_TITLE_PUNCTUATION)
+            and _supports_exact_short_conversational_title(normalized_title)
+        )
         conversational_lead_in = (
             bounded_lead_in
             and (
                 topic_independent_title
                 or _has_title_specific_context(suffix)
+                or exact_conversational_remainder
             )
         )
         subject_reference = (
@@ -1930,6 +3147,7 @@ def _explicit_title_spans(
             has_title_specific_context
             or conversational_lead_in
             or subject_reference
+            or exact_recommendation_remainder
         ):
             start = position + 1
             continue
@@ -1938,6 +3156,7 @@ def _explicit_title_spans(
             or not _is_title_continuation_character(prefix[-1])
             or any(prefix.endswith(term) for term in _TITLE_LEFT_CONTEXT_SUFFIXES)
             or conversational_lead_in
+            or exact_recommendation_remainder
         )
         right_safe = (
             not suffix
@@ -1961,6 +3180,15 @@ def _supports_topic_independent_title_reference(normalized_title: str) -> bool:
     if any("\u3400" <= character <= "\u9fff" for character in identity_units):
         return len(identity_units) >= 4
     return len(identity_units) >= 8
+
+
+def _supports_exact_short_conversational_title(normalized_title: str) -> bool:
+    """Allow a complete two-plus-CJK title after one bounded speech act."""
+    identity_units = tuple(character for character in normalized_title if character.isalnum())
+    cjk_units = tuple(
+        character for character in identity_units if "\u3400" <= character <= "\u9fff"
+    )
+    return len(identity_units) == len(cjk_units) and len(cjk_units) >= 2
 
 
 def _has_title_specific_context(question: str) -> bool:

@@ -32,6 +32,8 @@ from .retrieval import (
     RecommendationSearch,
     ResolvedPerson,
     _effective_recommendation_constraints,
+    _is_bare_person_history_shape,
+    _is_bounded_movie_detail_history_question,
     _latest_successful_recommendation_chain,
     _merged_recommendation_constraints,
     _question_constraints,
@@ -39,11 +41,19 @@ from .retrieval import (
     _semantic_question_constraints,
     controlled_credit_group,
     controlled_title_policy,
+    deduplication_requires_successful_history,
     explicit_movie_id_intent_position,
     explicit_title_intent_position,
     has_deep_analysis_intent,
     has_explicit_nonmovie_object_term,
+    has_explicit_person_catalog_intent,
+    has_multiple_person_catalog_intent,
+    has_person_catalog_continuation_shell,
+    has_recommendation_deduplication_request,
+    has_tentative_person_catalog_intent,
+    has_unmodeled_negative_recommendation_condition,
     has_unsupported_broad_analysis_intent,
+    has_unsupported_negative_recommendation_filter,
     normalize_query_text,
     parse_person_query_shape,
     plan_bounded_analysis,
@@ -66,8 +76,22 @@ _PERSON_SELECTION_CLARIFICATION = (
 _PERSON_ROLE_CONFLICT_CLARIFICATION = (
     "目前不支援同時指定演員與導演角色；請只指定導演或演員後再試。"
 )
+_UNSUPPORTED_NEGATIVE_FILTER_CLARIFICATION = (
+    "目前不支援「不要／排除」類型、級別或年份條件；"
+    "請改為指定想看的正向條件。"
+)
+_MISSING_RECOMMENDATION_HISTORY_CLARIFICATION = (
+    "找不到可延續的成功推薦；請先提出一個正向電影推薦問題。"
+)
+_UNMODELED_NEGATIVE_CONDITION_CLARIFICATION = (
+    "目前不支援「不要／排除」人物或其他負向推薦條件；"
+    "請改為指定想看的正向人物與條件。"
+)
 _UNSUPPORTED_PERSON_SCOPE_CLARIFICATION = (
     "目前不支援同時指定一位人物與受控人物群組；請只保留其中一項條件。"
+)
+_MIXED_MOVIE_PERSON_SCOPE_CLARIFICATION = (
+    "目前不支援在同一問題中同時指定電影與人物片單；請分開提問。"
 )
 _MAX_RECOMMENDATION_REASON_CHARACTERS = 240
 _CJK_INTERCHAR_WHITESPACE = re.compile(
@@ -107,7 +131,8 @@ _PERSON_RELATIONSHIP_PATTERNS: tuple[tuple[re.Pattern[str], PersonRole | None], 
     (
         re.compile(
             _PERSON_RECOMMENDATION_PREFIX
-            + rf"(?P<name>{_PERSON_NAME_TEXT})\s*(?:主演|演出)\s*的?\s*"
+            + rf"(?P<name>{_PERSON_NAME_TEXT})\s*"
+            r"(?:主演|演出|出演過|參演過|演過|出演|參演)\s*的?\s*"
             r"(?:電影|影片|港片|作品)"
         ),
         "actor",
@@ -155,6 +180,9 @@ _NON_PERSON_NAME_FRAGMENTS = (
     "演員",
     "主演",
     "導演",
+    "出演",
+    "參演",
+    "演過",
     "陣容",
     "作品",
     "評分",
@@ -180,6 +208,27 @@ _NON_PERSON_NAME_FRAGMENTS = (
     "表現",
     "有沒有",
     "好歌",
+)
+_ENGLISH_PERSON_RECOMMENDATION_PATTERNS = (
+    re.compile(
+        r"(?<![A-Za-z])(?:recommend|suggest|find|show)(?:\s+me)?\s+"
+        r"(?:\d+\s+)?"
+        r"(?P<name>[A-Z][A-Za-z'’.-]+(?:\s+[A-Z][A-Za-z'’.-]+){1,3})\s+"
+        r"(?:movies|films)\b"
+    ),
+    re.compile(
+        r"\b(?:movies|films)\s+(?:by|with|starring)\s+"
+        r"(?P<name>[A-Z][A-Za-z'’.-]+(?:\s+[A-Z][A-Za-z'’.-]+){1,3})\b"
+    ),
+)
+_ENGLISH_NON_PERSON_QUALIFIERS = frozenset(
+    {
+        "action comedy",
+        "hong kong",
+        "martial arts",
+        "new hong kong",
+        "romantic comedy",
+    }
 )
 _COMMON_CHINESE_SURNAME_INITIALS = frozenset(
     "陳林黃張李王吳劉蔡楊許鄭謝郭洪曾邱廖賴徐周葉蘇莊呂江何蕭羅高潘"
@@ -646,21 +695,383 @@ class QueryService:
         self.generator = generator
         self.relevance_policy = policy
 
+    def _latest_history_person_resolution(
+        self,
+        history: Sequence[ConversationExchange],
+        *,
+        authority_confirmed_continuations: frozenset[
+            ConversationExchange
+        ] = frozenset(),
+        authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
+        resolved_history_people: Mapping[
+            ConversationExchange, ResolvedPerson | None
+        ]
+        | None = None,
+        ambiguous_history_exchanges: frozenset[
+            ConversationExchange
+        ] = frozenset(),
+    ) -> tuple[ResolvedPerson | None, str | None]:
+        """Resolve the newest valid person boundary in one successful chain."""
+        chain = _latest_successful_recommendation_chain(
+            history,
+            authority_confirmed_continuations=authority_confirmed_continuations,
+            authority_confirmed_resets=authority_confirmed_resets,
+        )
+        for index in range(len(chain) - 1, -1, -1):
+            exchange = chain[index]
+            history_question = exchange.question
+            prefix = chain[:index]
+            history_shape = parse_person_query_shape(history_question)
+            if history_shape is not None and (
+                len(history_shape.candidate_names) != 1
+                or history_shape.exclusionary
+                or history_shape.role_conflict
+            ):
+                raise AmbiguousPersonResolutionError
+            authority_owned = bool(
+                exchange in authority_confirmed_continuations
+                or exchange in authority_confirmed_resets
+            )
+            history_plan = _deep_recommendation_plan(
+                history_question,
+                prefix,
+                _authority_confirmed_continuations=authority_confirmed_continuations,
+                _authority_confirmed_resets=authority_confirmed_resets,
+            ) or plan_recommendation(
+                history_question,
+                prefix,
+                _authority_confirmed_continuations=authority_confirmed_continuations,
+                _authority_confirmed_resets=authority_confirmed_resets,
+            )
+            if history_plan is None and not authority_owned:
+                continue
+            if exchange in ambiguous_history_exchanges:
+                raise AmbiguousPersonResolutionError
+            resolved = (
+                resolved_history_people[exchange]
+                if resolved_history_people is not None
+                and exchange in resolved_history_people
+                else self.repository.resolve_recommendation_person(
+                    self.release_id, history_question
+                )
+            )
+            if resolved is not None:
+                _validate_resolved_person(resolved)
+                return resolved, None
+            history_qualifier = (
+                _person_role_label(history_shape.role)
+                if history_shape is not None
+                and len(history_shape.candidate_names) == 1
+                and not history_shape.exclusionary
+                and history_plan is not None
+                and _plausible_person_name(
+                    history_shape.candidate_names[0], history_plan
+                )
+                else (
+                    _person_qualifier_label(history_question, history_plan)
+                    if history_plan is not None
+                    else None
+                )
+            )
+            if history_qualifier is not None:
+                return None, history_qualifier
+        return None, None
+
+    def _history_recommendation_authority(
+        self,
+        history: Sequence[ConversationExchange],
+    ) -> tuple[
+        frozenset[ConversationExchange],
+        frozenset[ConversationExchange],
+        bool,
+        Mapping[ConversationExchange, ResolvedPerson | None],
+        frozenset[ConversationExchange],
+    ]:
+        """Rebuild Release-backed continuation/reset decisions for successful turns."""
+        continuations: set[ConversationExchange] = set()
+        resets: set[ConversationExchange] = set()
+        resolutions: dict[ConversationExchange, ResolvedPerson | None] = {}
+        ambiguous_exchanges: set[ConversationExchange] = set()
+        has_active_ambiguous_person_history = False
+        for index, exchange in enumerate(history):
+            requires_authority = _history_exchange_requires_person_authority(exchange)
+            if not requires_authority and has_active_ambiguous_person_history:
+                constraints = _question_constraints(exchange.question)
+                shape = constraints.person_query_shape
+                requires_authority = bool(
+                    exchange.movie_ids
+                    and not _is_bounded_movie_detail_history_question(
+                        exchange.question
+                    )
+                    and (
+                        (
+                            shape is not None
+                            and len(shape.candidate_names) == 1
+                            and not shape.exclusionary
+                            and not shape.role_conflict
+                            and constraints.complete_current_person
+                        )
+                        or has_explicit_person_catalog_intent(exchange.question)
+                        or has_tentative_person_catalog_intent(exchange.question)
+                    )
+                )
+            if not requires_authority:
+                continue
+            prefix = tuple(history[:index])
+            try:
+                resolved = self.repository.resolve_recommendation_person(
+                    self.release_id, exchange.question
+                )
+            except AmbiguousPersonResolutionError:
+                resets.add(exchange)
+                ambiguous_exchanges.add(exchange)
+                has_active_ambiguous_person_history = True
+                continue
+            resolutions[exchange] = resolved
+            active_chain = _latest_successful_recommendation_chain(
+                prefix,
+                authority_confirmed_continuations=frozenset(continuations),
+                authority_confirmed_resets=frozenset(resets),
+            )
+            if not active_chain:
+                resets.add(exchange)
+                has_active_ambiguous_person_history = False
+                continue
+            if resolved is None:
+                if _question_constraints(exchange.question).continuation:
+                    continuations.add(exchange)
+                else:
+                    resets.add(exchange)
+                    continuations.discard(exchange)
+                    has_active_ambiguous_person_history = False
+                continue
+            _validate_resolved_person(resolved)
+            exchange_shape = parse_person_query_shape(exchange.question)
+            exchange_constraints = _question_constraints(exchange.question)
+            hard_switch = bool(
+                exchange_shape is not None
+                and exchange_shape.transition == "switch"
+                and normalize_query_text(exchange.question)
+                .lstrip()
+                .startswith(("換成", "换成", "換一", "换一"))
+            )
+            hard_complete_person_reset = bool(
+                exchange_shape is not None
+                and exchange_shape.transition == "new"
+                and exchange_constraints.complete_current_person
+                and not has_recommendation_deduplication_request(
+                    exchange.question
+                )
+            )
+            if (
+                has_active_ambiguous_person_history
+                or hard_switch
+                or hard_complete_person_reset
+            ):
+                resets.add(exchange)
+                continuations.discard(exchange)
+                has_active_ambiguous_person_history = False
+                continue
+            try:
+                previous_person, _ = self._latest_history_person_resolution(
+                    prefix,
+                    authority_confirmed_continuations=frozenset(continuations),
+                    authority_confirmed_resets=frozenset(resets),
+                    resolved_history_people=resolutions,
+                    ambiguous_history_exchanges=frozenset(ambiguous_exchanges),
+                )
+            except AmbiguousPersonResolutionError:
+                previous_person = None
+            latest_shape = parse_person_query_shape(active_chain[-1].question)
+            if previous_person is not None:
+                same_identity = _same_release_person_identity(
+                    resolved, previous_person
+                )
+            elif (
+                latest_shape is not None
+                and len(latest_shape.candidate_names) == 1
+                and not latest_shape.exclusionary
+                and not latest_shape.role_conflict
+            ):
+                resolved_names = {
+                    normalize_query_text(name).casefold()
+                    for name in resolved.exact_names or (resolved.name,)
+                }
+                latest_names = {
+                    normalize_query_text(name).casefold()
+                    for name in latest_shape.candidate_names
+                }
+                same_identity = not resolved_names.isdisjoint(latest_names)
+            elif exchange_shape is not None:
+                resolved_names = {
+                    normalize_query_text(name).casefold()
+                    for name in resolved.exact_names or (resolved.name,)
+                }
+                active_questions = tuple(
+                    normalize_query_text(item.question).casefold()
+                    for item in active_chain
+                )
+                same_identity = any(
+                    exact_name in active_question
+                    for exact_name in resolved_names
+                    for active_question in active_questions
+                )
+            else:
+                same_identity = False
+            if same_identity:
+                continuations.add(exchange)
+            else:
+                resets.add(exchange)
+                has_active_ambiguous_person_history = False
+        active_chain = _latest_successful_recommendation_chain(
+            history,
+            authority_confirmed_continuations=frozenset(continuations),
+            authority_confirmed_resets=frozenset(resets),
+        )
+        has_active_ambiguous_person_history = any(
+            exchange in ambiguous_exchanges for exchange in active_chain
+        )
+        return (
+            frozenset(continuations),
+            frozenset(resets),
+            has_active_ambiguous_person_history,
+            resolutions,
+            frozenset(ambiguous_exchanges),
+        )
+
     def _resolved_recommendation_plan(
         self,
         question: str,
         history: Sequence[ConversationExchange],
         plan: RecommendationPlan,
         person_query_shape: PersonQueryShape | None,
+        *,
+        is_deep_plan: bool,
+        authority_confirmed_continuations: frozenset[
+            ConversationExchange
+        ] = frozenset(),
+        authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
+        has_ambiguous_person_history: bool = False,
+        requires_current_person_resolution: bool = False,
+        allow_surface_person_qualifier: bool = True,
+        current_person_resolution_attempted: bool = False,
+        current_person_resolution: ResolvedPerson | None = None,
+        resolved_history_people: Mapping[
+            ConversationExchange, ResolvedPerson | None
+        ]
+        | None = None,
+        ambiguous_history_exchanges: frozenset[
+            ConversationExchange
+        ] = frozenset(),
     ) -> tuple[RecommendationPlan, str | None]:
         """Resolve current person first, then one newest explicit history qualifier."""
-        resolved = self.repository.resolve_recommendation_person(
-            self.release_id, question
+        resolved = (
+            current_person_resolution
+            if current_person_resolution_attempted
+            else self.repository.resolve_recommendation_person(
+                self.release_id, question
+            )
         )
         if resolved is not None:
             _validate_resolved_person(resolved)
+            resolved_plan = plan
+            active_chain = _latest_successful_recommendation_chain(
+                history,
+                authority_confirmed_continuations=authority_confirmed_continuations,
+                authority_confirmed_resets=authority_confirmed_resets,
+            )
+            if (
+                plan.continuation
+                or has_person_catalog_continuation_shell(question)
+                or has_recommendation_deduplication_request(question)
+            ) and active_chain:
+                previous_person = None
+                known_different_switch = False
+                if (
+                    person_query_shape is not None
+                    and person_query_shape.transition == "switch"
+                    and len(person_query_shape.candidate_names) == 1
+                ):
+                    latest_shape = parse_person_query_shape(active_chain[-1].question)
+                    if latest_shape is not None and len(
+                        latest_shape.candidate_names
+                    ) == 1:
+                        current_exact_names = {
+                            normalize_query_text(name).casefold()
+                            for name in resolved.exact_names or (resolved.name,)
+                        }
+                        latest_names = {
+                            normalize_query_text(name).casefold()
+                            for name in latest_shape.candidate_names
+                        }
+                        known_different_switch = current_exact_names.isdisjoint(
+                            latest_names
+                        )
+                local_ambiguous_history = has_ambiguous_person_history
+                if not local_ambiguous_history and not known_different_switch:
+                    try:
+                        previous_person, _ = self._latest_history_person_resolution(
+                            history,
+                            authority_confirmed_continuations=(
+                                authority_confirmed_continuations
+                            ),
+                            authority_confirmed_resets=authority_confirmed_resets,
+                            resolved_history_people=resolved_history_people,
+                            ambiguous_history_exchanges=ambiguous_history_exchanges,
+                        )
+                    except AmbiguousPersonResolutionError:
+                        local_ambiguous_history = True
+                preserve = bool(
+                    not local_ambiguous_history
+                    and not known_different_switch
+                    and (
+                        previous_person is None
+                        or _same_release_person_identity(resolved, previous_person)
+                    )
+                )
+                rebuilt_plan = (
+                    _deep_recommendation_plan(
+                        question,
+                        history,
+                        _preserve_complete_current_person_continuation=preserve,
+                        _force_current_reset=not preserve,
+                        _authority_confirmed_continuations=authority_confirmed_continuations,
+                        _authority_confirmed_resets=authority_confirmed_resets,
+                    )
+                    if is_deep_plan
+                    else plan_recommendation(
+                        question,
+                        history,
+                        _preserve_complete_current_person_continuation=preserve,
+                        _force_current_reset=not preserve,
+                        _authority_confirmed_continuations=authority_confirmed_continuations,
+                        _authority_confirmed_resets=authority_confirmed_resets,
+                    )
+                )
+                if rebuilt_plan is None and not preserve:
+                    rebuilt_plan = replace(
+                        plan,
+                        requested_count=5,
+                        genres=(),
+                        tier=None,
+                        year_from=None,
+                        year_to=None,
+                        diversify_decades=False,
+                        continuation=False,
+                        excluded_movie_ids=(),
+                        context_text=question,
+                        genres_all=(),
+                        genres_any=(),
+                        title_terms_any=(),
+                        credit_group_id=None,
+                        credit_role=None,
+                        credit_exact_names=(),
+                        scope_label="metadata",
+                    )
+                if rebuilt_plan is not None:
+                    resolved_plan = rebuilt_plan
             return replace(
-                plan,
+                resolved_plan,
                 person_name=resolved.name,
                 person_role=resolved.role,
                 person_exact_names=resolved.exact_names or (resolved.name,),
@@ -674,47 +1085,53 @@ class QueryService:
                     person_query_shape.candidate_names[0]
                 )
             )
-            else _person_qualifier_label(question, plan)
+            else (
+                _person_qualifier_label(question, plan)
+                if allow_surface_person_qualifier
+                else None
+            )
         )
+        tentative_continuation_requires_resolution = bool(
+            not allow_surface_person_qualifier
+            and (
+                plan.continuation
+                or has_recommendation_deduplication_request(question)
+            )
+            and _latest_successful_recommendation_chain(
+                history,
+                authority_confirmed_continuations=(
+                    authority_confirmed_continuations
+                ),
+                authority_confirmed_resets=authority_confirmed_resets,
+            )
+        )
+        if qualifier is None and (
+            requires_current_person_resolution
+            or tentative_continuation_requires_resolution
+        ):
+            qualifier = "人物"
         if qualifier is not None:
             return plan, qualifier
+        if has_ambiguous_person_history and plan.continuation:
+            raise AmbiguousPersonResolutionError
         if not plan.continuation:
             return plan, None
-
-        chain = _latest_successful_recommendation_chain(history)
-        for index in range(len(chain) - 1, -1, -1):
-            exchange = chain[index]
-            history_question = exchange.question
-            prefix = chain[:index]
-            history_plan = _deep_recommendation_plan(
-                history_question, prefix
-            ) or plan_recommendation(history_question, prefix)
-            if history_plan is None:
-                continue
-            resolved = self.repository.resolve_recommendation_person(
-                self.release_id, history_question
-            )
-            if resolved is not None:
-                _validate_resolved_person(resolved)
-                return replace(
-                    plan,
-                    person_name=resolved.name,
-                    person_role=resolved.role,
-                    person_exact_names=resolved.exact_names or (resolved.name,),
-                ), None
-            history_shape = parse_person_query_shape(history_question)
-            history_qualifier = (
-                _person_role_label(history_shape.role)
-                if history_shape is not None
-                and len(history_shape.candidate_names) == 1
-                and not history_shape.exclusionary
-                and _plausible_person_name(
-                    history_shape.candidate_names[0], history_plan
-                )
-                else _person_qualifier_label(history_question, history_plan)
-            )
-            if history_qualifier is None:
-                continue
+        history_person, history_qualifier = self._latest_history_person_resolution(
+            history,
+            authority_confirmed_continuations=authority_confirmed_continuations,
+            authority_confirmed_resets=authority_confirmed_resets,
+            resolved_history_people=resolved_history_people,
+            ambiguous_history_exchanges=ambiguous_history_exchanges,
+        )
+        if history_person is not None:
+            return replace(
+                plan,
+                person_name=history_person.name,
+                person_role=history_person.role,
+                person_exact_names=history_person.exact_names
+                or (history_person.name,),
+            ), None
+        if history_qualifier is not None:
             return plan, history_qualifier
         return plan, None
 
@@ -764,11 +1181,62 @@ class QueryService:
                 citations=(),
                 movies=(),
             )
+        residual_person_shape = (
+            _residual_person_query_shape(explicit_resolution.residual_question)
+            if target_movie_ids
+            else None
+        )
+        residual_explicit_person_catalog = bool(
+            target_movie_ids
+            and has_explicit_person_catalog_intent(
+                explicit_resolution.residual_question
+            )
+        )
+        residual_tentative_person_catalog = bool(
+            target_movie_ids
+            and has_tentative_person_catalog_intent(
+                explicit_resolution.residual_question
+            )
+        )
+        residual_multiple_person_catalog = bool(
+            target_movie_ids
+            and has_multiple_person_catalog_intent(
+                explicit_resolution.residual_question
+            )
+        )
+        if target_movie_ids and (
+            residual_person_shape is not None
+            or residual_explicit_person_catalog
+            or residual_tentative_person_catalog
+            or residual_multiple_person_catalog
+        ):
+            return ChatAnswer(
+                answer_markdown=_MIXED_MOVIE_PERSON_SCOPE_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
         person_query_shape = (
             None
             if target_movie_ids
             else parse_person_query_shape(normalized)
         )
+        explicit_person_catalog_intent = bool(
+            not target_movie_ids
+            and has_explicit_person_catalog_intent(normalized)
+        )
+        tentative_person_catalog_intent = bool(
+            not target_movie_ids
+            and has_tentative_person_catalog_intent(normalized)
+        )
+        person_catalog_intent = bool(
+            explicit_person_catalog_intent or tentative_person_catalog_intent
+        )
+        if not target_movie_ids and has_multiple_person_catalog_intent(normalized):
+            return ChatAnswer(
+                answer_markdown=_PERSON_SELECTION_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
         if person_query_shape is not None and (
             len(person_query_shape.candidate_names) != 1
             or person_query_shape.exclusionary
@@ -781,6 +1249,154 @@ class QueryService:
         if person_query_shape is not None and person_query_shape.role_conflict:
             return ChatAnswer(
                 answer_markdown=_PERSON_ROLE_CONFLICT_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
+        negative_filter_question = (
+            explicit_resolution.residual_question if target_movie_ids else normalized
+        )
+        if has_unsupported_negative_recommendation_filter(negative_filter_question):
+            return ChatAnswer(
+                answer_markdown=_UNSUPPORTED_NEGATIVE_FILTER_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
+        if has_unmodeled_negative_recommendation_condition(
+            negative_filter_question
+        ):
+            return ChatAnswer(
+                answer_markdown=_UNMODELED_NEGATIVE_CONDITION_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
+        history_has_person_authority_candidate = any(
+            _history_exchange_requires_person_authority(exchange)
+            for exchange in bounded_history
+        )
+        current_constraints = _question_constraints(normalized)
+        current_positive_person_shape = bool(
+            person_query_shape is not None
+            and len(person_query_shape.candidate_names) == 1
+            and not person_query_shape.exclusionary
+            and not person_query_shape.role_conflict
+            and not _has_non_person_candidate_signal(
+                person_query_shape.candidate_names[0]
+            )
+        )
+        current_deduplication_request = has_recommendation_deduplication_request(
+            normalized
+        )
+        preliminary_history_authority_need = bool(
+            history_has_person_authority_candidate
+            and (
+                current_constraints.continuation
+                or current_deduplication_request
+            )
+        )
+        current_requires_person_authority = bool(
+            explicit_person_catalog_intent
+            or (
+                tentative_person_catalog_intent
+                and (
+                    current_constraints.continuation
+                    or current_deduplication_request
+                )
+            )
+            or (
+                current_positive_person_shape
+                and preliminary_history_authority_need
+            )
+        )
+        current_person_resolution_attempted = False
+        current_person_resolution: ResolvedPerson | None = None
+        if (
+            not target_movie_ids
+            and (
+                current_requires_person_authority
+                or preliminary_history_authority_need
+            )
+            and (
+                current_constraints.recommendation_intent
+                or current_constraints.continuation
+                or current_constraints.deep_analysis_intent
+                or person_catalog_intent
+            )
+        ):
+            try:
+                current_person_resolution = (
+                    self.repository.resolve_recommendation_person(
+                        self.release_id, normalized
+                    )
+                )
+            except AmbiguousPersonResolutionError:
+                return ChatAnswer(
+                    answer_markdown=_PERSON_SELECTION_CLARIFICATION,
+                    citations=(),
+                    movies=(),
+                )
+            if current_person_resolution is not None:
+                _validate_resolved_person(current_person_resolution)
+            current_person_resolution_attempted = True
+        if (
+            current_person_resolution_attempted
+            and current_person_resolution is None
+            and current_requires_person_authority
+        ):
+            qualifier = (
+                _person_role_label(person_query_shape.role)
+                if person_query_shape is not None
+                else "人物"
+            )
+            return ChatAnswer(
+                answer_markdown=(
+                    f"無法在目前 Release 精確解析指定的{qualifier}；"
+                    "為避免錯配，不會以向量搜尋替代。"
+                ),
+                citations=(),
+                movies=(),
+            )
+        current_hard_person_switch = normalize_query_text(normalized).lstrip().startswith(
+            ("換成", "换成", "換一", "换一")
+        )
+        current_person_catalog_continuation = (
+            has_person_catalog_continuation_shell(normalized)
+        )
+        current_resolved_person_reset = bool(
+            current_requires_person_authority
+            and current_person_resolution is not None
+            and not current_deduplication_request
+            and (
+                current_hard_person_switch
+                or not current_person_catalog_continuation
+            )
+        )
+        history_needs_person_authority = bool(
+            preliminary_history_authority_need
+            and not current_resolved_person_reset
+        )
+        recommendation_history = (
+            () if current_resolved_person_reset else bounded_history
+        )
+        (
+            authority_confirmed_continuations,
+            authority_confirmed_resets,
+            has_ambiguous_person_history,
+            resolved_history_people,
+            ambiguous_history_exchanges,
+        ) = (
+            self._history_recommendation_authority(bounded_history)
+            if history_needs_person_authority
+            else (frozenset(), frozenset(), False, {}, frozenset())
+        )
+        if deduplication_requires_successful_history(
+            negative_filter_question
+        ) and not _latest_successful_recommendation_chain(
+            bounded_history,
+            authority_confirmed_continuations=authority_confirmed_continuations,
+            authority_confirmed_resets=authority_confirmed_resets,
+        ):
+            return ChatAnswer(
+                answer_markdown=_MISSING_RECOMMENDATION_HISTORY_CLARIFICATION,
                 citations=(),
                 movies=(),
             )
@@ -801,17 +1417,40 @@ class QueryService:
         deep_recommendation_plan = (
             None
             if target_movie_ids or bounded_analysis_plan is not None
-            else _deep_recommendation_plan(normalized, bounded_history)
-        )
-        recommendation_plan = (
-            None
-            if (
-                target_movie_ids
-                or bounded_analysis_plan is not None
-                or deep_recommendation_plan is not None
+            else _deep_recommendation_plan(
+                normalized,
+                recommendation_history,
+                _authority_confirmed_continuations=authority_confirmed_continuations,
+                _authority_confirmed_resets=authority_confirmed_resets,
             )
-            else plan_recommendation(normalized, bounded_history)
         )
+        recommendation_plan = None
+        if not (
+            target_movie_ids
+            or bounded_analysis_plan is not None
+            or deep_recommendation_plan is not None
+        ):
+            if authority_confirmed_continuations or authority_confirmed_resets:
+                recommendation_plan = plan_recommendation(
+                    normalized,
+                    recommendation_history,
+                    _force_person_catalog_intent=person_catalog_intent,
+                    _authority_confirmed_continuations=(
+                        authority_confirmed_continuations
+                    ),
+                    _authority_confirmed_resets=authority_confirmed_resets,
+                )
+            elif person_catalog_intent:
+                recommendation_plan = plan_recommendation(
+                    normalized,
+                    recommendation_history,
+                    _force_person_catalog_intent=True,
+                )
+            else:
+                recommendation_plan = plan_recommendation(
+                    normalized,
+                    recommendation_history,
+                )
         active_recommendation_plan = (
             deep_recommendation_plan
             if deep_recommendation_plan is not None
@@ -828,13 +1467,35 @@ class QueryService:
                     citations=(),
                     movies=(),
                 )
-            current_person_shape = person_query_shape
+            current_person_shape = (
+                None
+                if tentative_person_catalog_intent
+                and not explicit_person_catalog_intent
+                and person_query_shape is None
+                else person_query_shape
+            )
             try:
                 resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
                     normalized,
-                    bounded_history,
+                    recommendation_history,
                     active_recommendation_plan,
                     current_person_shape,
+                    is_deep_plan=deep_recommendation_plan is not None,
+                    authority_confirmed_continuations=authority_confirmed_continuations,
+                    authority_confirmed_resets=authority_confirmed_resets,
+                    has_ambiguous_person_history=has_ambiguous_person_history,
+                    requires_current_person_resolution=(
+                        explicit_person_catalog_intent
+                    ),
+                    allow_surface_person_qualifier=(
+                        not tentative_person_catalog_intent
+                    ),
+                    current_person_resolution_attempted=(
+                        current_person_resolution_attempted
+                    ),
+                    current_person_resolution=current_person_resolution,
+                    resolved_history_people=resolved_history_people,
+                    ambiguous_history_exchanges=ambiguous_history_exchanges,
                 )
             except AmbiguousPersonResolutionError:
                 return ChatAnswer(
@@ -863,7 +1524,11 @@ class QueryService:
         successful_continuation = bool(
             active_recommendation_plan is not None
             and active_recommendation_plan.continuation
-            and _latest_successful_recommendation_chain(bounded_history)
+            and _latest_successful_recommendation_chain(
+                recommendation_history,
+                authority_confirmed_continuations=authority_confirmed_continuations,
+                authority_confirmed_resets=authority_confirmed_resets,
+            )
         )
         resolved_person_semantics = bool(
             active_recommendation_plan is not None
@@ -1259,6 +1924,43 @@ def _validated_question(question: str) -> str:
     return normalized
 
 
+def _residual_person_query_shape(residual_question: str) -> PersonQueryShape | None:
+    """Parse only the non-title clause left after exact movie ownership."""
+    normalized = normalize_query_text(residual_question)
+    for left, right in TITLE_DELIMITERS:
+        normalized = re.sub(
+            rf"{re.escape(left)}\s*{re.escape(right)}",
+            " ",
+            normalized,
+        )
+    normalized = normalized.strip(" \t\r\n。！？!?，,、:：;；.")
+    normalized = re.sub(
+        r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+        r"(?:比較|对比|推薦|推介|建議|想看|想找)\s*",
+        "",
+        normalized,
+    )
+    normalized = re.sub(
+        r"^(?:和|與|与|及|跟|或|、|，|,|vs\.?)\s*",
+        "",
+        normalized,
+        flags=re.IGNORECASE,
+    ).strip(" \t\r\n。！？!?，,、:：;；.")
+    if not normalized:
+        return None
+    shape = parse_person_query_shape(normalized)
+    if shape is None:
+        return None
+    if (shape.role is not None or shape.role_conflict) and all(
+        not _has_non_person_candidate_signal(name)
+        for name in shape.candidate_names
+    ):
+        return shape
+    if all(_plausible_person_candidate(name) for name in shape.candidate_names):
+        return shape
+    return None
+
+
 def _validate_resolved_person(person: ResolvedPerson) -> None:
     if (
         not isinstance(person, ResolvedPerson)
@@ -1276,6 +1978,49 @@ def _validate_resolved_person(person: ResolvedPerson) -> None:
         raise GroundingError("resolved recommendation person is invalid")
 
 
+def _same_release_person_identity(
+    current: ResolvedPerson, previous: ResolvedPerson
+) -> bool:
+    """Compare only repository-authoritative names within the active Release."""
+    current_names = frozenset(current.exact_names or (current.name,))
+    previous_names = frozenset(previous.exact_names or (previous.name,))
+    return not current_names.isdisjoint(previous_names)
+
+
+def _history_exchange_requires_person_authority(
+    exchange: ConversationExchange,
+) -> bool:
+    if not exchange.movie_ids:
+        return False
+    if (
+        _is_bounded_movie_detail_history_question(exchange.question)
+        and not has_tentative_person_catalog_intent(exchange.question)
+    ):
+        return False
+    constraints = _question_constraints(exchange.question)
+    shape = constraints.person_query_shape
+    has_special_person_transition = bool(
+        shape is not None
+        and len(shape.candidate_names) == 1
+        and not shape.exclusionary
+        and not shape.role_conflict
+        and not _has_non_person_candidate_signal(shape.candidate_names[0])
+        and (
+            shape.transition == "switch"
+            or _is_bare_person_history_shape(exchange.question, shape)
+        )
+    )
+    return bool(
+        has_recommendation_deduplication_request(exchange.question)
+        or has_tentative_person_catalog_intent(exchange.question)
+        or has_special_person_transition
+        or (
+            constraints.continuation
+            and constraints.person_query_shape is None
+        )
+    )
+
+
 def _person_qualifier_label(
     question: str, plan: RecommendationPlan
 ) -> str | None:
@@ -1287,6 +2032,13 @@ def _person_qualifier_label(
         candidate = match.group("name").strip()
         if _plausible_person_name(candidate, plan):
             return _person_role_label(role)
+    for pattern in _ENGLISH_PERSON_RECOMMENDATION_PATTERNS:
+        match = pattern.search(question)
+        if match is None:
+            continue
+        candidate = match.group("name").strip()
+        if candidate.casefold() not in _ENGLISH_NON_PERSON_QUALIFIERS:
+            return "人物"
     return None
 
 
@@ -1812,22 +2564,44 @@ def _metadata_tokens(value: str) -> set[str]:
 
 
 def _deep_recommendation_plan(
-    question: str, history: Sequence[ConversationExchange]
+    question: str,
+    history: Sequence[ConversationExchange],
+    *,
+    _preserve_complete_current_person_continuation: bool = False,
+    _force_current_reset: bool = False,
+    _authority_confirmed_continuations: frozenset[ConversationExchange] = frozenset(),
+    _authority_confirmed_resets: frozenset[ConversationExchange] = frozenset(),
 ) -> RecommendationPlan | None:
     constraints = _question_constraints(question)
     if not constraints.deep_analysis_intent:
         return None
-    semantic_constraints = _semantic_question_constraints(constraints)
+    semantic_constraints = (
+        replace(constraints, continuation=False)
+        if _force_current_reset
+        else constraints
+        if _preserve_complete_current_person_continuation
+        else _semantic_question_constraints(constraints)
+    )
     bounded_history = tuple(history)[-4:]
     active_chain = (
-        _latest_successful_recommendation_chain(bounded_history)
+        _latest_successful_recommendation_chain(
+            bounded_history,
+            authority_confirmed_continuations=_authority_confirmed_continuations,
+            authority_confirmed_resets=_authority_confirmed_resets,
+        )
         if semantic_constraints.continuation
         else ()
     )
-    exclusion_context_chain = _recommendation_exclusion_context_chain(active_chain)
+    exclusion_context_chain = _recommendation_exclusion_context_chain(
+        active_chain,
+        authority_confirmed_continuations=_authority_confirmed_continuations,
+    )
     previous = (
         _effective_recommendation_constraints(
-            active_chain, include_deep_analysis=True
+            active_chain,
+            include_deep_analysis=True,
+            authority_confirmed_continuations=_authority_confirmed_continuations,
+            authority_confirmed_resets=_authority_confirmed_resets,
         )
         if semantic_constraints.continuation
         else None
@@ -1842,6 +2616,8 @@ def _deep_recommendation_plan(
     )
     excluded_movie_ids: tuple[str, ...] = ()
     if semantic_constraints.continuation and not (
+        not _preserve_complete_current_person_continuation
+        and
         constraints.person_query_shape is not None
         and constraints.person_query_shape.transition == "switch"
     ):

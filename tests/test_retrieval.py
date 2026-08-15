@@ -354,6 +354,8 @@ def test_standalone_four_digit_year_is_an_exact_filter(question: str) -> None:
         ("那周星馳呢", ("周星馳",), None, "switch"),
     ],
 )
+
+
 def test_person_query_shape_is_name_agnostic_and_script_normalized(
     question: str,
     names: tuple[str, ...],
@@ -368,6 +370,279 @@ def test_person_query_shape_is_name_agnostic_and_script_normalized(
     assert shape.role == role
     assert shape.transition == transition
     assert shape.exclusionary is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦三部不帶恐怖元素的電影",
+        "推薦三部，遠離恐怖片",
+        "我討厭恐怖片，推薦三部",
+        "我唔鍾意恐怖片，推薦三部",
+        "recommend 3 movies, never horror",
+        "recommend 3 movies, steer clear of horror",
+        "recommend 3 movies, stay away from horror",
+        "我不太喜歡恐怖片，推薦三部",
+        "我唔睇恐怖片，推薦三部",
+        "recommend 3 movies, I detest horror",
+        "recommend 3 comedies sans horror",
+        "recommend 3 movies apart from horror",
+        "recommend 3 movies barring horror",
+        "recommend 3 movies with the exception of horror",
+        "推薦3部喜劇，唔使恐怖片",
+        "推薦3部喜劇，唔駛恐怖片",
+        "推薦3部喜劇，毋須恐怖片",
+        "推薦3部喜劇，不必恐怖片",
+        "推薦3部喜劇，不用介紹恐怖片",
+    ),
+)
+def test_additional_negative_surfaces_cannot_become_positive_genres(
+    question: str,
+) -> None:
+    assert retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "不要廢話，推薦三部喜劇",
+        "不用介紹劇情，推薦三部喜劇",
+        "無需說明原因，推薦三部喜劇",
+        "不用說明，推薦三部喜劇",
+        "無須解釋，推薦三部喜劇",
+        "別說太多，推薦三部喜劇",
+        "recommend 3 comedies, no details",
+        "recommend 3 comedies, no extra details",
+        "recommend 3 comedies, skip the explanation",
+        "recommend 3 comedies, skip the intro",
+        "recommend 3 comedies, no long explanation",
+        "recommend 3 comedies, don't give details",
+        "recommend 3 comedies, don't give me an essay",
+        "recommend 3 comedies, without the long explanation",
+        "不要太多解釋，推薦三部喜劇",
+        "不用太詳細，推薦三部喜劇",
+        "無須多講，推薦三部喜劇",
+        "推薦3部喜劇電影，不用介紹",
+        "推薦3部喜劇電影，不用理由",
+        "推薦3部喜劇電影，無需介紹",
+        "推薦3部喜劇電影，唔使介紹",
+    ),
+)
+def test_additional_output_directives_are_not_negative_filters(question: str) -> None:
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is not None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "recommend 3 movies, no preference",
+        "recommend 3 movies, no specific genre",
+        "推薦3部電影，沒有特別偏好",
+        "推薦3部電影，不限定類型",
+    ),
+)
+def test_neutral_preference_language_is_not_a_negative_filter(question: str) -> None:
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is not None
+
+
+def test_output_directive_cannot_become_a_positive_genre_filter() -> None:
+    plan = plan_recommendation("推薦3部喜劇電影，不用介紹劇情", ())
+
+    assert plan is not None
+    assert plan.genres == ("喜劇",)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "show me Stephen Chow movies",
+        "Stephen Chow movies",
+        "周星馳電影",
+    ),
+)
+def test_additional_person_catalog_grammar_is_owned_before_vector_search(
+    question: str,
+) -> None:
+    assert retrieval.has_tentative_person_catalog_intent(question)
+    assert not retrieval.has_explicit_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "more yamada taro movies",
+        "other yamada taro movies",
+        "show me more yamada taro movies",
+    ),
+)
+def test_lowercase_named_catalog_after_continuation_shell_is_tentative(
+    question: str,
+) -> None:
+    assert retrieval.has_person_catalog_continuation_shell(question)
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+def test_feature_verb_is_tentative_until_release_confirmation() -> None:
+    question = "which films feature Stephen Chow"
+
+    assert not retrieval.has_explicit_person_catalog_intent(question)
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "avoid movies starring Stephen Chow",
+        "stay away from movies starring Stephen Chow",
+        "ban movies starring Stephen Chow",
+    ),
+)
+def test_negative_person_catalog_surface_is_fail_closed(question: str) -> None:
+    assert retrieval.has_explicit_person_catalog_intent(question)
+    assert retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "avoid Stephen Chow movies",
+        "no Stephen Chow movies",
+        "I don't want Stephen Chow movies",
+        "stay away from Stephen Chow movies",
+        "steer away from Stephen Chow movies",
+        "keep away from Stephen Chow movies",
+        "I hate Stephen Chow movies",
+        "I dislike Stephen Chow movies",
+        "不要周星馳電影",
+        "我唔鍾意周星馳電影",
+    ),
+)
+def test_negative_tentative_person_catalog_surface_is_fail_closed(
+    question: str,
+) -> None:
+    assert retrieval.has_tentative_person_catalog_intent(question)
+    assert retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦非周星馳作品",
+        "推薦3部非周星馳電影",
+        "想看非成龍電影",
+    ),
+)
+def test_prefixed_negative_person_catalog_is_fail_closed(question: str) -> None:
+    assert retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "Hong Kong movies",
+        "Martial arts movies",
+        "Family friendly movies",
+        "Award winning movies",
+        "New Wave movies",
+        "crime thriller movies",
+        "新浪潮電影",
+        "高分冷門電影",
+        "好看的電影",
+        "值得看的電影",
+        "最近的電影",
+    ),
+)
+def test_bare_movie_descriptions_are_not_explicit_person_intent(question: str) -> None:
+    assert not retrieval.has_explicit_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "這部電影",
+        "这部电影",
+        "該部電影",
+        "该部影片",
+        "說說這部電影",
+        "介紹一下这部电影",
+    ),
+)
+def test_deictic_movie_surfaces_are_never_person_catalogs(question: str) -> None:
+    assert retrieval.parse_person_query_shape(question) is None
+    assert not retrieval.has_explicit_person_catalog_intent(question)
+    assert not retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies with martial arts",
+        "films featuring martial arts",
+        "movies with award winning performances",
+        "movies with Hong Kong settings",
+    ),
+)
+def test_ambiguous_relationship_descriptions_require_release_confirmation(
+    question: str,
+) -> None:
+    assert not retrieval.has_explicit_person_catalog_intent(question)
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "新浪潮電影",
+        "高分冷門電影",
+        "好看的電影",
+        "值得看的電影",
+        "最近的電影",
+    ),
+)
+def test_cjk_movie_descriptions_are_tentative_catalog_not_person_shapes(
+    question: str,
+) -> None:
+    assert retrieval.parse_person_query_shape(question) is None
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize("question", ("中井貴一電影", "千葉真一電影"))
+def test_release_names_ending_in_numeric_glyph_remain_tentative_catalogs(
+    question: str,
+) -> None:
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    ("不要重複之前的", "別給剛才那些", "不要再來同樣的"),
+)
+def test_history_referenced_dedup_phrases_continue_only_successful_cards(
+    question: str,
+) -> None:
+    history = (
+        ConversationExchange(
+            "推薦3部喜劇電影",
+            "上一輪。",
+            ("old-a", "old-b", "old-c"),
+        ),
+    )
+
+    assert retrieval.has_recommendation_deduplication_request(question)
+    assert plan_recommendation(question, ()) is None
+    plan = plan_recommendation(question, history)
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("old-a", "old-b", "old-c")
 
 
 @pytest.mark.parametrize(
@@ -445,6 +720,615 @@ def test_polite_negative_person_grammar_is_exclusionary(question: str) -> None:
     assert shape.candidate_names == ("周星馳",)
     assert shape.exclusionary is True
     assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "再推薦三部，不要重複。",
+        "再推荐3部，不要重复。",
+        "再推薦三部，不要重覆。",
+        "再推薦三部，不要同一部。",
+        "再推薦三部，不要一樣的電影。",
+        "再推薦三部，不要同一部片。",
+        "不要重複。",
+        "請不要重複。",
+        "不要重複推薦。",
+        "不要同一部電影。",
+        "請不要再推薦同一部電影。",
+        "recommend 3 movies without duplicates",
+        "recommend 3 more movies without repeats",
+        "no repeats",
+        "再給我三部，別重複",
+        "再給三部，別重複",
+        "給我三部，別重複",
+        "麻煩再給我三部，不要重複",
+        "再推介三部，別重複",
+        "再建議三部，不要同一部",
+        "再推薦三部新的，不要和前面一樣",
+        "再推薦三部，唔好重複",
+        "再推薦三部，勿重複",
+        "recommend 3 more, none of the same",
+        "recommend 3 new movies, not the same ones as before",
+        "recommend 3 more, don't repeat",
+    ),
+)
+def test_deduplication_follow_up_is_not_compiled_as_an_excluded_person(
+    question: str,
+) -> None:
+    """Breaks if a supported no-repeat modifier becomes a fake person name."""
+    history = (
+        ConversationExchange(
+            "請推薦三部喜劇電影。", "上一輪回答不可以成為證據。", ("a", "b", "c")
+        ),
+    )
+
+    assert retrieval.parse_person_query_shape(question) is None
+    plan = plan_recommendation(question, history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+
+
+def test_deduplication_modifier_preserves_a_positive_person_selection() -> None:
+    """Breaks if no-repeat wording turns one valid person into an exclusion."""
+    question = "推薦周星馳的喜劇電影，不要重複。"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.exclusionary is False
+    plan = plan_recommendation(question, ())
+    assert plan is not None
+    assert plan.genres == ("喜劇",)
+
+
+def test_counted_person_recommendation_keeps_the_person_shape() -> None:
+    """Breaks if a leading requested count hides an explicit Release person."""
+    shape = retrieval.parse_person_query_shape("推薦1部周星馳主演的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role == "actor"
+    assert shape.transition == "new"
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "周星馳出演過哪些影片？",
+        "推薦周星馳出演的電影",
+        "推薦周星馳參演過的作品",
+        "我想看周星馳演過的電影",
+    ),
+)
+def test_actor_relationship_aliases_compile_to_actor_scope(question: str) -> None:
+    """Breaks if a natural actor query falls back to unscoped vector search."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role == "actor"
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is not None
+
+
+@pytest.mark.parametrize("name", ("中井貴一", "千葉真一"))
+def test_release_names_containing_grammar_tokens_keep_actor_scope(name: str) -> None:
+    """Breaks if an internal grammar glyph splits a real Release actor name."""
+    question = f"{name}出演過哪些影片？"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == (name,)
+    assert shape.role == "actor"
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is not None
+
+
+@pytest.mark.parametrize(
+    ("role_surface", "expected_role"),
+    (("主演", "actor"), ("導演", "director")),
+)
+def test_release_name_ending_in_possessive_glyph_keeps_explicit_role(
+    role_surface: str, expected_role: str
+) -> None:
+    """Breaks if the final glyph of a real Release name is consumed as grammar."""
+    question = f"推薦劉的之{role_surface}的電影"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("劉的之",)
+    assert shape.role == expected_role
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is not None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦周星馳既主演又導演的電影",
+        "推薦周星馳既是主演又是導演的電影",
+    ),
+)
+def test_both_role_surface_forms_compile_as_conflicts(question: str) -> None:
+    """Breaks if a conjunctive actor/director request broadens to either role."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role is None
+    assert shape.role_conflict is True
+    assert plan_recommendation(question, ()) is None
+
+
+def test_deduplication_follow_up_requires_successful_history() -> None:
+    """Breaks if a no-repeat continuation invents prior results to exclude."""
+    zero_card_history = (
+        ConversationExchange("推薦三部喜劇電影", "沒有結果。", ()),
+    )
+
+    assert plan_recommendation("不要重複。", ()) is None
+    assert plan_recommendation("再推薦三部，不要重複。", ()) is None
+    assert plan_recommendation(
+        "再推薦三部，不要重複。", zero_card_history
+    ) is None
+    assert plan_recommendation("recommend 3 more movies without repeats", ()) is None
+    assert plan_recommendation(
+        "recommend 3 more movies without repeats", zero_card_history
+    ) is None
+    assert plan_recommendation("給我三部，別重複", ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "recommend 3 more, none from before",
+        "recommend 3 movies different from previous picks",
+    ),
+)
+def test_history_referenced_english_dedup_requires_and_replays_history(
+    question: str,
+) -> None:
+    """Breaks if natural history references repeat cards or invent history."""
+    history = (
+        ConversationExchange(
+            "recommend 3 comedy movies", "Previous answer.", ("a", "b", "c")
+        ),
+    )
+
+    assert plan_recommendation(question, ()) is None
+    plan = plan_recommendation(question, history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert plan.continuation is True
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+
+
+def test_successful_first_turn_dedup_can_start_replayable_history() -> None:
+    """Breaks if a successful fresh no-repeat request disappears on the next turn."""
+    history = (
+        ConversationExchange(
+            "推薦3部喜劇電影，不要重複", "第一輪。", ("a", "b", "c")
+        ),
+    )
+
+    plan = plan_recommendation("再推薦3部，不要重複", history)
+
+    assert plan is not None
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+    assert plan.context_text == (
+        "推薦3部喜劇電影，不要重複\n再推薦3部，不要重複"
+    )
+
+
+@pytest.mark.parametrize(
+    "detail_question",
+    (
+        "醉拳的導演是誰？",
+        "醉拳哪年上映？",
+        "醉拳是哪種類型的電影？",
+        "醉拳是哪一年的電影？",
+        "你剛才推薦的醉拳是哪一年上映的？",
+    ),
+)
+def test_movie_detail_turn_cannot_reset_the_successful_recommendation_chain(
+    detail_question: str,
+) -> None:
+    """Breaks if a cited detail answer becomes recommendation-history authority."""
+    history = (
+        ConversationExchange(
+            "推薦三部喜劇電影", "推薦結果。", ("a", "b", "c")
+        ),
+        ConversationExchange(
+            detail_question, "單片資料。", ("1978_ZQ_001",)
+        ),
+    )
+
+    plan = plan_recommendation("再推薦三部，不要重複", history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+    assert "醉拳" not in plan.context_text
+
+
+def test_explicit_one_movie_recommendation_can_start_a_new_history_chain() -> None:
+    """Breaks if the single-card detail guard also drops a real recommendation."""
+    history = (
+        ConversationExchange("推薦三部喜劇電影", "第一輪。", ("a", "b", "c")),
+        ConversationExchange("推薦1部動作電影", "第二輪。", ("action-one",)),
+    )
+
+    plan = plan_recommendation("再推薦1部，不要重複", history)
+
+    assert plan is not None
+    assert plan.requested_count == 1
+    assert plan.genres == ("動作",)
+    assert plan.excluded_movie_ids == ("action-one",)
+    assert plan.context_text == "推薦1部動作電影\n再推薦1部，不要重複"
+
+
+def test_one_movie_discovery_can_start_a_new_history_chain() -> None:
+    """Breaks if discovery wording with one returned card is discarded as detail."""
+    history = (
+        ConversationExchange("想看一部喜劇電影", "第一輪。", ("comedy-one",)),
+    )
+
+    plan = plan_recommendation("再推薦1部，不要重複", history)
+
+    assert plan is not None
+    assert plan.requested_count == 1
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("comedy-one",)
+
+
+def test_release_year_wording_does_not_turn_a_real_recommendation_into_detail() -> None:
+    """Breaks if ``上映`` alone discards a successful recommendation turn."""
+    previous = "推薦3部1990年上映的喜劇電影"
+    history = (
+        ConversationExchange(previous, "第一輪。", ("a", "b", "c")),
+    )
+
+    plan = plan_recommendation("再推薦3部，不要重複", history)
+
+    assert plan is not None
+    assert plan.requested_count == 3
+    assert plan.genres == ("喜劇",)
+    assert (plan.year_from, plan.year_to) == (1990, 1990)
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+    assert plan.context_text == f"{previous}\n再推薦3部，不要重複"
+
+
+def test_deduplication_classifier_is_anchored_before_person_grammar() -> None:
+    """Breaks if a real longer name beginning with deduplication text is swallowed."""
+    shape = retrieval.parse_person_query_shape("不要重複英雄的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == ("重複英雄",)
+    assert shape.exclusionary is True
+
+
+def test_trailing_negative_person_remains_fail_closed_after_deduplication_fix() -> None:
+    """Breaks if the supported no-repeat clause disables real person exclusions."""
+    shape = retrieval.parse_person_query_shape("推薦三部喜劇，不要周星馳")
+
+    assert shape is not None
+    assert "周星馳" in shape.candidate_names
+    assert shape.exclusionary is True
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "再推薦三部，別周星馳",
+        "再推薦三部，不想看周星馳",
+    ),
+)
+def test_trailing_negative_person_shorthand_remains_fail_closed(question: str) -> None:
+    """Breaks if natural negative-person shorthand falls into positive retrieval."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.exclusionary is True
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "再推薦三部，不要犯罪片。",
+        "再推薦三部，不要恐怖片。",
+        "再推薦三部，不要S級。",
+        "再推薦三部，不要1980年代。",
+        "recommend 3 movies, no horror",
+        "recommend 3 movies without crime",
+        "recommend 3 movies, not from the 1980s",
+        "請不要推薦喜劇電影",
+        "再推薦三部不要1980年代",
+        "再推薦三部，別喜劇",
+        "請不要推薦B級電影",
+        "do not recommend horror movies",
+        "recommend 3 movies without any horror",
+        "推薦3部不要恐怖片",
+        "推薦3部電影但不要S級",
+        "推薦3部，別看恐怖片",
+        "推薦3部，非恐怖片",
+        "recommend 3 movies, don't recommend horror",
+        "recommend 3 movies, no Hong Kong horror",
+        "推薦三部，不推薦恐怖片",
+        "推薦喜劇，但不含恐怖片",
+        "推薦不是S級的電影",
+        "推薦3部，唔好恐怖片",
+        "recommend 3 movies, no more horror movies",
+        "recommend 3 movies excluding all B-tier films",
+        "推薦非恐怖片",
+        "推薦非S級電影",
+        "推薦3部，不想要恐怖片",
+        "推薦3部，不包括S級電影",
+        "推薦3部，避免1980年代電影",
+        "推薦3部電影，恐怖片除外",
+        "推薦3部電影，S級電影不要",
+        "推薦3部電影，1980年代電影除外",
+        "recommend 3 movies, avoid horror",
+        "recommend 3 movies, anything but horror",
+        "recommend 3 movies, except horror",
+        "recommend 3 movies, other than horror",
+        "recommend 3 movies, skip horror",
+        "我不看恐怖片，推薦三部",
+        "我不喜歡恐怖片，推薦三部",
+        "推薦三部恐怖以外的電影",
+        "除恐怖片外推薦三部",
+        "推薦三部，唔要恐怖片",
+        "推薦三部電影，不考慮恐怖片",
+        "recommend 3 non-horror movies",
+        "recommend 3 movies that aren't horror",
+        "recommend 3 horror-free movies",
+        "I dislike horror; recommend 3 movies",
+        "I hate horror; recommend 3 movies",
+    ),
+)
+def test_unsupported_negative_filters_never_compile_as_positive_constraints(
+    question: str,
+) -> None:
+    """Breaks if an unsupported exclusion silently reverses into a positive filter."""
+    history = (
+        ConversationExchange("推薦三部喜劇電影", "上一輪。", ("a", "b", "c")),
+    )
+
+    assert retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert plan_recommendation(question, history) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "唔想睇周星馳的電影",
+        "唔想睇恐怖片，推薦三部",
+        "推薦三部冇恐怖元素的電影",
+        "推薦三部沒有犯罪元素的電影",
+        "recommend 3 movies that shouldn't include horror",
+        "recommend 3 movies that cannot contain crime",
+        "recommend 3 movies free of horror",
+        "recommend 3 movies, leave horror out",
+        "recommend 3 movies that shouldn't include Stephen Chow",
+        "recommend 3 movies that cannot include Stephen Chow",
+        "recommend 3 movies free of Stephen Chow",
+        "recommend 3 movies, leave Stephen Chow out",
+    ),
+)
+def test_additional_negative_person_and_genre_surfaces_fail_closed(
+    question: str,
+) -> None:
+    """Breaks if common Cantonese or English exclusions broaden retrieval."""
+    shape = retrieval.parse_person_query_shape(question)
+    detected_negative = (
+        retrieval.has_unsupported_negative_recommendation_filter(question)
+        or retrieval.has_unmodeled_negative_recommendation_condition(question)
+        or (shape is not None and shape.exclusionary)
+    )
+
+    assert detected_negative
+    assert plan_recommendation(question, ()) is None
+
+
+def test_negative_answer_instruction_is_not_a_negative_movie_filter() -> None:
+    """Breaks if an answer-level instruction is mistaken for a genre exclusion."""
+    question = "不要回答香港動作喜劇有什麼代表特色？"
+
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "醉拳好看嗎？不是喜劇嗎？",
+        "比較醉拳和最佳拍檔，不是都是喜劇嗎？",
+        "推薦3部喜劇電影，不要劇透",
+        "推薦3部喜劇電影，不要解釋，只列片名",
+        "推薦3部喜劇，別講結局",
+        "recommend 3 comedies, don't explain",
+        "recommend 3 comedies, no explanations",
+        "recommend 3 comedies, no plot spoilers",
+        "recommend 3 comedies, don't spoil them",
+        "為什麼影評人不推薦《醉拳》？",
+        "推薦算法為什麼不包括《醉拳》的票房？",
+    ),
+)
+def test_fact_negation_and_answer_instructions_are_not_negative_filters(
+    question: str,
+) -> None:
+    """Breaks if factual negation or output style is treated as retrieval exclusion."""
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦3部喜劇電影，不用多說",
+        "推薦3部喜劇電影，別長篇大論",
+        "recommend 3 comedies, no commentary",
+        "recommend 3 comedies, do not elaborate",
+    ),
+)
+def test_additional_output_instructions_do_not_become_movie_filters(
+    question: str,
+) -> None:
+    """Breaks if answer-length instructions are interpreted as exclusions."""
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is not None
+
+
+def test_explanatory_clause_cannot_hide_a_later_negative_recommendation() -> None:
+    """Breaks if one ``why`` clause disables polarity checks for the whole query."""
+    question = "為什麼影評人不推薦《醉拳》？另外推薦3部不要恐怖片"
+
+    assert retrieval.has_unsupported_negative_recommendation_filter(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "點解影評人唔推薦《醉拳》？另外推薦3部唔想睇恐怖片",
+        "Why isn't Drunken Master a comedy? Recommend 3 movies without horror",
+    ),
+)
+def test_explanatory_clause_in_any_supported_language_cannot_hide_exclusion(
+    question: str,
+) -> None:
+    """Breaks if a leading why-clause disables a later real negative filter."""
+    assert (
+        retrieval.has_unsupported_negative_recommendation_filter(question)
+        or retrieval.has_unmodeled_negative_recommendation_condition(question)
+    )
+    assert plan_recommendation(question, ()) is None
+
+
+def test_boundary_negative_marker_does_not_capture_an_unrelated_title_word() -> None:
+    """Breaks if the bounded ``非`` marker treats a title token as a filter."""
+    assert not retrieval.has_unsupported_negative_recommendation_filter(
+        "非凡任務好看嗎？"
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "don't recommend Stephen Chow movies",
+        "recommend movies without Stephen Chow",
+    ),
+)
+def test_unmodeled_english_negative_person_condition_fails_closed(
+    question: str,
+) -> None:
+    """Breaks if an English person exclusion silently becomes positive retrieval."""
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦三部電影，但周星馳的不要",
+        "recommend 3 movies, anything but Stephen Chow",
+        "recommend 3 movies, except Stephen Chow",
+        "recommend 3 films other than Jackie Chan",
+        "我不喜歡周星馳，推薦三部電影",
+        "推薦三部電影，不考慮周星馳",
+        "recommend movies Stephen Chow isn't in",
+        "I dislike Stephen Chow; recommend 3 movies",
+    ),
+)
+def test_unmodeled_negative_person_surfaces_never_compile_positive_plans(
+    question: str,
+) -> None:
+    """Breaks if a person exclusion is ignored or converted to a positive person."""
+    assert retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is None
+
+
+def test_negative_looking_release_credit_is_owned_by_positive_person_shape() -> None:
+    """Breaks if a real Release credit is stolen by generic negation grammar."""
+    question = "推薦不是女人的電影"
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("不是女人",)
+    assert shape.exclusionary is False
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+    assert plan_recommendation(question, ()) is not None
+
+
+def test_bare_negative_looking_release_credit_waits_for_release_authority() -> None:
+    question = "不是女人電影"
+
+    assert retrieval.has_tentative_person_catalog_intent(question)
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies starring Stephen Chow and Jackie Chan",
+        "movies directed by John Woo and Wong Kar Wai",
+    ),
+)
+def test_coordinated_english_person_catalog_is_owned_before_vector(
+    question: str,
+) -> None:
+    assert retrieval.has_multiple_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies starring Stephen Chow from the 1990s",
+        "films directed by Wong Kar Wai in the 1990s",
+        "movies with Stephen Chow from the 1990s",
+        "films featuring Stephen Chow in the 1990s",
+        "movies starring 周星馳",
+        "films directed by 王家衛",
+        "movies with 周星馳",
+        "films featuring 成龍",
+        "show me movies starring 中井貴一",
+    ),
+)
+def test_person_catalog_keeps_bounded_suffixes_and_mixed_script_names(
+    question: str,
+) -> None:
+    assert (
+        retrieval.has_explicit_person_catalog_intent(question)
+        or retrieval.has_tentative_person_catalog_intent(question)
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "還有周星馳電影嗎",
+        "再來些周星馳電影",
+        "其他周星馳電影",
+        "周星馳還有什麼電影",
+    ),
+)
+def test_cjk_person_catalog_survives_bounded_continuation_shells(
+    question: str,
+) -> None:
+    assert retrieval.has_tentative_person_catalog_intent(question)
 
 
 @pytest.mark.parametrize(
@@ -776,6 +1660,53 @@ def test_true_person_continuation_inherits_person_filter_state_and_exclusions() 
     assert plan.context_text == f"{previous}\n還有別的嗎？"
 
 
+@pytest.mark.parametrize(
+    "question",
+    (
+        "recommend 3 movies about brothers",
+        "recommend 3 movies about brotherhood",
+        "recommend 3 movies about motherhood",
+        "recommend 3 movies about a mother",
+    ),
+)
+def test_english_continuation_terms_require_token_boundaries(question: str) -> None:
+    history = (
+        ConversationExchange(
+            "推薦3部喜劇電影",
+            "第一輪。",
+            ("old-a", "old-b", "old-c"),
+        ),
+    )
+
+    plan = plan_recommendation(question, history)
+
+    assert plan is not None
+    assert plan.continuation is False
+    assert plan.genres == ()
+    assert plan.excluded_movie_ids == ()
+    assert plan.context_text == question
+
+
+def test_english_other_word_remains_a_real_continuation() -> None:
+    previous = "推薦3部喜劇電影"
+    history = (
+        ConversationExchange(previous, "第一輪。", ("old-a", "old-b", "old-c")),
+    )
+
+    plan = plan_recommendation("other movies", history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("old-a", "old-b", "old-c")
+
+
+def test_motherhood_dedup_wording_does_not_require_prior_history() -> None:
+    question = "recommend 3 motherhood movies without repeats"
+
+    assert retrieval.deduplication_requires_successful_history(question) is False
+
+
 def test_complete_current_person_reset_survives_history_replay() -> None:
     """Breaks if replay resurrects filters from before a complete person reset."""
     history = (
@@ -815,6 +1746,60 @@ def test_failed_turn_cannot_donate_filters_or_context_to_older_successful_chain(
     assert plan.scope_label == "metadata"
     assert plan.excluded_movie_ids == ("old-wong",)
     assert plan.context_text == f"{old_success}\n還有別的嗎？"
+
+
+@pytest.mark.parametrize(
+    ("fresh_catalog_question", "expected_genres"),
+    (
+        ("好看的電影", ()),
+        ("新浪潮電影", ()),
+        ("最近的電影", ()),
+        ("高分冷門電影", ()),
+        ("動作電影", ("動作",)),
+        ("功夫電影", ("功夫",)),
+        ("家庭電影", ("家庭",)),
+        ("香港電影", ()),
+        ("經典電影", ()),
+        ("action movies", ("動作",)),
+        ("Hong Kong movies", ()),
+        ("martial arts movies", ()),
+        ("family friendly movies", ("家庭",)),
+        ("award winning movies", ()),
+        ("new wave movies", ()),
+        ("crime thriller movies", ("犯罪", "驚悚")),
+    ),
+)
+@pytest.mark.parametrize(
+    "generic_movie_ids",
+    (("generic-a",), ("generic-a", "generic-b", "generic-c")),
+)
+def test_successful_fresh_catalog_turn_resets_older_person_history(
+    fresh_catalog_question: str,
+    expected_genres: tuple[str, ...],
+    generic_movie_ids: tuple[str, ...],
+) -> None:
+    current = "再推薦3部，不要重複"
+    history = (
+        ConversationExchange(
+            "推薦3部王家衛導演的愛情電影",
+            "第一輪。",
+            ("wong-a", "wong-b", "wong-c"),
+        ),
+        ConversationExchange(
+            fresh_catalog_question,
+            "第二輪。",
+            generic_movie_ids,
+        ),
+    )
+
+    plan = plan_recommendation(current, history)
+
+    assert plan is not None
+    assert plan.genres == expected_genres
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.excluded_movie_ids == generic_movie_ids
+    assert plan.context_text == f"{fresh_catalog_question}\n{current}"
 
 
 def test_successful_reset_starts_a_new_exclusion_and_context_chain() -> None:
@@ -1154,3 +2139,132 @@ def test_resolved_person_is_an_immutable_typed_value() -> None:
     assert equivalent.exact_names == ("廖啓智", "廖啟智")
     with pytest.raises(FrozenInstanceError):
         person.name = "成龍"
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "還有周星馳電影嗎",
+        "再推薦周星馳電影",
+        "更多周星馳電影",
+        "別的周星馳電影",
+        "其他周星馳電影",
+        "換成周星馳電影",
+        "換一部周星馳電影",
+        "周星馳還有什麼電影",
+    ),
+)
+def test_cjk_continuation_shell_preserves_tentative_person_catalog_ownership(
+    question: str,
+) -> None:
+    assert retrieval.has_tentative_person_catalog_intent(question)
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "還有周星馳主演的電影嗎",
+        "再推薦周星馳主演的電影",
+        "更多周星馳主演的電影",
+        "別的周星馳主演的電影",
+        "換成周星馳主演的電影",
+        "換一部周星馳主演的電影",
+    ),
+)
+def test_cjk_continuation_shell_preserves_explicit_person_role_ownership(
+    question: str,
+) -> None:
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role == "actor"
+    assert not shape.exclusionary
+    assert retrieval.has_explicit_person_catalog_intent(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "別的電影還有嗎？",
+        "別的呢？",
+        "有別的嗎？",
+        "有其他的嗎？",
+        "給我別的電影",
+        "來點別的",
+        "換別的",
+        "更多",
+        "更多電影",
+        "另一部",
+        "另一些",
+    ),
+)
+def test_generic_cjk_continuation_shell_is_not_a_negative_person_or_filter(
+    question: str,
+) -> None:
+    history = (
+        ConversationExchange("推薦3部喜劇", "第一輪。", ("a", "b", "c")),
+    )
+
+    assert retrieval.parse_person_query_shape(question) is None
+    assert not retrieval.has_unsupported_negative_recommendation_filter(question)
+    assert not retrieval.has_unmodeled_negative_recommendation_condition(question)
+    plan = plan_recommendation(question, history)
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.genres == ("喜劇",)
+    assert plan.excluded_movie_ids == ("a", "b", "c")
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies starring Stephen Chow and Jackie Chan",
+        "films directed by John Woo and Wong Kar Wai",
+    ),
+)
+def test_strong_coordinated_person_catalog_is_owned_before_release_resolution(
+    question: str,
+) -> None:
+    assert retrieval.has_multiple_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies with Stephen Chow and Jackie Chan",
+        "films featuring Stephen Chow and Jackie Chan",
+        "movies with Hong Kong and martial arts",
+        "movies with martial arts and award winning performances",
+        "movies featuring martial arts and family friendly stories",
+    ),
+)
+def test_tentative_coordinated_catalog_requires_release_authority(
+    question: str,
+) -> None:
+    assert not retrieval.has_multiple_person_catalog_intent(question)
+    assert retrieval.has_tentative_person_catalog_intent(question)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "movies starring Stephen Chow after 1990",
+        "movies starring Stephen Chow since 1990",
+        "movies starring Stephen Chow before 2000",
+        "films directed by Wong Kar Wai after 1990",
+        "movies with Stephen Chow after 1990",
+        "films featuring Stephen Chow before 2000",
+        "movies starring Stephen Chow between 1990 and 2000",
+    ),
+)
+def test_person_catalog_name_boundary_reuses_modeled_year_starters(
+    question: str,
+) -> None:
+    assert (
+        retrieval.has_explicit_person_catalog_intent(question)
+        or retrieval.has_tentative_person_catalog_intent(question)
+    )
