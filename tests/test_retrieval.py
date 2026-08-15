@@ -443,6 +443,37 @@ def test_person_shape_retains_bounded_coordinated_catalog_candidates(
     assert shape.exclusionary is False
 
 
+@pytest.mark.parametrize(
+    ("question", "expected_names"),
+    (
+        ("想看周星驰和成龍電影，推薦幾部", ("周星馳", "成龍")),
+        ("想找成龙與周星馳作品，推介三部", ("成龍", "周星馳")),
+    ),
+)
+def test_decorated_mixed_script_people_retain_every_current_candidate(
+    question: str, expected_names: tuple[str, ...],
+) -> None:
+    """Breaks if discovery or trailing request wrappers hide a second person."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == expected_names
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is None
+
+
+def test_decorated_single_person_retains_selection_and_structured_plan() -> None:
+    """Breaks if wrapper stripping destroys a valid single-person selection."""
+    question = "想看周星驰的電影，推薦幾部"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is not None
+
+
 def test_longer_release_credit_reaches_bounded_person_compilation() -> None:
     """Breaks if a legitimate longer CJK Release credit falls into vector search."""
     shape = retrieval.parse_person_query_shape("大島由加里的電影")
@@ -461,14 +492,55 @@ def test_person_shape_rejects_known_region_and_topic_qualifiers(question: str) -
 
 def test_person_switch_inherits_filters_without_excluding_prior_person_movies() -> None:
     """Breaks if changing people also drops filters or hides eligible new-person films."""
-    history = (ConversationExchange("周星馳的喜劇電影", "", ("old-person-film",)),)
+    history = (
+        ConversationExchange(
+            "王家衛的1980年代S級愛情電影", "", ("old-wong",)
+        ),
+    )
 
     plan = plan_recommendation("換成成龍", history)
 
     assert plan is not None
     assert plan.continuation is True
-    assert plan.genres == ("喜劇",)
+    assert plan.genres == ("愛情",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
     assert plan.excluded_movie_ids == ()
+
+
+def test_current_person_with_continuation_vocabulary_owns_complete_turn() -> None:
+    """Breaks if lexical continuation overrides a complete current-person request."""
+    history = (
+        ConversationExchange(
+            "王家衛的1980年代S級愛情電影", "", ("old-wong",)
+        ),
+    )
+
+    plan = plan_recommendation("山田太郎的殭屍電影還有嗎", history)
+
+    assert plan is not None
+    assert plan.continuation is False
+    assert plan.scope_label == "title_keyword_proxy"
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.excluded_movie_ids == ()
+    assert plan.context_text == "山田太郎的殭屍電影還有嗎"
+
+
+def test_true_person_continuation_inherits_person_filter_state_and_exclusions() -> None:
+    """Breaks if a genuine continuation loses prior person/filter ownership."""
+    previous = "王家衛的1980年代S級愛情電影"
+    history = (ConversationExchange(previous, "", ("old-wong",)),)
+
+    plan = plan_recommendation("還有別的嗎？", history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.genres == ("愛情",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-wong",)
+    assert plan.context_text == f"{previous}\n還有別的嗎？"
 
 
 @pytest.mark.parametrize(

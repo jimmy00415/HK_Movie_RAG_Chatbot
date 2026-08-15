@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from opencc import OpenCC
@@ -226,7 +226,12 @@ _PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
 _PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
 _PERSON_RECOMMENDATION_PREFIX_PATTERN = re.compile(
     r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
-    r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議)\s*"
+    r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議|想看|想找)\s*"
+)
+_PERSON_TRAILING_RECOMMENDATION_PATTERN = re.compile(
+    r"(?:[，,；;]\s*)(?:推薦|推介|建議)\s*"
+    r"(?:(?:\d{1,4}|[一二兩两三四五六七八九十幾几]+)\s*)?"
+    r"(?:部|套|齣|出)?$"
 )
 _PERSON_TRAILING_EXCLUSION_PATTERN = re.compile(
     r"(?:[，,、]\s*)?(?:不要|別要|除了|排除)(?P<names>[\u3400-\u9fff、，,和與及跟或]+)$"
@@ -566,6 +571,7 @@ class _QuestionConstraints:
     has_year_constraint: bool
     diversify_decades: bool
     continuation: bool
+    complete_current_person: bool
     recommendation_intent: bool
     deep_analysis_intent: bool
     genres_all: tuple[str, ...]
@@ -706,20 +712,27 @@ def plan_recommendation(
     current = _question_constraints(normalized)
     if current.deep_analysis_intent:
         return None
+    current_person_reset = bool(
+        current.complete_current_person
+        and current.person_query_shape is not None
+        and current.person_query_shape.transition == "new"
+    )
+    semantic_current = replace(
+        current,
+        continuation=current.continuation and not current_person_reset,
+    )
     previous = (
         _effective_recommendation_constraints(bounded_history)
-        if current.continuation
+        if semantic_current.continuation
         else None
     )
-    if not current.recommendation_intent and not (
-        current.continuation and previous is not None
+    if not semantic_current.recommendation_intent and not (
+        semantic_current.continuation and previous is not None
     ):
         return None
 
-    effective = _merged_recommendation_constraints(
-        current, previous if current.continuation else None
-    )
-    continuation = current.continuation
+    effective = _merged_recommendation_constraints(semantic_current, previous)
+    continuation = semantic_current.continuation
     excluded_movie_ids: tuple[str, ...] = ()
     if continuation and not (
         current.person_query_shape is not None
@@ -732,8 +745,12 @@ def plan_recommendation(
                 for movie_id in exchange.movie_ids
             )
         )
-    context_text = "\n".join(
-        [*(exchange.question.strip() for exchange in bounded_history), normalized]
+    context_text = (
+        "\n".join(
+            [*(exchange.question.strip() for exchange in bounded_history), normalized]
+        )
+        if semantic_current.continuation
+        else normalized
     )
     return RecommendationPlan(
         requested_count=effective.requested_count or _DEFAULT_RECOMMENDATION_COUNT,
@@ -842,6 +859,7 @@ def _merged_recommendation_constraints(
         diversify_decades=current.diversify_decades
         or bool(previous and previous.diversify_decades),
         continuation=current.continuation,
+        complete_current_person=current.complete_current_person,
         recommendation_intent=True,
         deep_analysis_intent=current.deep_analysis_intent,
         genres_all=genres_all,
@@ -861,6 +879,9 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
         return None
     normalized = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
     normalized = _PERSON_RECOMMENDATION_PREFIX_PATTERN.sub("", normalized)
+    normalized = _PERSON_TRAILING_RECOMMENDATION_PATTERN.sub("", normalized).strip(
+        _PERSON_QUERY_PUNCTUATION
+    )
     exclusionary = False
     for prefix in _PERSON_EXCLUSION_PREFIXES:
         if normalized.startswith(prefix):
@@ -1035,15 +1056,23 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or diversify_decades
     )
     deep_analysis_intent = has_deep_analysis_intent(question)
-    has_positive_person_selection = bool(
+    has_single_positive_person_shape = bool(
         person_query_shape is not None
         and len(person_query_shape.candidate_names) == 1
         and not person_query_shape.exclusionary
+    )
+    complete_current_person = bool(
+        has_single_positive_person_shape
+        and person_query_shape is not None
+        and _is_complete_person_movie_request(
+            person_query_shape, genres, has_movie_word, has_work_word
+        )
+    )
+    has_positive_person_selection = bool(
+        has_single_positive_person_shape
+        and person_query_shape is not None
         and (
-            person_query_shape.transition == "switch"
-            or _is_complete_person_movie_request(
-                person_query_shape, genres, has_movie_word, has_work_word
-            )
+            person_query_shape.transition == "switch" or complete_current_person
         )
     )
     recommendation_intent = (
@@ -1072,6 +1101,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         has_year_constraint=has_year_constraint,
         diversify_decades=diversify_decades,
         continuation=continuation,
+        complete_current_person=complete_current_person,
         recommendation_intent=recommendation_intent,
         deep_analysis_intent=deep_analysis_intent,
         genres_all=structured_policy.genres_all or person_genres_all,
