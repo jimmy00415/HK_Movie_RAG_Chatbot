@@ -317,7 +317,7 @@ code { color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
   inset: auto 1rem 1rem;
   z-index: 4;
   width: auto;
-  height: min(44%, 320px);
+  height: calc(100% - 2rem);
   padding: .8rem;
   overflow: auto;
   clip: auto;

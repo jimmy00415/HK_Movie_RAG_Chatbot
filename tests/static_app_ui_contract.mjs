@@ -2309,3 +2309,13 @@ test("Graph Atlas styles encode the approved desktop hierarchy and mobile list-f
   assert.notEqual(desktopListRule, null);
   assert.equal(/display:\s*none|visibility:\s*hidden/i.test(desktopListRule[1]), false);
 });
+
+test("Graph Atlas desktop relationship overlay keeps semantic actions pointer reachable", () => {
+  const focusedRelationshipListRule = stylesSource.match(
+    /\.relationship-list:focus,\s*\.relationship-list:focus-within\s*\{([^}]*)\}/s,
+  );
+  assert.notEqual(focusedRelationshipListRule, null);
+  assert.match(focusedRelationshipListRule[1], /height:\s*calc\(100%\s*-\s*2rem\)/);
+  assert.match(focusedRelationshipListRule[1], /overflow:\s*auto/);
+  assert.doesNotMatch(focusedRelationshipListRule[1], /320px/);
+});
