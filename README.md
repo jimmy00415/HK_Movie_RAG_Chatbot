@@ -81,9 +81,10 @@ is approved, otherwise `poster_url` is `null`.
 
 Natural one-person movie requests are resolved from the active Release credit lexicon before
 retrieval. A complete current-person request resets an earlier person context, while a true
-continuation may inherit it. Adjacent genres are conjunctive: `周星驰的动作喜剧` requires both `動作`
-and `喜劇`, not either genre alone. Unknown, multiple, or exclusionary person requests fail closed;
-no name is a runtime allowlist.
+continuation may inherit it. Continuation vocabulary such as `还有吗` does not override a complete
+current person: `周星驰的动作喜剧还有吗` resets an earlier person and filter state. Adjacent genres
+are conjunctive: `周星驰的动作喜剧` requires both `動作` and `喜劇`, not either genre alone. Unknown,
+multiple, or exclusionary person requests fail closed; no name is a runtime allowlist.
 
 ### Query relevance and grounded-answer contract
 
@@ -310,12 +311,15 @@ citation, substantive comedy-mechanism terms, and the verified poster response. 
 also gates a natural short-title director question, a context-sensitive HK-variant title, deterministic
 movie-ID-only clarification for the Simplified `《证人》` alias, and explicit short-title/book OOD
 controls. It requires exactly three comedy cards, a history follow-up that inherits comedy while excluding
-  prior IDs, both the standalone `周星驰的动作喜剧` query and the `王家卫的电影` then
-  history-bearing `周星驰的动作喜剧` reset sequence. Each action-comedy response must contain five
-  ordered metadata citations/cards, canonical `周星馳` credit, and both `動作` and `喜劇` on every
-  card; every available returned poster is authenticated and checked at the same origin. It also requires
-  S-tier-only cards that exclude known B-tier `2016_SFB_001`, and valid poster-path/null behavior. The URL
-  is deliverable only after the legacy claim, R2 initial and ACTIVE no-op ingestion,
+prior IDs, and the exact mixed-person request `想看周星驰和成龍電影，推薦幾部`, which must return
+`目前一次只支援一位正向人物；請只指定一位導演或演員後再試。` without citations or cards. It
+also gates both the standalone `周星驰的动作喜剧` query and the `王家卫的电影` then history-bearing
+`周星驰的动作喜剧还有吗` reset sequence. Each action-comedy response must contain five ordered
+metadata citations/cards, canonical `周星馳` credit, and both `動作` and `喜劇` on every card; the
+history-bearing result must not reuse any prior `王家衛` movie ID. Every available returned poster is
+authenticated and checked at the same origin. It also requires S-tier-only cards that exclude known
+B-tier `2016_SFB_001`, and valid poster-path/null behavior. The URL is deliverable only after the
+legacy claim, R2 initial and ACTIVE no-op ingestion,
 poster verification, candidate/stable smokes, conditional promotion, and tag cleanup all pass.
 
 This remains a demo-to-MVP acceptance slice, not production readiness: access is a shared demo

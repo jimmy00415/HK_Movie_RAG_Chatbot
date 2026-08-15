@@ -1385,6 +1385,24 @@ def _execute(
     )
     checks["person_and_genre_exact_three"] = True
 
+    mixed_person = _chat(
+        authenticated,
+        base_url,
+        "想看周星驰和成龍電影，推薦幾部",
+        timeout,
+        session_cookie=session_cookie,
+        authorities=authorities,
+        allow_empty_artifacts=True,
+    )
+    if (
+        mixed_person.get("answer_markdown")
+        != "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
+        or mixed_person.get("citations") != []
+        or mixed_person.get("movies") != []
+    ):
+        raise SmokeFailure("mixed person selection contract failed")
+    checks["mixed_script_multi_person_rejected"] = True
+
     person_action_comedy_question = "周星驰的动作喜剧"
     person_action_comedy = _chat(
         authenticated,
@@ -1420,10 +1438,12 @@ def _execute(
         expected_count=5,
     )
     wang_kar_wai_cards = _assert_structured_recommendation(wang_kar_wai)
+    wang_kar_wai_ids = {card["movie_id"] for card in wang_kar_wai_cards}
+    person_continuation_reset_question = "周星驰的动作喜剧还有吗"
     person_action_comedy_after_wang = _chat(
         authenticated,
         base_url,
-        person_action_comedy_question,
+        person_continuation_reset_question,
         timeout,
         history=[
             {
@@ -1435,14 +1455,25 @@ def _execute(
         session_cookie=session_cookie,
         authorities=authorities,
     )
-    _assert_person_recommendation(
-        person_action_comedy_after_wang,
-        expected_person="周星馳",
-        allowed_roles=("cast", "director"),
-        required_genres=frozenset({"動作", "喜劇"}),
-        expected_count=5,
-    )
+    try:
+        _assert_person_recommendation(
+            person_action_comedy_after_wang,
+            expected_person="周星馳",
+            allowed_roles=("cast", "director"),
+            required_genres=frozenset({"動作", "喜劇"}),
+            expected_count=5,
+        )
+        person_action_comedy_after_wang_cards = _assert_structured_recommendation(
+            person_action_comedy_after_wang
+        )
+        if wang_kar_wai_ids.intersection(
+            card["movie_id"] for card in person_action_comedy_after_wang_cards
+        ):
+            raise SmokeFailure("current person continuation reset contract failed")
+    except SmokeFailure as exc:
+        raise SmokeFailure("current person continuation reset contract failed") from exc
     checks["person_history_reset_action_comedy_exact_five"] = True
+    checks["person_continuation_vocabulary_resets_history"] = True
 
     s_tier = _chat(
         authenticated,
@@ -2267,6 +2298,7 @@ def _chat(
     *,
     session_cookie: str = "",
     authorities: _SmokeAuthorities | None = None,
+    allow_empty_artifacts: bool = False,
 ) -> Mapping[str, Any]:
     result = _request(
         opener,
@@ -2284,6 +2316,12 @@ def _chat(
         raise SmokeFailure("chat answer is empty")
     if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
         raise SmokeFailure("chat answer contains refusal language")
+    if (
+        allow_empty_artifacts
+        and value.get("citations") == []
+        and value.get("movies") == []
+    ):
+        return value
     citation_authorities = authorities.citation_authorities if authorities else None
     poster_expectations = authorities.poster_expectations if authorities else None
     _assert_ordered_citation_card_equality(
@@ -2795,6 +2833,7 @@ def _empty_checks() -> dict[str, bool | int]:
         "login": False,
         "logout": False,
         "metadata_answer": False,
+        "mixed_script_multi_person_rejected": False,
         "known_unavailable_poster": False,
         "known_unavailable_poster_card": False,
         "poster_aces_go_places": False,
@@ -2803,6 +2842,7 @@ def _empty_checks() -> dict[str, bool | int]:
         "person_action_comedy_exact_five": False,
         "person_followup_excludes_prior": False,
         "person_history_reset_action_comedy_exact_five": False,
+        "person_continuation_vocabulary_resets_history": False,
         "person_simplified_exact_three": False,
         "person_simplified_default_five": False,
         "person_traditional_exact_three": False,
