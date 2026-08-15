@@ -5527,7 +5527,7 @@ def _record_values(columns: Sequence[str], record: Mapping[str, object]) -> tupl
         elif name in {"source_fields", "source_token_positions"}:
             if not isinstance(value, list):
                 raise GraphValidationError("graph array field is malformed")
-            value = tuple(value)
+            value = list(value)
         result.append(value)
     return tuple(result)
 

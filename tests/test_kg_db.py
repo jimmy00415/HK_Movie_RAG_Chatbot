@@ -968,6 +968,24 @@ def test_activation_orders_timeout_advisory_and_exact_locks(
     assert connection.calls[4].params == ("v1.2-demo", "v1.2-kg1", "run-order")
 
 
+def test_staged_postgresql_array_parameters_remain_lists_at_the_cursor_boundary(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    _begin_and_load(repository, projection, "run-array-parameters")
+
+    for operation, column_index in (
+        ("stage_downloaded_aliases", 6),
+        ("stage_derived_aliases", 6),
+        ("stage_downloaded_edges", 9),
+        ("stage_derived_edges", 9),
+    ):
+        rows = connection.temp_rows[operation]
+        assert rows
+        assert all(type(row[column_index]) is list for row in rows)
+
+
 @pytest.mark.parametrize(
     ("operation", "columns"),
     [
