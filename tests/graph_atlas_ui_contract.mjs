@@ -502,6 +502,11 @@ async function mountRelationshipFocusFixture({ tablet = false, mobile = false } 
     "(min-width: 768px) and (max-width: 1023px)",
   ).matches = tablet;
   fixture.document.mediaQueryFor("(max-width: 767px)").matches = mobile;
+  const written = edge({
+    edgeId: "9".repeat(64),
+    predicate: "WRITTEN_BY",
+    sourceField: "screenwriter",
+  });
   const directed = edge({
     edgeId: "1".repeat(64),
     predicate: "DIRECTED_BY",
@@ -513,7 +518,7 @@ async function mountRelationshipFocusFixture({ tablet = false, mobile = false } 
       async getGraphEntity() { return { ...BINDING, entity: movieEntity() }; },
       async getGraphNeighborhood(body) {
         return neighborhoodResponse(body, {
-          groups: [{ entity: personEntity(), edges: [directed] }],
+          groups: [{ entity: personEntity(), edges: [written, directed] }],
         });
       },
       async getGraphPaths() { throw new Error("not used"); },
@@ -533,7 +538,7 @@ async function mountRelationshipFocusFixture({ tablet = false, mobile = false } 
   const candidate = descendants(fixture.elements["#atlas-search-results"])
     .find((item) => item.dataset.entityId === MOVIE_ID);
   await candidate.dispatch("click");
-  return { atlas, directed, fixture };
+  return { atlas, firstEdge: written, fixture, targetEdge: directed };
 }
 
 function searchResponse(entity) {
@@ -2150,37 +2155,62 @@ test("tablet inspector is dismissible, traps focus only while open, and restores
 });
 
 test("tablet relationship Inspect restores focus to the newly rendered exact action", async () => {
-  const { atlas, directed, fixture } = await mountRelationshipFocusFixture({ tablet: true });
+  const { atlas, firstEdge, fixture, targetEdge } = await mountRelationshipFocusFixture({
+    tablet: true,
+  });
   await fixture.elements["#atlas-inspector-close"].dispatch("click");
 
-  const inspect = descendants(fixture.elements["#relationship-list"]).find(
-    (item) => item.dataset.edgeId === directed.edge_id
-      && item.dataset.inspectEntityId === PERSON_ID,
-  );
-  assert.notEqual(inspect, undefined);
+  const oldRows = byClass(fixture.elements["#relationship-list"], "relationship-item");
+  assert.equal(oldRows.length, 2);
+  assert.equal(oldRows[0].textContent.includes("編劇"), true);
+  assert.equal(oldRows[1].textContent.includes("導演"), true);
+  const firstInspect = byClass(oldRows[0], "relationship-inspect")[1];
+  const inspect = byClass(oldRows[1], "relationship-inspect")[1];
   inspect.focus();
   await inspect.dispatch("click");
-  const freshInspect = descendants(fixture.elements["#relationship-list"]).find(
-    (item) => item.dataset.edgeId === directed.edge_id
-      && item.dataset.inspectEntityId === PERSON_ID,
-  );
+
+  const freshRows = byClass(fixture.elements["#relationship-list"], "relationship-item");
+  const firstFreshInspect = byClass(freshRows[0], "relationship-inspect")[1];
+  const freshInspect = byClass(freshRows[1], "relationship-inspect")[1];
+  assert.equal(firstFreshInspect.dataset.edgeId, firstEdge.edge_id);
+  assert.equal(firstFreshInspect.dataset.inspectEntityId, PERSON_ID);
+  assert.equal(freshInspect.dataset.edgeId, targetEdge.edge_id);
+  assert.equal(freshInspect.dataset.inspectEntityId, PERSON_ID);
   assert.notEqual(freshInspect, inspect);
+  assert.notEqual(freshInspect, firstFreshInspect);
   assert.equal(fixture.document.activeElement, fixture.elements["#atlas-inspector-close"]);
 
   await fixture.elements["#atlas-inspector-sheet"].dispatch("keydown", { key: "Escape" });
   assert.equal(fixture.document.activeElement, freshInspect);
+  assert.notEqual(fixture.document.activeElement, firstFreshInspect);
+  assert.notEqual(fixture.document.activeElement, firstInspect);
+  assert.notEqual(fixture.document.activeElement, inspect);
+  assert.notEqual(fixture.document.activeElement, fixture.document.body);
   atlas.destroy();
 });
 
 test("mobile relationship Follow focuses the freshly rendered row for the exact edge", async () => {
-  const { atlas, directed, fixture } = await mountRelationshipFocusFixture({ mobile: true });
-  const follow = byClass(fixture.elements["#relationship-list"], "relationship-follow")[0];
+  const { atlas, firstEdge, fixture, targetEdge } = await mountRelationshipFocusFixture({
+    mobile: true,
+  });
+  const oldRows = byClass(fixture.elements["#relationship-list"], "relationship-item");
+  assert.equal(oldRows.length, 2);
+  assert.equal(oldRows[0].textContent.includes("編劇"), true);
+  assert.equal(oldRows[1].textContent.includes("導演"), true);
+  const oldTargetRow = oldRows[1];
+  const follow = byClass(oldTargetRow, "relationship-follow")[0];
   follow.focus();
   await follow.dispatch("click");
 
-  const freshRow = byClass(fixture.elements["#relationship-list"], "relationship-item")
-    .find((item) => item.dataset.edgeId === directed.edge_id);
-  assert.equal(fixture.document.activeElement, freshRow);
+  const freshRows = byClass(fixture.elements["#relationship-list"], "relationship-item");
+  const firstFreshRow = freshRows[0];
+  const freshTargetRow = freshRows[1];
+  assert.equal(firstFreshRow.dataset.edgeId, firstEdge.edge_id);
+  assert.equal(freshTargetRow.dataset.edgeId, targetEdge.edge_id);
+  assert.equal(fixture.document.activeElement, freshTargetRow);
+  assert.notEqual(fixture.document.activeElement, firstFreshRow);
+  assert.notEqual(fixture.document.activeElement, oldTargetRow);
+  assert.notEqual(fixture.document.activeElement, fixture.document.body);
   atlas.destroy();
 });
 
