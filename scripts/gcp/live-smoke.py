@@ -1432,7 +1432,7 @@ def _execute(
     )
     _assert_person_recommendation(
         wang_kar_wai,
-        expected_person="王家衛",
+        expected_person="王家衞",
         allowed_roles=("cast", "director"),
         required_genres=frozenset(),
         expected_count=5,

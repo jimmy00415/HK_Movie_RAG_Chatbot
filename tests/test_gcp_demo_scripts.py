@@ -1552,7 +1552,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                         ("WONG_004", "劇情", "B", None),
                         ("WONG_005", "愛情", "B", None),
                     ],
-                    director="王家衛",
+                    director="王家衞",
                 )
                 return
             if question in {"周星驰的动作喜剧", "周星驰的动作喜剧还有吗"}:
