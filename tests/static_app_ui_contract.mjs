@@ -2310,6 +2310,19 @@ test("Graph Atlas styles encode the approved desktop hierarchy and mobile list-f
   assert.equal(/display:\s*none|visibility:\s*hidden/i.test(desktopListRule[1]), false);
 });
 
+test("mobile expansion controls avoid grid stretching and masthead logout keeps a 44px target", () => {
+  const mobileStart = stylesSource.indexOf("@media (max-width: 767px)");
+  const mobileEnd = stylesSource.indexOf("@media", mobileStart + 1);
+  assert.notEqual(mobileStart, -1);
+  assert.notEqual(mobileEnd, -1);
+  const mobileStyles = stylesSource.slice(mobileStart, mobileEnd);
+  assert.match(
+    mobileStyles,
+    /\.atlas-expansion-controls\s*\{[^}]*align-self:\s*start/s,
+  );
+  assert.match(stylesSource, /#logout-button\s*\{[^}]*min-height:\s*44px/s);
+});
+
 test("Graph Atlas desktop relationship overlay keeps semantic actions pointer reachable", () => {
   const focusedRelationshipListRule = stylesSource.match(
     /\.relationship-list:focus,\s*\.relationship-list:focus-within\s*\{([^}]*)\}/s,

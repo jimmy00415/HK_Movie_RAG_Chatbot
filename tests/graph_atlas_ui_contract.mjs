@@ -68,12 +68,24 @@ class FakeElement {
   }
 
   append(...children) {
-    this.children.push(...children);
+    for (const child of children) {
+      if (child && typeof child === "object") child.parentNode = this;
+      this.children.push(child);
+    }
   }
 
   replaceChildren(...children) {
+    const activeElement = this.ownerDocument.activeElement;
+    if (
+      activeElement
+      && this.children.some((child) => descendants(child).includes(activeElement))
+    ) this.ownerDocument.activeElement = this.ownerDocument.body;
+    for (const child of this.children) {
+      if (child && typeof child === "object") child.parentNode = null;
+    }
     this._textContent = "";
-    this.children = [...children];
+    this.children = [];
+    this.append(...children);
   }
 
   addEventListener(type, listener) {
@@ -101,6 +113,9 @@ class FakeElement {
   }
 
   querySelectorAll(selector) {
+    if (selector === "[data-inspect-entity-id]") {
+      return descendants(this).slice(1).filter((item) => item.dataset.inspectEntityId);
+    }
     if (!String(selector).includes("a[href]")) return [];
     return descendants(this).slice(1).filter((item) => {
       if (item.hidden || item.disabled) return false;
@@ -125,7 +140,8 @@ class FakeElement {
 
 class FakeDocument {
   constructor() {
-    this.activeElement = null;
+    this.body = new FakeElement("body", this);
+    this.activeElement = this.body;
     this.mediaQueries = new Map();
     this.defaultView = {
       matchMedia: (query) => this.mediaQueryFor(query),
@@ -479,6 +495,47 @@ function atlasFixture() {
   return { document, root, elements, filters };
 }
 
+async function mountRelationshipFocusFixture({ tablet = false, mobile = false } = {}) {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasFixture();
+  fixture.document.mediaQueryFor(
+    "(min-width: 768px) and (max-width: 1023px)",
+  ).matches = tablet;
+  fixture.document.mediaQueryFor("(max-width: 767px)").matches = mobile;
+  const directed = edge({
+    edgeId: "1".repeat(64),
+    predicate: "DIRECTED_BY",
+    sourceField: "director",
+  });
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph() { return searchResponse(movieEntity()); },
+      async getGraphEntity() { return { ...BINDING, entity: movieEntity() }; },
+      async getGraphNeighborhood(body) {
+        return neighborhoodResponse(body, {
+          groups: [{ entity: personEntity(), edges: [directed] }],
+        });
+      },
+      async getGraphPaths() { throw new Error("not used"); },
+      async getGraphRecommendations() { throw new Error("not used"); },
+      async explainGraph() { throw new Error("not used"); },
+    },
+    cytoscapeFactory: fakeCytoscapeFactory(),
+    initialConfig: {
+      graph_enabled: true,
+      graph_projection_id: BINDING.projection_id,
+      graph_projection_sha256: BINDING.projection_digest,
+      rag_release_id: BINDING.rag_release_id,
+    },
+  });
+  fixture.elements["#atlas-search"].value = "醉拳";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const candidate = descendants(fixture.elements["#atlas-search-results"])
+    .find((item) => item.dataset.entityId === MOVIE_ID);
+  await candidate.dispatch("click");
+  return { atlas, directed, fixture };
+}
+
 function searchResponse(entity) {
   return {
     ...BINDING,
@@ -657,6 +714,14 @@ test("relationship list preserves group and parallel-edge order with stable evid
 
   const inspectButtons = byClass(rows[0], "relationship-inspect");
   assert.equal(inspectButtons.length, 2);
+  assert.deepEqual(
+    inspectButtons.map((button) => button.dataset.inspectEntityId),
+    [MOVIE_ID, PERSON_ID],
+  );
+  assert.deepEqual(
+    inspectButtons.map((button) => button.dataset.edgeId),
+    [writer.edge_id, writer.edge_id],
+  );
   await inspectButtons[1].dispatch("click");
   const followButton = byClass(rows[0], "relationship-follow")[0];
   await followButton.dispatch("click");
@@ -2082,6 +2147,53 @@ test("tablet inspector is dismissible, traps focus only while open, and restores
   atlas.destroy();
   assert.equal(open.getAttribute("aria-expanded"), "false");
   assert.equal(tablet.listeners.size, 0);
+});
+
+test("tablet relationship Inspect restores focus to the newly rendered exact action", async () => {
+  const { atlas, directed, fixture } = await mountRelationshipFocusFixture({ tablet: true });
+  await fixture.elements["#atlas-inspector-close"].dispatch("click");
+
+  const inspect = descendants(fixture.elements["#relationship-list"]).find(
+    (item) => item.dataset.edgeId === directed.edge_id
+      && item.dataset.inspectEntityId === PERSON_ID,
+  );
+  assert.notEqual(inspect, undefined);
+  inspect.focus();
+  await inspect.dispatch("click");
+  const freshInspect = descendants(fixture.elements["#relationship-list"]).find(
+    (item) => item.dataset.edgeId === directed.edge_id
+      && item.dataset.inspectEntityId === PERSON_ID,
+  );
+  assert.notEqual(freshInspect, inspect);
+  assert.equal(fixture.document.activeElement, fixture.elements["#atlas-inspector-close"]);
+
+  await fixture.elements["#atlas-inspector-sheet"].dispatch("keydown", { key: "Escape" });
+  assert.equal(fixture.document.activeElement, freshInspect);
+  atlas.destroy();
+});
+
+test("mobile relationship Follow focuses the freshly rendered row for the exact edge", async () => {
+  const { atlas, directed, fixture } = await mountRelationshipFocusFixture({ mobile: true });
+  const follow = byClass(fixture.elements["#relationship-list"], "relationship-follow")[0];
+  follow.focus();
+  await follow.dispatch("click");
+
+  const freshRow = byClass(fixture.elements["#relationship-list"], "relationship-item")
+    .find((item) => item.dataset.edgeId === directed.edge_id);
+  assert.equal(fixture.document.activeElement, freshRow);
+  atlas.destroy();
+});
+
+test("stable Back retains focus when its activation rerenders the relationship list", async () => {
+  const { atlas, fixture } = await mountRelationshipFocusFixture();
+  await byClass(fixture.elements["#relationship-list"], "relationship-follow")[0]
+    .dispatch("click");
+
+  const back = fixture.elements["#atlas-back"];
+  back.focus();
+  await back.dispatch("click");
+  assert.equal(fixture.document.activeElement, back);
+  atlas.destroy();
 });
 
 test("reduced-motion changes reach the canvas and the terminal breadcrumb is current", async () => {

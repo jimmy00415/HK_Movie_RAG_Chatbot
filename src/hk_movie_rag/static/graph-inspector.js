@@ -487,9 +487,13 @@ export function renderRelationshipList(container, groups = [], actions = {}) {
           "relationship-inspect",
         );
         inspect.type = "button";
+        inspect.dataset.edgeId = graphEdge.edge_id;
         inspect.dataset.inspectEntityId = endpoint.entity_id;
         if (typeof actions.onInspect === "function") {
-          listen(actions, inspect, "click", () => actions.onInspect(endpoint.entity_id));
+          listen(actions, inspect, "click", () => actions.onInspect(
+            endpoint.entity_id,
+            graphEdge.edge_id,
+          ));
         }
         row.append(inspect);
       }

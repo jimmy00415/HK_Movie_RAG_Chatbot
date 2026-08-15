@@ -983,7 +983,10 @@ export function mountGraphAtlas(root, {
     ?.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
   const tabletQuery = document.defaultView
     ?.matchMedia?.("(min-width: 768px) and (max-width: 1023px)") ?? null;
+  const mobileQuery = document.defaultView
+    ?.matchMedia?.("(max-width: 767px)") ?? null;
   const isTablet = () => tabletQuery?.matches === true;
+  const isMobile = () => mobileQuery?.matches === true;
 
   function closeInspectorSheet({ restoreFocus = true } = {}) {
     const wasOpen = inspectorSheetOpen;
@@ -1008,13 +1011,18 @@ export function mountGraphAtlas(root, {
     inspectorReturnFocus = null;
   }
 
-  function openInspectorSheet() {
+  function openInspectorSheet(returnFocusTarget = null) {
     if (destroyed || !isTablet()) return;
-    if (!inspectorSheetOpen) {
+    const explicitReturnFocus = returnFocusTarget
+      && typeof returnFocusTarget.focus === "function"
+      ? returnFocusTarget
+      : null;
+    if (explicitReturnFocus || !inspectorSheetOpen) {
       const activeElement = document.activeElement;
-      inspectorReturnFocus = activeElement && typeof activeElement.focus === "function"
-        ? activeElement
-        : inspectorOpenButton;
+      inspectorReturnFocus = explicitReturnFocus
+        ?? (activeElement && typeof activeElement.focus === "function"
+          ? activeElement
+          : inspectorOpenButton);
     }
     inspectorSheetOpen = true;
     toggleClass(inspectorSheet, "is-open", true);
@@ -1168,20 +1176,27 @@ export function mountGraphAtlas(root, {
     try {
       invalidateSelection();
       state = followRelationship(state, edgeId, adjacentId);
-      render();
+      const relationshipItems = render();
+      if (isMobile()) relationshipItems.get(edgeId)?.focus();
       openInspectorSheet();
     } catch {
       showControlledError("這段關係不能加入目前路徑。");
     }
   }
 
-  function inspectFromList(entityId) {
+  function inspectFromList(entityId, edgeId) {
     if (destroyed) return;
     try {
       clearReturnedPathResults();
       state = inspectEntity(state, entityId);
-      render();
-      openInspectorSheet();
+      const relationshipItems = render();
+      const returnFocusTarget = [...(
+        relationshipItems.get(edgeId)?.querySelectorAll?.("[data-inspect-entity-id]") ?? []
+      )].find((control) => (
+        control.dataset.edgeId === edgeId
+        && control.dataset.inspectEntityId === entityId
+      )) ?? null;
+      openInspectorSheet(returnFocusTarget);
     } catch {
       showControlledError();
     }
