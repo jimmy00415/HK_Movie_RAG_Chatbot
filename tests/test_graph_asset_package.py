@@ -128,6 +128,7 @@ def _tracked_source_with_packaging_canaries(root: Path, tmp_path: Path) -> Path:
         "config/.env.production": b"API_KEY=secret\n",
         "config/service-account-prod.json": b'{"private_key": "secret"}\n',
         "nested/credentials/service-account.json": b'{"private_key": "secret"}\n',
+        "nested/key.json": b'{"private_key": "secret"}\n',
         "nested/private.pem": b"secret\n",
         "nested/service_account_prod.json": b'{"private_key": "secret"}\n',
         "nested/team_key.json": b"secret\n",
@@ -165,7 +166,13 @@ def _forbidden_member_reason(member_name: str) -> str | None:
         return "node dependency"
     if any(
         fnmatch.fnmatchcase(name, pattern)
-        for pattern in ("service-account*.json", "service_account*.json", "*_key.json", "*.pem")
+        for pattern in (
+            "service-account*.json",
+            "service_account*.json",
+            "key.json",
+            "*_key.json",
+            "*.pem",
+        )
     ):
         return "credential filename"
     if parts[0] in _FORBIDDEN_ROOTS:
