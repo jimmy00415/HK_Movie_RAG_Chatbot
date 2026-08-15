@@ -801,15 +801,7 @@ class QueryService:
                     citations=(),
                     movies=(),
                 )
-            current_person_shape = (
-                person_query_shape
-                if person_query_shape is not None
-                and (
-                    not active_recommendation_plan.continuation
-                    or person_query_shape.transition == "switch"
-                )
-                else None
-            )
+            current_person_shape = person_query_shape
             resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
                 normalized,
                 bounded_history,

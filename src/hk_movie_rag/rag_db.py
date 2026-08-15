@@ -368,6 +368,16 @@ class FacetStats:
     pilots: int
 
 
+@dataclass(frozen=True)
+class _PersonIdentityMatch:
+    start: int
+    end: int
+    canonical_name: str
+    simplified_alias: str
+    equivalence_key: str
+    exact: bool
+
+
 class RagRepository:
     """Release-scoped SQL boundary; callers cannot read or write across releases."""
 
@@ -1498,7 +1508,8 @@ class RagRepository:
             raise RagDatabaseError("person resolution release ID must be non-empty")
         if not isinstance(question, str) or not question.strip():
             raise RagDatabaseError("person resolution question must be non-empty")
-        normalized_question = normalize_query_text(question.strip())
+        raw_question = question.strip()
+        normalized_question = normalize_query_text(raw_question)
         person_shape = parse_person_query_shape(normalized_question)
         if person_shape is not None and (
             len(person_shape.candidate_names) != 1 or person_shape.exclusionary
@@ -1515,83 +1526,108 @@ class RagRepository:
         lexicon = self._release_credit_lexicon(release_id)
         if not lexicon:
             return None
-        all_direct_matches = tuple(
-            (position, canonical_name, simplified_alias, equivalence_key)
-            for canonical_name, _, simplified_alias, equivalence_key in lexicon
-            if (position := question.find(canonical_name)) >= 0
-        )
-        all_direct_identities = {
-            (simplified_alias, equivalence_key)
-            for _, _, simplified_alias, equivalence_key in all_direct_matches
-        }
-        if len(all_direct_identities) > 1:
-            return None
-        direct_matches = (
-            tuple(
-                match
-                for match in all_direct_matches
-                if normalize_query_text(match[1]) == compiler_candidate
-            )
-            if compiler_candidate is not None
-            else all_direct_matches
-        )
-        if direct_matches:
-            _, canonical_name, simplified_alias, equivalence_key = min(
-                direct_matches,
-                key=lambda match: (match[0], -len(match[1]), match[1]),
-            )
-        else:
-            simplified_question = credit_query_alias(normalized_question)
-            candidate_position = (
-                normalized_question.find(compiler_candidate)
-                if compiler_candidate is not None
-                else -1
-            )
-            candidate_alias = (
-                simplified_question[
-                    candidate_position : candidate_position + len(compiler_candidate)
-                ]
-                if compiler_candidate is not None and candidate_position >= 0
-                else None
-            )
-            alias_matches = tuple(
-                (position, simplified_alias, entry_equivalence_key)
-                for _, _, simplified_alias, entry_equivalence_key in lexicon
-                if (
-                    position := (
-                        candidate_position
-                        if compiler_candidate is not None
-                        and candidate_alias == simplified_alias
-                        else simplified_question.find(simplified_alias)
-                        if compiler_candidate is None
-                        else -1
+        simplified_question = credit_query_alias(normalized_question)
+
+        exact_candidates: set[_PersonIdentityMatch] = set()
+        alias_candidates: set[_PersonIdentityMatch] = set()
+        for canonical_name, _, simplified_alias, equivalence_key in lexicon:
+            position = raw_question.find(canonical_name)
+            while position >= 0:
+                exact_candidates.add(
+                    _PersonIdentityMatch(
+                        position,
+                        position + len(canonical_name),
+                        canonical_name,
+                        simplified_alias,
+                        equivalence_key,
+                        True,
                     )
                 )
-                >= 0
+                position = raw_question.find(canonical_name, position + 1)
+
+            position = simplified_question.find(simplified_alias)
+            while position >= 0:
+                alias_candidates.add(
+                    _PersonIdentityMatch(
+                        position,
+                        position + len(simplified_alias),
+                        canonical_name,
+                        simplified_alias,
+                        equivalence_key,
+                        False,
+                    )
+                )
+                position = simplified_question.find(simplified_alias, position + 1)
+
+        maximal_exact_matches = tuple(
+            match
+            for match in exact_candidates
+            if not any(
+                other.start <= match.start
+                and other.end >= match.end
+                and (other.start < match.start or other.end > match.end)
+                for other in exact_candidates
             )
-            alias_identities = {
-                (simplified_alias, entry_equivalence_key)
-                for _, simplified_alias, entry_equivalence_key in alias_matches
-            }
-            if len(alias_identities) != 1:
-                return None
-            _, simplified_alias, equivalence_key = min(
-                alias_matches,
-                key=lambda match: (match[0], -len(match[1]), match[1]),
+        )
+        nonoverlapping_aliases = tuple(
+            match
+            for match in alias_candidates
+            if not any(
+                match.start < exact.end and exact.start < match.end
+                for exact in maximal_exact_matches
             )
-            equivalence_keys = {
-                entry_equivalence_key
-                for _, _, entry_alias, entry_equivalence_key in lexicon
-                if entry_alias == simplified_alias
-            }
-            if len(equivalence_keys) != 1:
+        )
+        maximal_alias_matches = tuple(
+            match
+            for match in nonoverlapping_aliases
+            if not any(
+                other.start <= match.start
+                and other.end >= match.end
+                and (other.start < match.start or other.end > match.end)
+                for other in nonoverlapping_aliases
+            )
+        )
+        identity_matches = (*maximal_exact_matches, *maximal_alias_matches)
+
+        if compiler_candidate is not None:
+            candidate_position = normalized_question.find(compiler_candidate)
+            candidate_end = candidate_position + len(compiler_candidate)
+            if candidate_position < 0 or not any(
+                match.start == candidate_position and match.end == candidate_end
+                for match in identity_matches
+            ):
                 return None
-            canonical_name = min(
+
+        identity_classes = {
+            (match.simplified_alias, match.equivalence_key)
+            for match in identity_matches
+        }
+        if len(identity_classes) != 1:
+            return None
+        simplified_alias, equivalence_key = next(iter(identity_classes))
+        exact_class_matches = tuple(
+            match
+            for match in maximal_exact_matches
+            if (match.simplified_alias, match.equivalence_key)
+            == (simplified_alias, equivalence_key)
+        )
+        canonical_name = (
+            min(
+                exact_class_matches,
+                key=lambda match: (
+                    match.start,
+                    -(match.end - match.start),
+                    match.canonical_name,
+                ),
+            ).canonical_name
+            if exact_class_matches
+            else min(
                 name
                 for name, _, entry_alias, entry_equivalence_key in lexicon
                 if entry_alias == simplified_alias
                 and entry_equivalence_key == equivalence_key
             )
+        )
         exact_names = tuple(
             sorted(
                 {

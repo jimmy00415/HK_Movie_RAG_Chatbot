@@ -3692,6 +3692,27 @@ def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
     assert generator.calls == []
 
 
+def test_decorated_mixed_script_people_clarify_without_any_downstream_calls() -> None:
+    """Breaks if decorated mixed-script people bypass the one-person boundary."""
+    question = "想看周星驰和成龍電影，推薦幾部"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="目前一次只支援一位正向人物；請只指定一位導演或演員後再試。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
 def test_exclusionary_person_clarifies_before_resolution_or_embedding() -> None:
     """Breaks if a negative person predicate is widened into generic retrieval."""
     question = "不要周星馳的喜劇"
@@ -4064,6 +4085,97 @@ def test_continuation_inherits_the_latest_person_switch_inside_the_active_chain(
     ]
     plan = repository.recommendation_calls[0]
     assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+
+
+@pytest.mark.parametrize(
+    "history",
+    (
+        (),
+        (
+            ConversationExchange(
+                "推薦1部周星馳主演的電影",
+                "上一輪。",
+                ("old-chow",),
+            ),
+        ),
+    ),
+)
+def test_current_person_continuation_unknown_fails_before_history_or_downstream_calls(
+    history: tuple[ConversationExchange, ...],
+) -> None:
+    """Breaks if an unresolved current person embeds or resolves a historical person."""
+    question = "山田太郎的殭屍電影還有嗎"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.person_resolutions["推薦1部周星馳主演的電影"] = (
+        "周星馳",
+        "actor",
+    )
+
+    result = service.answer(question, history)
+
+    assert result == ChatAnswer(
+        answer_markdown=(
+            "無法在目前 Release 精確解析指定的人物；"
+            "為避免錯配，不會以向量搜尋替代。"
+        ),
+        citations=(),
+        movies=(),
+    )
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_known_current_person_reset_discards_historical_filters_and_exclusions() -> None:
+    """Breaks if a complete current person inherits historical tier, years, or exclusions."""
+    current = "成龍的動作電影還有嗎"
+    previous = "推薦1部1980年代S級王家衛導演的電影"
+    passages = [
+        _passage(
+            f"metadata:current-jackie-{index}",
+            f"movie-current-jackie-{index}",
+            chinese_title=f"當代成龍動作片{index}",
+            english_title=f"Current Jackie Chan Action {index}",
+            release_date="1995-01-01",
+            genre="動作",
+            tier="A",
+            director="其他導演",
+            cast="成龍、其他演員",
+        )
+        for index in range(5)
+    ]
+    citation_ids = tuple(str(passage["passage_id"]) for passage in passages)
+    service, repository, _, _ = _service(
+        passages,
+        "\n".join(
+            f"《當代成龍動作片{index}》：符合目前人物條件。"
+            f"[metadata:current-jackie-{index}]"
+            for index in range(5)
+        ),
+        citation_ids,
+    )
+    repository.person_resolutions[current] = ("成龍", "actor")
+    repository.person_resolutions[previous] = ("王家衛", "director")
+    history = (ConversationExchange(previous, "上一輪。", ("old-wong",)),)
+
+    result = service.answer(current, history)
+
+    assert repository.person_resolution_calls == [(RELEASE_ID, current)]
+    assert repository.calls == []
+    assert len(repository.recommendation_calls) == 1
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", "actor")
+    assert plan.genres == ("動作",)
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.excluded_movie_ids == ()
+    expected_movie_ids = [f"movie-current-jackie-{index}" for index in range(5)]
+    assert [citation.movie_id for citation in result.citations] == expected_movie_ids
+    assert [movie.movie_id for movie in result.movies] == expected_movie_ids
 
 
 @pytest.mark.parametrize(

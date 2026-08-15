@@ -27,7 +27,7 @@ from hk_movie_rag.rag_db import (
     RagRepository,
     connect_db,
 )
-from hk_movie_rag.retrieval import RecommendationPlan
+from hk_movie_rag.retrieval import RecommendationPlan, parse_person_query_shape
 
 EXPECTED_RELEASE = "v1.2-demo"
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "migrations" / "0001_rag_demo.sql"
@@ -627,6 +627,81 @@ def test_person_resolution_matches_longer_exact_release_credit(
     assert resolved is not None
     assert (resolved.name, resolved.role) == ("大島由加里", None)
     assert resolved.exact_names == ("大島由加里",)
+
+
+def test_unified_identity_evidence_keeps_only_maximal_exact_spans(
+    repository: RagRepository, connection: RecordingConnection
+) -> None:
+    """Breaks if a contained shorter Release credit makes one exact name ambiguous."""
+    connection.person_rows = [("周星馳", "actor"), ("星馳", "actor")]
+
+    resolved = repository.resolve_recommendation_person(
+        EXPECTED_RELEASE, "周星馳的電影"
+    )
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == ("周星馳", None)
+    assert resolved.exact_names == ("周星馳",)
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "想看周星驰和成龍電影，推薦幾部",
+        "想看成龙和周星馳電影，推薦幾部",
+    ),
+)
+def test_unified_identity_evidence_rejects_mixed_exact_and_alias_people(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+) -> None:
+    """Breaks if an exact match hides a distinct alias identity at another span."""
+    connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
+
+    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "請你幫我比較周星驰跟成龍",
+        "請你幫我比較成龙跟周星馳",
+    ),
+)
+def test_unified_identity_evidence_defends_outside_the_person_parser_grammar(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+) -> None:
+    """Breaks if the repository trusts a direct match before disjoint alias evidence."""
+    connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
+    assert parse_person_query_shape(question) is None
+
+    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_name"),
+    (
+        ("推荐周星驰的好电影", "周星馳"),
+        ("成龍的電影", "成龍"),
+    ),
+)
+def test_unified_identity_evidence_preserves_single_person_controls(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    question: str,
+    expected_name: str,
+) -> None:
+    """Breaks if unrelated Release credits make one named identity ambiguous."""
+    connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
+
+    resolved = repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
+
+    assert resolved is not None
+    assert (resolved.name, resolved.role) == (expected_name, None)
+    assert resolved.exact_names == (expected_name,)
 
 
 @pytest.mark.parametrize(
