@@ -29,7 +29,31 @@ dependencies = [
 hk-movie-rag = "hk_movie_rag.cli:main"
 
 [tool.hatch.build]
-exclude = ["/node_modules"]
+exclude = [
+  "/.superpowers",
+  "/.env",
+  "/.env.*",
+  "/credentials",
+  "/service-account*.json",
+  "/service_account*.json",
+  "/key.json",
+  "/*_key.json",
+  "/*.pem",
+  "/node_modules",
+  "/FinalDelivery_2026-07-16",
+  "/1-1500posters",
+  "/posters",
+  "/data/generated",
+  "/data/quarantine",
+  "/data/release/**",
+  "/assets/generated",
+  "/assets/posters",
+  "/artifacts",
+]
+
+[tool.hatch.build.targets.sdist.force-include]
+".env.example" = ".env.example"
+"data/release/v1.2/release_manifest.json" = "data/release/v1.2/release_manifest.json"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hk_movie_rag"]

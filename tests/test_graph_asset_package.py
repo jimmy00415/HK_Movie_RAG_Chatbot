@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import tarfile
 import zipfile
@@ -15,6 +16,39 @@ _AUTHORITY_PACKAGE_PATH = "hk_movie_rag/authorities/graph_atlas_assets_v1.json"
 _EXPECTED_ESM_SIZE = 433_927
 _EXPECTED_INTEGRITY = "sha512-62rNSrioXw93uliKFBwjukeQyeWwH2PqDrTac31r2P6464u3AUvTk0xS4LVvT251g7IgkFunrI48ZEZGjywSOg=="
 _EXPECTED_SHASUM = "5fbe2eb1cf76b070a8ecd5647c35f65aa097c9c6"
+_BUILD_TIMEOUT_SECONDS = 240
+_REQUIRED_RUNTIME_MEMBERS = frozenset(
+    {
+        "hk_movie_rag/authorities/graph_atlas_assets_v1.json",
+        "hk_movie_rag/policies/kg_normalization_v1.json",
+        "hk_movie_rag/schemas/kg_projection_manifest.schema.json",
+        "hk_movie_rag/migrations/0004_knowledge_graph.sql",
+        "hk_movie_rag/static/graph-atlas.js",
+        _ESM_PACKAGE_PATH,
+        _LICENSE_PACKAGE_PATH,
+    }
+)
+_FORBIDDEN_SOURCE_PREFIXES = (
+    "1-1500posters/",
+    "posters/",
+    "FinalDelivery_2026-07-16/",
+    "assets/posters/",
+    "data/quarantine/",
+    "artifacts/",
+    ".superpowers/",
+    "node_modules/",
+    "credentials/",
+)
+_FORBIDDEN_SOURCE_FILES = {
+    ".env",
+    ".env.local",
+    "service-account-live.json",
+    "service_account_live.json",
+    "key.json",
+    "team_key.json",
+    "private.pem",
+}
+_ALLOWED_RELEASE_MANIFEST = "data/release/v1.2/release_manifest.json"
 
 
 def _expected_authority(esm: bytes) -> dict[str, object]:
@@ -37,6 +71,83 @@ def _tar_bytes(archive: tarfile.TarFile, member_name: str) -> bytes:
     return extracted.read()
 
 
+def _tracked_source_with_packaging_canaries(root: Path, tmp_path: Path) -> Path:
+    """Copy the tracked source and add ignored files that must never ship."""
+    listing = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    source_root = tmp_path / "tracked-source"
+    for relative_name in listing.stdout.split("\0"):
+        if not relative_name:
+            continue
+        source = root / relative_name
+        destination = source_root / relative_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+    # Do not let this synthetic source inherit Git's ignore behavior: the
+    # package configuration itself must reject every injected local canary.
+    (source_root / ".gitignore").unlink()
+
+    canaries = {
+        "1-1500posters/raw.jpg": b"raw poster",
+        "posters/posters/raw.jpg": b"raw poster",
+        "FinalDelivery_2026-07-16/release.csv": b"release source",
+        "assets/posters/derived/movie.webp": b"generated poster",
+        "data/quarantine/rejected.csv": b"quarantine source",
+        "data/release/v1.2/movies.csv": b"release source",
+        "artifacts/kg/v1.2-kg1/kg_entities.jsonl": b'{"generated": true}\n',
+        ".superpowers/generated/kg_edges.jsonl": b'{"generated": true}\n',
+        "node_modules/cytoscape/index.js": b"third-party dependency",
+        "credentials/service-account.json": b'{"private_key": "secret"}\n',
+        ".env": b"API_KEY=secret\n",
+        ".env.local": b"API_KEY=secret\n",
+        "service-account-live.json": b'{"private_key": "secret"}\n',
+        "service_account_live.json": b'{"private_key": "secret"}\n',
+        "key.json": b'{"private_key": "secret"}\n',
+        "team_key.json": b"secret\n",
+        "private.pem": b"secret\n",
+    }
+    for relative_name, contents in canaries.items():
+        destination = source_root / relative_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(contents)
+    return source_root
+
+
+def _assert_runtime_distribution_contract(
+    member_names: set[str], *, require_env_example: bool, require_release_manifest: bool
+) -> None:
+    """Breaks if a distributable leaks a governed local or generated source root."""
+    assert _REQUIRED_RUNTIME_MEMBERS <= member_names
+    assert not any(
+        member_name.startswith(prefix)
+        for member_name in member_names
+        for prefix in _FORBIDDEN_SOURCE_PREFIXES
+    )
+    if require_release_manifest:
+        assert _ALLOWED_RELEASE_MANIFEST in member_names
+        assert all(
+            not member_name.startswith("data/release/") or member_name == _ALLOWED_RELEASE_MANIFEST
+            for member_name in member_names
+        )
+    else:
+        assert not any(member_name.startswith("data/release/") for member_name in member_names)
+    assert not (_FORBIDDEN_SOURCE_FILES & member_names)
+    env_members = {
+        member_name for member_name in member_names if Path(member_name).name.startswith(".env")
+    }
+    if require_env_example:
+        assert env_members == {".env.example"}
+    else:
+        assert not env_members
+
+
 def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) -> None:
     """Breaks if either distribution omits or mutates reviewed runtime evidence."""
     root = Path(__file__).resolve().parents[1]
@@ -46,6 +157,7 @@ def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) 
     source_package_path = root / "package.json"
     source_lock_path = root / "package-lock.json"
     source_vendor_script_path = root / "scripts" / "vendor-cytoscape.mjs"
+    source_env_example_path = root / ".env.example"
     assert source_esm_path.is_file(), f"missing reviewed asset: {source_esm_path}"
     assert source_license_path.is_file(), f"missing reviewed license: {source_license_path}"
     assert source_authority_path.is_file(), f"missing reviewed authority: {source_authority_path}"
@@ -55,6 +167,7 @@ def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) 
     source_package = source_package_path.read_bytes()
     source_lock = source_lock_path.read_bytes()
     source_vendor_script = source_vendor_script_path.read_bytes()
+    source_env_example = source_env_example_path.read_bytes()
     expected_authority = _expected_authority(source_esm)
     assert len(source_esm) == _EXPECTED_ESM_SIZE
     assert json.loads(source_authority) == expected_authority
@@ -65,23 +178,26 @@ def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) 
         ).encode()
     )
 
+    real_distribution_dir = tmp_path / "real-distribution"
     result = subprocess.run(
-        ["uv", "build", "--out-dir", str(tmp_path)],
+        ["uv", "build", "--out-dir", str(real_distribution_dir)],
         cwd=root,
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=120,
+        timeout=_BUILD_TIMEOUT_SECONDS,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    wheels = list(tmp_path.glob("*.whl"))
-    sdists = list(tmp_path.glob("*.tar.gz"))
+    wheels = list(real_distribution_dir.glob("*.whl"))
+    sdists = list(real_distribution_dir.glob("*.tar.gz"))
     assert len(wheels) == 1
     assert len(sdists) == 1
 
     with zipfile.ZipFile(wheels[0]) as wheel:
-        assert all("node_modules" not in name.split("/") for name in wheel.namelist())
+        _assert_runtime_distribution_contract(
+            set(wheel.namelist()), require_env_example=False, require_release_manifest=False
+        )
         assert wheel.read(_ESM_PACKAGE_PATH) == source_esm
         assert wheel.read(_LICENSE_PACKAGE_PATH) == source_license
         wheel_authority = wheel.read(_AUTHORITY_PACKAGE_PATH)
@@ -90,16 +206,26 @@ def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) 
 
     with tarfile.open(sdists[0], mode="r:gz") as sdist:
         names = sdist.getnames()
-        assert all("node_modules" not in name.split("/") for name in names)
         prefixes = {name.split("/", 1)[0] for name in names if "/" in name}
         assert len(prefixes) == 1
         prefix = prefixes.pop()
+        sdist_members = {
+            name.removeprefix(f"{prefix}/src/")
+            if name.startswith(f"{prefix}/src/")
+            else name.removeprefix(f"{prefix}/")
+            for name in names
+            if name.startswith(f"{prefix}/")
+        }
+        _assert_runtime_distribution_contract(
+            sdist_members, require_env_example=True, require_release_manifest=True
+        )
         assert _tar_bytes(sdist, f"{prefix}/src/{_ESM_PACKAGE_PATH}") == source_esm
         assert _tar_bytes(sdist, f"{prefix}/src/{_LICENSE_PACKAGE_PATH}") == source_license
         assert _tar_bytes(sdist, f"{prefix}/src/{_AUTHORITY_PACKAGE_PATH}") == source_authority
         assert _tar_bytes(sdist, f"{prefix}/package.json") == source_package
         assert _tar_bytes(sdist, f"{prefix}/package-lock.json") == source_lock
         assert _tar_bytes(sdist, f"{prefix}/scripts/vendor-cytoscape.mjs") == source_vendor_script
+        assert _tar_bytes(sdist, f"{prefix}/.env.example") == source_env_example
         extracted_root = tmp_path / "sdist-source"
         sdist.extractall(extracted_root, filter="data")
 
@@ -118,13 +244,52 @@ def test_fresh_wheel_and_sdist_preserve_exact_graph_asset_bytes(tmp_path: Path) 
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=120,
+        timeout=_BUILD_TIMEOUT_SECONDS,
     )
     assert rebuilt.returncode == 0, rebuilt.stdout + rebuilt.stderr
     rebuilt_wheels = list(rebuilt_dir.glob("*.whl"))
     assert len(rebuilt_wheels) == 1
     with zipfile.ZipFile(rebuilt_wheels[0]) as rebuilt_wheel:
-        assert all("node_modules" not in name.split("/") for name in rebuilt_wheel.namelist())
+        _assert_runtime_distribution_contract(
+            set(rebuilt_wheel.namelist()), require_env_example=False, require_release_manifest=False
+        )
         assert rebuilt_wheel.read(_ESM_PACKAGE_PATH) == source_esm
         assert rebuilt_wheel.read(_LICENSE_PACKAGE_PATH) == source_license
         assert rebuilt_wheel.read(_AUTHORITY_PACKAGE_PATH) == source_authority
+
+    canary_source_root = _tracked_source_with_packaging_canaries(root, tmp_path)
+    canary_distribution_dir = tmp_path / "canary-distribution"
+    canary_result = subprocess.run(
+        ["uv", "build", "--out-dir", str(canary_distribution_dir)],
+        cwd=canary_source_root,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=_BUILD_TIMEOUT_SECONDS,
+    )
+    assert canary_result.returncode == 0, canary_result.stdout + canary_result.stderr
+    canary_wheels = list(canary_distribution_dir.glob("*.whl"))
+    canary_sdists = list(canary_distribution_dir.glob("*.tar.gz"))
+    assert len(canary_wheels) == 1
+    assert len(canary_sdists) == 1
+    with zipfile.ZipFile(canary_wheels[0]) as canary_wheel:
+        _assert_runtime_distribution_contract(
+            set(canary_wheel.namelist()), require_env_example=False, require_release_manifest=False
+        )
+    with tarfile.open(canary_sdists[0], mode="r:gz") as canary_sdist:
+        canary_names = canary_sdist.getnames()
+        canary_prefixes = {name.split("/", 1)[0] for name in canary_names if "/" in name}
+        assert len(canary_prefixes) == 1
+        canary_prefix = canary_prefixes.pop()
+        canary_members = {
+            name.removeprefix(f"{canary_prefix}/src/")
+            if name.startswith(f"{canary_prefix}/src/")
+            else name.removeprefix(f"{canary_prefix}/")
+            for name in canary_names
+            if name.startswith(f"{canary_prefix}/")
+        }
+        _assert_runtime_distribution_contract(
+            canary_members, require_env_example=True, require_release_manifest=True
+        )
+        assert _tar_bytes(canary_sdist, f"{canary_prefix}/.env.example") == source_env_example
