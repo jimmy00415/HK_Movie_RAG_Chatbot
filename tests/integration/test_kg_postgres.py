@@ -15,7 +15,7 @@ import re
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
@@ -2176,6 +2176,20 @@ class _RollbackLifecycleProof(Exception):
     pass
 
 
+class _MismatchedDownloadedSnapshotRepository(GraphRepository):
+    def _activation_snapshot(self, projection: VerifiedGraphProjection) -> Any:
+        snapshot = super()._activation_snapshot(projection)
+        entities, aliases, edges = snapshot.downloaded
+        mismatched_entities = [dict(item) for item in entities]
+        canonical_label = mismatched_entities[0]["canonical_label"]
+        assert isinstance(canonical_label, str)
+        mismatched_entities[0]["canonical_label"] = f"{canonical_label} test-only mismatch"
+        return replace(
+            snapshot,
+            downloaded=(mismatched_entities, aliases, edges),
+        )
+
+
 def test_real_postgresql_16_projection_lifecycle_recovers_a_stale_first_load(
     disposable_database_url: str,
     tmp_path: Path,
@@ -2207,16 +2221,12 @@ def test_real_postgresql_16_projection_lifecycle_recovers_a_stale_first_load(
                 with connection.cursor() as cursor:
                     cursor.execute("SAVEPOINT kg_lifecycle_baseline")
 
-                repository = GraphRepository(connection, authority_path=authority_path)
-                repository.begin_projection(projection, "run-failure")
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "UPDATE movies SET payload_sha256 = %s "
-                        "WHERE release_id = %s AND movie_id = %s",
-                        ("0" * 64, projection.rag_release_id, _MOVIE_ROWS[0]["movie_id"]),
-                    )
-                with pytest.raises(GraphValidationError, match="movie.*digest|movie-set"):
-                    repository.load_and_activate_projection(projection, "run-failure")
+                failure_repository = _MismatchedDownloadedSnapshotRepository(
+                    connection, authority_path=authority_path
+                )
+                failure_repository.begin_projection(projection, "run-failure")
+                with pytest.raises(GraphConflictError, match="downloaded.*re-derived"):
+                    failure_repository.load_and_activate_projection(projection, "run-failure")
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT status, actual_counts FROM kg_projections WHERE projection_id = %s",
@@ -2229,12 +2239,24 @@ def test_real_postgresql_16_projection_lifecycle_recovers_a_stale_first_load(
                         "(SELECT count(*) FROM kg_edges)"
                     )
                     assert cursor.fetchone() == (0, 0, 0)
+                    cursor.execute(
+                        "SELECT movie_id, payload_sha256 FROM movies "
+                        "WHERE release_id = %s ORDER BY movie_id",
+                        (projection.rag_release_id,),
+                    )
+                    assert cursor.fetchall() == sorted(
+                        (
+                            row["movie_id"],
+                            rag_movie_payload_sha256(build_rag_movie_record(row)),
+                        )
+                        for row in _MOVIE_ROWS
+                    )
 
-                repository.fail_projection_ingestion(
+                failure_repository.fail_projection_ingestion(
                     projection.projection_id,
                     projection.rag_release_id,
                     "run-failure",
-                    "PARENT_MOVIE_DIGEST_MISMATCH",
+                    "DOWNLOADED_REDERIVATION_MISMATCH",
                 )
                 with connection.cursor() as cursor:
                     cursor.execute(
@@ -2249,11 +2271,12 @@ def test_real_postgresql_16_projection_lifecycle_recovers_a_stale_first_load(
                     assert cursor.fetchone() == (
                         "failed",
                         "failed",
-                        "PARENT_MOVIE_DIGEST_MISMATCH",
+                        "DOWNLOADED_REDERIVATION_MISMATCH",
                     )
                     cursor.execute("ROLLBACK TO SAVEPOINT kg_lifecycle_baseline")
                     cursor.execute("RELEASE SAVEPOINT kg_lifecycle_baseline")
 
+                repository = GraphRepository(connection, authority_path=authority_path)
                 repository.begin_projection(projection, "run-stranded")
                 with pytest.raises(GraphConflictError, match="first-load.*running|already running"):
                     repository.begin_projection(projection, "run-fresh-rejected")
