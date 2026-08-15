@@ -224,6 +224,13 @@ _PERSON_REPEATED_POSSESSIVE_PATTERN = re.compile(
 )
 _PERSON_QUERY_PUNCTUATION = " \t\r\n。！？!?，,、:：;；."
 _PERSON_EXCLUSION_PREFIXES = ("不要", "別要", "除了", "排除")
+_PERSON_EXCLUSION_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
+    r"(?:(?:幫我|給我)\s*)?"
+    r"(?:(?:不想看)|(?:不要)(?:\s*(?:推薦|推介|建議|想看|想找))?"
+    r"|(?:別要)|(?:別)(?:\s*(?:推薦|推介|建議|想看|想找))"
+    r"|(?:除了|排除))\s*"
+)
 _PERSON_RECOMMENDATION_PREFIX_PATTERN = re.compile(
     r"^(?:(?:請問|請|麻煩|可以|能否|可否)\s*)?"
     r"(?:(?:幫我|給我)\s*)?(?:推薦|推介|建議|想看|想找)\s*"
@@ -501,6 +508,10 @@ class ResolvedPerson:
     exact_names: tuple[str, ...] = ()
 
 
+class AmbiguousPersonResolutionError(RuntimeError):
+    """The current query names more than one distinct Release identity class."""
+
+
 @dataclass(frozen=True)
 class PersonQueryShape:
     """A normalized, unresolved person-selection request from natural language."""
@@ -509,6 +520,7 @@ class PersonQueryShape:
     role: PersonRole | None
     transition: Literal["new", "switch"]
     exclusionary: bool
+    role_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -713,8 +725,13 @@ def plan_recommendation(
     if current.deep_analysis_intent:
         return None
     semantic_current = _semantic_question_constraints(current)
+    active_chain = (
+        _latest_successful_recommendation_chain(bounded_history)
+        if semantic_current.continuation
+        else ()
+    )
     previous = (
-        _effective_recommendation_constraints(bounded_history)
+        _effective_recommendation_constraints(active_chain)
         if semantic_current.continuation
         else None
     )
@@ -733,13 +750,13 @@ def plan_recommendation(
         excluded_movie_ids = tuple(
             dict.fromkeys(
                 movie_id
-                for exchange in bounded_history
+                for exchange in active_chain
                 for movie_id in exchange.movie_ids
             )
         )
     context_text = (
         "\n".join(
-            [*(exchange.question.strip() for exchange in bounded_history), normalized]
+            [*(exchange.question.strip() for exchange in active_chain), normalized]
         )
         if semantic_current.continuation
         else normalized
@@ -778,28 +795,50 @@ def _semantic_question_constraints(
     )
 
 
+def _latest_successful_recommendation_chain(
+    history: Sequence[ConversationExchange],
+) -> tuple[ConversationExchange, ...]:
+    """Return the one active recommendation chain of successful history turns."""
+    chain: list[ConversationExchange] = []
+    for exchange in history:
+        if not exchange.movie_ids:
+            continue
+        constraints = _semantic_question_constraints(
+            _question_constraints(exchange.question)
+        )
+        shape = constraints.person_query_shape
+        has_positive_person_shape = bool(
+            shape is not None
+            and len(shape.candidate_names) == 1
+            and not shape.exclusionary
+            and not shape.role_conflict
+        )
+        is_recommendation_turn = bool(
+            constraints.recommendation_intent
+            or has_positive_person_shape
+            or (constraints.continuation and chain)
+        )
+        if not is_recommendation_turn:
+            continue
+        if constraints.continuation:
+            if chain:
+                chain.append(exchange)
+        else:
+            chain = [exchange]
+    return tuple(chain)
+
+
 def _effective_recommendation_constraints(
     history: Sequence[ConversationExchange],
     *,
     include_deep_analysis: bool = False,
 ) -> _QuestionConstraints | None:
     effective: _QuestionConstraints | None = None
-    for exchange in history:
+    for exchange in _latest_successful_recommendation_chain(history):
         constraints = _semantic_question_constraints(
             _question_constraints(exchange.question)
         )
         if constraints.deep_analysis_intent and not include_deep_analysis:
-            continue
-        has_positive_person_shape = bool(
-            constraints.person_query_shape is not None
-            and len(constraints.person_query_shape.candidate_names) == 1
-            and not constraints.person_query_shape.exclusionary
-        )
-        if not constraints.recommendation_intent and not has_positive_person_shape and not (
-            effective is not None
-            and constraints.continuation
-            and constraints.requested_count is not None
-        ):
             continue
         effective = _merged_recommendation_constraints(
             constraints, effective if constraints.continuation else None
@@ -886,16 +925,21 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     if not isinstance(question, str) or not question.strip():
         return None
     normalized = normalize_query_text(question).strip(_PERSON_QUERY_PUNCTUATION)
-    normalized = _PERSON_RECOMMENDATION_PREFIX_PATTERN.sub("", normalized)
+    exclusionary = False
+    exclusion_match = _PERSON_EXCLUSION_PREFIX_PATTERN.match(normalized)
+    if exclusion_match is not None:
+        exclusionary = True
+        normalized = normalized[exclusion_match.end() :]
+    else:
+        normalized = _PERSON_RECOMMENDATION_PREFIX_PATTERN.sub("", normalized)
+        for prefix in _PERSON_EXCLUSION_PREFIXES:
+            if normalized.startswith(prefix):
+                exclusionary = True
+                normalized = normalized.removeprefix(prefix).lstrip()
+                break
     normalized = _PERSON_TRAILING_RECOMMENDATION_PATTERN.sub("", normalized).strip(
         _PERSON_QUERY_PUNCTUATION
     )
-    exclusionary = False
-    for prefix in _PERSON_EXCLUSION_PREFIXES:
-        if normalized.startswith(prefix):
-            exclusionary = True
-            normalized = normalized.removeprefix(prefix).lstrip()
-            break
 
     trailing_exclusion_names: tuple[str, ...] = ()
     trailing_exclusion_match = _PERSON_TRAILING_EXCLUSION_PATTERN.search(normalized)
@@ -931,9 +975,17 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
             if (role := infer_person_role(match.group("role") or "")) is not None
         }
         role = next(iter(repeated_roles)) if len(repeated_roles) == 1 else None
-        return PersonQueryShape(repeated_names, role, transition, exclusionary)
+        return PersonQueryShape(
+            repeated_names,
+            role,
+            transition,
+            exclusionary,
+            role_conflict=len(repeated_roles) > 1,
+        )
 
-    names_text, role = _person_query_name_segment(normalized, transition)
+    names_text, role, role_conflict = _person_query_name_segment(
+        normalized, transition
+    )
     candidate_names = tuple(
         dict.fromkeys(
             (*_validated_person_candidate_names(names_text), *trailing_exclusion_names)
@@ -941,41 +993,106 @@ def parse_person_query_shape(question: str) -> PersonQueryShape | None:
     )
     if not candidate_names:
         return None
-    return PersonQueryShape(candidate_names, role, transition, exclusionary)
+    return PersonQueryShape(
+        candidate_names,
+        role,
+        transition,
+        exclusionary,
+        role_conflict=role_conflict,
+    )
 
 
 def _person_query_name_segment(
     normalized: str, transition: Literal["new", "switch"]
-) -> tuple[str, PersonRole | None]:
+) -> tuple[str, PersonRole | None, bool]:
+    conflicting_role_match = re.match(
+        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
+        r"(?P<first>主演|演員|導演|執導)"
+        r"(?:以及|兼任|[、和與及跟兼])"
+        r"(?P<second>主演|演員|導演|執導)的",
+        normalized,
+    )
+    if conflicting_role_match is not None:
+        roles = {
+            role
+            for value in (
+                conflicting_role_match.group("first"),
+                conflicting_role_match.group("second"),
+            )
+            if (role := infer_person_role(value)) is not None
+        }
+        return (
+            conflicting_role_match.group("names"),
+            next(iter(roles)) if len(roles) == 1 else None,
+            len(roles) > 1,
+        )
     coordinated_catalog_match = _PERSON_COORDINATED_CATALOG_PATTERN.fullmatch(normalized)
     if coordinated_catalog_match is not None:
-        return coordinated_catalog_match.group("names"), None
+        return coordinated_catalog_match.group("names"), None, False
     role_match = re.match(
         r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)"
         r"(?P<role>主演|演員|導演|執導)的",
         normalized,
     )
     if role_match is not None:
-        return role_match.group("names"), infer_person_role(role_match.group("role"))
-    plain_match = re.match(
-        r"^(?P<names>[\u3400-\u9fff、，,和與及跟或]+?)的",
-        normalized,
-    )
-    if plain_match is not None:
-        return plain_match.group("names"), None
+        return (
+            role_match.group("names"),
+            infer_person_role(role_match.group("role")),
+            False,
+        )
+    possessive_boundary = normalized.rfind("的")
+    if possessive_boundary > 0:
+        return normalized[:possessive_boundary], None, False
     if transition == "switch":
-        return normalized.split("的", 1)[0], None
-    return normalized, None
+        return normalized.rsplit("的", 1)[0], None, False
+    return normalized, None, False
 
 
 def _validated_person_candidate_names(names_text: str) -> tuple[str, ...]:
-    candidates = tuple(
-        candidate.strip()
-        for candidate in _PERSON_COORDINATION_PATTERN.split(names_text)
-        if candidate.strip()
-    )
-    if not candidates or not all(_is_person_name_candidate(candidate) for candidate in candidates):
+    normalized = names_text.strip()
+    boundaries = tuple(_PERSON_COORDINATION_PATTERN.finditer(normalized))
+    partitions: list[tuple[tuple[str, ...], tuple[int, ...]] | None] = [
+        None
+    ] * (len(boundaries) + 1)
+    for boundary_index in range(len(boundaries), -1, -1):
+        segment_start = (
+            boundaries[boundary_index - 1].end() if boundary_index else 0
+        )
+        options: list[tuple[tuple[str, ...], tuple[int, ...]]] = []
+        tail = normalized[segment_start:].strip()
+        if (
+            len(tail) <= _PERSON_NAME_MAX_CJK_CHARACTERS
+            and _is_person_name_candidate(tail)
+        ):
+            options.append(((tail,), ()))
+        for split_index in range(boundary_index, len(boundaries)):
+            boundary = boundaries[split_index]
+            head = normalized[segment_start : boundary.start()].strip()
+            if len(head) > _PERSON_NAME_MAX_CJK_CHARACTERS:
+                break
+            suffix = partitions[split_index + 1]
+            if suffix is None or not _is_person_name_candidate(head):
+                continue
+            suffix_names, suffix_positions = suffix
+            options.append(
+                (
+                    (head, *suffix_names),
+                    (boundary.start(), *suffix_positions),
+                )
+            )
+        if options:
+            partitions[boundary_index] = min(
+                options,
+                key=lambda item: (
+                    -len(item[0]),
+                    tuple(-position for position in item[1]),
+                ),
+            )
+
+    partition = partitions[0]
+    if partition is None:
         return ()
+    candidates, _ = partition
     return tuple(dict.fromkeys(candidates))
 
 
@@ -1070,6 +1187,7 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         person_query_shape is not None
         and len(person_query_shape.candidate_names) == 1
         and not person_query_shape.exclusionary
+        and not person_query_shape.role_conflict
     )
     complete_current_person = bool(
         has_single_positive_person_shape
@@ -1093,7 +1211,9 @@ def _question_constraints(question: str) -> _QuestionConstraints:
         or has_positive_person_selection
     )
     if person_query_shape is not None and (
-        len(person_query_shape.candidate_names) != 1 or person_query_shape.exclusionary
+        len(person_query_shape.candidate_names) != 1
+        or person_query_shape.exclusionary
+        or person_query_shape.role_conflict
     ):
         recommendation_intent = False
     if deep_analysis_intent and not has_recommendation_word:

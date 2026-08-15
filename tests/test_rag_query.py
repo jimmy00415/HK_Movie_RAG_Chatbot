@@ -118,6 +118,7 @@ class FakeRepository:
     readiness_calls: list[str] = field(default_factory=list)
     explicit_target_calls: list[tuple[str, str]] = field(default_factory=list)
     person_resolutions: dict[str, tuple[object, ...]] = field(default_factory=dict)
+    ambiguous_person_questions: set[str] = field(default_factory=set)
     person_resolution_calls: list[tuple[str, str]] = field(default_factory=list)
     approved_poster_ids: frozenset[str] | None = None
     poster_batch_calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
@@ -161,6 +162,11 @@ class FakeRepository:
         self, release_id: str, question: str
     ) -> object | None:
         self.person_resolution_calls.append((release_id, question))
+        if question in self.ambiguous_person_questions:
+            error_type = getattr(
+                retrieval, "AmbiguousPersonResolutionError", RuntimeError
+            )
+            raise error_type("multiple Release person identities")
         resolved = self.person_resolutions.get(question)
         return retrieval.ResolvedPerson(*resolved) if resolved is not None else None
 
@@ -3668,6 +3674,8 @@ def test_longer_release_person_uses_exact_structured_retrieval() -> None:
         "周星馳的電影和成龍的作品",
         "推薦周星馳的電影以及成龍的作品",
         "周星馳主演的電影或成龍主演的作品",
+        "推薦袁和平和成龍的電影",
+        "甲乙和丙丁和戊己和庚辛和壬癸和天地和寅卯和辰巳和午未和申酉和戌亥和玄黃的電影",
     ),
 )
 def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
@@ -3688,6 +3696,68 @@ def test_multiple_governed_people_clarifies_before_resolution_or_embedding(
     assert repository.deep_recommendation_calls == []
     assert repository.calls == []
     assert repository.poster_batch_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_strong_ood_returns_before_person_resolution_or_recommendation_work() -> None:
+    """Breaks if deterministic OOD rejection depends on Release person SQL succeeding."""
+    question = "推薦周星馳的電影，最近哪隻股票值得買？"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    def fail_person_resolution(_release_id: str, _question: str) -> object:
+        raise RagDatabaseError("person SQL must not run for strong OOD")
+
+    repository.resolve_recommendation_person = fail_person_resolution  # type: ignore[method-assign]
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦電影，周星馳跟成龍都可以",
+        "想看點電影，周星馳或成龍都行",
+        "請比較周星馳跟成龍，推薦電影",
+    ),
+)
+def test_repository_person_ambiguity_maps_to_exact_service_clarification(
+    question: str,
+) -> None:
+    """Breaks if repository ambiguity is mistaken for no current identity."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.ambiguous_person_questions.add(question)
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="目前一次只支援一位正向人物；請只指定一位導演或演員後再試。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
     assert embedder.calls == []
     assert generator.calls == []
 
@@ -3728,6 +3798,60 @@ def test_exclusionary_person_clarifies_before_resolution_or_embedding() -> None:
     assert repository.person_resolution_calls == []
     assert repository.recommendation_calls == []
     assert repository.calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "別推薦周星馳的電影",
+        "不想看周星馳的電影",
+        "請不要推薦周星馳的電影",
+        "请别推荐周星驰的电影",
+    ),
+)
+def test_polite_exclusionary_person_forms_stop_before_every_downstream_boundary(
+    question: str,
+) -> None:
+    """Breaks if polite negative wording becomes a positive recommendation."""
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="目前一次只支援一位正向人物；請只指定一位導演或演員後再試。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_simultaneous_actor_and_director_roles_clarify_before_resolution() -> None:
+    """Breaks if conflicting role constraints are weakened to actor-or-director."""
+    question = "推薦周星馳主演和導演的電影"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert "只指定導演或演員" in result.answer_markdown
+    assert result.citations == ()
+    assert result.movies == ()
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
     assert embedder.calls == []
     assert generator.calls == []
 
@@ -3989,6 +4113,61 @@ def test_later_successful_generic_recommendation_resets_an_older_person_chain() 
     assert (RELEASE_ID, old_person_question) not in repository.person_resolution_calls
     plan = repository.recommendation_calls[0]
     assert (plan.person_name, plan.person_role) == (None, None)
+
+
+def test_failed_zero_card_person_turn_cannot_contaminate_older_active_chain() -> None:
+    """Breaks if failed filters merge with the identity from an older successful turn."""
+    current = "還有別的嗎？"
+    wong = "推薦1部1980年代S級王家衛導演的愛情電影"
+    failed_yamada = "山田太郎的殭屍電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    repository.person_resolutions[wong] = ("王家衛", "director")
+    history = (
+        ConversationExchange(wong, "第一輪。", ("old-wong",)),
+        ConversationExchange(failed_yamada, "沒有結果。", ()),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, wong),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("王家衛", "director")
+    assert plan.genres == ("愛情",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-wong",)
+    assert failed_yamada not in plan.context_text
+
+
+def test_new_successful_person_reset_replaces_old_identity_exclusions_and_context() -> None:
+    """Breaks if a successful reset leaves any prior recommendation chain state active."""
+    current = "還有別的嗎？"
+    old_wong = "推薦1部1980年代S級王家衛導演的愛情電影"
+    new_yamada = "山田太郎的殭屍電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    repository.person_resolutions[old_wong] = ("王家衛", "director")
+    repository.person_resolutions[new_yamada] = ("山田太郎", None)
+    history = (
+        ConversationExchange(old_wong, "第一輪。", ("old-wong",)),
+        ConversationExchange(new_yamada, "第二輪。", ("new-yamada",)),
+    )
+
+    service.answer(current, history)
+
+    assert repository.person_resolution_calls == [
+        (RELEASE_ID, current),
+        (RELEASE_ID, new_yamada),
+    ]
+    plan = repository.recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("山田太郎", None)
+    assert plan.genres == ("恐怖", "喜劇")
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.excluded_movie_ids == ("new-yamada",)
+    assert plan.context_text == f"{new_yamada}\n{current}"
 
 
 def test_generic_history_shape_false_positive_does_not_become_a_person() -> None:
@@ -5574,6 +5753,83 @@ def test_deep_recommendation_preserves_typed_all_any_genre_constraints() -> None
     assert plan.genres_all == ("喜劇",)
     assert plan.genres_any == ("動作", "功夫", "武俠")
     assert plan.scope_label == "metadata"
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
+        "推薦成龍的動作美學電影",
+        "推薦成龍的動作美學電影還有嗎",
+    ),
+)
+def test_complete_current_person_resets_deep_recommendation_history(
+    question: str,
+) -> None:
+    """Breaks if deep planning uses lexical continuation or unconditional history text."""
+    old_wong = "推薦2部1980年代S級王家衛導演的愛情電影"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+    repository.person_resolutions[question] = ("成龍", None)
+    repository.person_resolutions[old_wong] = ("王家衛", "director")
+    history = (ConversationExchange(old_wong, "上一輪。", ("old-wong",)),)
+
+    service.answer(question, history)
+
+    assert repository.person_resolution_calls == [(RELEASE_ID, question)]
+    assert repository.recommendation_calls == []
+    assert len(repository.deep_recommendation_calls) == 1
+    plan = repository.deep_recommendation_calls[0]
+    assert (plan.person_name, plan.person_role) == ("成龍", None)
+    assert plan.requested_count == 5
+    assert plan.genres == ("動作",)
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.continuation is False
+    assert plan.excluded_movie_ids == ()
+    assert plan.context_text == question
+    assert embedder.calls == [f"task: search result | query: {question}"]
+    assert generator.calls == []
+
+
+def test_failed_deep_turn_cannot_donate_constraints_or_context() -> None:
+    """Breaks if deep continuation replays a zero-card recommendation turn."""
+    old_success = "推薦1部1980年代S級攝影出色的喜劇電影"
+    failed_reset = "推薦1部1990年代A級攝影出色的動作電影"
+    current = "再推薦1部攝影出色的電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    history = (
+        ConversationExchange(old_success, "第一輪。", ("old-deep",)),
+        ConversationExchange(failed_reset, "沒有結果。", ()),
+    )
+
+    service.answer(current, history)
+
+    plan = repository.deep_recommendation_calls[0]
+    assert plan.genres == ("喜劇",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.excluded_movie_ids == ("old-deep",)
+    assert plan.context_text == f"{old_success}\n{current}"
+
+
+def test_successful_deep_reset_starts_a_new_active_chain() -> None:
+    """Breaks if deep continuation retains exclusions or text before a successful reset."""
+    old_success = "推薦1部1980年代S級攝影出色的喜劇電影"
+    new_success = "推薦1部1990年代A級攝影出色的動作電影"
+    current = "再推薦1部攝影出色的電影"
+    service, repository, _, _ = _service([], "must not be used", ())
+    history = (
+        ConversationExchange(old_success, "第一輪。", ("old-deep",)),
+        ConversationExchange(new_success, "第二輪。", ("new-deep",)),
+    )
+
+    service.answer(current, history)
+
+    plan = repository.deep_recommendation_calls[0]
+    assert plan.genres == ("動作",)
+    assert plan.tier == "A"
+    assert (plan.year_from, plan.year_to) == (1990, 1999)
+    assert plan.excluded_movie_ids == ("new-deep",)
+    assert plan.context_text == f"{new_success}\n{current}"
 
 
 @pytest.mark.parametrize(

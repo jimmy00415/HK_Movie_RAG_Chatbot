@@ -27,7 +27,11 @@ from hk_movie_rag.rag_db import (
     RagRepository,
     connect_db,
 )
-from hk_movie_rag.retrieval import RecommendationPlan, parse_person_query_shape
+from hk_movie_rag.retrieval import (
+    AmbiguousPersonResolutionError,
+    RecommendationPlan,
+    parse_person_query_shape,
+)
 
 EXPECTED_RELEASE = "v1.2-demo"
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "migrations" / "0001_rag_demo.sql"
@@ -659,7 +663,8 @@ def test_unified_identity_evidence_rejects_mixed_exact_and_alias_people(
     """Breaks if an exact match hides a distinct alias identity at another span."""
     connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
 
-    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+    with pytest.raises(AmbiguousPersonResolutionError):
+        repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
 
 
 @pytest.mark.parametrize(
@@ -667,6 +672,9 @@ def test_unified_identity_evidence_rejects_mixed_exact_and_alias_people(
     (
         "請你幫我比較周星驰跟成龍",
         "請你幫我比較成龙跟周星馳",
+        "推薦電影，周星馳跟成龍都可以",
+        "想看點電影，周星馳或成龍都行",
+        "請比較周星馳跟成龍，推薦電影",
     ),
 )
 def test_unified_identity_evidence_defends_outside_the_person_parser_grammar(
@@ -678,7 +686,8 @@ def test_unified_identity_evidence_defends_outside_the_person_parser_grammar(
     connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
     assert parse_person_query_shape(question) is None
 
-    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+    with pytest.raises(AmbiguousPersonResolutionError):
+        repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
 
 
 @pytest.mark.parametrize(
@@ -721,7 +730,20 @@ def test_person_resolution_rejects_multiple_distinct_release_identities(
     """Breaks if repository resolution silently selects the earliest Release credit."""
     connection.person_rows = [("周星馳", "actor"), ("成龍", "actor")]
 
-    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+    with pytest.raises(AmbiguousPersonResolutionError):
+        repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
+
+
+def test_person_resolution_reports_compound_release_names_as_ambiguous() -> None:
+    """Breaks if an internal coordination glyph hides a second governed identity."""
+    connection = RecordingConnection()
+    connection.person_rows = [("袁和平", "director"), ("成龍", "actor")]
+    repository = RagRepository(connection)
+
+    with pytest.raises(AmbiguousPersonResolutionError):
+        repository.resolve_recommendation_person(
+            EXPECTED_RELEASE, "推薦袁和平和成龍的電影"
+        )
 
 
 @pytest.mark.parametrize(
@@ -740,7 +762,8 @@ def test_simplified_homograph_with_multiple_hk2t_classes_fails_closed(
     """Breaks if a simplified homograph guesses one unrelated traditional person."""
     connection.person_rows = person_rows
 
-    assert repository.resolve_recommendation_person(EXPECTED_RELEASE, question) is None
+    with pytest.raises(AmbiguousPersonResolutionError):
+        repository.resolve_recommendation_person(EXPECTED_RELEASE, question)
 
 
 @pytest.mark.parametrize(

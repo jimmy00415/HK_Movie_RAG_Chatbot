@@ -22,6 +22,7 @@ from .relevance import (
 )
 from .retrieval import (
     TITLE_DELIMITERS,
+    AmbiguousPersonResolutionError,
     BoundedAnalysisPlan,
     ConversationExchange,
     ExplicitMovieResolution,
@@ -31,8 +32,10 @@ from .retrieval import (
     RecommendationSearch,
     ResolvedPerson,
     _effective_recommendation_constraints,
+    _latest_successful_recommendation_chain,
     _merged_recommendation_constraints,
     _question_constraints,
+    _semantic_question_constraints,
     controlled_credit_group,
     controlled_title_policy,
     explicit_movie_id_intent_position,
@@ -58,6 +61,9 @@ _UNSUPPORTED_BROAD_ANALYSIS = (
 )
 _PERSON_SELECTION_CLARIFICATION = (
     "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
+)
+_PERSON_ROLE_CONFLICT_CLARIFICATION = (
+    "目前不支援同時指定演員與導演角色；請只指定導演或演員後再試。"
 )
 _UNSUPPORTED_PERSON_SCOPE_CLARIFICATION = (
     "目前不支援同時指定一位人物與受控人物群組；請只保留其中一項條件。"
@@ -675,7 +681,15 @@ class QueryService:
             return plan, None
 
         chain = _latest_successful_recommendation_chain(history)
-        for history_question, history_plan in reversed(chain):
+        for index in range(len(chain) - 1, -1, -1):
+            exchange = chain[index]
+            history_question = exchange.question
+            prefix = chain[:index]
+            history_plan = _deep_recommendation_plan(
+                history_question, prefix
+            ) or plan_recommendation(history_question, prefix)
+            if history_plan is None:
+                continue
             resolved = self.repository.resolve_recommendation_person(
                 self.release_id, history_question
             )
@@ -743,11 +757,23 @@ class QueryService:
             if explicit_resolution.movie_ids
             else normalized
         )
+        if strong_ood:
+            return ChatAnswer(
+                answer_markdown=_DOMAIN_REJECTION,
+                citations=(),
+                movies=(),
+            )
         person_query_shape = (
             None
-            if target_movie_ids or strong_ood
+            if target_movie_ids
             else parse_person_query_shape(normalized)
         )
+        if person_query_shape is not None and person_query_shape.role_conflict:
+            return ChatAnswer(
+                answer_markdown=_PERSON_ROLE_CONFLICT_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
         if person_query_shape is not None and (
             len(person_query_shape.candidate_names) != 1
             or person_query_shape.exclusionary
@@ -802,12 +828,19 @@ class QueryService:
                     movies=(),
                 )
             current_person_shape = person_query_shape
-            resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
-                normalized,
-                bounded_history,
-                active_recommendation_plan,
-                current_person_shape,
-            )
+            try:
+                resolved_plan, unresolved_qualifier = self._resolved_recommendation_plan(
+                    normalized,
+                    bounded_history,
+                    active_recommendation_plan,
+                    current_person_shape,
+                )
+            except AmbiguousPersonResolutionError:
+                return ChatAnswer(
+                    answer_markdown=_PERSON_SELECTION_CLARIFICATION,
+                    citations=(),
+                    movies=(),
+                )
             if unresolved_qualifier is not None:
                 return ChatAnswer(
                     answer_markdown=(
@@ -836,7 +869,7 @@ class QueryService:
             and active_recommendation_plan.person_name
         )
         static_movie_signal = has_static_movie_domain_signal(normalized)
-        if strong_ood or (
+        if (
             not target_movie_ids
             and not (
                 static_movie_signal
@@ -1291,24 +1324,6 @@ def _person_role_label(role: PersonRole | None) -> str:
     if role == "director":
         return "導演"
     return "人物"
-
-
-def _latest_successful_recommendation_chain(
-    history: Sequence[ConversationExchange],
-) -> tuple[tuple[str, RecommendationPlan], ...]:
-    chain: list[tuple[str, RecommendationPlan]] = []
-    prefix: list[ConversationExchange] = []
-    for exchange in history:
-        exchange_plan = _deep_recommendation_plan(
-            exchange.question, prefix
-        ) or plan_recommendation(exchange.question, prefix)
-        if exchange_plan is not None and exchange.movie_ids:
-            if not exchange_plan.continuation:
-                chain = [(exchange.question, exchange_plan)]
-            elif chain:
-                chain.append((exchange.question, exchange_plan))
-        prefix.append(exchange)
-    return tuple(chain)
 
 
 def _validated_history(
@@ -1801,32 +1816,46 @@ def _deep_recommendation_plan(
     constraints = _question_constraints(question)
     if not constraints.deep_analysis_intent:
         return None
+    semantic_constraints = _semantic_question_constraints(constraints)
     bounded_history = tuple(history)[-4:]
+    active_chain = (
+        _latest_successful_recommendation_chain(bounded_history)
+        if semantic_constraints.continuation
+        else ()
+    )
     previous = (
         _effective_recommendation_constraints(
-            bounded_history, include_deep_analysis=True
+            active_chain, include_deep_analysis=True
         )
-        if constraints.continuation
+        if semantic_constraints.continuation
         else None
     )
-    if not constraints.recommendation_intent and not (
-        constraints.continuation and previous is not None
+    if not semantic_constraints.recommendation_intent and not (
+        semantic_constraints.continuation and previous is not None
     ):
         return None
     effective = _merged_recommendation_constraints(
-        constraints, previous if constraints.continuation else None
+        semantic_constraints,
+        previous if semantic_constraints.continuation else None,
     )
     excluded_movie_ids: tuple[str, ...] = ()
-    if constraints.continuation:
+    if semantic_constraints.continuation and not (
+        constraints.person_query_shape is not None
+        and constraints.person_query_shape.transition == "switch"
+    ):
         excluded_movie_ids = tuple(
             dict.fromkeys(
                 movie_id
-                for exchange in bounded_history
+                for exchange in active_chain
                 for movie_id in exchange.movie_ids
             )
         )
-    context_text = "\n".join(
-        [*(exchange.question.strip() for exchange in bounded_history), question]
+    context_text = (
+        "\n".join(
+            [*(exchange.question.strip() for exchange in active_chain), question]
+        )
+        if semantic_constraints.continuation
+        else question
     )
     return RecommendationPlan(
         requested_count=effective.requested_count or 5,
@@ -1835,7 +1864,7 @@ def _deep_recommendation_plan(
         year_from=effective.year_from,
         year_to=effective.year_to,
         diversify_decades=effective.diversify_decades,
-        continuation=constraints.continuation,
+        continuation=semantic_constraints.continuation,
         excluded_movie_ids=excluded_movie_ids,
         context_text=context_text,
         genres_all=effective.genres_all,

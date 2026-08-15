@@ -21,6 +21,7 @@ from psycopg_pool import ConnectionPool
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
 from .rag_bundle import RagReleaseContract, RagReleaseCounts
 from .retrieval import (
+    AmbiguousPersonResolutionError,
     ExplicitMovieResolution,
     PersonRole,
     RecommendationPlan,
@@ -1511,8 +1512,12 @@ class RagRepository:
         raw_question = question.strip()
         normalized_question = normalize_query_text(raw_question)
         person_shape = parse_person_query_shape(normalized_question)
+        if person_shape is not None and len(person_shape.candidate_names) != 1:
+            raise AmbiguousPersonResolutionError(
+                "multiple Release person identities"
+            )
         if person_shape is not None and (
-            len(person_shape.candidate_names) != 1 or person_shape.exclusionary
+            person_shape.exclusionary or person_shape.role_conflict
         ):
             return None
         compiler_candidate = (
@@ -1602,7 +1607,11 @@ class RagRepository:
             (match.simplified_alias, match.equivalence_key)
             for match in identity_matches
         }
-        if len(identity_classes) != 1:
+        if len(identity_classes) > 1:
+            raise AmbiguousPersonResolutionError(
+                "multiple Release person identities"
+            )
+        if not identity_classes:
             return None
         simplified_alias, equivalence_key = next(iter(identity_classes))
         exact_class_matches = tuple(

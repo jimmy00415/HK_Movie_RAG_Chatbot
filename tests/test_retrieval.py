@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import csv
+import re
+import sys
 from dataclasses import FrozenInstanceError
+from itertools import islice
+from pathlib import Path
 
 import pytest
 
@@ -426,6 +431,153 @@ def test_person_shape_retains_multiple_candidates_and_exclusion() -> None:
 @pytest.mark.parametrize(
     "question",
     (
+        "別推薦周星馳的電影",
+        "不想看周星馳的電影",
+        "請不要推薦周星馳的電影",
+        "请别推荐周星驰的电影",
+    ),
+)
+def test_polite_negative_person_grammar_is_exclusionary(question: str) -> None:
+    """Breaks if a negative wrapper is stripped as a positive recommendation."""
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.exclusionary is True
+    assert plan_recommendation(question, ()) is None
+
+
+def test_simultaneous_actor_and_director_roles_are_explicitly_conflicting() -> None:
+    """Breaks if two explicit roles are weakened to actor-or-director retrieval."""
+    question = "推薦周星馳主演和導演的電影"
+
+    shape = retrieval.parse_person_query_shape(question)
+
+    assert shape is not None
+    assert shape.candidate_names == ("周星馳",)
+    assert shape.role is None
+    assert shape.role_conflict is True
+    assert shape.exclusionary is False
+    assert plan_recommendation(question, ()) is None
+
+
+def test_every_bounded_release_credit_survives_person_catalog_compilation() -> None:
+    """Breaks if valid Release names are mistaken for coordination or possession grammar."""
+    release_movies = (
+        Path(__file__).resolve().parents[1]
+        / "data"
+        / "release"
+        / "v1.2"
+        / "movies.csv"
+    )
+    with release_movies.open(encoding="utf-8-sig", newline="") as handle:
+        rows = tuple(csv.DictReader(handle))
+    names = {
+        token.strip()
+        for row in rows
+        for field in ("director", "cast")
+        for token in re.split(r"[、,，/;；]", row[field])
+        if re.fullmatch(r"[\u3400-\u9fff]{2,7}", token.strip())
+    }
+
+    assert len(names) == 4_235
+    for name in sorted(names):
+        shape = retrieval.parse_person_query_shape(f"{name}的電影")
+        assert shape is not None, name
+        assert len(shape.candidate_names) == 1, name
+        assert shape.role_conflict is False, name
+        assert plan_recommendation(f"{name}的電影", ()) is not None, name
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "袁和平",
+        "高橋和也",
+        "黃和興",
+        "朱鐵和",
+        "楊以和",
+        "赤井英和",
+        "鄭容和",
+        "鄭昌和",
+        "麥德和",
+        "劉的之",
+    ),
+)
+def test_separator_bearing_release_name_controls_remain_single_people(name: str) -> None:
+    """Breaks if a known grammar token unconditionally divides one valid name."""
+    shape = retrieval.parse_person_query_shape(f"{name}的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == (name,)
+
+
+def test_valid_multi_name_partition_preserves_internal_coordination_token() -> None:
+    """Breaks if the parser splits every coordination glyph or never finds a compound."""
+    shape = retrieval.parse_person_query_shape("推薦袁和平和成龍的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == ("袁和平", "成龍")
+    assert plan_recommendation("推薦袁和平和成龍的電影", ()) is None
+
+
+def test_many_coordination_boundaries_have_bounded_segmentation_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if valid-name partitioning enumerates every separator subset."""
+    names = tuple(
+        islice(
+            (
+                candidate
+                for codepoint in range(0x4E00, 0x9FFF)
+                if retrieval._PERSON_COORDINATION_PATTERN.search(
+                    candidate := chr(codepoint) * 2
+                )
+                is None
+                and retrieval.normalize_query_text(candidate) == candidate
+                and retrieval._is_person_name_candidate(candidate)
+            ),
+            332,
+        )
+    )
+    assert len(names) == 332
+    question = f"{'和'.join(names)}的電影"
+    assert len(question) == 998
+    original = retrieval._is_person_name_candidate
+    validation_calls = 0
+
+    def counted(candidate: str) -> bool:
+        nonlocal validation_calls
+        validation_calls += 1
+        return original(candidate)
+
+    monkeypatch.setattr(retrieval, "_is_person_name_candidate", counted)
+
+    original_recursion_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(250)
+        shape = retrieval.parse_person_query_shape(question)
+    finally:
+        sys.setrecursionlimit(original_recursion_limit)
+
+    assert shape is not None
+    assert shape.candidate_names == names
+    assert validation_calls <= 5_000
+
+
+def test_name_starting_with_bie_is_not_consumed_as_negative_grammar() -> None:
+    """Breaks if bare `別` strips the first character of a positive person name."""
+    shape = retrieval.parse_person_query_shape("別所哲也的電影")
+
+    assert shape is not None
+    assert shape.candidate_names == ("別所哲也",)
+    assert shape.exclusionary is False
+    assert plan_recommendation("別所哲也的電影", ()) is not None
+
+
+@pytest.mark.parametrize(
+    "question",
+    (
         "推薦周星馳與成龍電影",
         "周星馳的電影和成龍的作品",
         "推薦周星馳的電影以及成龍的作品",
@@ -562,6 +714,46 @@ def test_complete_current_person_reset_survives_history_replay() -> None:
     assert plan.genres == ("恐怖", "喜劇")
     assert plan.tier is None
     assert (plan.year_from, plan.year_to) == (None, None)
+
+
+def test_failed_turn_cannot_donate_filters_or_context_to_older_successful_chain() -> None:
+    """Breaks if a zero-card turn contaminates filters while an older person survives."""
+    old_success = "王家衛的1980年代S級愛情電影"
+    failed_current = "山田太郎的殭屍電影"
+    history = (
+        ConversationExchange(old_success, "第一輪。", ("old-wong",)),
+        ConversationExchange(failed_current, "沒有結果。", ()),
+    )
+
+    plan = plan_recommendation("還有別的嗎？", history)
+
+    assert plan is not None
+    assert plan.genres == ("愛情",)
+    assert plan.tier == "S"
+    assert (plan.year_from, plan.year_to) == (1980, 1989)
+    assert plan.scope_label == "metadata"
+    assert plan.excluded_movie_ids == ("old-wong",)
+    assert plan.context_text == f"{old_success}\n還有別的嗎？"
+
+
+def test_successful_reset_starts_a_new_exclusion_and_context_chain() -> None:
+    """Breaks if a new successful reset retains movie IDs or text from an older chain."""
+    old_success = "王家衛的1980年代S級愛情電影"
+    new_success = "山田太郎的殭屍電影"
+    history = (
+        ConversationExchange(old_success, "第一輪。", ("old-wong",)),
+        ConversationExchange(new_success, "第二輪。", ("new-yamada",)),
+    )
+
+    plan = plan_recommendation("還有別的嗎？", history)
+
+    assert plan is not None
+    assert plan.genres == ("恐怖", "喜劇")
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+    assert plan.scope_label == "title_keyword_proxy"
+    assert plan.excluded_movie_ids == ("new-yamada",)
+    assert plan.context_text == f"{new_success}\n還有別的嗎？"
 
 
 @pytest.mark.parametrize(
