@@ -712,15 +712,7 @@ def plan_recommendation(
     current = _question_constraints(normalized)
     if current.deep_analysis_intent:
         return None
-    current_person_reset = bool(
-        current.complete_current_person
-        and current.person_query_shape is not None
-        and current.person_query_shape.transition == "new"
-    )
-    semantic_current = replace(
-        current,
-        continuation=current.continuation and not current_person_reset,
-    )
+    semantic_current = _semantic_question_constraints(current)
     previous = (
         _effective_recommendation_constraints(bounded_history)
         if semantic_current.continuation
@@ -772,6 +764,20 @@ def plan_recommendation(
     )
 
 
+def _semantic_question_constraints(
+    current: _QuestionConstraints,
+) -> _QuestionConstraints:
+    current_person_reset = bool(
+        current.complete_current_person
+        and current.person_query_shape is not None
+        and current.person_query_shape.transition == "new"
+    )
+    return replace(
+        current,
+        continuation=current.continuation and not current_person_reset,
+    )
+
+
 def _effective_recommendation_constraints(
     history: Sequence[ConversationExchange],
     *,
@@ -779,7 +785,9 @@ def _effective_recommendation_constraints(
 ) -> _QuestionConstraints | None:
     effective: _QuestionConstraints | None = None
     for exchange in history:
-        constraints = _question_constraints(exchange.question)
+        constraints = _semantic_question_constraints(
+            _question_constraints(exchange.question)
+        )
         if constraints.deep_analysis_intent and not include_deep_analysis:
             continue
         has_positive_person_shape = bool(
@@ -973,6 +981,8 @@ def _validated_person_candidate_names(names_text: str) -> tuple[str, ...]:
 
 def _is_person_name_candidate(candidate: str) -> bool:
     if _PERSON_NAME_CANDIDATE_PATTERN.fullmatch(candidate) is None:
+        return False
+    if candidate.casefold().startswith(_CONTINUATION_WORDS):
         return False
     if any(qualifier in candidate for qualifier in _PERSON_REGION_OR_TOPIC_QUALIFIERS):
         return False

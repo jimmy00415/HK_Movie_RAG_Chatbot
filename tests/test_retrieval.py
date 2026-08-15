@@ -543,6 +543,27 @@ def test_true_person_continuation_inherits_person_filter_state_and_exclusions() 
     assert plan.context_text == f"{previous}\n還有別的嗎？"
 
 
+def test_complete_current_person_reset_survives_history_replay() -> None:
+    """Breaks if replay resurrects filters from before a complete person reset."""
+    history = (
+        ConversationExchange(
+            "王家衛的1980年代S級愛情電影", "", ("old-wong",)
+        ),
+        ConversationExchange(
+            "山田太郎的殭屍電影還有嗎", "", ("old-yamada",)
+        ),
+    )
+
+    plan = plan_recommendation("還有別的嗎？", history)
+
+    assert plan is not None
+    assert plan.continuation is True
+    assert plan.scope_label == "title_keyword_proxy"
+    assert plan.genres == ("恐怖", "喜劇")
+    assert plan.tier is None
+    assert (plan.year_from, plan.year_to) == (None, None)
+
+
 @pytest.mark.parametrize(
     ("question", "names", "exclusionary"),
     (
