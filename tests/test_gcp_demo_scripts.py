@@ -1112,7 +1112,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     followup_non_exact_genre: ClassVar[bool] = False
     person_non_exact_genre: ClassVar[bool] = False
     mixed_person_omits_clarification: ClassVar[bool] = False
-    mixed_person_artifact_leak: ClassVar[bool] = False
+    mixed_person_citation_only_leak: ClassVar[bool] = False
+    mixed_person_movie_only_leak: ClassVar[bool] = False
     continuation_reset_wrong_person: ClassVar[bool] = False
     continuation_reset_wrong_genres: ClassVar[bool] = False
     continuation_reset_wrong_count: ClassVar[bool] = False
@@ -1425,46 +1426,46 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                     if self.mixed_person_omits_clarification
                     else "目前一次只支援一位正向人物；請只指定一位導演或演員後再試。"
                 )
-                if self.mixed_person_artifact_leak:
-                    citation_id = "metadata:WONG_001"
-                    self._json(
-                        200,
+                citation_id = "metadata:WONG_001"
+                citations = (
+                    [
                         {
-                            "answer_markdown": f"{clarification} [{citation_id}]",
-                            "citations": [
-                                {
-                                    "citation_id": citation_id,
-                                    "movie_id": "WONG_001",
-                                    "movie_title": "測試電影 WONG_001",
-                                    "source_kind": "movie_metadata",
-                                    "page_number": None,
-                                    "source_filename": None,
-                                    "excerpt": "不應出現的受控摘錄",
-                                }
-                            ],
-                            "movies": [
-                                {
-                                    "movie_id": "WONG_001",
-                                    "chinese_title": "測試電影 WONG_001",
-                                    "english_title": "Fixture",
-                                    "release_date": "2000-01-01",
-                                    "director": "王家衛",
-                                    "cast": "測試演員",
-                                    "genre": "劇情",
-                                    "tier": "S",
-                                    "pilot_movie": False,
-                                    "poster_url": None,
-                                }
-                            ],
-                        },
-                    )
-                    return
+                            "citation_id": citation_id,
+                            "movie_id": "WONG_001",
+                            "movie_title": "測試電影 WONG_001",
+                            "source_kind": "movie_metadata",
+                            "page_number": None,
+                            "source_filename": None,
+                            "excerpt": "不應出現的受控摘錄",
+                        }
+                    ]
+                    if self.mixed_person_citation_only_leak
+                    else []
+                )
+                movies = (
+                    [
+                        {
+                            "movie_id": "WONG_001",
+                            "chinese_title": "測試電影 WONG_001",
+                            "english_title": "Fixture",
+                            "release_date": "2000-01-01",
+                            "director": "王家衛",
+                            "cast": "測試演員",
+                            "genre": "劇情",
+                            "tier": "S",
+                            "pilot_movie": False,
+                            "poster_url": None,
+                        }
+                    ]
+                    if self.mixed_person_movie_only_leak
+                    else []
+                )
                 self._json(
                     200,
                     {
                         "answer_markdown": clarification,
-                        "citations": [],
-                        "movies": [],
+                        "citations": citations,
+                        "movies": movies,
                     },
                 )
                 return
@@ -4073,7 +4074,14 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
             "mixed_person_omits_clarification",
             "mixed person selection contract failed",
         ),
-        ("mixed_person_artifact_leak", "mixed person selection contract failed"),
+        (
+            "mixed_person_citation_only_leak",
+            "mixed person selection contract failed",
+        ),
+        (
+            "mixed_person_movie_only_leak",
+            "mixed person selection contract failed",
+        ),
         (
             "continuation_reset_wrong_person",
             "current person continuation reset contract failed",

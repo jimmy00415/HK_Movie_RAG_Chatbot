@@ -1392,7 +1392,7 @@ def _execute(
         timeout,
         session_cookie=session_cookie,
         authorities=authorities,
-        allow_empty_artifacts=True,
+        defer_artifact_validation=True,
     )
     if (
         mixed_person.get("answer_markdown")
@@ -2298,7 +2298,7 @@ def _chat(
     *,
     session_cookie: str = "",
     authorities: _SmokeAuthorities | None = None,
-    allow_empty_artifacts: bool = False,
+    defer_artifact_validation: bool = False,
 ) -> Mapping[str, Any]:
     result = _request(
         opener,
@@ -2316,11 +2316,7 @@ def _chat(
         raise SmokeFailure("chat answer is empty")
     if _REFUSAL_LANGUAGE.search(value["answer_markdown"]):
         raise SmokeFailure("chat answer contains refusal language")
-    if (
-        allow_empty_artifacts
-        and value.get("citations") == []
-        and value.get("movies") == []
-    ):
+    if defer_artifact_validation:
         return value
     citation_authorities = authorities.citation_authorities if authorities else None
     poster_expectations = authorities.poster_expectations if authorities else None
