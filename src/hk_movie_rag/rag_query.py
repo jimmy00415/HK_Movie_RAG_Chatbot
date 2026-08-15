@@ -724,13 +724,6 @@ class QueryService:
         """Retrieve at most eight unique passages and return a cited answer."""
         normalized = _validated_question(question)
         bounded_history = _validated_history(history)
-        preflight_person_shape = parse_person_query_shape(normalized)
-        if preflight_person_shape is not None and preflight_person_shape.role_conflict:
-            return ChatAnswer(
-                answer_markdown=_PERSON_ROLE_CONFLICT_CLARIFICATION,
-                citations=(),
-                movies=(),
-            )
         conversation_context = tuple(exchange.question for exchange in bounded_history)
         explicit_resolution = self.repository.resolve_explicit_movie_context(
             self.release_id, normalized
@@ -774,7 +767,7 @@ class QueryService:
         person_query_shape = (
             None
             if target_movie_ids
-            else preflight_person_shape
+            else parse_person_query_shape(normalized)
         )
         if person_query_shape is not None and (
             len(person_query_shape.candidate_names) != 1
@@ -782,6 +775,12 @@ class QueryService:
         ):
             return ChatAnswer(
                 answer_markdown=_PERSON_SELECTION_CLARIFICATION,
+                citations=(),
+                movies=(),
+            )
+        if person_query_shape is not None and person_query_shape.role_conflict:
+            return ChatAnswer(
+                answer_markdown=_PERSON_ROLE_CONFLICT_CLARIFICATION,
                 citations=(),
                 movies=(),
             )

@@ -3858,7 +3858,7 @@ def test_simultaneous_actor_and_director_roles_clarify_before_resolution(
         citations=(),
         movies=(),
     )
-    assert repository.explicit_target_calls == []
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
     assert repository.person_resolution_calls == []
     assert repository.recommendation_calls == []
     assert repository.deep_recommendation_calls == []
@@ -3868,6 +3868,82 @@ def test_simultaneous_actor_and_director_roles_clarify_before_resolution(
     assert repository.state_calls == []
     assert embedder.calls == []
     assert generator.calls == []
+
+
+def test_strong_ood_precedes_role_conflict_after_explicit_title_resolution() -> None:
+    """Breaks if role grammar masks a deterministic non-movie domain rejection."""
+    question = "推薦周星馳主演或導演的電影，最近哪隻股票值得買？"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="我目前只能回答这个 Release 内的香港电影问题。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_multiple_people_precede_role_conflict_clarification() -> None:
+    """Breaks if a secondary role conflict hides the exactly-one-person boundary."""
+    question = "推薦袁和平和成龍主演或導演的電影"
+    service, repository, embedder, generator = _service([], "must not be used", ())
+
+    result = service.answer(question)
+
+    assert result == ChatAnswer(
+        answer_markdown="目前一次只支援一位正向人物；請只指定一位導演或演員後再試。",
+        citations=(),
+        movies=(),
+    )
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.person_resolution_calls == []
+    assert repository.recommendation_calls == []
+    assert repository.deep_recommendation_calls == []
+    assert repository.calls == []
+    assert repository.poster_batch_calls == []
+    assert repository.readiness_calls == []
+    assert repository.state_calls == []
+    assert embedder.calls == []
+    assert generator.calls == []
+
+
+def test_quoted_exact_title_owns_role_words_before_person_gates() -> None:
+    """Breaks if role grammar captures words that belong to a quoted movie title."""
+    question = "推薦《臨時演員》或導演的電影"
+    passage = _passage(
+        "metadata:temporary-actor-role-control",
+        "temporary-actor-role-control",
+        chinese_title="臨時演員",
+        english_title="Temporary Actor",
+        director="測試導演",
+    )
+    service, repository, _, _ = _service(
+        [passage], "must not be used", ()
+    )
+
+    result = service.answer(question)
+
+    assert repository.explicit_target_calls == [(RELEASE_ID, question)]
+    assert repository.calls[0]["target_movie_ids"] == (
+        "temporary-actor-role-control",
+    )
+    assert result.answer_markdown != (
+        "目前不支援同時指定演員與導演角色；請只指定導演或演員後再試。"
+    )
+    assert [movie.movie_id for movie in result.movies] == [
+        "temporary-actor-role-control"
+    ]
 
 
 def test_unresolved_bare_person_genres_fail_closed_before_generic_search() -> None:
