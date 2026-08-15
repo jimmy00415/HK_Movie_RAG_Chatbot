@@ -9,6 +9,7 @@ import secrets
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Annotated, Any, Literal, Protocol, cast
 
 from fastapi import APIRouter, HTTPException, Request
@@ -665,10 +666,17 @@ class _PathsResponse(_StrictModel):
             )
             for path in self.paths
         ]
-        if len(set(identities)) != len(identities) or any(
-            path.entities[0].entity_id != self.source_entity_id
-            or path.entities[-1].entity_id != self.target_entity_id
-            for path in self.paths
+        edge_sequences = [tuple(edge.edge_id for edge in path.edges) for path in self.paths]
+        if (
+            (not self.paths and self.incomplete)
+            or len({len(path.edges) for path in self.paths}) > 1
+            or any(left >= right for left, right in pairwise(edge_sequences))
+            or len(set(identities)) != len(identities)
+            or any(
+                path.entities[0].entity_id != self.source_entity_id
+                or path.entities[-1].entity_id != self.target_entity_id
+                for path in self.paths
+            )
         ):
             raise ValueError("path endpoint mismatch")
         return self
@@ -1102,6 +1110,7 @@ def _validated_response(
     *,
     expected: Mapping[str, object] | None = None,
     collection_limit: tuple[str, int] | None = None,
+    incomplete_collection_limit: tuple[str, int] | None = None,
     path_depth_limit: int | None = None,
     expected_entity_id: str | None = None,
     allowed_entity_types: frozenset[str] | None = None,
@@ -1123,6 +1132,13 @@ def _validated_response(
         collection = rendered.get(collection_name)
         if type(collection) is not list or len(collection) > limit:
             raise ValueError("response exceeds request limit")
+    if incomplete_collection_limit is not None:
+        collection_name, limit = incomplete_collection_limit
+        collection = rendered.get(collection_name)
+        if rendered.get("incomplete") is True and (
+            type(collection) is not list or len(collection) != limit
+        ):
+            raise ValueError("incomplete response does not fill request limit")
     if path_depth_limit is not None:
         paths = rendered.get("paths")
         if type(paths) is not list or any(
@@ -1452,6 +1468,7 @@ def create_graph_router(
                     "target_entity_id": payload.target_entity_id,
                 },
                 collection_limit=("paths", payload.max_paths),
+                incomplete_collection_limit=("paths", payload.max_paths),
                 path_depth_limit=payload.max_depth,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1498,7 +1515,15 @@ def create_graph_router(
                 expected={"anchor_entity_id": payload.anchor_entity_id},
                 collection_limit=("items", payload.limit),
                 forbidden_entity_ids=frozenset(
-                    (payload.anchor_entity_id, *payload.excluded_movie_entity_ids)
+                    (
+                        payload.anchor_entity_id,
+                        *payload.excluded_movie_entity_ids,
+                        *(
+                            entity_id
+                            for entity_id in (() if payload.path is None else payload.path.entity_ids)
+                            if entity_id.startswith("movie:")
+                        ),
+                    )
                 ),
                 semantic_preference=bool(payload.preference),
             )

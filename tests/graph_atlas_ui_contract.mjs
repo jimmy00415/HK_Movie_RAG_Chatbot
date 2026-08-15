@@ -186,10 +186,17 @@ function byText(element, text) {
   return descendants(element).find((item) => item._textContent === text) ?? null;
 }
 
-function movieEntity({ posterUrl = null, label = "醉拳" } = {}) {
+function movieEntity({
+  posterUrl = null,
+  label = "醉拳",
+  entityId = MOVIE_ID,
+  releaseDate = "1978-10-05",
+  englishTitle = "Drunken Master",
+} = {}) {
+  const bareMovieId = entityId.slice("movie:".length);
   return {
     ...BINDING,
-    entity_id: MOVIE_ID,
+    entity_id: entityId,
     entity_type: "movie",
     canonical_label: label,
     identity_status: "authoritative",
@@ -199,10 +206,10 @@ function movieEntity({ posterUrl = null, label = "醉拳" } = {}) {
     aliases: [],
     movie_payload: {
       record_kind: "movie",
-      movie_id: "1978_ZQ_001",
+      movie_id: bareMovieId,
       chinese_title: label,
-      english_title: "Drunken Master",
-      release_date: "1978-10-05",
+      english_title: englishTitle,
+      release_date: releaseDate,
       production_region: "香港",
       director: "袁和平",
       screenwriter: "袁和平",
@@ -219,20 +226,19 @@ function movieEntity({ posterUrl = null, label = "醉拳" } = {}) {
 function otherMovieEntity({
   entityId = OTHER_MOVIE_ID,
   label = "醉拳（續作）",
+  releaseDate = "1982-01-21",
+  englishTitle = "Drunken Master II",
 } = {}) {
-  const bareMovieId = entityId.slice("movie:".length);
-  return {
-    ...movieEntity({ label }),
-    entity_id: entityId,
-    movie_payload: {
-      ...movieEntity({ label }).movie_payload,
-      movie_id: bareMovieId,
-      chinese_title: label,
-      english_title: "Drunken Master II",
-      release_date: "1982-01-21",
-    },
-    poster_url: null,
-  };
+  return movieEntity({ entityId, label, releaseDate, englishTitle });
+}
+
+function whiteHairedWitchMovie(year) {
+  return otherMovieEntity({
+    entityId: `movie:${year}_BFMNC_001`,
+    label: "白髮魔女傳",
+    releaseDate: `${year}-${year === 1980 ? "01-01" : "08-26"}`,
+    englishTitle: year === 1980 ? "The White-Haired Witch" : "The Bride with White Hair",
+  });
 }
 
 function personEntity({ entityId = PERSON_ID, label = "袁和平" } = {}) {
@@ -337,7 +343,7 @@ function genreMovieEdge() {
   };
 }
 
-function pathsResponse({ paths, incomplete = true } = {}) {
+function pathsResponse({ paths, incomplete = false } = {}) {
   const directed = edge({
     edgeId: "1".repeat(64),
     predicate: "DIRECTED_BY",
@@ -361,6 +367,27 @@ function pathsResponse({ paths, incomplete = true } = {}) {
     ],
     incomplete,
   };
+}
+
+function fullIncompletePathsResponse() {
+  const base = pathsResponse();
+  const entities = base.paths[0].entities;
+  const tailEdges = base.paths[0].edges.slice(1);
+  const paths = Array.from({ length: 20 }, (_unused, index) => {
+    const written = index === 1;
+    return {
+      entities,
+      edges: [
+        edge({
+          edgeId: index.toString(16).padStart(64, "0"),
+          predicate: written ? "WRITTEN_BY" : "DIRECTED_BY",
+          sourceField: written ? "screenwriter" : "director",
+        }),
+        ...tailEdges,
+      ],
+    };
+  });
+  return pathsResponse({ paths, incomplete: true });
 }
 
 function explanationResponse({
@@ -1336,6 +1363,94 @@ test("recommendation submission sends fixed bounded fields and failures preserve
   atlas.destroy();
 });
 
+test("recommendation client rejects anchor, explicit exclusions, and every movie on the selected path", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  for (const forbidden of ["anchor", "explicit_exclusion", "selected_path_movie"]) {
+    const fixture = atlasFixture();
+    const directed = edge({
+      edgeId: "1".repeat(64),
+      predicate: "DIRECTED_BY",
+      sourceField: "director",
+    });
+    const connectedMovie = otherMovieEntity();
+    const acted = personMovieEdge();
+    const recommendationCalls = [];
+    const atlas = mountGraphAtlas(fixture.root, {
+      api: {
+        async searchGraph() { return searchResponse(movieEntity()); },
+        async getGraphEntity() { return { ...BINDING, entity: movieEntity() }; },
+        async getGraphNeighborhood(body) {
+          return neighborhoodResponse(body, {
+            groups: body.expanded_entity_id === MOVIE_ID
+              ? [{ entity: personEntity(), edges: [directed] }]
+              : [{ entity: connectedMovie, edges: [acted] }],
+          });
+        },
+        async getGraphRecommendations(body) {
+          recommendationCalls.push(structuredClone(body));
+          return {
+            ...BINDING,
+            anchor_entity_id: MOVIE_ID,
+            items: [recommendationItem({
+              candidate: forbidden === "anchor" ? movieEntity() : connectedMovie,
+              anchorEdgeId: directed.edge_id,
+            })],
+          };
+        },
+        async getGraphPaths() { throw new Error("not used"); },
+        async explainGraph() { throw new Error("not used"); },
+      },
+      cytoscapeFactory: fakeCytoscapeFactory(),
+      initialConfig: {
+        graph_enabled: true,
+        graph_projection_id: BINDING.projection_id,
+        graph_projection_sha256: BINDING.projection_digest,
+        rag_release_id: BINDING.rag_release_id,
+      },
+    });
+    fixture.elements["#atlas-search"].value = "醉拳";
+    await fixture.elements["#atlas-search-form"].dispatch("submit");
+    await descendants(fixture.elements["#atlas-search-results"])
+      .find((item) => item.dataset.entityId === MOVIE_ID).dispatch("click");
+    await byClass(fixture.elements["#relationship-list"], "relationship-follow")[0]
+      .dispatch("click");
+    await fixture.elements["#atlas-expand"].dispatch("click");
+    if (forbidden === "selected_path_movie") {
+      await byClass(fixture.elements["#relationship-list"], "relationship-follow")[0]
+        .dispatch("click");
+    }
+    const inspectOrigin = descendants(fixture.elements["#relationship-list"])
+      .find((item) => item.dataset.inspectEntityId === MOVIE_ID);
+    await inspectOrigin.dispatch("click");
+    const form = byClass(fixture.elements["#atlas-inspector"], "recommendation-form")[0];
+    if (forbidden === "selected_path_movie") {
+      const exclusion = byClass(form, "recommendation-exclusion")[0];
+      assert.equal(exclusion.checked, true);
+      exclusion.checked = false;
+    }
+    await form.dispatch("submit");
+
+    assert.equal(recommendationCalls.length, 1);
+    if (forbidden === "selected_path_movie") {
+      assert.deepEqual(recommendationCalls[0].path.entity_ids, [
+        MOVIE_ID,
+        PERSON_ID,
+        OTHER_MOVIE_ID,
+      ]);
+      assert.deepEqual(recommendationCalls[0].excluded_movie_entity_ids, []);
+    }
+    assert.equal(byClass(fixture.elements["#atlas-inspector"], "recommendation-card").length, 0);
+    assert.notEqual(
+      byText(
+        fixture.elements["#atlas-inspector"],
+        "推薦暫時無法載入；主圖譜與路徑保持不變。",
+      ),
+      null,
+    );
+    atlas.destroy();
+  }
+});
+
 test("path finder requires two explicit candidates and commits only the chosen server path", async () => {
   const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
   const fixture = atlasFixture();
@@ -1355,7 +1470,7 @@ test("path finder requires two explicit candidates and commits only the chosen s
       async getGraphNeighborhood() { throw new Error("not used"); },
       async getGraphPaths(body) {
         pathCalls.push(structuredClone(body));
-        return pathsResponse();
+        return fullIncompletePathsResponse();
       },
       async getGraphRecommendations() { throw new Error("not used"); },
       async explainGraph() { explainCalls += 1; throw new Error("not used"); },
@@ -1411,7 +1526,7 @@ test("path finder requires two explicit candidates and commits only the chosen s
     max_paths: 20,
   }]);
   const pathCards = byClass(fixture.elements["#atlas-path-results"], "path-candidate");
-  assert.equal(pathCards.length, 2);
+  assert.equal(pathCards.length, 20);
   assert.equal(pathCards[0].textContent.includes("導演"), true);
   assert.equal(pathCards[1].textContent.includes("編劇"), true);
   assert.equal(
@@ -1449,17 +1564,20 @@ test("path finder requires two explicit candidates and commits only the chosen s
   atlas.destroy();
 });
 
-test("ambiguous endpoint aliases preserve governed order and require an explicit candidate", async () => {
+test("identical movie endpoint labels expose year and governed ID and retain selected focus", async () => {
   const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
   const fixture = atlasFixture();
   const calls = [];
-  const startResponse = searchResponseItems([movieEntity(), otherMovieEntity()]);
+  const startResponse = searchResponseItems([
+    whiteHairedWitchMovie(1980),
+    whiteHairedWitchMovie(1993),
+  ]);
   startResponse.items.forEach((item, index) => {
     item.match_kind = "query_key";
     item.matched_aliases = [publicAlias({
-      label: index === 0 ? "醉拳" : "醉拳（續作）",
-      fields: [index === 0 ? "chinese_title" : "english_title"],
-      movieIds: index === 0 ? ["1978_ZQ_001"] : ["1982_ZJPD_001"],
+      label: "白发魔女传",
+      fields: ["chinese_title"],
+      movieIds: [index === 0 ? "1980_BFMNC_001" : "1993_BFMNC_001"],
     })];
   });
   const endResponse = searchResponse(genreEntity());
@@ -1478,7 +1596,7 @@ test("ambiguous endpoint aliases preserve governed order and require an explicit
       async getGraphNeighborhood() { throw new Error("not used"); },
       async getGraphPaths(body) {
         calls.push(structuredClone(body));
-        return pathsResponse();
+        throw Object.assign(new Error("controlled"), { status: 422 });
       },
       async getGraphRecommendations() { throw new Error("not used"); },
       async explainGraph() { throw new Error("not used"); },
@@ -1500,23 +1618,96 @@ test("ambiguous endpoint aliases preserve governed order and require an explicit
     "path-endpoint-candidate",
   );
   assert.deepEqual(startCandidates.map((item) => item.dataset.entityId), [
-    MOVIE_ID,
-    OTHER_MOVIE_ID,
+    "movie:1980_BFMNC_001",
+    "movie:1993_BFMNC_001",
+  ]);
+  assert.deepEqual(startCandidates.map((item) => item.textContent), [
+    "白髮魔女傳 · 電影 · 1980 年 · 1980_BFMNC_001",
+    "白髮魔女傳 · 電影 · 1993 年 · 1993_BFMNC_001",
+  ]);
+  assert.deepEqual(startCandidates.map((item) => item.getAttribute("aria-label")), [
+    "選擇白髮魔女傳；電影；1980 年；電影 ID 1980_BFMNC_001",
+    "選擇白髮魔女傳；電影；1993 年；電影 ID 1993_BFMNC_001",
   ]);
   assert.equal(fixture.elements["#atlas-path-find"].disabled, true);
-  await startCandidates[0].dispatch("click");
-  await byClass(
+  const selectedName = "選擇白髮魔女傳；電影；1993 年；電影 ID 1993_BFMNC_001";
+  await startCandidates.find((item) => item.getAttribute("aria-label") === selectedName)
+    .dispatch("click");
+  const selectedCandidate = byClass(
+    fixture.elements["#atlas-path-start-results"],
+    "path-endpoint-candidate",
+  ).find((item) => item.getAttribute("aria-label") === selectedName);
+  assert.equal(selectedCandidate.getAttribute("aria-pressed"), "true");
+  assert.equal(fixture.document.activeElement, selectedCandidate);
+  assert.equal(
+    fixture.elements["#atlas-path-start-status"].textContent,
+    "已選擇 白髮魔女傳 · 電影 · 1993 年 · 1993_BFMNC_001",
+  );
+  const endCandidate = byClass(
     fixture.elements["#atlas-path-end-results"],
     "path-endpoint-candidate",
-  )[0].dispatch("click");
+  )[0];
+  assert.equal(endCandidate.textContent, "動作 · 類型");
+  assert.equal(endCandidate.getAttribute("aria-label"), null);
+  await endCandidate.dispatch("click");
   await fixture.elements["#atlas-path-find"].dispatch("click");
   assert.deepEqual(calls, [{
-    source_entity_id: MOVIE_ID,
+    source_entity_id: "movie:1993_BFMNC_001",
     target_entity_id: GENRE_ID,
     max_depth: 3,
     max_paths: 20,
   }]);
-  assert.equal(byClass(fixture.elements["#atlas-path-results"], "path-candidate").length, 2);
+  atlas.destroy();
+});
+
+test("identical main-search movie labels remain visibly distinct without hidden-ID selection", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const fixture = atlasFixture();
+  const selectedIds = [];
+  const movies = [whiteHairedWitchMovie(1980), whiteHairedWitchMovie(1993)];
+  const response = searchResponseItems(movies);
+  response.items.forEach((item, index) => {
+    item.match_kind = "query_key";
+    item.simplified_collision = false;
+    item.matched_aliases = [publicAlias({
+      label: "白发魔女传",
+      fields: ["chinese_title"],
+      movieIds: [index === 0 ? "1980_BFMNC_001" : "1993_BFMNC_001"],
+    })];
+  });
+  const atlas = mountGraphAtlas(fixture.root, {
+    api: {
+      async searchGraph() { return response; },
+      async getGraphEntity(entityId) {
+        selectedIds.push(entityId);
+        return { ...BINDING, entity: movies.find((movie) => movie.entity_id === entityId) };
+      },
+      async getGraphNeighborhood(body) { return neighborhoodResponse(body); },
+      async getGraphPaths() { throw new Error("not used"); },
+      async getGraphRecommendations() { throw new Error("not used"); },
+      async explainGraph() { throw new Error("not used"); },
+    },
+    cytoscapeFactory: fakeCytoscapeFactory(),
+    initialConfig: {
+      graph_enabled: true,
+      graph_projection_id: BINDING.projection_id,
+      graph_projection_sha256: BINDING.projection_digest,
+      rag_release_id: BINDING.rag_release_id,
+    },
+  });
+  fixture.elements["#atlas-search"].value = "白发魔女传";
+  await fixture.elements["#atlas-search-form"].dispatch("submit");
+  const buttons = byClass(fixture.elements["#atlas-search-results"], "search-candidate")
+    .map((item) => item.children[0]);
+  assert.deepEqual(buttons.map((item) => item.textContent), [
+    "白髮魔女傳 · 電影 · 1980 年 · 1980_BFMNC_001",
+    "白髮魔女傳 · 電影 · 1993 年 · 1993_BFMNC_001",
+  ]);
+  const selectedName = "選擇白髮魔女傳；電影；1993 年；電影 ID 1993_BFMNC_001";
+  await buttons.find((item) => item.getAttribute("aria-label") === selectedName)
+    .dispatch("click");
+  assert.deepEqual(selectedIds, ["movie:1993_BFMNC_001"]);
+  assert.equal(fixture.elements["#atlas-breadcrumb"].textContent, "白髮魔女傳");
   atlas.destroy();
 });
 
@@ -2316,6 +2507,69 @@ test("one malformed shortest-path sibling rejects the whole response before disp
   assert.equal(fixture.elements["#atlas-path-end"].value, "");
   assert.equal(fixture.elements["#atlas-app-error"].textContent.length > 0, true);
   atlas.destroy();
+});
+
+test("path client rejects false truncation, mixed depths, and descending edge order", async () => {
+  const { mountGraphAtlas } = await import("../src/hk_movie_rag/static/graph-atlas.js");
+  const directMovieGenreEdge = {
+    ...genreMovieEdge(),
+    edge_id: "0".repeat(64),
+    subject_entity_id: MOVIE_ID,
+    source_movie_id: "1978_ZQ_001",
+  };
+  const cases = [
+    () => pathsResponse({ paths: [], incomplete: true }),
+    () => pathsResponse({ incomplete: true }),
+    () => {
+      const response = pathsResponse();
+      response.paths = [
+        { entities: [movieEntity(), genreEntity()], edges: [directMovieGenreEdge] },
+        response.paths[0],
+      ];
+      return response;
+    },
+    () => {
+      const response = pathsResponse();
+      response.paths.reverse();
+      return response;
+    },
+  ];
+
+  for (const makeResponse of cases) {
+    const fixture = atlasFixture();
+    const atlas = mountGraphAtlas(fixture.root, {
+      api: {
+        async searchGraph({ query }) {
+          return searchResponse(query === "起點" ? movieEntity() : genreEntity());
+        },
+        async getGraphEntity() { throw new Error("not used"); },
+        async getGraphNeighborhood() { throw new Error("not used"); },
+        async getGraphPaths() { return makeResponse(); },
+        async getGraphRecommendations() { throw new Error("not used"); },
+        async explainGraph() { throw new Error("not used"); },
+      },
+      cytoscapeFactory: fakeCytoscapeFactory(),
+      initialConfig: {
+        graph_enabled: true,
+        graph_projection_id: BINDING.projection_id,
+        graph_projection_sha256: BINDING.projection_digest,
+        rag_release_id: BINDING.rag_release_id,
+      },
+    });
+    for (const endpoint of ["start", "end"]) {
+      fixture.elements[`#atlas-path-${endpoint}`].value = endpoint === "start" ? "起點" : "終點";
+      await fixture.elements[`#atlas-path-${endpoint}-search`].dispatch("click");
+      await byClass(
+        fixture.elements[`#atlas-path-${endpoint}-results`],
+        "path-endpoint-candidate",
+      )[0].dispatch("click");
+    }
+    await fixture.elements["#atlas-path-find"].dispatch("click");
+    assert.equal(byClass(fixture.elements["#atlas-path-results"], "path-candidate").length, 0);
+    assert.equal(fixture.elements["#atlas-breadcrumb"].children.length, 0);
+    assert.equal(fixture.elements["#atlas-app-error"].textContent.length > 0, true);
+    atlas.destroy();
+  }
 });
 
 test("a returned path conflicting with loaded same-ID facts fails closed before display", async () => {

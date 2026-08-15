@@ -180,7 +180,49 @@ function validatePublicAlias(alias, entityType) {
   ) throw new TypeError("Graph public alias is invalid.");
 }
 
-function validateRecommendationResponse(response, binding, anchorId, exclusions) {
+function freezePublicAlias(alias, entityType) {
+  validatePublicAlias(alias, entityType);
+  return Object.freeze({
+    source_label: alias.source_label,
+    source_fields: Object.freeze([...alias.source_fields]),
+    occurrence_count: alias.occurrence_count,
+    source_movie_ids: Object.freeze([...alias.source_movie_ids]),
+    evidence_set_sha256: alias.evidence_set_sha256,
+  });
+}
+
+function candidatePresentation(searchItem, allItems) {
+  const { entity } = searchItem;
+  const typeLabel = ENTITY_TYPE_LABELS[entity.entity_type] || entity.entity_type;
+  const duplicateLabelAndType = allItems.some((other) => (
+    other !== searchItem
+    && other.entity.entity_type === entity.entity_type
+    && other.entity.canonical_label === entity.canonical_label
+  ));
+  if (!searchItem.simplified_collision && !duplicateLabelAndType) {
+    return Object.freeze({ ambiguous: false, typeLabel });
+  }
+  if (entity.entity_type === "movie") {
+    const governedMovieId = entity.movie_payload.movie_id;
+    const releaseYear = /^(\d{4})(?:-|$)/u.exec(entity.movie_payload.release_date)?.[1]
+      ?? "年份不詳";
+    const yearText = releaseYear === "年份不詳" ? releaseYear : `${releaseYear} 年`;
+    return Object.freeze({
+      ambiguous: true,
+      typeLabel,
+      visibleText: `${entity.canonical_label} · ${typeLabel} · ${yearText} · ${governedMovieId}`,
+      accessibleName: `選擇${entity.canonical_label}；${typeLabel}；${yearText}；電影 ID ${governedMovieId}`,
+    });
+  }
+  return Object.freeze({
+    ambiguous: true,
+    typeLabel,
+    visibleText: `${entity.canonical_label} · ${typeLabel} · ${entity.entity_id}`,
+    accessibleName: `選擇${entity.canonical_label}；${typeLabel}；實體 ID ${entity.entity_id}`,
+  });
+}
+
+function validateRecommendationResponse(response, binding, anchorId, forbiddenMovieIds) {
   assertJsonSafe(response);
   assertResponseBinding(response, binding);
   if (
@@ -227,7 +269,7 @@ function validateRecommendationResponse(response, binding, anchorId, exclusions)
     if (
       entity.entity_type !== "movie"
       || entity.entity_id === anchorId
-      || exclusions.has(entity.entity_id)
+      || forbiddenMovieIds.has(entity.entity_id)
       || candidateIds.has(entity.entity_id)
     ) throw new TypeError("Graph recommendation candidate is invalid.");
     candidateIds.add(entity.entity_id);
@@ -335,10 +377,17 @@ function validateEndpointSearchResponse(response, binding) {
       || typeof item.simplified_collision !== "boolean"
     ) throw new TypeError("Graph endpoint search item is invalid.");
     const entity = validatePublicEntity(item.entity, binding);
-    item.matched_aliases.forEach((alias) => validatePublicAlias(alias, entity.entity_type));
+    const matchedAliases = item.matched_aliases.map(
+      (alias) => freezePublicAlias(alias, entity.entity_type),
+    );
     if (ids.has(entity.entity_id)) throw new TypeError("Duplicate graph endpoint candidate.");
     ids.add(entity.entity_id);
-    return entity;
+    return Object.freeze({
+      entity,
+      match_kind: item.match_kind,
+      matched_aliases: Object.freeze(matchedAliases),
+      simplified_collision: item.simplified_collision,
+    });
   }));
 }
 
@@ -348,6 +397,7 @@ function validateReturnedPathsForDisplay(
   sourceEntityId,
   targetEntityId,
   currentState,
+  maxPaths,
 ) {
   assertJsonSafe(response);
   assertResponseBinding(response, binding);
@@ -365,9 +415,16 @@ function validateReturnedPathsForDisplay(
     || response.target_entity_id !== targetEntityId
     || typeof response.incomplete !== "boolean"
     || !Array.isArray(response.paths)
-    || response.paths.length > 20
+    || !Number.isInteger(maxPaths)
+    || maxPaths < 1
+    || maxPaths > 20
+    || response.paths.length > maxPaths
+    || (response.incomplete && response.paths.length !== maxPaths)
   ) throw new TypeError("Graph path response does not match the selected endpoints.");
   if (response.paths.length === 0) {
+    if (response.incomplete) {
+      throw new TypeError("An empty graph path response cannot be incomplete.");
+    }
     return Object.freeze({
       response: Object.freeze({
         projection_id: response.projection_id,
@@ -392,6 +449,16 @@ function validateReturnedPathsForDisplay(
       )),
     });
   });
+  const depths = new Set(candidates.map((candidate) => candidate.edges.length));
+  const edgeSequences = candidates.map((candidate) => (
+    candidate.edges.map((graphEdge) => graphEdge.edge_id).join("")
+  ));
+  if (
+    depths.size !== 1
+    || edgeSequences.some((sequence, index) => (
+      index > 0 && edgeSequences[index - 1] >= sequence
+    ))
+  ) throw new TypeError("Graph paths are not the canonical global shortest set.");
   const normalizedResponse = Object.freeze({
     projection_id: response.projection_id,
     projection_digest: response.projection_digest,
@@ -481,6 +548,7 @@ export function mountGraphAtlas(root, {
   let searchFingerprint = null;
   let neighborhoodCursor = null;
   const candidateStates = new Map();
+  const candidateSearchItems = new Map();
   let relationshipOrder = [];
   const orderedEdgeIds = new Set();
   let lastInspectorRender = null;
@@ -537,6 +605,7 @@ export function mountGraphAtlas(root, {
   function clearCandidateUi() {
     clearTransientListeners(candidateListeners);
     candidateStates.clear();
+    candidateSearchItems.clear();
     searchResults.replaceChildren();
   }
 
@@ -638,32 +707,48 @@ export function mountGraphAtlas(root, {
     syncPathFindControl();
   }
 
-  function renderPathEndpointCandidates(endpoint) {
+  function renderPathEndpointCandidates(endpoint, { focusEntityId = null } = {}) {
     const ui = endpointUi(endpoint);
     const model = pathEndpoints[endpoint];
+    const presentations = new Map(model.candidates.map((searchItem) => [
+      searchItem.entity.entity_id,
+      candidatePresentation(searchItem, model.candidates),
+    ]));
+    let focusTarget = null;
     clearTransientListeners(ui.listeners);
     ui.results.replaceChildren();
-    for (const entity of model.candidates) {
+    for (const searchItem of model.candidates) {
+      const { entity } = searchItem;
+      const presentation = presentations.get(entity.entity_id);
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
       button.className = "path-endpoint-candidate";
       button.dataset.entityId = entity.entity_id;
-      button.textContent = `${entity.canonical_label} · ${ENTITY_TYPE_LABELS[entity.entity_type]}`;
+      button.textContent = presentation.ambiguous
+        ? presentation.visibleText
+        : `${entity.canonical_label} · ${presentation.typeLabel}`;
+      if (presentation.ambiguous) {
+        button.setAttribute("aria-label", presentation.accessibleName);
+      }
       button.setAttribute(
         "aria-pressed",
         String(model.selection?.entity_id === entity.entity_id),
       );
+      if (focusEntityId === entity.entity_id) focusTarget = button;
       listenTransient(ui.listeners, button, "click", () => {
         model.selection = entity;
         clearReturnedPathResults();
-        renderPathEndpointCandidates(endpoint);
-        ui.status.textContent = `已選擇 ${entity.canonical_label}`;
+        renderPathEndpointCandidates(endpoint, { focusEntityId: entity.entity_id });
+        ui.status.textContent = `已選擇 ${presentation.ambiguous
+          ? presentation.visibleText
+          : entity.canonical_label}`;
         syncPathFindControl();
       });
       item.append(button);
       ui.results.append(item);
     }
+    focusTarget?.focus();
   }
 
   async function searchPathEndpoint(endpoint) {
@@ -788,6 +873,7 @@ export function mountGraphAtlas(root, {
         sourceEntityId,
         targetEntityId,
         requestState,
+        20,
       );
       returnedPathResponse = validated.response;
       returnedPathCandidates = [...validated.candidates];
@@ -1400,6 +1486,12 @@ export function mountGraphAtlas(root, {
       : null;
     const capturedPathFingerprint = JSON.stringify(capturedPath);
     const exclusions = new Set(draft.excludedMovieEntityIds);
+    const forbiddenMovieIds = new Set([capturedAnchorId, ...exclusions]);
+    for (const entityId of capturedPath?.entity_ids ?? []) {
+      if (state.nodesById.get(entityId)?.entity_type === "movie") {
+        forbiddenMovieIds.add(entityId);
+      }
+    }
     const body = {
       anchor_entity_id: capturedAnchorId,
       path: capturedPath,
@@ -1469,7 +1561,7 @@ export function mountGraphAtlas(root, {
         response,
         binding,
         capturedAnchorId,
-        exclusions,
+        forbiddenMovieIds,
       );
       recommendationStatus = recommendationItems.length === 0 ? "empty" : "ready";
       renderInspector();
@@ -1578,17 +1670,25 @@ export function mountGraphAtlas(root, {
   function renderCandidates() {
     clearTransientListeners(candidateListeners);
     searchResults.replaceChildren();
+    const allSearchItems = [...candidateSearchItems.values()];
     for (const [entityId, candidateState] of candidateStates) {
       const entity = candidateState.nodesById.get(entityId);
+      const searchItem = candidateSearchItems.get(entityId);
+      const presentation = candidatePresentation(searchItem, allSearchItems);
       const item = document.createElement("li");
       item.className = "search-candidate";
       const button = document.createElement("button");
       button.type = "button";
       button.dataset.entityId = entityId;
-      button.textContent = entity.canonical_label;
-      const type = document.createElement("span");
-      type.textContent = ENTITY_TYPE_LABELS[entity.entity_type] || entity.entity_type;
-      button.append(type);
+      if (presentation.ambiguous) {
+        button.textContent = presentation.visibleText;
+        button.setAttribute("aria-label", presentation.accessibleName);
+      } else {
+        button.textContent = entity.canonical_label;
+        const type = document.createElement("span");
+        type.textContent = presentation.typeLabel;
+        button.append(type);
+      }
       listenTransient(
         candidateListeners,
         button,
@@ -1601,34 +1701,32 @@ export function mountGraphAtlas(root, {
   }
 
   function validateSearchResponse(response, append) {
-    assertResponseBinding(response, binding);
-    if (
-      !Array.isArray(response.items)
-      || typeof response.has_more !== "boolean"
-      || (response.next_cursor !== null && typeof response.next_cursor !== "string")
-      || response.has_more !== (response.next_cursor !== null)
-    ) {
-      throw new TypeError("Graph search response pagination is invalid.");
-    }
+    const searchItems = validateEndpointSearchResponse(response, binding);
     const nextCandidateStates = append ? new Map(candidateStates) : new Map();
-    for (const item of response.items) {
-      const candidateState = startPathFromEntity(createGraphState(binding), item.entity);
-      const entityId = item.entity.entity_id;
+    const nextSearchItems = append ? new Map(candidateSearchItems) : new Map();
+    for (const searchItem of searchItems) {
+      const candidateState = startPathFromEntity(createGraphState(binding), searchItem.entity);
+      const entityId = searchItem.entity.entity_id;
       const existing = nextCandidateStates.get(entityId);
       if (existing) {
         mergeEntityDetail(existing, {
           projection_id: binding.projectionId,
           projection_digest: binding.projectionDigest,
           rag_release_id: binding.ragReleaseId,
-          entity: item.entity,
+          entity: searchItem.entity,
         });
       } else {
         nextCandidateStates.set(entityId, candidateState);
       }
+      nextSearchItems.set(entityId, searchItem);
     }
     candidateStates.clear();
     for (const [entityId, candidateState] of nextCandidateStates) {
       candidateStates.set(entityId, candidateState);
+    }
+    candidateSearchItems.clear();
+    for (const [entityId, searchItem] of nextSearchItems) {
+      candidateSearchItems.set(entityId, searchItem);
     }
   }
 

@@ -1124,6 +1124,102 @@ def test_paths_response_rejects_schema_shaped_but_semantically_invalid_paths(
     _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
 
 
+@pytest.mark.parametrize("defect", ["empty_incomplete", "underfilled_incomplete"])
+def test_paths_response_rejects_false_truncation_claims(defect: str) -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        if defect == "empty_incomplete":
+            payload["paths"] = []
+        payload["incomplete"] = True
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/paths", json=_valid_post_requests()["/api/graph/paths"]
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+@pytest.mark.parametrize("defect", ["mixed_depth", "descending_edge_sequence"])
+def test_paths_response_rejects_non_global_shortest_or_noncanonical_order(defect: str) -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        if defect == "descending_edge_sequence":
+            original = payload["paths"][0]
+            high = {
+                "entities": original["entities"],
+                "edges": [_edge("9" * 64)],
+            }
+            low = {
+                "entities": original["entities"],
+                "edges": [_edge("1" * 64)],
+            }
+            payload["paths"] = [high, low]
+            return
+
+        direct = {
+            "entities": [
+                _entity(),
+                _entity(PERSON_ID, entity_type="person", label="袁和平"),
+            ],
+            "edges": [_edge("1" * 64)],
+        }
+        genre = _entity(GENRE_ID, entity_type="genre", label="動作")
+        other_movie = _entity(OTHER_MOVIE_ID, label="醉拳（續作）")
+        second = _edge(
+            "2" * 64,
+            subject=OTHER_MOVIE_ID,
+            object_=GENRE_ID,
+            predicate="HAS_GENRE",
+            source_field="genre",
+        )
+        second["source_movie_id"] = OTHER_MOVIE_ID.removeprefix("movie:")
+        third = _edge(
+            "3" * 64,
+            subject=OTHER_MOVIE_ID,
+            object_=PERSON_ID,
+        )
+        third["source_movie_id"] = OTHER_MOVIE_ID.removeprefix("movie:")
+        longer = {
+            "entities": [direct["entities"][0], genre, other_movie, direct["entities"][1]],
+            "edges": [
+                _edge(
+                    "0" * 64,
+                    subject=MOVIE_ID,
+                    object_=GENRE_ID,
+                    predicate="HAS_GENRE",
+                    source_field="genre",
+                ),
+                second,
+                third,
+            ],
+        }
+        payload["paths"] = [direct, longer]
+
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/paths", json=_valid_post_requests()["/api/graph/paths"]
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+def test_paths_response_accepts_exactly_filled_incomplete_canonical_set() -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        original = payload["paths"][0]
+        payload["paths"] = [
+            {"entities": original["entities"], "edges": [_edge("1" * 64)]},
+            {"entities": original["entities"], "edges": [_edge("9" * 64)]},
+        ]
+        payload["incomplete"] = True
+
+    body = _valid_post_requests()["/api/graph/paths"]
+    body["max_paths"] = 2
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/paths", json=body
+    )
+
+    assert response.status_code == 200
+    assert response.json()["incomplete"] is True
+    assert len(response.json()["paths"]) == 2
+
+
 @pytest.mark.parametrize("defect", ["field", "direction", "source_movie"])
 def test_public_edges_require_canonical_predicate_direction_and_movie_binding(
     defect: str,
@@ -1225,8 +1321,6 @@ def test_query_responses_reject_duplicate_entity_or_path_identities(route: str) 
     "defect",
     [
         "nonmovie",
-        "anchor",
-        "excluded",
         "duplicate_candidate",
         "empty_reasons",
         "duplicate_reason",
@@ -1245,8 +1339,6 @@ def test_recommendation_response_rejects_malformed_or_stale_candidates(
         item = _recommendation_item()
         if defect == "nonmovie":
             item["entity"] = _entity(PERSON_ID, entity_type="person", label="袁和平")
-        elif defect == "anchor":
-            item["entity"] = _entity()
         elif defect == "empty_reasons":
             item["reasons"] = []
         elif defect == "duplicate_reason":
@@ -1270,10 +1362,36 @@ def test_recommendation_response_rejects_malformed_or_stale_candidates(
         payload["items"] = [item, item] if defect == "duplicate_candidate" else [item]
 
     body = _valid_post_requests()["/api/graph/recommendations"]
-    if defect == "excluded":
-        body["excluded_movie_entity_ids"] = [OTHER_MOVIE_ID]
+    body["excluded_movie_entity_ids"] = []
+    body["preference"] = ""
     if defect == "preference_distance":
         body["preference"] = "動作"
+    response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
+        "/api/graph/recommendations", json=body
+    )
+
+    _assert_graph_error(response, 503, "graph temporarily unavailable", bound=True)
+
+
+@pytest.mark.parametrize("forbidden", ["anchor", "explicit_exclusion", "selected_path_movie"])
+def test_recommendations_reject_every_request_forbidden_movie(forbidden: str) -> None:
+    def mutate(_name: str, payload: dict[str, object]) -> None:
+        item = _recommendation_item()
+        if forbidden == "anchor":
+            item["entity"] = _entity()
+        payload["items"] = [item]
+
+    body = _valid_post_requests()["/api/graph/recommendations"]
+    body["excluded_movie_entity_ids"] = []
+    body["preference"] = ""
+    if forbidden == "explicit_exclusion":
+        body["excluded_movie_entity_ids"] = [OTHER_MOVIE_ID]
+    elif forbidden == "selected_path_movie":
+        body["path"] = {
+            "entity_ids": [MOVIE_ID, PERSON_ID, OTHER_MOVIE_ID],
+            "edge_ids": [EDGE_ID, EDGE_ID_2],
+        }
+
     response = _client(GateState(service=FakeGraphService(payload_mutator=mutate))).post(
         "/api/graph/recommendations", json=body
     )
