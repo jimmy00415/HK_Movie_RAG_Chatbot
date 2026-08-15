@@ -986,6 +986,34 @@ def test_staged_postgresql_array_parameters_remain_lists_at_the_cursor_boundary(
         assert all(type(row[column_index]) is list for row in rows)
 
 
+def test_successful_activation_drops_exact_staging_tables_after_their_last_use(
+    repository: GraphRepository,
+    connection: ScriptedConnection,
+    projection: VerifiedGraphProjection,
+) -> None:
+    _begin_and_load(repository, projection, "run-drop-staging")
+
+    operations = [call.operation for call in connection.calls]
+    drop_calls = [
+        call for call in connection.calls if call.operation == "drop_temp_projection_tables"
+    ]
+    assert len(drop_calls) == 1
+    drop_sql = drop_calls[0].sql
+    assert set(
+        re.findall(r"\btmp_(?:downloaded|derived)_(?:entities|aliases|edges)\b", drop_sql)
+    ) == {
+        "tmp_downloaded_entities",
+        "tmp_derived_entities",
+        "tmp_downloaded_aliases",
+        "tmp_derived_aliases",
+        "tmp_downloaded_edges",
+        "tmp_derived_edges",
+    }
+    drop_index = operations.index("drop_temp_projection_tables")
+    assert operations.index("compare_edges_stored_minus_downloaded") < drop_index
+    assert drop_index < operations.index("validate_endpoints")
+
+
 @pytest.mark.parametrize(
     ("operation", "columns"),
     [
@@ -1129,6 +1157,7 @@ def test_active_identical_replay_checks_all_rows_without_mutating_projection(
     assert replay == original
     assert connection.projection_row == before
     assert connection.run_statuses[("v1.2-demo", "run-replay")][1] == "complete"
+    assert sum(call.operation == "drop_temp_projection_tables" for call in connection.calls) == 2
 
 
 def test_loading_projection_allows_only_one_distinct_running_first_attempt(

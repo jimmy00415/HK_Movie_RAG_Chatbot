@@ -2268,6 +2268,14 @@ $kg_retry_body$)), true, 0, '', NULL, NULL, true,
                 downloaded,
                 allow_insert=state.status == "loading",
             )
+            cursor.execute(
+                """
+                /* kg:drop_temp_projection_tables */
+                DROP TABLE tmp_downloaded_entities, tmp_derived_entities,
+                           tmp_downloaded_aliases, tmp_derived_aliases,
+                           tmp_downloaded_edges, tmp_derived_edges
+                """
+            )
             self._validate_persisted_graph(cursor, projection, actual_counts)
 
             if state.status == "loading":
