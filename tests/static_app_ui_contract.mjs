@@ -2339,6 +2339,26 @@ test("mobile expansion controls avoid grid stretching and masthead logout keeps 
   assert.match(stylesSource, /#logout-button\s*\{[^}]*min-height:\s*44px/s);
 });
 
+test("mobile collision candidates stay bounded in main and path choosers", () => {
+  const mobileStart = stylesSource.indexOf("@media (max-width: 767px)");
+  const mobileEnd = stylesSource.indexOf("@media", mobileStart + 1);
+  assert.notEqual(mobileStart, -1);
+  assert.notEqual(mobileEnd, -1);
+  const mobileStyles = stylesSource.slice(mobileStart, mobileEnd);
+  const mainCandidateRule = mobileStyles.match(/\.search-candidate\s*\{([^}]*)\}/s);
+  assert.notEqual(mainCandidateRule, null);
+  assert.match(mainCandidateRule[1], /min-width:\s*0/);
+  assert.match(mainCandidateRule[1], /max-width:\s*100%/);
+  assert.match(
+    mobileStyles,
+    /\.search-candidate\s+button,\s*\.path-endpoint-candidate\s*\{[^}]*max-width:\s*100%[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/s,
+  );
+  assert.match(
+    stylesSource,
+    /\.path-endpoint-candidate\s*\{[^}]*width:\s*100%[^}]*overflow-wrap:\s*anywhere/s,
+  );
+});
+
 test("Graph Atlas desktop relationship overlay keeps semantic actions pointer reachable", () => {
   const focusedRelationshipListRule = stylesSource.match(
     /\.relationship-list:focus,\s*\.relationship-list:focus-within\s*\{([^}]*)\}/s,

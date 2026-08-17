@@ -463,6 +463,9 @@ code { color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
   .atlas-product-header { grid-template-columns: 1fr; align-items: start; }
   .atlas-release-status { text-align: left; }
   .atlas-search-row { grid-template-columns: 1fr; }
+  .search-candidate { min-width: 0; max-width: 100%; }
+  .search-candidate button,
+  .path-endpoint-candidate { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .atlas-workspace {
     grid-template-areas:
       "controls"
