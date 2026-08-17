@@ -1618,15 +1618,19 @@ def job_v1(name):
             execution_spec[key] = value
     job_template = {
         "metadata": {
+            "annotations": {
+                "run.googleapis.com/client-name": "gcloud",
+                "run.googleapis.com/client-version": "553.0.0",
+            },
             "labels": {"client.knative.dev/nonce": "fake-deploy-nonce"},
         },
         "spec": execution_spec,
     }
     connection = deployed_option(deploy, "--set-cloudsql-instances")
     if connection is not None:
-        job_template["metadata"]["annotations"] = {
-            "run.googleapis.com/cloudsql-instances": connection,
-        }
+        job_template["metadata"]["annotations"][
+            "run.googleapis.com/cloudsql-instances"
+        ] = connection
     generation = len(deploys) + 1
     deployed_project = deployed_option(deploy, "--project")
     deployed_region = deployed_option(deploy, "--region")
@@ -1684,6 +1688,30 @@ def job_v1(name):
             ] = "true"
         elif drift == "job-annotation-unknown":
             value["metadata"]["annotations"]["example.com/forbidden"] = "true"
+        elif drift == "template-client-name-missing":
+            job_template["metadata"]["annotations"].pop(
+                "run.googleapis.com/client-name"
+            )
+        elif drift == "template-client-name-wrong":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/client-name"
+            ] = "other-client"
+        elif drift == "template-client-name-type":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/client-name"
+            ] = True
+        elif drift == "template-client-version-missing":
+            job_template["metadata"]["annotations"].pop(
+                "run.googleapis.com/client-version"
+            )
+        elif drift == "template-client-version-wrong":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/client-version"
+            ] = "999.0.0"
+        elif drift == "template-client-version-type":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/client-version"
+            ] = True
         elif drift == "annotation-vpc":
             job_template["metadata"]["annotations"].update({
                 "run.googleapis.com/vpc-access-connector": "projects/p/locations/r/connectors/c",
@@ -2541,6 +2569,12 @@ def test_offline_job_readback_reflects_omitted_deploy_service_account(
         "job_runtime_job-annotation-binary-auth",
         "job_runtime_job-annotation-breakglass",
         "job_runtime_job-annotation-unknown",
+        "job_runtime_template-client-name-missing",
+        "job_runtime_template-client-name-wrong",
+        "job_runtime_template-client-name-type",
+        "job_runtime_template-client-version-missing",
+        "job_runtime_template-client-version-wrong",
+        "job_runtime_template-client-version-type",
         "job_runtime_annotation-vpc",
         "job_runtime_annotation-network",
         "job_runtime_annotation-encryption",

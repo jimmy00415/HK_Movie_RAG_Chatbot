@@ -2312,25 +2312,36 @@ function Assert-ObservedJobDeployment {
         -Object $jobLabels `
         -Names @('cloud.googleapis.com/location', 'run.googleapis.com/lastUpdatedTime') `
         -Context 'deployed Cloud Run Job labels'
-    if (Test-ObjectProperty -Object $jobMetadata -Name 'annotations') {
-        $jobAnnotations = Get-ObjectProperty -Object $jobMetadata -Name 'annotations'
-        Assert-AllowedObjectProperties `
-            -Object $jobAnnotations `
-            -Names @(
-                'run.googleapis.com/client-name',
-                'run.googleapis.com/client-version',
-                'run.googleapis.com/creatorEmail',
-                'run.googleapis.com/lastModifierEmail',
-                'run.googleapis.com/operation-id',
-                'serving.knative.dev/creator',
-                'serving.knative.dev/lastModifier'
-            ) `
-            -Context 'deployed Cloud Run Job provider annotations'
-        foreach ($property in @($jobAnnotations.PSObject.Properties)) {
-            if ($property.Value -isnot [string]) {
-                throw 'deployed Cloud Run Job provider annotations must be strings'
-            }
+    $jobAnnotations = Get-ObjectProperty -Object $jobMetadata -Name 'annotations'
+    Assert-AllowedObjectProperties `
+        -Object $jobAnnotations `
+        -Names @(
+            'run.googleapis.com/client-name',
+            'run.googleapis.com/client-version',
+            'run.googleapis.com/creatorEmail',
+            'run.googleapis.com/lastModifierEmail',
+            'run.googleapis.com/operation-id',
+            'serving.knative.dev/creator',
+            'serving.knative.dev/lastModifier'
+        ) `
+        -Context 'deployed Cloud Run Job provider annotations'
+    foreach ($property in @($jobAnnotations.PSObject.Properties)) {
+        if ($property.Value -isnot [string]) {
+            throw 'deployed Cloud Run Job provider annotations must be strings'
         }
+    }
+    $jobClientName = Get-ObjectProperty `
+        -Object $jobAnnotations `
+        -Name 'run.googleapis.com/client-name'
+    $jobClientVersion = Get-ObjectProperty `
+        -Object $jobAnnotations `
+        -Name 'run.googleapis.com/client-version'
+    if (
+        -not (Test-ExactString -Actual $jobClientName -Expected 'gcloud') -or
+        $jobClientVersion -isnot [string] -or
+        $jobClientVersion -cnotmatch '^[0-9]+(?:\.[0-9]+){2}$'
+    ) {
+        throw 'deployed Cloud Run Job gcloud client identity is not exact'
     }
 
     $spec = Get-ObjectProperty -Object $description -Name 'spec'
@@ -2391,8 +2402,22 @@ function Assert-ObservedJobDeployment {
     }
     Assert-ExactObjectProperties `
         -Object $annotations `
-        -Names @('run.googleapis.com/cloudsql-instances') `
+        -Names @(
+            'run.googleapis.com/client-name',
+            'run.googleapis.com/client-version',
+            'run.googleapis.com/cloudsql-instances'
+        ) `
         -Context 'deployed Cloud Run Job execution annotations'
+    if (
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $annotations -Name 'run.googleapis.com/client-name') `
+            -Expected $jobClientName) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $annotations -Name 'run.googleapis.com/client-version') `
+            -Expected $jobClientVersion)
+    ) {
+        throw 'deployed Cloud Run Job execution client identity is not exact'
+    }
     Assert-ExactObjectProperties `
         -Object $executionSpec `
         -Names @('parallelism', 'taskCount', 'template') `
