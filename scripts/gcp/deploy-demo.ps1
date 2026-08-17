@@ -980,6 +980,28 @@ function Assert-CloudRunHttpsOrigin {
     return [string]$Value
 }
 
+function Assert-AllowedObjectProperties {
+    param(
+        [AllowNull()][object]$Object,
+        [Parameter(Mandatory = $true)][string[]]$Names,
+        [Parameter(Mandatory = $true)][string]$Context
+    )
+    if ($Object -isnot [pscustomobject]) {
+        throw "$Context is not one JSON object"
+    }
+    $allowed = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($name in $Names) {
+        $null = $allowed.Add($name)
+    }
+    foreach ($property in @($Object.PSObject.Properties)) {
+        if (-not $allowed.Contains([string]$property.Name)) {
+            throw "$Context has unexpected properties"
+        }
+    }
+}
+
 function Assert-CloudRunCandidateTagOrigin {
     param(
         [Parameter(Mandatory = $true)][object]$Value,
@@ -2266,6 +2288,51 @@ function Assert-ObservedJobDeployment {
         -ExpectedName $JobName `
         -Kind 'deployed Cloud Run Job'
 
+    Assert-ExactObjectProperties `
+        -Object $description `
+        -Names @('apiVersion', 'kind', 'metadata', 'spec', 'status') `
+        -Context 'deployed Cloud Run Job root'
+    $jobMetadata = Get-ObjectProperty -Object $description -Name 'metadata'
+    Assert-AllowedObjectProperties `
+        -Object $jobMetadata `
+        -Names @(
+            'annotations',
+            'creationTimestamp',
+            'generation',
+            'labels',
+            'name',
+            'namespace',
+            'resourceVersion',
+            'selfLink',
+            'uid'
+        ) `
+        -Context 'deployed Cloud Run Job metadata'
+    $jobLabels = Get-ObjectProperty -Object $jobMetadata -Name 'labels'
+    Assert-AllowedObjectProperties `
+        -Object $jobLabels `
+        -Names @('cloud.googleapis.com/location', 'run.googleapis.com/lastUpdatedTime') `
+        -Context 'deployed Cloud Run Job labels'
+    if (Test-ObjectProperty -Object $jobMetadata -Name 'annotations') {
+        $jobAnnotations = Get-ObjectProperty -Object $jobMetadata -Name 'annotations'
+        Assert-AllowedObjectProperties `
+            -Object $jobAnnotations `
+            -Names @(
+                'run.googleapis.com/client-name',
+                'run.googleapis.com/client-version',
+                'run.googleapis.com/creatorEmail',
+                'run.googleapis.com/lastModifierEmail',
+                'run.googleapis.com/operation-id',
+                'serving.knative.dev/creator',
+                'serving.knative.dev/lastModifier'
+            ) `
+            -Context 'deployed Cloud Run Job provider annotations'
+        foreach ($property in @($jobAnnotations.PSObject.Properties)) {
+            if ($property.Value -isnot [string]) {
+                throw 'deployed Cloud Run Job provider annotations must be strings'
+            }
+        }
+    }
+
     $spec = Get-ObjectProperty -Object $description -Name 'spec'
     $jobTemplate = Get-ObjectProperty -Object $spec -Name 'template'
     $jobTemplateMetadata = Get-ObjectProperty -Object $jobTemplate -Name 'metadata'
@@ -2299,6 +2366,54 @@ function Assert-ObservedJobDeployment {
     ) {
         throw 'deployed Cloud Run Job runtime template drifted from the exact contract'
     }
+    Assert-ExactObjectProperties `
+        -Object $spec `
+        -Names @('template') `
+        -Context 'deployed Cloud Run Job spec'
+    Assert-ExactObjectProperties `
+        -Object $jobTemplate `
+        -Names @('metadata', 'spec') `
+        -Context 'deployed Cloud Run Job execution template'
+    Assert-ExactObjectProperties `
+        -Object $jobTemplateMetadata `
+        -Names @('annotations', 'labels') `
+        -Context 'deployed Cloud Run Job execution template metadata'
+    $jobTemplateLabels = Get-ObjectProperty -Object $jobTemplateMetadata -Name 'labels'
+    Assert-ExactObjectProperties `
+        -Object $jobTemplateLabels `
+        -Names @('client.knative.dev/nonce') `
+        -Context 'deployed Cloud Run Job execution template labels'
+    $jobNonce = Get-ObjectProperty `
+        -Object $jobTemplateLabels `
+        -Name 'client.knative.dev/nonce'
+    if ($jobNonce -isnot [string] -or [string]::IsNullOrWhiteSpace($jobNonce)) {
+        throw 'deployed Cloud Run Job execution template nonce is not exact'
+    }
+    Assert-ExactObjectProperties `
+        -Object $annotations `
+        -Names @('run.googleapis.com/cloudsql-instances') `
+        -Context 'deployed Cloud Run Job execution annotations'
+    Assert-ExactObjectProperties `
+        -Object $executionSpec `
+        -Names @('parallelism', 'taskCount', 'template') `
+        -Context 'deployed Cloud Run Job execution spec'
+    Assert-ExactObjectProperties `
+        -Object $taskTemplate `
+        -Names @('spec') `
+        -Context 'deployed Cloud Run Job task template'
+    $taskSpecProperties = @(
+        'containers',
+        'maxRetries',
+        'serviceAccountName',
+        'timeoutSeconds'
+    )
+    if (Test-ObjectProperty -Object $taskSpec -Name 'volumes') {
+        $taskSpecProperties += 'volumes'
+    }
+    Assert-ExactObjectProperties `
+        -Object $taskSpec `
+        -Names $taskSpecProperties `
+        -Context 'deployed Cloud Run Job task spec'
     Assert-AbsentOrEmptyArrayProperty `
         -Object $taskSpec `
         -Name 'volumes' `
@@ -2325,6 +2440,16 @@ function Assert-ObservedJobDeployment {
     ) {
         throw 'deployed Cloud Run Job image, command, or ordered arguments drifted'
     }
+    $containerProperties = @('args', 'command', 'env', 'image', 'resources')
+    foreach ($optionalProperty in @('envFrom', 'volumeMounts')) {
+        if (Test-ObjectProperty -Object $container -Name $optionalProperty) {
+            $containerProperties += $optionalProperty
+        }
+    }
+    Assert-ExactObjectProperties `
+        -Object $container `
+        -Names $containerProperties `
+        -Context 'deployed Cloud Run Job container'
     Assert-AbsentOrEmptyArrayProperty `
         -Object $container `
         -Name 'envFrom' `

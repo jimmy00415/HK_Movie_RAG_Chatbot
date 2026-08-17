@@ -1616,22 +1616,39 @@ def job_v1(name):
         value = deployed_integer(deploy, flag)
         if value is not None:
             execution_spec[key] = value
-    job_template = {"spec": execution_spec}
+    job_template = {
+        "metadata": {
+            "labels": {"client.knative.dev/nonce": "fake-deploy-nonce"},
+        },
+        "spec": execution_spec,
+    }
     connection = deployed_option(deploy, "--set-cloudsql-instances")
     if connection is not None:
-        job_template["metadata"] = {"annotations": {
+        job_template["metadata"]["annotations"] = {
             "run.googleapis.com/cloudsql-instances": connection,
-        }}
+        }
     generation = len(deploys) + 1
     deployed_project = deployed_option(deploy, "--project")
     deployed_region = deployed_option(deploy, "--region")
-    return {
+    value = {
         "apiVersion": "run.googleapis.com/v1",
         "kind": "Job",
         "metadata": {
             "generation": generation, "name": name,
             "namespace": PROJECT_NUMBER if deployed_project == PROJECT else deployed_project,
-            "labels": {"cloud.googleapis.com/location": deployed_region},
+            "labels": {
+                "cloud.googleapis.com/location": deployed_region,
+                "run.googleapis.com/lastUpdatedTime": "2026-08-17T00:00:00Z",
+            },
+            "annotations": {
+                "run.googleapis.com/client-name": "gcloud",
+                "run.googleapis.com/client-version": "553.0.0",
+                "run.googleapis.com/creatorEmail": "creator@example.com",
+                "run.googleapis.com/lastModifierEmail": "modifier@example.com",
+                "run.googleapis.com/operation-id": "operation-123",
+                "serving.knative.dev/creator": "creator@example.com",
+                "serving.knative.dev/lastModifier": "modifier@example.com",
+            },
         },
         "spec": {"template": job_template},
         "status": {
@@ -1639,6 +1656,76 @@ def job_v1(name):
             "conditions": [{"type": "Ready", "status": "True"}],
         },
     }
+    if (
+        state["scenario"].startswith("job_runtime_")
+        and name == "hk-movie-rag-ingest"
+        and len(deploys) == 1
+    ):
+        drift = state["scenario"].removeprefix("job_runtime_")
+        if drift == "root-extra":
+            value["unexpectedRuntime"] = True
+        elif drift == "job-metadata-extra":
+            value["metadata"]["unexpectedRuntime"] = True
+        elif drift == "job-spec-extra":
+            value["spec"]["runExecutionToken"] = "forbidden-token"
+        elif drift == "job-template-extra":
+            job_template["unexpectedRuntime"] = True
+        elif drift == "job-template-metadata-extra":
+            job_template["metadata"]["labels"]["forbidden"] = "true"
+        elif drift == "job-template-nonce-type":
+            job_template["metadata"]["labels"]["client.knative.dev/nonce"] = True
+        elif drift == "job-annotation-binary-auth":
+            value["metadata"]["annotations"][
+                "run.googleapis.com/binary-authorization"
+            ] = "default"
+        elif drift == "job-annotation-breakglass":
+            value["metadata"]["annotations"][
+                "run.googleapis.com/binary-authorization-breakglass"
+            ] = "true"
+        elif drift == "job-annotation-unknown":
+            value["metadata"]["annotations"]["example.com/forbidden"] = "true"
+        elif drift == "annotation-vpc":
+            job_template["metadata"]["annotations"].update({
+                "run.googleapis.com/vpc-access-connector": "projects/p/locations/r/connectors/c",
+                "run.googleapis.com/vpc-access-egress": "all-traffic",
+            })
+        elif drift == "annotation-network":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/network-interfaces"
+            ] = '[{"network":"default"}]'
+        elif drift == "annotation-encryption":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/encryption-key"
+            ] = "projects/p/locations/r/keyRings/k/cryptoKeys/c"
+        elif drift == "annotation-unknown":
+            job_template["metadata"]["annotations"]["example.com/forbidden"] = "true"
+        elif drift == "execution-delay":
+            execution_spec["delayExecution"] = True
+        elif drift == "execution-priority":
+            execution_spec["priorityTier"] = "FLEX"
+        elif drift == "execution-extra":
+            execution_spec["unexpectedRuntime"] = True
+        elif drift == "task-template-extra":
+            execution_spec["template"]["metadata"] = {
+                "annotations": {
+                    "run.googleapis.com/cloudsql-instances": connection,
+                },
+            }
+        elif drift == "task-node-selector":
+            task_spec["nodeSelector"] = {"run.googleapis.com/accelerator": "nvidia-l4"}
+        elif drift == "task-extra":
+            task_spec["unexpectedRuntime"] = True
+        elif drift == "container-working-dir":
+            container["workingDir"] = "/tmp"
+        elif drift == "container-startup-probe":
+            container["startupProbe"] = {"tcpSocket": {"port": 8080}}
+        elif drift == "container-liveness-probe":
+            container["livenessProbe"] = {"tcpSocket": {"port": 8080}}
+        elif drift == "container-image-pull-policy":
+            container["imagePullPolicy"] = "Always"
+        elif drift == "container-extra":
+            container["unexpectedRuntime"] = True
+    return value
 
 def write_bundle():
     output = Path(option("--output"))
@@ -1875,7 +1962,13 @@ elif args[:3] == ["run", "jobs", "execute"]:
         suffix = "pqrst"
     print(json.dumps({"name": f"{job}-{suffix}"}))
 elif args[:4] == ["run", "jobs", "executions", "describe"]:
-    print(json.dumps({"name": args[4], "completionStatus": "EXECUTION_SUCCEEDED"}))
+    completion = (
+        "EXECUTION_FAILED"
+        if state["scenario"].startswith("job_runtime_")
+        and args[4].startswith("hk-movie-rag-ingest-")
+        else "EXECUTION_SUCCEEDED"
+    )
+    print(json.dumps({"name": args[4], "completionStatus": completion}))
 elif args[:2] == ["logging", "read"]:
     execution = "hk-movie-rag-ingest-fghij"
     print(json.dumps([{
@@ -2428,6 +2521,57 @@ def test_offline_job_readback_reflects_omitted_deploy_service_account(
 
     assert result.returncode == 1
     assert result.stdout, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == "rag_ingest_job"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["job_deploys"] == 1
+    assert state["job_executes"] == 0
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "job_runtime_root-extra",
+        "job_runtime_job-metadata-extra",
+        "job_runtime_job-spec-extra",
+        "job_runtime_job-template-extra",
+        "job_runtime_job-template-metadata-extra",
+        "job_runtime_job-template-nonce-type",
+        "job_runtime_job-annotation-binary-auth",
+        "job_runtime_job-annotation-breakglass",
+        "job_runtime_job-annotation-unknown",
+        "job_runtime_annotation-vpc",
+        "job_runtime_annotation-network",
+        "job_runtime_annotation-encryption",
+        "job_runtime_annotation-unknown",
+        "job_runtime_execution-delay",
+        "job_runtime_execution-priority",
+        "job_runtime_execution-extra",
+        "job_runtime_task-template-extra",
+        "job_runtime_task-node-selector",
+        "job_runtime_task-extra",
+        "job_runtime_container-working-dir",
+        "job_runtime_container-startup-probe",
+        "job_runtime_container-liveness-probe",
+        "job_runtime_container-image-pull-policy",
+        "job_runtime_container-extra",
+    ],
+)
+def test_offline_apply_rejects_every_unapproved_job_runtime_field_before_execution(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """Breaks if an unapproved observed Job field survives into execution."""
+    fixture = _write_offline_deploy_fixture(
+        tmp_path,
+        graph_enabled=False,
+        scenario=scenario,
+    )
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
     receipt = json.loads(result.stdout)
     assert receipt["status"] == "failed"
     assert receipt["stage"] == "rag_ingest_job"

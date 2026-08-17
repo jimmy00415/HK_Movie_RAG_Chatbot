@@ -1004,12 +1004,17 @@ def deployed_job_description(job_name):
         value = deployed_integer(deploy, flag)
         if value is not None:
             execution_spec[name] = value
-    job_template = {"spec": execution_spec}
+    job_template = {
+        "metadata": {
+            "labels": {"client.knative.dev/nonce": "fake-deploy-nonce"},
+        },
+        "spec": execution_spec,
+    }
     deployed_connection = deployed_option(deploy, "--set-cloudsql-instances")
     if deployed_connection is not None:
-        job_template["metadata"] = {"annotations": {
+        job_template["metadata"]["annotations"] = {
             "run.googleapis.com/cloudsql-instances": deployed_connection,
-        }}
+        }
     deployed_project = deployed_option(deploy, "--project")
     deployed_region = deployed_option(deploy, "--region")
     value = {
@@ -1019,7 +1024,19 @@ def deployed_job_description(job_name):
             "generation": generation,
             "name": job_name,
             "namespace": "880586285913" if deployed_project == project else deployed_project,
-            "labels": {"cloud.googleapis.com/location": deployed_region},
+            "labels": {
+                "cloud.googleapis.com/location": deployed_region,
+                "run.googleapis.com/lastUpdatedTime": "2026-08-17T00:00:00Z",
+            },
+            "annotations": {
+                "run.googleapis.com/client-name": "gcloud",
+                "run.googleapis.com/client-version": "553.0.0",
+                "run.googleapis.com/creatorEmail": "creator@example.com",
+                "run.googleapis.com/lastModifierEmail": "modifier@example.com",
+                "run.googleapis.com/operation-id": "operation-123",
+                "serving.knative.dev/creator": "creator@example.com",
+                "serving.knative.dev/lastModifier": "modifier@example.com",
+            },
         },
         "spec": {"template": job_template},
         "status": {
@@ -1030,7 +1047,11 @@ def deployed_job_description(job_name):
     drift_phase = scenario.split("-", 3)[2] if scenario.startswith("job-spec-") else None
     drift = scenario.split("-", 3)[3] if scenario.startswith("job-spec-") else None
     if drift_phase == phase:
-        if drift == "name":
+        if drift == "runtime-root-extra":
+            value["unexpectedRuntime"] = True
+        elif drift == "runtime-job-metadata-extra":
+            value["metadata"]["unexpectedRuntime"] = True
+        elif drift == "name":
             value["metadata"]["name"] = "other-job"
         elif drift == "project":
             value["metadata"]["namespace"] = "other-project"
@@ -1079,6 +1100,65 @@ def deployed_job_description(job_name):
             task_spec["volumes"] = [{"name": "forbidden"}]
         elif drift == "mount":
             container["volumeMounts"] = [{"name": "forbidden", "mountPath": "/x"}]
+        elif drift == "runtime-job-spec-extra":
+            value["spec"]["runExecutionToken"] = "forbidden-token"
+        elif drift == "runtime-job-template-extra":
+            job_template["unexpectedRuntime"] = True
+        elif drift == "runtime-job-template-metadata-extra":
+            job_template["metadata"]["labels"]["forbidden"] = "true"
+        elif drift == "runtime-job-template-nonce-type":
+            job_template["metadata"]["labels"]["client.knative.dev/nonce"] = True
+        elif drift == "runtime-job-annotation-binary-auth":
+            value["metadata"]["annotations"][
+                "run.googleapis.com/binary-authorization"
+            ] = "default"
+        elif drift == "runtime-job-annotation-breakglass":
+            value["metadata"]["annotations"][
+                "run.googleapis.com/binary-authorization-breakglass"
+            ] = "true"
+        elif drift == "runtime-job-annotation-unknown":
+            value["metadata"]["annotations"]["example.com/forbidden"] = "true"
+        elif drift == "runtime-annotation-vpc":
+            job_template["metadata"]["annotations"].update({
+                "run.googleapis.com/vpc-access-connector": "projects/p/locations/r/connectors/c",
+                "run.googleapis.com/vpc-access-egress": "all-traffic",
+            })
+        elif drift == "runtime-annotation-network":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/network-interfaces"
+            ] = '[{"network":"default"}]'
+        elif drift == "runtime-annotation-encryption":
+            job_template["metadata"]["annotations"][
+                "run.googleapis.com/encryption-key"
+            ] = "projects/p/locations/r/keyRings/k/cryptoKeys/c"
+        elif drift == "runtime-annotation-unknown":
+            job_template["metadata"]["annotations"]["example.com/forbidden"] = "true"
+        elif drift == "runtime-execution-delay":
+            execution_spec["delayExecution"] = True
+        elif drift == "runtime-execution-priority":
+            execution_spec["priorityTier"] = "FLEX"
+        elif drift == "runtime-execution-extra":
+            execution_spec["unexpectedRuntime"] = True
+        elif drift == "runtime-task-template-extra":
+            execution_spec["template"]["metadata"] = {
+                "annotations": {
+                    "run.googleapis.com/cloudsql-instances": deployed_connection,
+                },
+            }
+        elif drift == "runtime-task-node-selector":
+            task_spec["nodeSelector"] = {"run.googleapis.com/accelerator": "nvidia-l4"}
+        elif drift == "runtime-task-extra":
+            task_spec["unexpectedRuntime"] = True
+        elif drift == "runtime-container-working-dir":
+            container["workingDir"] = "/tmp"
+        elif drift == "runtime-container-startup-probe":
+            container["startupProbe"] = {"tcpSocket": {"port": 8080}}
+        elif drift == "runtime-container-liveness-probe":
+            container["livenessProbe"] = {"tcpSocket": {"port": 8080}}
+        elif drift == "runtime-container-image-pull-policy":
+            container["imagePullPolicy"] = "Always"
+        elif drift == "runtime-container-extra":
+            container["unexpectedRuntime"] = True
         elif drift == "generation":
             value["status"]["observedGeneration"] = generation - 1
         elif drift == "ready":
@@ -1272,7 +1352,12 @@ elif key[:4] == ("run", "jobs", "executions", "describe"):
         and event["args"][4] == execution_id
         for event in prior
     )
-    if scenario == "job-failure" and job_name == "hk-movie-rag-ingest":
+    if (
+        scenario.startswith("job-spec-ingest-runtime-")
+        and job_name == "hk-movie-rag-ingest"
+    ):
+        status = "False"
+    elif scenario == "job-failure" and job_name == "hk-movie-rag-ingest":
         status = "False"
     elif scenario == "poster-job-failure" and job_name == "hk-movie-rag-poster-verify":
         status = "False"
@@ -2569,6 +2654,30 @@ def test_job_readback_reflects_omitted_deploy_service_account_before_execution(
         ("job-spec-ingest-env-from", "rag_ingest_job", 0),
         ("job-spec-ingest-volume", "rag_ingest_job", 0),
         ("job-spec-ingest-mount", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-root-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-metadata-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-spec-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-template-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-template-metadata-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-template-nonce-type", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-annotation-binary-auth", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-annotation-breakglass", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-job-annotation-unknown", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-annotation-vpc", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-annotation-network", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-annotation-encryption", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-annotation-unknown", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-execution-delay", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-execution-priority", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-execution-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-task-template-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-task-node-selector", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-task-extra", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-container-working-dir", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-container-startup-probe", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-container-liveness-probe", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-container-image-pull-policy", "rag_ingest_job", 0),
+        ("job-spec-ingest-runtime-container-extra", "rag_ingest_job", 0),
         ("job-spec-ingest-generation", "rag_ingest_job", 0),
         ("job-spec-ingest-ready", "rag_ingest_job", 0),
         ("job-spec-graph-env-missing", "graph_activation_job", 1),
