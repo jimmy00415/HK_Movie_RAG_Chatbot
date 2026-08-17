@@ -1441,6 +1441,55 @@ def option(name, default=None):
             return value[len(prefix):]
     return default
 
+def deployed_option(deploy, name):
+    values = []
+    for index, value in enumerate(deploy):
+        if value == name and index + 1 < len(deploy):
+            values.append(deploy[index + 1])
+        elif value.startswith(name + "="):
+            values.append(value.split("=", 1)[1])
+    return values[-1] if values else None
+
+def deployed_csv(deploy, name):
+    value = deployed_option(deploy, name)
+    return None if value is None else value.split(",") if value else []
+
+def deployed_integer(deploy, name):
+    value = deployed_option(deploy, name)
+    return int(value) if value is not None and value.isdigit() else value
+
+def deployed_timeout_seconds(deploy):
+    value = deployed_option(deploy, "--task-timeout")
+    if value is not None and value.endswith("s") and value[:-1].isdigit():
+        return int(value[:-1])
+    return value
+
+def deployed_environment(deploy):
+    environment = []
+    plain_values = deployed_csv(deploy, "--set-env-vars")
+    if plain_values is not None:
+        for assignment in plain_values:
+            name, separator, value = assignment.partition("=")
+            environment.append(
+                {"name": name, "value": value}
+                if separator
+                else {"name": name}
+            )
+    secret_values = deployed_csv(deploy, "--set-secrets")
+    if secret_values is not None:
+        for assignment in secret_values:
+            name, separator, reference = assignment.partition("=")
+            secret, version_separator, version = reference.rpartition(":")
+            secret_ref = {"name": secret if version_separator else reference}
+            if version_separator:
+                secret_ref["key"] = version
+            environment.append(
+                {"name": name, "valueFrom": {"secretKeyRef": secret_ref}}
+                if separator
+                else {"name": name}
+            )
+    return environment, plain_values is not None or secret_values is not None
+
 def uploaded_object(local, uri):
     body = local.read_bytes()
     object_name = uri.split(f"gs://{BUCKET}/", 1)[1]
@@ -1533,81 +1582,58 @@ def job_v1(name):
     ]
     if not deploys:
         return None
-    phase = (
-        "poster"
-        if name == "hk-movie-rag-poster-verify"
-        else "graph" if len(deploys) == 2 else "ingest"
-    )
-    connection = f"{PROJECT}:{REGION}:hk-movie-rag-pg"
-    if phase == "ingest":
-        plain_env = {
-            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": connection,
-            "RAG_GCP_PROJECT_ID": PROJECT, "RAG_VERTEX_LOCATION": "global",
-        }
-        command_args = [
-            "ingest-rag-bundle",
-            f"gs://{BUCKET}/rag/v1.2-demo-mvp1/rag_release_manifest.json",
-            "--require-existing-active", "--require-embedded", "0",
-            "--require-skipped", "4664",
-        ]
-    elif phase == "graph":
-        plain_env = {
-            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": connection,
-            "RAG_GCP_PROJECT_ID": PROJECT, "RAG_RELEASE_BUCKET": BUCKET,
-        }
-        command_args = [
-            "ingest-kg-projection",
-            f"gs://{BUCKET}/graph/v1.2-kg1/kg_projection_manifest.json",
-            "--require-projection-id", "v1.2-kg1",
-            "--require-projection-sha256", PROJECTION,
-        ]
-    else:
-        plain_env = {
-            "DB_NAME": "hk_movie_rag", "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": connection,
-            "GOOGLE_CLOUD_PROJECT": PROJECT,
-        }
-        command_args = [
-            "verify-poster-fleet", "--release-id", "v1.2-demo",
-            "--bucket", BUCKET, "--workers", "16",
-        ]
+    deploy = deploys[-1]
+    environment, environment_present = deployed_environment(deploy)
+    container = {}
+    image = deployed_option(deploy, "--image")
+    if image is not None:
+        container["image"] = image
+    for flag, key in (("--command", "command"), ("--args", "args")):
+        value = deployed_csv(deploy, flag)
+        if value is not None:
+            container[key] = value
+    if environment_present:
+        container["env"] = environment
+    limits = {}
+    for flag, key in (("--cpu", "cpu"), ("--memory", "memory")):
+        value = deployed_option(deploy, flag)
+        if value is not None:
+            limits[key] = value
+    if limits:
+        container["resources"] = {"limits": limits}
+    task_spec = {"containers": [container]}
+    retries = deployed_integer(deploy, "--max-retries")
+    if retries is not None:
+        task_spec["maxRetries"] = retries
+    deployed_service_account = deployed_option(deploy, "--service-account")
+    if deployed_service_account is not None:
+        task_spec["serviceAccountName"] = deployed_service_account
+    timeout = deployed_timeout_seconds(deploy)
+    if timeout is not None:
+        task_spec["timeoutSeconds"] = timeout
+    execution_spec = {"template": {"spec": task_spec}}
+    for flag, key in (("--parallelism", "parallelism"), ("--tasks", "taskCount")):
+        value = deployed_integer(deploy, flag)
+        if value is not None:
+            execution_spec[key] = value
+    job_template = {"spec": execution_spec}
+    connection = deployed_option(deploy, "--set-cloudsql-instances")
+    if connection is not None:
+        job_template["metadata"] = {"annotations": {
+            "run.googleapis.com/cloudsql-instances": connection,
+        }}
     generation = len(deploys) + 1
+    deployed_project = deployed_option(deploy, "--project")
+    deployed_region = deployed_option(deploy, "--region")
     return {
         "apiVersion": "run.googleapis.com/v1",
         "kind": "Job",
         "metadata": {
-            "generation": generation, "name": name, "namespace": PROJECT_NUMBER,
-            "labels": {"cloud.googleapis.com/location": REGION},
+            "generation": generation, "name": name,
+            "namespace": PROJECT_NUMBER if deployed_project == PROJECT else deployed_project,
+            "labels": {"cloud.googleapis.com/location": deployed_region},
         },
-        "spec": {"template": {
-            "metadata": {"annotations": {
-                "run.googleapis.com/cloudsql-instances": connection,
-            }},
-            "spec": {
-                "parallelism": 1, "taskCount": 1,
-                "template": {"spec": {
-                    "containers": [{
-                        "image": f"{REGION}-docker.pkg.dev/{PROJECT}/hk-movie-rag/demo@{IMAGE_DIGEST}",
-                        "command": ["hk-movie-rag"], "args": command_args,
-                        "env": [
-                            {"name": key, "value": value}
-                            for key, value in plain_env.items()
-                        ] + [{
-                            "name": "DB_PASSWORD",
-                            "valueFrom": {"secretKeyRef": {
-                                "name": "hk-rag-db-password", "key": "1",
-                            }},
-                        }],
-                        "resources": {"limits": {"cpu": "2", "memory": "2Gi"}},
-                    }],
-                    "maxRetries": 0,
-                    "serviceAccountName": f"hk-rag-runtime@{PROJECT}.iam.gserviceaccount.com",
-                    "timeoutSeconds": 86400,
-                }},
-            },
-        }},
+        "spec": {"template": job_template},
         "status": {
             "observedGeneration": generation,
             "conditions": [{"type": "Ready", "status": "True"}],
@@ -2079,6 +2105,41 @@ def _run_offline_deploy_apply(fixture: dict[str, Any]) -> subprocess.CompletedPr
         )
 
 
+def _expected_job_deploy_call(
+    *,
+    job_name: str,
+    environment: tuple[str, ...],
+    arguments: tuple[str, ...],
+) -> list[str]:
+    return [
+        "run",
+        "jobs",
+        "deploy",
+        job_name,
+        "--image",
+        ("us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + "d" * 64),
+        "--region=us-central1",
+        "--service-account=hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com",
+        "--set-cloudsql-instances",
+        "motionexpaiweb:us-central1:hk-movie-rag-pg",
+        "--set-env-vars",
+        ",".join(environment),
+        "--set-secrets",
+        "DB_PASSWORD=hk-rag-db-password:1",
+        "--command=hk-movie-rag",
+        "--args",
+        ",".join(arguments),
+        "--tasks=1",
+        "--parallelism=1",
+        "--max-retries=0",
+        "--task-timeout=86400s",
+        "--cpu=2",
+        "--memory=2Gi",
+        "--project=motionexpaiweb",
+        "--quiet",
+    ]
+
+
 def _seed_reusable_candidate(fixture: dict[str, Any]) -> dict[str, Any]:
     state = json.loads(fixture["state"].read_text(encoding="utf-8"))
     digest = "sha256:" + "d" * 64
@@ -2256,6 +2317,70 @@ def test_deploy_offline_apply_enabled_happy_path_is_ordered_and_redacted(
         if event["tool"] == "gcloud" and event["args"][:3] == ["run", "jobs", "deploy"]
     ]
     assert len(job_deploy_indexes) == 3
+    job_deploy_calls = [events[index]["args"] for index in job_deploy_indexes]
+    assert job_deploy_calls == [
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-ingest",
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "RAG_GCP_PROJECT_ID=motionexpaiweb",
+                "RAG_VERTEX_LOCATION=global",
+            ),
+            arguments=(
+                "ingest-rag-bundle",
+                (
+                    "gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+                    "rag/v1.2-demo-mvp1/rag_release_manifest.json"
+                ),
+                "--require-existing-active",
+                "--require-embedded",
+                "0",
+                "--require-skipped",
+                "4664",
+            ),
+        ),
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-ingest",
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "RAG_GCP_PROJECT_ID=motionexpaiweb",
+                "RAG_RELEASE_BUCKET=motionexpaiweb-880586285913-hk-movie-rag-release",
+            ),
+            arguments=(
+                "ingest-kg-projection",
+                (
+                    "gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+                    "graph/v1.2-kg1/kg_projection_manifest.json"
+                ),
+                "--require-projection-id",
+                "v1.2-kg1",
+                "--require-projection-sha256",
+                PACKAGED_GRAPH_PROJECTION_SHA256,
+            ),
+        ),
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-poster-verify",
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "GOOGLE_CLOUD_PROJECT=motionexpaiweb",
+            ),
+            arguments=(
+                "verify-poster-fleet",
+                "--release-id",
+                "v1.2-demo",
+                "--bucket",
+                "motionexpaiweb-880586285913-hk-movie-rag-release",
+                "--workers",
+                "16",
+            ),
+        ),
+    ]
     for deploy_index in job_deploy_indexes:
         deploy = events[deploy_index]
         job = deploy["args"][3]
@@ -2283,6 +2408,32 @@ def test_deploy_offline_apply_enabled_happy_path_is_ordered_and_redacted(
     serialized = result.stdout + result.stderr + json.dumps(state)
     assert fixture["access_canary"] not in serialized
     assert fixture["database_canary"] not in serialized
+
+
+def test_offline_job_readback_reflects_omitted_deploy_service_account(
+    tmp_path: Path,
+) -> None:
+    """Breaks if the stateful fake ignores the actual Job deploy argv."""
+    fixture = _write_offline_deploy_fixture(tmp_path, graph_enabled=False)
+    script = fixture["script"]
+    source = script.read_text(encoding="utf-8")
+    flag = '    "--service-account=$serviceAccount",\n'
+    assert flag in source
+    script.write_text(source.replace(flag, "", 1), encoding="utf-8")
+    repo = script.parents[2]
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "omit ingest job service account")
+
+    result = _run_offline_deploy_apply(fixture)
+
+    assert result.returncode == 1
+    assert result.stdout, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == "rag_ingest_job"
+    state = json.loads(fixture["state"].read_text(encoding="utf-8"))
+    assert state["job_deploys"] == 1
+    assert state["job_executes"] == 0
 
 
 @pytest.mark.parametrize(

@@ -900,6 +900,55 @@ def require_separate_argv(flag):
         raise SystemExit(9)
     return args[args.index(flag) + 1]
 
+def deployed_option(deploy, flag):
+    values = []
+    for index, item in enumerate(deploy):
+        if item == flag and index + 1 < len(deploy):
+            values.append(deploy[index + 1])
+        elif item.startswith(flag + "="):
+            values.append(item.split("=", 1)[1])
+    return values[-1] if values else None
+
+def deployed_csv(deploy, flag):
+    value = deployed_option(deploy, flag)
+    return None if value is None else value.split(",") if value else []
+
+def deployed_integer(deploy, flag):
+    value = deployed_option(deploy, flag)
+    return int(value) if value is not None and value.isdigit() else value
+
+def deployed_timeout_seconds(deploy):
+    value = deployed_option(deploy, "--task-timeout")
+    if value is not None and value.endswith("s") and value[:-1].isdigit():
+        return int(value[:-1])
+    return value
+
+def deployed_environment(deploy):
+    environment = []
+    plain_values = deployed_csv(deploy, "--set-env-vars")
+    if plain_values is not None:
+        for assignment in plain_values:
+            name, separator, value = assignment.partition("=")
+            environment.append(
+                {"name": name, "value": value}
+                if separator
+                else {"name": name}
+            )
+    secret_values = deployed_csv(deploy, "--set-secrets")
+    if secret_values is not None:
+        for assignment in secret_values:
+            name, separator, reference = assignment.partition("=")
+            secret, version_separator, version = reference.rpartition(":")
+            secret_ref = {"name": secret if version_separator else reference}
+            if version_separator:
+                secret_ref["key"] = version
+            environment.append(
+                {"name": name, "valueFrom": {"secretKeyRef": secret_ref}}
+                if separator
+                else {"name": name}
+            )
+    return environment, plain_values is not None or secret_values is not None
+
 def deployed_job_description(job_name):
     deploys = [
         event["args"]
@@ -909,90 +958,70 @@ def deployed_job_description(job_name):
     ]
     if not deploys:
         return None
+    deploy = deploys[-1]
     phase = (
         "poster"
         if job_name == "hk-movie-rag-poster-verify"
         else "graph" if len(deploys) == 2 else "ingest"
     )
-    if phase == "ingest":
-        plain_env = {
-            "DB_NAME": "hk_movie_rag",
-            "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": instance_connection,
-            "RAG_GCP_PROJECT_ID": project,
-            "RAG_VERTEX_LOCATION": "global",
-        }
-        command_args = [
-            "ingest-rag-bundle", manifest_uri,
-            "--require-existing-active", "--require-embedded", "0",
-            "--require-skipped", "4664",
-        ]
-    elif phase == "graph":
-        plain_env = {
-            "DB_NAME": "hk_movie_rag",
-            "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": instance_connection,
-            "RAG_GCP_PROJECT_ID": project,
-            "RAG_RELEASE_BUCKET": bucket,
-        }
-        command_args = [
-            "ingest-kg-projection",
-            f"gs://{bucket}/graph/v1.2-kg1/kg_projection_manifest.json",
-            "--require-projection-id", "v1.2-kg1",
-            "--require-projection-sha256",
-            "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b",
-        ]
-    else:
-        plain_env = {
-            "DB_NAME": "hk_movie_rag",
-            "DB_USER": "hk_rag_app",
-            "INSTANCE_CONNECTION_NAME": instance_connection,
-            "GOOGLE_CLOUD_PROJECT": project,
-        }
-        command_args = [
-            "verify-poster-fleet", "--release-id", "v1.2-demo",
-            "--bucket", bucket, "--workers", "16",
-        ]
-    environment = [
-        {"name": name, "value": value} for name, value in plain_env.items()
-    ] + [{
-        "name": "DB_PASSWORD",
-        "valueFrom": {"secretKeyRef": {"name": "hk-rag-db-password", "key": "5"}},
-    }]
+    environment, environment_present = deployed_environment(deploy)
     generation = len(deploys) + 1
-    container = {
-        "image": immutable_image,
-        "command": ["hk-movie-rag"],
-        "args": command_args,
-        "env": environment,
-        "resources": {"limits": {"cpu": "2", "memory": "2Gi"}},
-    }
-    task_spec = {
-        "containers": [container],
-        "maxRetries": 0,
-        "serviceAccountName": service_account,
-        "timeoutSeconds": 86400,
-    }
-    execution_spec = {
-        "parallelism": 1,
-        "taskCount": 1,
-        "template": {"spec": task_spec},
-    }
+    container = {}
+    for flag, name in (("--image", "image"),):
+        value = deployed_option(deploy, flag)
+        if value is not None:
+            container[name] = value
+    for flag, name in (("--command", "command"), ("--args", "args")):
+        value = deployed_csv(deploy, flag)
+        if value is not None:
+            container[name] = value
+    if environment_present:
+        container["env"] = environment
+    limits = {}
+    for flag, name in (("--cpu", "cpu"), ("--memory", "memory")):
+        value = deployed_option(deploy, flag)
+        if value is not None:
+            limits[name] = value
+    if limits:
+        container["resources"] = {"limits": limits}
+    task_spec = {"containers": [container]}
+    for flag, name in (
+        ("--max-retries", "maxRetries"),
+        ("--service-account", "serviceAccountName"),
+    ):
+        value = (
+            deployed_integer(deploy, flag)
+            if flag == "--max-retries"
+            else deployed_option(deploy, flag)
+        )
+        if value is not None:
+            task_spec[name] = value
+    timeout = deployed_timeout_seconds(deploy)
+    if timeout is not None:
+        task_spec["timeoutSeconds"] = timeout
+    execution_spec = {"template": {"spec": task_spec}}
+    for flag, name in (("--parallelism", "parallelism"), ("--tasks", "taskCount")):
+        value = deployed_integer(deploy, flag)
+        if value is not None:
+            execution_spec[name] = value
+    job_template = {"spec": execution_spec}
+    deployed_connection = deployed_option(deploy, "--set-cloudsql-instances")
+    if deployed_connection is not None:
+        job_template["metadata"] = {"annotations": {
+            "run.googleapis.com/cloudsql-instances": deployed_connection,
+        }}
+    deployed_project = deployed_option(deploy, "--project")
+    deployed_region = deployed_option(deploy, "--region")
     value = {
         "apiVersion": "run.googleapis.com/v1",
         "kind": "Job",
         "metadata": {
             "generation": generation,
             "name": job_name,
-            "namespace": "880586285913",
-            "labels": {"cloud.googleapis.com/location": "us-central1"},
+            "namespace": "880586285913" if deployed_project == project else deployed_project,
+            "labels": {"cloud.googleapis.com/location": deployed_region},
         },
-        "spec": {"template": {
-            "metadata": {"annotations": {
-                "run.googleapis.com/cloudsql-instances": instance_connection,
-            }},
-            "spec": execution_spec,
-        }},
+        "spec": {"template": job_template},
         "status": {
             "observedGeneration": generation,
             "conditions": [{"type": "Ready", "status": "True"}],
@@ -1018,7 +1047,7 @@ def deployed_job_description(job_name):
         elif drift == "command":
             container["command"] = ["python"]
         elif drift == "args-order":
-            container["args"] = list(reversed(command_args))
+            container["args"] = list(reversed(container["args"]))
         elif drift == "task-count":
             execution_spec["taskCount"] = 2
         elif drift == "parallelism":
@@ -1978,6 +2007,43 @@ def _gcloud_calls(events: list[dict[str, object]]) -> list[list[str]]:
     return [event["args"] for event in events if event["tool"] == "gcloud"]  # type: ignore[misc]
 
 
+def _expected_job_deploy_call(
+    *,
+    job_name: str,
+    image_digest: str,
+    environment: tuple[str, ...],
+    arguments: tuple[str, ...],
+    secret_version: str,
+) -> list[str]:
+    return [
+        "run",
+        "jobs",
+        "deploy",
+        job_name,
+        "--image",
+        ("us-central1-docker.pkg.dev/motionexpaiweb/hk-movie-rag/demo@sha256:" + image_digest),
+        "--region=us-central1",
+        "--service-account=hk-rag-runtime@motionexpaiweb.iam.gserviceaccount.com",
+        "--set-cloudsql-instances",
+        "motionexpaiweb:us-central1:hk-movie-rag-pg",
+        "--set-env-vars",
+        ",".join(environment),
+        "--set-secrets",
+        f"DB_PASSWORD=hk-rag-db-password:{secret_version}",
+        "--command=hk-movie-rag",
+        "--args",
+        ",".join(arguments),
+        "--tasks=1",
+        "--parallelism=1",
+        "--max-retries=0",
+        "--task-timeout=86400s",
+        "--cpu=2",
+        "--memory=2Gi",
+        "--project=motionexpaiweb",
+        "--quiet",
+    ]
+
+
 def _traffic_calls(calls: list[list[str]]) -> list[list[str]]:
     return [
         call
@@ -2292,6 +2358,53 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
         "hk-movie-rag-ingest",
         "hk-movie-rag-poster-verify",
     ]
+    job_deploy_calls = [call for call in gcloud_calls if call[:3] == ["run", "jobs", "deploy"]]
+    assert job_deploy_calls == [
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-ingest",
+            image_digest="a" * 64,
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "RAG_GCP_PROJECT_ID=motionexpaiweb",
+                "RAG_VERTEX_LOCATION=global",
+            ),
+            arguments=(
+                "ingest-rag-bundle",
+                (
+                    "gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+                    "rag/v1.2-demo-mvp1/rag_release_manifest.json"
+                ),
+                "--require-existing-active",
+                "--require-embedded",
+                "0",
+                "--require-skipped",
+                "4664",
+            ),
+            secret_version="5",
+        ),
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-poster-verify",
+            image_digest="a" * 64,
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "GOOGLE_CLOUD_PROJECT=motionexpaiweb",
+            ),
+            arguments=(
+                "verify-poster-fleet",
+                "--release-id",
+                "v1.2-demo",
+                "--bucket",
+                "motionexpaiweb-880586285913-hk-movie-rag-release",
+                "--workers",
+                "16",
+            ),
+            secret_version="5",
+        ),
+    ]
     deploy_indexes = [
         index for index, call in enumerate(gcloud_calls) if call[:3] == ["run", "jobs", "deploy"]
     ]
@@ -2384,6 +2497,51 @@ def test_full_fake_deploy_apply_is_immutable_ordered_and_redacted(
         assert event["local_credential_present"] is False
     assert all(not any(event["child_secret_presence"].values()) for event in ordinary_events)
     assert all(event["local_credential_present"] is False for event in ordinary_events)
+
+
+def test_job_readback_reflects_omitted_deploy_service_account_before_execution(
+    deploy_fixture: dict[str, object], tmp_path: Path
+) -> None:
+    """Breaks if the fake describes a canonical Job instead of the deploy argv."""
+    source_repo = Path(deploy_fixture["script"]).parents[2]
+    mutated_repo = tmp_path / "repo"
+    shutil.copytree(source_repo, mutated_repo)
+    script = mutated_repo / "scripts" / "gcp" / DEPLOY.name
+    source = script.read_text(encoding="utf-8")
+    flag = '    "--service-account=$serviceAccount",\n'
+    assert flag in source
+    script.write_text(source.replace(flag, "", 1), encoding="utf-8")
+    _git(mutated_repo, "add", ".")
+    _git(mutated_repo, "commit", "-m", "omit ingest job service account")
+    fixture = {
+        **deploy_fixture,
+        "script": script,
+        "temp": tmp_path,
+    }
+
+    result, events = _run_apply(fixture, "fresh")
+
+    assert result.returncode == 1
+    assert result.stdout, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["stage"] == "rag_ingest_job"
+    calls = _gcloud_calls(events)
+    deploy_index = next(
+        index
+        for index, call in enumerate(calls)
+        if call[:4] == ["run", "jobs", "deploy", "hk-movie-rag-ingest"]
+    )
+    assert calls[deploy_index + 1][:4] == [
+        "run",
+        "jobs",
+        "describe",
+        "hk-movie-rag-ingest",
+    ]
+    assert not any(
+        call[:4] == ["run", "jobs", "execute", "hk-movie-rag-ingest"]
+        for call in calls[deploy_index + 1 :]
+    )
 
 
 @pytest.mark.parametrize(
@@ -2520,6 +2678,76 @@ def test_full_fake_deploy_apply_graph_enabled_uses_exact_projection_and_activati
         "hk-movie-rag-ingest",
         "hk-movie-rag-ingest",
         "hk-movie-rag-poster-verify",
+    ]
+    job_deploy_calls = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
+    assert job_deploy_calls == [
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-ingest",
+            image_digest="a" * 64,
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "RAG_GCP_PROJECT_ID=motionexpaiweb",
+                "RAG_VERTEX_LOCATION=global",
+            ),
+            arguments=(
+                "ingest-rag-bundle",
+                (
+                    "gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+                    "rag/v1.2-demo-mvp1/rag_release_manifest.json"
+                ),
+                "--require-existing-active",
+                "--require-embedded",
+                "0",
+                "--require-skipped",
+                "4664",
+            ),
+            secret_version="5",
+        ),
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-ingest",
+            image_digest="a" * 64,
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "RAG_GCP_PROJECT_ID=motionexpaiweb",
+                "RAG_RELEASE_BUCKET=motionexpaiweb-880586285913-hk-movie-rag-release",
+            ),
+            arguments=(
+                "ingest-kg-projection",
+                (
+                    "gs://motionexpaiweb-880586285913-hk-movie-rag-release/"
+                    "graph/v1.2-kg1/kg_projection_manifest.json"
+                ),
+                "--require-projection-id",
+                "v1.2-kg1",
+                "--require-projection-sha256",
+                "39b14a981d063b85f87154f50d5dc5dba89e9c2d7623c30ca19a8aa91613190b",
+            ),
+            secret_version="5",
+        ),
+        _expected_job_deploy_call(
+            job_name="hk-movie-rag-poster-verify",
+            image_digest="a" * 64,
+            environment=(
+                "DB_NAME=hk_movie_rag",
+                "DB_USER=hk_rag_app",
+                "INSTANCE_CONNECTION_NAME=motionexpaiweb:us-central1:hk-movie-rag-pg",
+                "GOOGLE_CLOUD_PROJECT=motionexpaiweb",
+            ),
+            arguments=(
+                "verify-poster-fleet",
+                "--release-id",
+                "v1.2-demo",
+                "--bucket",
+                "motionexpaiweb-880586285913-hk-movie-rag-release",
+                "--workers",
+                "16",
+            ),
+            secret_version="5",
+        ),
     ]
     activation_execute = execute_calls[1]
     logging_read = next(call for call in calls if call[:2] == ["logging", "read"])
