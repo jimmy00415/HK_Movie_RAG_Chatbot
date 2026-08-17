@@ -1520,7 +1520,9 @@ def create_graph_router(
                         *payload.excluded_movie_entity_ids,
                         *(
                             entity_id
-                            for entity_id in (() if payload.path is None else payload.path.entity_ids)
+                            for entity_id in (
+                                () if payload.path is None else payload.path.entity_ids
+                            )
                             if entity_id.startswith("movie:")
                         ),
                     )
