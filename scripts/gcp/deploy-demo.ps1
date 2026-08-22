@@ -719,6 +719,25 @@ function Test-ObjectProperty {
     return $null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name]
 }
 
+function Test-ExactTrafficPercent {
+    param(
+        [AllowNull()][object]$Target,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet(0, 100)]
+        [int]$ExpectedPercent
+    )
+    if (-not (Test-ObjectProperty -Object $Target -Name 'percent')) {
+        # Cloud Run v1/v2 JSON may omit protobuf's canonical zero value.
+        # Absence can only mean zero; every present value remains exact and typed.
+        return ($ExpectedPercent -eq 0)
+    }
+    $actualPercent = Get-ObjectProperty -Object $Target -Name 'percent'
+    return (
+        $actualPercent -is [long] -and
+        $actualPercent -eq $ExpectedPercent
+    )
+}
+
 function Test-ExactString {
     param(
         [AllowNull()][object]$Actual,
@@ -1472,14 +1491,12 @@ function Get-CloudRunV1TrafficSnapshot {
         }
     }
     $candidateRevision = Get-ObjectProperty -Object $tagged[0] -Name 'revisionName'
-    $candidatePercent = Get-ObjectProperty -Object $tagged[0] -Name 'percent'
     $candidateUrl = Get-ObjectProperty -Object $tagged[0] -Name 'url'
     if (
         $candidateRevision -isnot [string] -or
         $candidateRevision -cnotmatch $revisionPattern -or
         $candidateRevision -ceq $stableRevision -or
-        $candidatePercent -isnot [long] -or
-        $candidatePercent -ne 0
+        -not (Test-ExactTrafficPercent -Target $tagged[0] -ExpectedPercent 0)
     ) {
         throw 'Cloud Run candidate tag is not one distinct zero-traffic revision'
     }
@@ -1581,8 +1598,9 @@ function Assert-CloudRunV2TaggedState {
         if (
             -not (Test-ExactString -Actual (Get-ObjectProperty -Object $candidate -Name 'type') -Expected 'TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION') -or
             -not (Test-ExactString -Actual (Get-ObjectProperty -Object $candidate -Name 'revision') -Expected $CandidateRevision) -or
-            (Get-ObjectProperty -Object $candidate -Name 'percent') -isnot [long] -or
-            (Get-ObjectProperty -Object $candidate -Name 'percent') -ne $CandidatePercent
+            -not (Test-ExactTrafficPercent `
+                -Target $candidate `
+                -ExpectedPercent $CandidatePercent)
         ) {
             throw 'Cloud Run v2 tagged candidate target is not exact'
         }
@@ -1713,8 +1731,9 @@ function Get-CloudRunV2NewCandidateOwnership {
                 -not (Test-ExactString `
                     -Actual (Get-ObjectProperty -Object $candidate -Name 'revision') `
                     -Expected $ExpectedCandidateRevision) -or
-                (Get-ObjectProperty -Object $candidate -Name 'percent') -isnot [long] -or
-                (Get-ObjectProperty -Object $candidate -Name 'percent') -ne 0
+                -not (Test-ExactTrafficPercent `
+                    -Target $candidate `
+                    -ExpectedPercent 0)
             ) {
                 throw 'Cloud Run v2 candidate ownership tag targets another revision or percent'
             }

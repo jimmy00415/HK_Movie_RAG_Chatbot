@@ -264,6 +264,27 @@ class _FakeCloudRunV2:
             "uri": _SERVICE_URL,
             "etag": self._current_etag(),
         }
+        if tagged_zero:
+            percent_mutations: dict[str, tuple[str, object]] = {
+                "v2-candidate-desired-percent-null": ("traffic", None),
+                "v2-candidate-desired-percent-string": ("traffic", "0"),
+                "v2-candidate-desired-percent-bool": ("traffic", False),
+                "v2-candidate-desired-percent-nonzero": ("traffic", 1),
+                "v2-candidate-observed-percent-null": ("trafficStatuses", None),
+                "v2-candidate-observed-percent-string": ("trafficStatuses", "0"),
+                "v2-candidate-observed-percent-bool": ("trafficStatuses", False),
+                "v2-candidate-observed-percent-nonzero": ("trafficStatuses", 1),
+            }
+            omitted_surface = {
+                "v2-candidate-desired-percent-omitted": "traffic",
+                "v2-candidate-observed-percent-omitted": "trafficStatuses",
+            }.get(self.scenario)
+            if omitted_surface is not None:
+                value[omitted_surface][1].pop("percent")
+            mutation = percent_mutations.get(self.scenario)
+            if mutation is not None:
+                surface, percent = mutation
+                value[surface][1]["percent"] = percent
         if (
             self.scenario == "preexisting-no-traffic-candidate-etag-race"
             and self.state == "prior"
@@ -1277,6 +1298,16 @@ elif key[:3] == ("run", "services", "describe"):
             traffic = [{"revisionName": new_revision, "percent": 100}]
         elif scenario == "candidate-prior-traffic-floating":
             traffic[0]["latestRevision"] = True
+        candidate_percent_values = {
+            "candidate-v1-percent-null": None,
+            "candidate-v1-percent-string": "0",
+            "candidate-v1-percent-bool": False,
+            "candidate-v1-percent-nonzero": 1,
+        }
+        if scenario == "candidate-v1-percent-omitted":
+            traffic[1].pop("percent")
+        elif scenario in candidate_percent_values:
+            traffic[1]["percent"] = candidate_percent_values[scenario]
     elif rolled_back:
         latest_created = new_revision
         latest_ready = new_revision
@@ -2326,8 +2357,11 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     "scenario",
     [
         "candidate-ready-is-candidate",
+        "candidate-v1-percent-omitted",
         "preexisting-no-traffic-candidate",
         "preexisting-candidate-is-ready",
+        "v2-candidate-desired-percent-omitted",
+        "v2-candidate-observed-percent-omitted",
         "v2-observed-uri-present",
     ],
 )
@@ -2403,6 +2437,10 @@ def test_deploy_rejects_malformed_prior_traffic_before_every_mutation(
         "candidate-latest-mismatch",
         "candidate-prior-traffic-changed",
         "candidate-prior-traffic-floating",
+        "candidate-v1-percent-null",
+        "candidate-v1-percent-string",
+        "candidate-v1-percent-bool",
+        "candidate-v1-percent-nonzero",
         "candidate-service-stale-generation",
         "candidate-service-not-ready",
         "candidate-service-array-singleton",
@@ -2503,6 +2541,35 @@ def test_deploy_rejects_drifted_preexisting_candidate_before_promotion(
         == ["run", "revisions", "describe", "hk-movie-rag-demo-00006-new"]
         for call in calls
     )
+    assert not _traffic_calls(calls)
+    assert not _v2_patches(events)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "v2-candidate-desired-percent-null",
+        "v2-candidate-desired-percent-string",
+        "v2-candidate-desired-percent-bool",
+        "v2-candidate-desired-percent-nonzero",
+        "v2-candidate-observed-percent-null",
+        "v2-candidate-observed-percent-string",
+        "v2-candidate-observed-percent-bool",
+        "v2-candidate-observed-percent-nonzero",
+    ],
+)
+def test_deploy_never_claims_present_malformed_v2_zero_percent(
+    deploy_fixture: dict[str, object], scenario: str
+) -> None:
+    """Absent means proto default zero; every present value stays exact and typed."""
+    result, events = _run_apply(deploy_fixture, scenario)
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    calls = _gcloud_calls(events)
+    deploy_call = next(
+        call for call in calls if call[:3] == ["run", "deploy", "hk-movie-rag-demo"]
+    )
+    assert "--no-traffic" in deploy_call
     assert not _traffic_calls(calls)
     assert not _v2_patches(events)
 
