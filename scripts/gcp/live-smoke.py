@@ -2486,7 +2486,12 @@ def _assert_returned_posters(
     )
     for (expected, available), result in zip(expected_posters, results, strict=True):
         if available:
-            _assert_webp_response(result)
+            _assert_webp_response(
+                result,
+                expected_rights_status=(
+                    expected.rights_status if expected is not None else "unknown"
+                ),
+            )
             if expected is not None and (
                 len(result.body) != expected.size
                 or hashlib.sha256(result.body).hexdigest() != expected.sha256
@@ -2722,7 +2727,9 @@ def _assert_citation_prefix(answer: Mapping[str, Any], prefix: str, movie_id: st
         raise SmokeFailure("expected page-addressed PDF citation was not returned")
 
 
-def _assert_webp_response(result: HttpResult) -> None:
+def _assert_webp_response(
+    result: HttpResult, *, expected_rights_status: str
+) -> None:
     content_type = result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     cache_directives = {
         directive.strip().lower()
@@ -2731,13 +2738,14 @@ def _assert_webp_response(result: HttpResult) -> None:
     }
     rights_status = result.headers.get("x-rag-rights-status", "")
     if (
-        result.status != 200
+        expected_rights_status not in {"restricted", "unknown"}
+        or result.status != 200
         or content_type != "image/webp"
         or not 12 <= len(result.body) <= _POSTER_RESPONSE_BODY_LIMIT
         or result.body[:4] != b"RIFF"
         or result.body[8:12] != b"WEBP"
         or cache_directives != {"private", "no-store"}
-        or rights_status != "unknown"
+        or rights_status != expected_rights_status
     ):
         raise SmokeFailure("returned poster proxy contract failed")
 
@@ -2769,7 +2777,6 @@ def _assert_expected_posters(
             raise SmokeFailure("poster expectation is missing")
         if isinstance(expected, _PosterExpectation) and not expected.available:
             raise SmokeFailure("poster expectation is missing")
-        _assert_webp_response(result)
         rights_status = result.headers.get("x-rag-rights-status", "")
         expected_size = expected.size if isinstance(expected, _PosterExpectation) else expected["size"]
         expected_sha256 = (
@@ -2779,6 +2786,9 @@ def _assert_expected_posters(
             expected.rights_status
             if isinstance(expected, _PosterExpectation)
             else expected["rights_status"]
+        )
+        _assert_webp_response(
+            result, expected_rights_status=expected_rights
         )
         if (
             len(result.body) != expected_size

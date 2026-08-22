@@ -3736,7 +3736,11 @@ def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
     body = b"RIFF" + b"\x04\x00\x00\x00" + b"WEBP"
     expected = {
         "1987_FGBR_001": module._PosterExpectation(
-            True, hashlib.sha256(body).hexdigest(), len(body), "image/webp", "unknown"
+            True,
+            hashlib.sha256(body).hexdigest(),
+            len(body),
+            "image/webp",
+            "restricted",
         ),
         "1970_MTXD_001": module._PosterExpectation(
             False, None, None, None, "unknown"
@@ -3748,7 +3752,7 @@ def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
             {
                 "content-type": "image/webp",
                 "cache-control": "private, no-store",
-                "x-rag-rights-status": "unknown",
+                "x-rag-rights-status": "restricted",
             },
             body,
         ),
