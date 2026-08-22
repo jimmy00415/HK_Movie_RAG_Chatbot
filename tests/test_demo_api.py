@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any
 
@@ -185,8 +185,7 @@ class FakeRepository:
         self.readiness_calls.append(release_id)
         if self.readiness_failure is not None:
             raise self.readiness_failure
-        assert release_id == _R2_RELEASE_ID
-        return _r2_release_contract()
+        return _r2_release_contract(rag_release_id=release_id)
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.operation_order.append("release_state")
@@ -510,7 +509,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
     assert "motionexpaiweb" not in response.text
     assert repository.readiness_calls == ["v1.2-demo"]
     assert repository.operation_order == [
-        "assert_query_ready",
+        "query_ready_contract",
         "release_state",
         "release_stats",
         "facet_stats",
@@ -1038,6 +1037,32 @@ def test_r2_runtime_binds_persisted_contract_before_authorities_or_remote_client
     assert calls[-1] == "pool_close"
 
 
+def test_runtime_contract_accepts_the_exact_r3_schema_and_bound_authorities(
+    settings: DemoSettings,
+) -> None:
+    """Breaks if an ingested R3 release still cannot start the Cloud Run service."""
+    manifest_sha256 = "3" * 64
+    relevance_sha256 = "4" * 64
+    poster_sha256 = "5" * 64
+    r3_settings = replace(
+        settings,
+        release_id="v1.2-demo-r3",
+        release_manifest_sha256=manifest_sha256,
+        relevance_policy_sha256=relevance_sha256,
+        poster_authority_sha256=poster_sha256,
+    )
+    r3_contract = replace(
+        _r2_release_contract(),
+        schema_version="1.3",
+        rag_release_id="v1.2-demo-r3",
+        manifest_sha256=manifest_sha256,
+        relevance_policy_sha256=relevance_sha256,
+        poster_authority_sha256=poster_sha256,
+    )
+
+    demo_api._assert_runtime_contract(r3_settings, r3_contract)
+
+
 @pytest.mark.parametrize(
     "field_name",
     ("RAG_RELEVANCE_POLICY_SHA256", "RAG_POSTER_AUTHORITY_SHA256"),
@@ -1554,7 +1579,7 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
 
 
 @pytest.mark.parametrize(
-    "rights_status", ["missing", "empty", "restricted", "cleared", "forbidden"]
+    "rights_status", ["missing", "empty", "cleared", "forbidden"]
 )
 def test_poster_proxy_rejects_every_non_unknown_rights_status_before_storage(
     client: TestClient,
@@ -1570,6 +1595,21 @@ def test_poster_proxy_rejects_every_non_unknown_rights_status_before_storage(
     assert response.status_code == 404
     assert response.json() == {"detail": "poster not found"}
     assert storage.calls == []
+
+
+def test_poster_proxy_serves_restricted_rights_only_through_private_authenticated_path(
+    client: TestClient,
+    login: Any,
+) -> None:
+    """Breaks if the R3 supplemental poster is indexed but cannot be returned."""
+    login()
+
+    response = client.get("/api/posters/rights_restricted")
+
+    assert response.status_code == 200
+    assert response.content == _POSTER_BYTES
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-rag-rights-status"] == "restricted"
 
 
 @pytest.mark.parametrize(

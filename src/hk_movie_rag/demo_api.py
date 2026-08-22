@@ -27,7 +27,7 @@ from .poster_authority import (
     load_poster_serving_authority,
 )
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
-from .rag_bundle import RagReleaseContract
+from .rag_bundle import RagReleaseContract, RagReleaseCounts
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -204,6 +204,8 @@ class DemoQueryService(Protocol):
 
 
 class DemoRepository(Protocol):
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract: ...
+
     def assert_query_ready(self, release_id: str) -> None: ...
 
     def release_state(self, release_id: str) -> ReleaseState: ...
@@ -493,10 +495,17 @@ def create_app(
     @application.get("/api/config")
     def config(services: _DemoServices = session_dependency) -> dict[str, object]:
         try:
-            services.repository.assert_query_ready(services.settings.release_id)
+            contract = services.repository.query_ready_contract(services.settings.release_id)
             release = services.repository.release_state(services.settings.release_id)
             counts = services.repository.release_stats(services.settings.release_id)
             facets = services.repository.facet_stats(services.settings.release_id)
+            expected_facets = FacetStats(
+                contract.counts.facet_count,
+                contract.counts.tier_s_count,
+                contract.counts.tier_a_count,
+                contract.counts.tier_b_count,
+                contract.counts.pilot_count,
+            )
             if (
                 release.status != "active"
                 or release.embedding_model != services.settings.embedding_model
@@ -505,7 +514,7 @@ def create_app(
                 != services.settings.release_manifest_sha256
                 or release.embeddings != counts.embeddings
                 or not isinstance(facets, FacetStats)
-                or facets != _REQUIRED_FACET_COUNTS
+                or facets != expected_facets
             ):
                 raise DemoConfigurationError("active release contract is unavailable")
         except Exception as exc:
@@ -609,7 +618,7 @@ def _assert_runtime_contract(
     settings: DemoSettings, contract: RagReleaseContract
 ) -> None:
     if (
-        contract.schema_version != "1.2"
+        contract.schema_version not in {"1.2", "1.3"}
         or contract.rag_release_id != settings.release_id
         or contract.manifest_sha256 != settings.release_manifest_sha256
         or contract.embedding_model != settings.embedding_model
@@ -791,7 +800,7 @@ def _approved_poster_identity(
     if (
         asset_movie_id != requested_movie_id
         or quality_status not in _APPROVED_POSTER_STATES
-        or rights_status != "unknown"
+        or rights_status not in {"unknown", "restricted"}
         or not isinstance(derived_content_sha256, str)
         or _SHA256.fullmatch(derived_content_sha256) is None
         or not isinstance(derived_byte_length, int)
@@ -903,6 +912,42 @@ class _OfflineQueryService:
 
 
 class _OfflineRepository:
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+        if release_id != "v1.2-demo":
+            raise RagDatabaseError("active release contract is unavailable")
+        return RagReleaseContract(
+            schema_version="1.2",
+            rag_release_id=release_id,
+            parent_release_manifest_sha256="0" * 64,
+            manifest_sha256="0" * 64,
+            bundle_sha256="0" * 64,
+            derived_inventory_sha256="0" * 64,
+            counts=RagReleaseCounts(
+                movies=4658,
+                facet_count=4658,
+                tier_s_count=50,
+                tier_a_count=313,
+                tier_b_count=4295,
+                pilot_count=24,
+                poster_rows=4658,
+                primary_poster_rows=4658,
+                approved_poster_objects=4545,
+                unavailable_poster_rows=113,
+                derived_poster_bytes=1,
+                metadata_passages=4658,
+                documents=2,
+                pdf_passages=6,
+            ),
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+            generation_model="gemini-3.5-flash-lite",
+            text_extraction_profile="cjk-layout-v1",
+            document_embedding_profile="vertex-title-text-v1",
+            relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
+            poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
+            access_mode="restricted_demo",
+        )
+
     def assert_query_ready(self, release_id: str) -> None:
         if release_id != "v1.2-demo":
             raise RagDatabaseError("active release contract is unavailable")

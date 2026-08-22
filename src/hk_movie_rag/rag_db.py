@@ -36,7 +36,6 @@ from .retrieval import (
     sql_title_normalization,
 )
 
-_REQUIRED_PARENT_COUNTS = (4658, 4658, 4658)
 _COUNT_LABELS = ("movies", "assets", "metadata passages", "documents", "pdf passages")
 _REQUIRED_POSTER_SEMANTICS = (4658, 4545, 113)
 _POSTER_SEMANTIC_LABELS = (
@@ -55,18 +54,21 @@ _UNAVAILABLE_POSTER_STATES = frozenset({"content_conflict", "missing", "placehol
 _REQUIRED_FACET_COUNTS = (4658, 50, 313, 4295, 24)
 _FACET_COUNT_LABELS = ("facets", "tier S", "tier A", "tier B", "pilot facets")
 _RELEASE_IDENTITY_CHECK_DEFINITION = (
-    "CHECK (rag_release_manifest_identity_v3_is_valid(release_id, expected_movies, "
+    "CHECK (rag_release_manifest_identity_v4_is_valid(release_id, expected_movies, "
     "expected_assets, expected_metadata_passages, expected_documents, "
     "expected_pdf_passages, embedding_model, embedding_dimension, generation_model, "
     "access_mode, manifest_sha256, document_embedding_profile, contract_json) IS TRUE)"
 )
 
 
-def _packaged_release_identity_function_source(function_name: str) -> str:
+def _packaged_release_identity_function_source(
+    function_name: str,
+    migration_name: str = "0005_contract_driven_release_identity.sql",
+) -> str:
     """Return the exact normalized body shipped in the immutable migration artifact."""
-    migration = files("hk_movie_rag.migrations").joinpath(
-        "0004_release_manifest_identity.sql"
-    ).read_text(encoding="utf-8")
+    migration = files("hk_movie_rag.migrations").joinpath(migration_name).read_text(
+        encoding="utf-8"
+    )
     signature = f"CREATE OR REPLACE FUNCTION public.{function_name}("
     function_start = migration.find(signature)
     if function_start < 0:
@@ -83,7 +85,7 @@ def _packaged_release_identity_function_source(function_name: str) -> str:
 
 
 _RELEASE_IDENTITY_VALIDATOR_SOURCE = _packaged_release_identity_function_source(
-    "rag_release_manifest_identity_v3_is_valid"
+    "rag_release_manifest_identity_v4_is_valid"
 )
 _RELEASE_IDENTITY_TRIGGER_SOURCE = _packaged_release_identity_function_source(
     "enforce_release_manifest_identity"
@@ -171,7 +173,8 @@ _APPROVED_POSTER_ASSET_PREDICATE = """
                                  AND asset.derived_mime_type = 'image/webp'
                                  AND asset.payload ->> 'quality_status'
                                      IN ('machine_passed', 'manual_approved')
-                                 AND asset.payload ->> 'rights_status' = 'unknown'
+                                 AND asset.payload ->> 'rights_status'
+                                     IN ('unknown', 'restricted')
 """.replace("__MAX_POSTER_BYTES__", str(_MAX_POSTER_BYTES))
 _POSTER_AVAILABLE_PREDICATE = f"""
                            EXISTS (
@@ -403,8 +406,17 @@ class RagRepository:
             cursor.execute(migration.read_text(encoding="utf-8"))
 
     def _migrate_release_identity(self) -> None:
+        for migration_name in (
+            "0004_release_manifest_identity.sql",
+            "0005_contract_driven_release_identity.sql",
+        ):
+            migration = files("hk_movie_rag.migrations").joinpath(migration_name)
+            with self._cursor() as cursor:
+                cursor.execute(migration.read_text(encoding="utf-8"))
+
+    def _migrate_contract_driven_release_identity(self) -> None:
         migration = files("hk_movie_rag.migrations").joinpath(
-            "0004_release_manifest_identity.sql"
+            "0005_contract_driven_release_identity.sql"
         )
         with self._cursor() as cursor:
             cursor.execute(migration.read_text(encoding="utf-8"))
@@ -548,7 +560,7 @@ class RagRepository:
                                 AND validator_dependency.refclassid =
                                     'pg_proc'::regclass
                                 AND validator_dependency.refobjid = to_regprocedure(
-                                    'public.rag_release_manifest_identity_v3_is_valid(text,integer,integer,integer,integer,integer,text,integer,text,text,text,text,jsonb)'
+                                    'public.rag_release_manifest_identity_v4_is_valid(text,integer,integer,integer,integer,integer,text,integer,text,text,text,text,jsonb)'
                                 )
                                 AND validator_dependency.deptype = 'n'
                           )
@@ -559,7 +571,7 @@ class RagRepository:
                         JOIN pg_language AS validator_language
                           ON validator_language.oid = identity_validator.prolang
                         WHERE identity_validator.proname =
-                              'rag_release_manifest_identity_v3_is_valid'
+                              'rag_release_manifest_identity_v4_is_valid'
                           AND identity_validator.pronamespace =
                               to_regnamespace('public')
                           AND identity_validator.pronargs = 13
@@ -675,7 +687,8 @@ class RagRepository:
                 self._migrate_release_identity()
                 migrated = True
             elif not release_identity_ready:
-                raise RagDatabaseError("release identity schema contract is outdated")
+                self._migrate_contract_driven_release_identity()
+                migrated = True
         if migrated:
             (
                 schema_exists,
@@ -2189,7 +2202,7 @@ class RagRepository:
                     WHERE asset_type = 'poster' AND is_primary
                       AND payload ->> 'quality_status'
                           IN ('machine_passed', 'manual_approved')
-                      AND payload ->> 'rights_status' = 'unknown'
+                      AND payload ->> 'rights_status' IN ('unknown', 'restricted')
                       AND payload ->> 'source_is_primary' = 'false'
                       AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
                       AND content_sha256 ~ '^[0-9a-f]{64}$'
@@ -2261,7 +2274,7 @@ class RagRepository:
                  WHERE release_id = target.release_id
                    AND asset_type = 'poster' AND is_primary
                    AND payload ->> 'quality_status' IN ('machine_passed', 'manual_approved')
-                   AND payload ->> 'rights_status' = 'unknown'
+                   AND payload ->> 'rights_status' IN ('unknown', 'restricted')
                    AND payload ->> 'source_is_primary' = 'false'
                    AND payload ->> 'rag_primary_policy' = 'one_state_row_per_movie'
                    AND content_sha256 ~ '^[0-9a-f]{64}$'
@@ -2314,10 +2327,8 @@ class RagRepository:
         if contract.embedding_dimension != 768:
             raise RagDatabaseError("embedding dimension must be 768")
         expected_counts = cls._expected_counts(contract)
-        cls._assert_counts(
-            (*_REQUIRED_PARENT_COUNTS, expected_counts[3], expected_counts[4]),
-            expected_counts,
-        )
+        if any(value < 1 for value in expected_counts[:3]):
+            raise RagDatabaseError("verified release counts are invalid")
         count_values = tuple(
             getattr(contract.counts, field.name) for field in fields(RagReleaseCounts)
         )
@@ -3088,10 +3099,6 @@ class RagRepository:
             contract = cls._stored_contract_from_row(release_id, row)
         except RagDatabaseError:
             raise RagDatabaseError("active release contract is unavailable") from None
-        cls._assert_counts(
-            (*_REQUIRED_PARENT_COUNTS, *contract.expected_counts[3:]),
-            contract.expected_counts,
-        )
         if (
             contract.status != "active"
             or contract.embedding_dimension != 768
@@ -3140,10 +3147,6 @@ class RagRepository:
             raise RagDatabaseError(
                 "release is not loading or embedding contract changed"
             ) from None
-        cls._assert_counts(
-            (*_REQUIRED_PARENT_COUNTS, *contract.expected_counts[3:]),
-            contract.expected_counts,
-        )
         if contract.persisted_contract is None:
             raise RagDatabaseError("release is not loading or embedding contract changed")
         cls._assert_stored_contract_matches(contract.persisted_contract, contract)

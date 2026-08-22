@@ -48,6 +48,13 @@ RELEASE_IDENTITY_MIGRATION_PATH = (
     / "migrations"
     / "0004_release_manifest_identity.sql"
 )
+CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "hk_movie_rag"
+    / "migrations"
+    / "0005_contract_driven_release_identity.sql"
+)
 
 
 def _normalized_migration_function_source(migration: str, function_name: str) -> str:
@@ -61,15 +68,20 @@ def _normalized_migration_function_source(migration: str, function_name: str) ->
     return " ".join(match.group(1).split())
 
 
-_RELEASE_IDENTITY_MIGRATION = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+_LEGACY_RELEASE_IDENTITY_MIGRATION = RELEASE_IDENTITY_MIGRATION_PATH.read_text(
+    encoding="utf-8"
+)
+_RELEASE_IDENTITY_MIGRATION = CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH.read_text(
+    encoding="utf-8"
+)
 EXPECTED_IDENTITY_CHECK_DEFINITION = (
-    "CHECK (rag_release_manifest_identity_v3_is_valid(release_id, expected_movies, "
+    "CHECK (rag_release_manifest_identity_v4_is_valid(release_id, expected_movies, "
     "expected_assets, expected_metadata_passages, expected_documents, "
     "expected_pdf_passages, embedding_model, embedding_dimension, generation_model, "
     "access_mode, manifest_sha256, document_embedding_profile, contract_json) IS TRUE)"
 )
 EXPECTED_IDENTITY_VALIDATOR_SOURCE = _normalized_migration_function_source(
-    _RELEASE_IDENTITY_MIGRATION, "rag_release_manifest_identity_v3_is_valid"
+    _RELEASE_IDENTITY_MIGRATION, "rag_release_manifest_identity_v4_is_valid"
 )
 EXPECTED_IDENTITY_TRIGGER_SOURCE = _normalized_migration_function_source(
     _RELEASE_IDENTITY_MIGRATION, "enforce_release_manifest_identity"
@@ -306,7 +318,10 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
         _normalized_migration_function_source(
             migration, "rag_release_manifest_identity_v3_is_valid"
         )
-        == EXPECTED_IDENTITY_VALIDATOR_SOURCE
+        == _normalized_migration_function_source(
+            _LEGACY_RELEASE_IDENTITY_MIGRATION,
+            "rag_release_manifest_identity_v3_is_valid",
+        )
     )
     assert (
         "CHECK ( public.rag_release_manifest_identity_v3_is_valid( release_id, "
@@ -320,7 +335,10 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
         _normalized_migration_function_source(
             migration, "enforce_release_manifest_identity"
         )
-        == EXPECTED_IDENTITY_TRIGGER_SOURCE
+        == _normalized_migration_function_source(
+            _LEGACY_RELEASE_IDENTITY_MIGRATION,
+            "enforce_release_manifest_identity",
+        )
     )
 
 
@@ -1535,6 +1553,25 @@ def test_ensure_schema_applies_missing_release_identity_forward_migration(
     assert connection.release_identity_ready is True
 
 
+def test_ensure_schema_upgrades_the_existing_v3_identity_gate_to_v4(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if the deployed R2 database cannot accept a contract-driven R3 child."""
+    connection.release_identity_ready = False
+
+    repository.ensure_schema()
+
+    migration_calls = [
+        call.sql
+        for call in connection.calls
+        if "rag_release_manifest_identity_v4_is_valid" in call.sql
+        and "CREATE OR REPLACE FUNCTION" in call.sql
+    ]
+    assert len(migration_calls) == 1
+    assert connection.release_identity_ready is True
+
+
 def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trigger_shape(
     repository: RagRepository,
     connection: RecordingConnection,
@@ -1570,7 +1607,7 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
     assert "identity_validator.proconfig =" in status_sql
     assert "trigger_function.proconfig =" in status_sql
     assert status_sql.count("ARRAY['search_path=pg_catalog']::text[]") == 2
-    assert "'rag_release_manifest_identity_v3_is_valid'" in status_sql
+    assert "'rag_release_manifest_identity_v4_is_valid'" in status_sql
     assert "identity_validator.pronargs = 13" in status_sql
     assert "identity_validator.pronargdefaults = 0" in status_sql
     assert "identity_validator.prosupport = 0" in status_sql
@@ -1702,9 +1739,44 @@ def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
         pdf_passage_count=0,
     )
 
-    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
+    with pytest.raises(RagDatabaseError, match="verified release counts"):
         repository.begin_release(empty.contract)
     assert connection.calls == []
+
+
+def test_release_contract_accepts_a_verified_supplemental_overlay_census() -> None:
+    """Breaks if runtime persistence stays pinned to the 4,658-row R2 parent."""
+    base = _bundle().contract
+    r3 = replace(
+        base,
+        schema_version="1.3",
+        rag_release_id="v1.2-demo-r3",
+        counts=replace(
+            base.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+
+    RagRepository._validate_release_contract(r3)
+
+
+def test_contract_driven_identity_migration_has_no_parent_census_literal() -> None:
+    """Breaks if PostgreSQL accepts R2 but rejects a manifest-bound child overlay."""
+    migration = CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+
+    assert "rag_release_manifest_identity_v4_is_valid" in migration
+    assert "= 4658" not in migration
+    assert "'counts' ->> 'movies'" in migration
+    assert "'counts' ->> 'poster_rows'" in migration
+    assert "'counts' ->> 'metadata_passages'" in migration
 
 
 def test_begin_release_rejects_internally_inconsistent_poster_semantics(
@@ -2496,7 +2568,7 @@ def test_assert_query_ready_rejects_selected_release_parent_count_contract_drift
     connection.expected_counts = (4657, 4658, 4658, 2, 6)
     connection.actual_counts = (4657, 4658, 4658, 2, 6, 4664)
 
-    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 4657"):
+    with pytest.raises(RagDatabaseError, match="release contract is immutable"):
         repository.assert_query_ready(EXPECTED_RELEASE)
 
 
@@ -2886,7 +2958,7 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     assert "derived_byte_length > 0" in call.sql
     assert "derived_mime_type = 'image/webp'" in call.sql
     assert "payload ->> 'rights_status' AS rights_status" in call.sql
-    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+    assert "rights_status" in call.sql and "('unknown', 'restricted')" in call.sql
     assert "COALESCE" not in call.sql
 
 
@@ -2933,7 +3005,7 @@ def test_approved_poster_batch_is_ordered_bounded_and_endpoint_shared(
     assert "release.status = 'active'" in call.sql
     assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
     assert "asset.derived_byte_length <= 16777216" in call.sql
-    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+    assert "rights_status" in call.sql and "('unknown', 'restricted')" in call.sql
 
     connection.poster_rows = [first]
     assert repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001") == assets[
