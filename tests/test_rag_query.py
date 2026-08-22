@@ -6,12 +6,13 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
 
 from hk_movie_rag import retrieval
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 from hk_movie_rag.rag_db import RagDatabaseError, RagRepository, ReleaseState
 from hk_movie_rag.rag_query import (
     ChatAnswer,
@@ -5978,6 +5979,41 @@ class _SearchConnection:
         yield _SearchCursor(self)
 
 
+def _search_release_contract() -> RagReleaseContract:
+    return RagReleaseContract(
+        schema_version="1.2",
+        rag_release_id=RELEASE_ID,
+        parent_release_manifest_sha256="c" * 64,
+        manifest_sha256=RELEASE_MANIFEST_SHA256,
+        bundle_sha256="b" * 64,
+        derived_inventory_sha256="d" * 64,
+        counts=RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=1,
+            metadata_passages=4658,
+            documents=2,
+            pdf_passages=6,
+        ),
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        text_extraction_profile="cjk-layout-v1",
+        document_embedding_profile="vertex-title-text-v1",
+        relevance_policy_sha256=RELEVANCE_POLICY_SHA256,
+        poster_authority_sha256="e" * 64,
+        access_mode="restricted_demo",
+    )
+
+
 class _SearchCursor:
     def __init__(self, connection: _SearchConnection) -> None:
         self.connection = connection
@@ -5990,6 +6026,26 @@ class _SearchCursor:
     def fetchone(self) -> tuple[object, ...] | None:
         if "FROM movie_facets" in self.sql:
             return self.connection.facet_stats
+        if "release.expected_movies" in self.sql and "FOR SHARE" in self.sql:
+            if not self.connection.contract_matches:
+                return None
+            contract = _search_release_contract()
+            return (
+                "active",
+                4658,
+                4658,
+                4658,
+                2,
+                6,
+                contract.embedding_model,
+                contract.embedding_dimension,
+                contract.generation_model,
+                contract.access_mode,
+                contract.manifest_sha256,
+                contract.document_embedding_profile,
+                asdict(contract),
+                4664,
+            )
         return (RELEASE_ID,) if self.connection.contract_matches else None
 
     def fetchall(self) -> list[tuple[object, ...]]:
@@ -6043,7 +6099,8 @@ def test_repository_question_search_returns_grounding_records_and_target_id_sql(
     assert result[0]["poster_available"] is True
     contract_call = connection.calls[0]
     assert "FOR SHARE" in contract_call.sql
-    assert contract_call.params == (RELEASE_ID, "gemini-embedding-2", 768)
+    assert "release.contract_json" in contract_call.sql
+    assert contract_call.params == (RELEASE_ID,)
     assert "FROM movie_facets" in connection.calls[1].sql
     call = connection.calls[2]
     assert "exact_position" in call.sql

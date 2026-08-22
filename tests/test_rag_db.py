@@ -158,6 +158,11 @@ def repository(connection: RecordingConnection) -> RagRepository:
     return RagRepository(connection)
 
 
+def _configure_recommendation_ready(connection: RecordingConnection) -> None:
+    """Expose the fixture release through the same active-contract gate as production."""
+    connection.release_status = "active"
+
+
 def test_migration_creates_vector_768_hnsw_and_all_six_tables(
     migration_statements: list[str],
 ) -> None:
@@ -751,6 +756,7 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
     passage_kind: str,
 ) -> None:
     """Breaks if either recommendation path uses substring matching or omits the person AND."""
+    _configure_recommendation_ready(connection)
     exact_names = ("廖啓智", "廖啟智")
     plan = replace(
         RecommendationPlan(1, ("喜劇",), None, None, None, False, False, (), "廖啟智喜劇"),
@@ -783,6 +789,7 @@ def test_recommendation_sql_preserves_regex_quantifiers_inside_f_string(
     method_name: str,
 ) -> None:
     """Breaks if Python consumes SQL regex quantifiers while formatting fragments."""
+    _configure_recommendation_ready(connection)
     plan = RecommendationPlan(
         1, ("喜劇",), None, None, None, False, False, (), "推薦喜劇"
     )
@@ -806,6 +813,7 @@ def test_typed_genre_and_title_proxy_sql_uses_parameterized_all_any_and_strpos(
     method_name: str,
 ) -> None:
     """Breaks if typed semantics collapse to genre OR or interpolate query prose."""
+    _configure_recommendation_ready(connection)
     raw_genre_question = "哪些電影適合喜歡武打喜劇的觀眾？"
     genre_plan = replace(
         RecommendationPlan(
@@ -864,6 +872,7 @@ def test_controlled_credit_group_sql_is_separate_from_specific_person(
     method_name: str,
 ) -> None:
     """Breaks if a demographic phrase is treated as one fuzzy person name."""
+    _configure_recommendation_ready(connection)
     exact_names = (
         "許鞍華",
         "張婉婷",
@@ -953,6 +962,7 @@ def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if structured recommendations infer no matches from a short top-K result."""
+    _configure_recommendation_ready(connection)
     connection.recommendation_rows = [
         (
             "metadata:1984_XJ_001",
@@ -1007,6 +1017,7 @@ def test_recommendation_search_counts_unique_movies_and_normalizes_genre_whitesp
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if two metadata chunks inflate the movie total or whitespace blocks a genre match."""
+    _configure_recommendation_ready(connection)
     first = (
         "metadata:1984_XJ_001:a", "1984_XJ_001", "metadata", "first body", 0, None, None,
         {"movie_id": "1984_XJ_001", "genre": "喜劇, 愛情", "release_date": "1984-01-01"},
@@ -1037,6 +1048,7 @@ def test_deep_recommendation_sql_filters_pdf_before_limit_and_preserves_plan(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if generic top-K crowding or lost constraints can select deep evidence."""
+    _configure_recommendation_ready(connection)
     connection.recommendation_rows = [
         (
             "pdf:1984_XJ_001:p1",
@@ -1097,6 +1109,7 @@ def test_deep_recommendation_search_returns_one_pdf_per_movie_and_unique_total(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if multiple PDF pages inflate either candidates or availability."""
+    _configure_recommendation_ready(connection)
     first = (
         "pdf:movie-1:p1", "movie-1", "pdf", "first page", 1, "doc-1", "one.pdf",
         {"movie_id": "movie-1", "genre": "喜劇", "release_date": "1981-01-01"},
@@ -1327,6 +1340,7 @@ def test_recommendation_search_fails_before_join_when_facet_health_is_not_exact(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if a facet join silently narrows recommendations after one row disappears."""
+    _configure_recommendation_ready(connection)
     connection.facet_stats_row = (4657, 50, 313, 4294, 24)
     plan = RecommendationPlan(3, ("喜劇",), None, None, None, False, False, (), "喜劇")
 
@@ -2604,6 +2618,92 @@ def test_query_ready_contract_returns_the_exact_persisted_active_authority(
     expected = _bundle().contract
 
     assert repository.query_ready_contract(EXPECTED_RELEASE) == expected
+
+
+def test_question_search_uses_persisted_contract_facet_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if runtime search silently reverts to the R2 facet census."""
+    parent = _bundle().contract
+    selected = replace(
+        parent,
+        schema_version="1.3",
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+    connection.release_status = "active"
+    connection.expected_counts = (4659, 4659, 4659, 5, 21)
+    connection.release_contract_json = asdict(selected)
+    connection.release_embeddings = 4680
+    connection.facet_stats_row = (4659, 51, 313, 4295, 24)
+
+    results = repository.search(
+        EXPECTED_RELEASE,
+        [0.1] * 768,
+        question="香港動作喜劇有什麼代表特色？",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        target_movie_ids=("1985_JSXS_001",),
+    )
+
+    assert results == []
+    assert any("FOR SHARE" in call.sql for call in connection.calls)
+    assert any("FROM movie_facets" in call.sql for call in connection.calls)
+
+
+@pytest.mark.parametrize(
+    "method_name", ("search_recommendations", "search_deep_recommendations")
+)
+def test_recommendation_search_uses_persisted_contract_facet_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+) -> None:
+    """Breaks if either recommendation path silently reverts to the R2 facet census."""
+    parent = _bundle().contract
+    selected = replace(
+        parent,
+        schema_version="1.3",
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+    connection.release_status = "active"
+    connection.expected_counts = (4659, 4659, 4659, 5, 21)
+    connection.release_contract_json = asdict(selected)
+    connection.release_embeddings = 4680
+    connection.facet_stats_row = (4659, 51, 313, 4295, 24)
+    plan = RecommendationPlan(
+        3, ("喜劇",), None, None, None, False, False, (), "推薦香港喜劇"
+    )
+
+    search = getattr(repository, method_name)
+    result = search(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    assert result.records == ()
+    assert result.total_matches == 0
+    assert any("FOR SHARE" in call.sql for call in connection.calls)
+    assert any("FROM movie_facets" in call.sql for call in connection.calls)
 
 
 def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transaction(

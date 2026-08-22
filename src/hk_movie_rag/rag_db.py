@@ -1654,7 +1654,7 @@ class RagRepository:
         credit_exact_names, credit_role = self._plan_credit_constraint(plan)
         candidate_limit = 8 if plan.diversify_decades else plan.requested_count
         with self._cursor() as cursor:
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            self._lock_active_release_with_facets(cursor, release_id)
             cursor.execute(
                 f"""
                 WITH candidates AS (
@@ -1748,7 +1748,7 @@ class RagRepository:
         title_terms_any = list(self._normalized_values(plan.title_terms_any))
         credit_exact_names, credit_role = self._plan_credit_constraint(plan)
         with self._cursor() as cursor:
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            self._lock_active_release_with_facets(cursor, release_id)
             cursor.execute(
                 f"""
                 WITH candidates AS (
@@ -1983,19 +1983,24 @@ class RagRepository:
     ) -> list[dict[str, object]]:
         """Rank exact ID/title movies before vector distance and return grounding records."""
         with self._cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT release_id
-                FROM rag_releases
-                WHERE release_id = %s AND status = 'active'
-                      AND embedding_model = %s AND embedding_dimension = %s
-                FOR SHARE
-                """,
-                (release_id, embedding_model, embedding_dimension),
-            )
-            if cursor.fetchone() is None:
+            try:
+                stored = self._lock_active_release(cursor, release_id)
+            except RagDatabaseError:
+                raise RagDatabaseError(
+                    "active release query embedding contract changed"
+                ) from None
+            if (
+                stored.embedding_model != embedding_model
+                or stored.embedding_dimension != embedding_dimension
+            ):
                 raise RagDatabaseError("active release query embedding contract changed")
-            self._assert_facet_counts(self._facet_stats(cursor, release_id))
+            persisted_contract = stored.persisted_contract
+            if persisted_contract is None:  # Defensive; the release lock rejects this state.
+                raise RagDatabaseError("active release query embedding contract changed")
+            self._assert_facet_counts(
+                self._facet_stats(cursor, release_id),
+                self._facet_expectations(persisted_contract),
+            )
             cursor.execute(
                 f"""
                 WITH query_input AS (
@@ -2839,6 +2844,20 @@ class RagRepository:
             contract.counts.tier_b_count,
             contract.counts.pilot_count,
         )
+
+    def _lock_active_release_with_facets(
+        self, cursor: Any, release_id: str
+    ) -> _StoredReleaseContract:
+        """Bind every serving query to one active release and its persisted facet census."""
+        stored = self._lock_active_release(cursor, release_id)
+        persisted_contract = stored.persisted_contract
+        if persisted_contract is None:  # Defensive; the release lock already rejects this state.
+            raise RagDatabaseError("active release contract is unavailable")
+        self._assert_facet_counts(
+            self._facet_stats(cursor, release_id),
+            self._facet_expectations(persisted_contract),
+        )
+        return stored
 
     @staticmethod
     def _assert_facet_counts(
