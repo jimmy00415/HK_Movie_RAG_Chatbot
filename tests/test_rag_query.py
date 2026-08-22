@@ -1717,7 +1717,8 @@ def test_exact_target_qualitative_handles_real_pdf_line_breaks_and_rhythm() -> N
     assert any(term in answer for term in ("武術", "功夫", "武打", "鏡頭"))
     assert any(term in answer for term in ("笑點", "詼諧", "諧趣"))
     assert "鑼鼓" in answer
-    assert citation_ids == (page_one.passage_id, page_two.passage_id)
+    assert len(lines) == 2
+    assert citation_ids == (page_two.passage_id,)
 
     page_three = replace(
         page_two,
@@ -1929,8 +1930,8 @@ def test_exact_target_qualitative_adds_server_page_for_uncovered_intent_group() 
     ) == (action.passage_id, rhythm.passage_id)
 
 
-def test_exact_target_qualitative_covers_groups_in_the_segments_that_will_be_shown() -> None:
-    """Breaks if page-level coverage hides a requested facet from the final extract."""
+def test_exact_target_qualitative_uses_two_segments_from_one_complete_page() -> None:
+    """Breaks if sentence coverage is incorrectly expanded into extra page citations."""
     movie = {
         "movie_id": "1978_ZQ_001",
         "chinese_title": "醉拳",
@@ -1957,11 +1958,106 @@ def test_exact_target_qualitative_covers_groups_in_the_segments_that_will_be_sho
     )
     generated = GeneratedAnswer("模型只選了節奏頁。", (rhythm.passage_id,))
 
-    assert _selected_qualitative_citation_ids(
+    selected = _selected_qualitative_citation_ids(
         generated,
         "《醉拳》的動作美學如何結合喜劇節奏？",
         (action_comedy, rhythm),
-    ) == (action_comedy.passage_id, rhythm.passage_id)
+    )
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        selected,
+        (action_comedy, rhythm),
+    )
+
+    assert selected == (rhythm.passage_id,)
+    assert "笑點" in answer
+    assert "鑼鼓" in answer
+    assert citation_ids == (rhythm.passage_id,)
+
+
+def test_exact_target_qualitative_keeps_sound_transition_on_its_one_source_page() -> None:
+    """Breaks if two complementary sentences on one page pull in an adjacent page."""
+    movie = {
+        "movie_id": "1985_JSXS_001",
+        "chinese_title": "殭屍先生",
+        "english_title": "Mr. Vampire",
+    }
+    adjacent = EvidencePassage(
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p1",
+        movie_id="1985_JSXS_001",
+        source_kind="pdf_page",
+        body="九叔的嚴肅科普與文才的笨拙失誤建立喜劇基調。",
+        page_number=1,
+        source_filename="S 級港片-殭屍先生.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    sound = replace(
+        adjacent,
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p3",
+        body=(
+            "聲音美學以電子合成器低頻長音為恐怖基底，配樂疊加木魚與銅鈴。"
+            "喜劇段落則切入輕快揚琴與笛子，切換果決。"
+        ),
+        page_number=3,
+    )
+    generated = GeneratedAnswer("模型只選了聲音頁。", (sound.passage_id,))
+
+    selected = _selected_qualitative_citation_ids(
+        generated,
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        (adjacent, sound),
+    )
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        selected,
+        (adjacent, sound),
+    )
+
+    assert selected == (sound.passage_id,)
+    assert "木魚" in answer
+    assert "揚琴" in answer
+    assert citation_ids == (sound.passage_id,)
+
+
+def test_exact_target_qualitative_prefers_one_fusion_page_over_two_partial_pages() -> None:
+    """Breaks if exact phrase overlap defeats the smallest complete citation set."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    complete = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body="首部將傳統武術、CG 特效與體育競技系統性融合的功夫喜劇。",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    action = replace(
+        complete,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="阿星示範功夫結合足球，建立核心命題。",
+        page_number=2,
+    )
+    comedy = replace(
+        complete,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了兩頁。", (action.passage_id, complete.passage_id)
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (complete, action, comedy),
+    ) == (complete.passage_id,)
 
 
 def test_exact_target_qualitative_disagreement_starts_from_strongest_server_page() -> None:
