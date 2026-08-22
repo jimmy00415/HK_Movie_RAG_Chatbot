@@ -23,6 +23,9 @@ REPORT_PATH = Path("evals/general_relevance_report.json")
 R2_RELEASE_ID = "v1.2-demo-r2"
 R2_POLICY_RESOURCE = "general_relevance_v1_2_demo_r2.json"
 R2_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r2.jsonl"
+R3_RELEASE_ID = "v1.2-demo-r3"
+R3_POLICY_RESOURCE = "general_relevance_v1_2_demo_r3.json"
+R3_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r3.jsonl"
 
 EXPECTED_QUESTIONS = (
     "香港動作喜劇有什麼代表特色？",
@@ -137,6 +140,30 @@ def test_r2_policy_requires_exact_release_digest_and_binds_the_unchanged_golden(
         load_general_relevance_policy("v1.2-unknown", digest)
     with pytest.raises(RelevancePolicyError):
         load_general_relevance_policy(R2_RELEASE_ID)
+
+
+def test_r3_policy_binds_new_deep_cases_without_changing_generic_golden() -> None:
+    """Breaks if the five-document release borrows R2 answer gates or loses new citations."""
+    raw = files("hk_movie_rag.policies").joinpath(R3_POLICY_RESOURCE).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+
+    policy = load_general_relevance_policy(R3_RELEASE_ID, digest)
+    cases = load_deep_answer_cases(R3_RELEASE_ID, digest)
+
+    assert digest == "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
+    assert policy.release_id == R3_RELEASE_ID
+    assert policy.golden_sha256 == hashlib.sha256(GOLDEN_PATH.read_bytes()).hexdigest()
+    assert policy.deep_cases_sha256 == hashlib.sha256(
+        files("hk_movie_rag.policies").joinpath(R3_DEEP_CASES_RESOURCE).read_bytes()
+    ).hexdigest()
+    by_id = {str(case["case_id"]): case for case in cases}
+    assert len(by_id) == 10
+    assert by_id["mr-vampire-visual-p1"]["required_citation_ids"] == [
+        "pdf:mr-vampire-deep-analysis-v1:p1"
+    ]
+    assert by_id["shaolin-soccer-fusion-p1"]["required_citation_ids"] == [
+        "pdf:shaolin-soccer-deep-analysis-v1:p1"
+    ]
 
 
 def test_r2_deep_cases_are_strict_canonical_and_cover_each_fgbr_answer_authority() -> None:

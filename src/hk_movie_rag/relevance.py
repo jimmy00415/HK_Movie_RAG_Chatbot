@@ -24,8 +24,10 @@ from .retrieval import (
 _POLICY_PACKAGE = "hk_movie_rag.policies"
 _LEGACY_POLICY_RESOURCE = "general_relevance_policy.json"
 _R2_POLICY_RESOURCE = "general_relevance_v1_2_demo_r2.json"
+_R3_POLICY_RESOURCE = "general_relevance_v1_2_demo_r3.json"
 _GOLDEN_RESOURCE = "general_relevance_golden.jsonl"
 _R2_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r2.jsonl"
+_R3_DEEP_CASES_RESOURCE = "deep_document_cases_v1_2_demo_r3.jsonl"
 _POLICY_KEYS = frozenset(
     {
         "schema_version",
@@ -64,6 +66,20 @@ _EXPECTED_R2_POLICY: Mapping[str, object] = MappingProxyType(
         "deep_cases_sha256": "99c34194a8ee863bbf2c823f791feedb2dabdcb71a07e38a1c59f81bfa905d51",
     }
 )
+_EXPECTED_R3_POLICY: Mapping[str, object] = MappingProxyType(
+    {
+        "schema_version": "1.2",
+        "policy_id": "general-relevance/v3",
+        "release_id": "v1.2-demo-r3",
+        "embedding_model": "gemini-embedding-2",
+        "embedding_dimension": 768,
+        "distance_metric": "pgvector_cosine_distance",
+        "distance_cutoff": 0.36,
+        "golden_sha256": "f56b81c15d8876f1078356913740f6d028a7c13addd84252c01629301ae3c489",
+        "deep_cases_sha256": "8af52b415f3af8a91f2f52ec94c534c8a126ef443a81d8b351b56ac44b2483d0",
+    }
+)
+_DEEP_POLICY_PAYLOADS = (_EXPECTED_R2_POLICY, _EXPECTED_R3_POLICY)
 _POLICY_SELECTIONS: Mapping[tuple[str, str], tuple[str, Mapping[str, object], str | None]] = (
     MappingProxyType(
         {
@@ -75,6 +91,10 @@ _POLICY_SELECTIONS: Mapping[tuple[str, str], tuple[str, Mapping[str, object], st
                 "v1.2-demo-r2",
                 "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba",
             ): (_R2_POLICY_RESOURCE, _EXPECTED_R2_POLICY, _R2_DEEP_CASES_RESOURCE),
+            (
+                "v1.2-demo-r3",
+                "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba",
+            ): (_R3_POLICY_RESOURCE, _EXPECTED_R3_POLICY, _R3_DEEP_CASES_RESOURCE),
         }
     )
 )
@@ -340,14 +360,13 @@ def validate_general_relevance_policy(
     """Validate strict policy identity against the immutable golden byte stream."""
     try:
         if expected_payload is None:
-            expected_payload = (
-                _EXPECTED_R2_POLICY
-                if payload.get("release_id") == "v1.2-demo-r2"
-                else _EXPECTED_LEGACY_POLICY
-            )
+            expected_payload = {
+                "v1.2-demo-r2": _EXPECTED_R2_POLICY,
+                "v1.2-demo-r3": _EXPECTED_R3_POLICY,
+            }.get(str(payload.get("release_id")), _EXPECTED_LEGACY_POLICY)
         expected_keys = (
             _R2_POLICY_KEYS
-            if expected_payload is _EXPECTED_R2_POLICY
+            if expected_payload in _DEEP_POLICY_PAYLOADS
             else _POLICY_KEYS
         )
         if not isinstance(payload, Mapping) or set(payload) != expected_keys:
@@ -360,13 +379,16 @@ def validate_general_relevance_policy(
         if golden_sha256 != payload["golden_sha256"]:
             raise RelevancePolicyError("general relevance policy is invalid")
         deep_cases_sha256: str | None = None
-        if expected_payload is _EXPECTED_R2_POLICY:
+        if expected_payload in _DEEP_POLICY_PAYLOADS:
             if deep_cases_bytes is None:
                 raise RelevancePolicyError("general relevance policy is invalid")
             deep_cases_sha256 = hashlib.sha256(deep_cases_bytes).hexdigest()
             if deep_cases_sha256 != payload["deep_cases_sha256"]:
                 raise RelevancePolicyError("general relevance policy is invalid")
-            _parse_deep_answer_cases(deep_cases_bytes)
+            _parse_deep_answer_cases(
+                deep_cases_bytes,
+                expected_count=10 if expected_payload is _EXPECTED_R3_POLICY else 6,
+            )
         elif deep_cases_bytes is not None:
             raise RelevancePolicyError("general relevance policy is invalid")
         if artifact_sha256 is None:
@@ -421,14 +443,18 @@ def load_deep_answer_cases(
         raw = _read_policy_resource(selection[2])
         if hashlib.sha256(raw).hexdigest() != policy.deep_cases_sha256:
             raise RelevancePolicyError("general relevance policy is invalid")
-        return _parse_deep_answer_cases(raw)
+        return _parse_deep_answer_cases(
+            raw, expected_count=10 if release_id == "v1.2-demo-r3" else 6
+        )
     except RelevancePolicyError:
         raise
     except Exception:  # noqa: BLE001 - packaged artifact loading must stay redacted
         raise RelevancePolicyError("general relevance policy is invalid") from None
 
 
-def _parse_deep_answer_cases(raw: bytes) -> tuple[dict[str, object], ...]:
+def _parse_deep_answer_cases(
+    raw: bytes, *, expected_count: int = 6
+) -> tuple[dict[str, object], ...]:
     try:
         text = raw.decode("utf-8")
         if not text.endswith("\n"):
@@ -495,7 +521,7 @@ def _parse_deep_answer_cases(raw: bytes) -> tuple[dict[str, object], ...]:
                 ):
                     raise ValueError
             cases.append(value)
-        if len(cases) != 6:
+        if len(cases) != expected_count:
             raise ValueError
         return tuple(cases)
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):

@@ -17,7 +17,7 @@ embedding_dimension: 768
 generation_model: gemini-3.5-flash-lite
 text_extraction_profile: cjk-layout-v1
 document_embedding_profile: vertex-title-text-v1
-relevance_policy_sha256: a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba
+relevance_policy_sha256: d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba
 poster_authority_sha256: c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137
 access_mode: restricted_demo
 supplemental_movies:
