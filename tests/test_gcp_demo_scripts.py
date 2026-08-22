@@ -3006,6 +3006,20 @@ def test_live_smoke_runs_governed_deep_cases_with_typed_history(
     assert seen == [history]
 
 
+def test_live_smoke_accepts_the_verified_release_deep_case_count() -> None:
+    """Breaks if an R2 case-count constant rejects a larger immutable R3 authority."""
+    module_spec = importlib.util.spec_from_file_location("deep_count_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    cases = tuple({"case_id": f"case-{index}"} for index in range(10))
+
+    module._assert_completed_deep_case_count(10, cases)
+    with pytest.raises(module.SmokeFailure, match="deep answer case authority"):
+        module._assert_completed_deep_case_count(6, cases)
+
+
 def _release_title_deep_answer() -> dict[str, object]:
     citation_id = "pdf:its-a-mad-mad-mad-world-deep-analysis-v1:p3"
     return {

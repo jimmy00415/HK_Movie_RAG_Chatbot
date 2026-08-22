@@ -13,7 +13,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -1294,8 +1294,9 @@ def _execute(
             session_cookie,
             authorities,
         )
-        if checks["deep_document_cases"] != 6:
-            raise SmokeFailure("deep answer case authority is invalid")
+        _assert_completed_deep_case_count(
+            checks["deep_document_cases"], authorities.deep_cases
+        )
 
     comedy = _chat(
         authenticated,
@@ -1575,6 +1576,13 @@ def _run_deep_answer_gate(
         _assert_deep_answer_case(case, answer)
         completed += 1
     return completed
+
+
+def _assert_completed_deep_case_count(
+    completed: int, deep_cases: Sequence[Mapping[str, object]]
+) -> None:
+    if not deep_cases or completed != len(deep_cases):
+        raise SmokeFailure("deep answer case authority is invalid")
 
 
 def _run_release_title_deep_query_gate(
