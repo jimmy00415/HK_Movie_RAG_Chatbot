@@ -670,7 +670,6 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
             != contract.counts.unavailable_poster_rows
             or authority.operator_permission_confirmed is not True
             or authority.source_rights_mutation != "forbidden"
-            or authority.source_rights_status != "unknown"
         ):
             raise DemoConfigurationError("selected release authority is unavailable")
         query_service = QueryService(

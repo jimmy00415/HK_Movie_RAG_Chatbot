@@ -25,6 +25,7 @@ from hk_movie_rag.demo_api import (
 from hk_movie_rag.demo_auth import SessionAuth
 from hk_movie_rag.poster_authority import (
     POSTER_SERVING_AUTHORITY_V2_SHA256,
+    POSTER_SERVING_AUTHORITY_V3_SHA256,
     PosterAuthorityError,
 )
 from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
@@ -42,6 +43,13 @@ _RELEASE_MANIFEST_SHA256 = "ab" * 32
 _R2_RELEASE_ID = "v1.2-demo-r2"
 _R2_RELEVANCE_POLICY_SHA256 = (
     "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+)
+_R3_RELEASE_ID = "v1.2-demo-r3"
+_R3_RELEASE_MANIFEST_SHA256 = (
+    "97a8ca8f431f4904e967f0646fc6bb99387c4944dddea2570d816874a4f0478a"
+)
+_R3_RELEVANCE_POLICY_SHA256 = (
+    "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
 )
 
 
@@ -84,6 +92,36 @@ def _r2_release_contract(**overrides: object) -> RagReleaseContract:
     }
     values.update(overrides)
     return RagReleaseContract(**values)  # type: ignore[arg-type]
+
+
+def _r3_release_contract() -> RagReleaseContract:
+    parent = _r2_release_contract()
+    return replace(
+        parent,
+        schema_version="1.3",
+        rag_release_id=_R3_RELEASE_ID,
+        manifest_sha256=_R3_RELEASE_MANIFEST_SHA256,
+        bundle_sha256=(
+            "43659833b915167857cfde1b603cf8e73ac3fd21f43cce1a35713a8e38061aef"
+        ),
+        derived_inventory_sha256=(
+            "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+        ),
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+        relevance_policy_sha256=_R3_RELEVANCE_POLICY_SHA256,
+        poster_authority_sha256=POSTER_SERVING_AUTHORITY_V3_SHA256,
+    )
 
 
 @dataclass(frozen=True)
@@ -1061,6 +1099,73 @@ def test_runtime_contract_accepts_the_exact_r3_schema_and_bound_authorities(
     )
 
     demo_api._assert_runtime_contract(r3_settings, r3_contract)
+
+
+def test_r3_runtime_accepts_release_scoped_restricted_poster_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if startup re-imposes the R2-only source-rights shape."""
+    calls: list[str] = []
+    contract = _r3_release_contract()
+    environ = _runtime_environ()
+    environ.update(
+        {
+            "RAG_RELEASE_ID": _R3_RELEASE_ID,
+            "RAG_RELEASE_MANIFEST_SHA256": _R3_RELEASE_MANIFEST_SHA256,
+            "RAG_RELEVANCE_POLICY_SHA256": _R3_RELEVANCE_POLICY_SHA256,
+            "RAG_POSTER_AUTHORITY_SHA256": POSTER_SERVING_AUTHORITY_V3_SHA256,
+        }
+    )
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    class ContractRepository(FakeRepository):
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+            calls.append("query_ready_contract")
+            assert release_id == _R3_RELEASE_ID
+            return contract
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: ContractRepository()),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: calls.append("generation") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "QueryService",
+        lambda *_args, **_kwargs: calls.append("query_service") or FakeQueryService(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+
+    services = demo_api._runtime_services(environ)
+
+    assert calls == [
+        "query_ready_contract",
+        "embedding",
+        "generation",
+        "query_service",
+        "gcs",
+    ]
+    services.closeable.close()
+    assert calls[-1] == "pool_close"
 
 
 @pytest.mark.parametrize(
