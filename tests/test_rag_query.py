@@ -29,6 +29,7 @@ from hk_movie_rag.rag_query import (
     _extractive_qualitative_answer,
     _relevant_excerpt,
     _selected_deep_recommendation_evidence,
+    _selected_qualitative_citation_ids,
     _selected_recommendation_evidence,
     _validated_bounded_analysis_bindings,
     _validated_selected_pdf_citation_ids,
@@ -1807,6 +1808,44 @@ def test_exact_target_qualitative_empty_model_selection_uses_grounded_page_fallb
     ]
 
 
+def test_exact_target_qualitative_prunes_a_valid_but_weaker_extra_page() -> None:
+    """Breaks if Vertex can over-cite a generic adjacent page beyond lexical page authority."""
+    movie = {
+        "movie_id": "1985_JSXS_001",
+        "chinese_title": "殭屍先生",
+        "english_title": "Mr. Vampire",
+    }
+    sound = EvidencePassage(
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p3",
+        movie_id="1985_JSXS_001",
+        source_kind="pdf_page",
+        body=(
+            "聲音美學以電子合成器低頻長音為恐怖基底，殭屍出場時疊加木魚與銅鈴，"
+            "喜劇段落則切入輕快揚琴，音效在恐怖與喜劇之間果決轉換。"
+        ),
+        page_number=3,
+        source_filename="S 級港片-殭屍先生.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    adjacent = replace(
+        sound,
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p4",
+        body="本片將殭屍從純粹恐怖象徵改造為可被喜劇消解的類型元素。",
+        page_number=4,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了兩頁。",
+        (sound.passage_id, adjacent.passage_id),
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        (sound, adjacent),
+    ) == (sound.passage_id,)
+
+
 @pytest.mark.parametrize(
     ("citation_ids", "error"),
     (
@@ -2799,6 +2838,34 @@ def test_strong_ood_text_outside_exact_title_remains_rejected() -> None:
     assert repository.calls == []
     assert embedder.calls == []
     assert generator.calls == []
+
+
+def test_exact_release_movie_analysis_can_use_an_ood_subject_as_film_content() -> None:
+    """Breaks if a film about sport is rejected merely because its subject is football."""
+    passage = _passage(
+        "pdf:shaolin-soccer-deep-analysis-v1:p1",
+        "2001_SLZQ_001",
+        chinese_title="少林足球",
+        english_title="Shaolin Soccer",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        genre="喜劇、動作",
+    )
+    passage["body"] = "廣角鏡頭與漫畫式 CG 把足球、功夫和喜劇動作結合。"
+    citation_id = "pdf:shaolin-soccer-deep-analysis-v1:p1"
+    question = "《少林足球》如何把足球、功夫和喜劇結合？"
+    assert has_strong_out_of_domain_signal(question) is True
+    service, repository, embedder, _ = _service(
+        [passage], f"受控回答。[{citation_id}]", (citation_id,)
+    )
+
+    result = service.answer(question)
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls[0]["target_movie_ids"] == ("2001_SLZQ_001",)
+    assert [citation.citation_id for citation in result.citations] == [citation_id]
+    assert len(embedder.calls) == 1
 
 
 @pytest.mark.parametrize(

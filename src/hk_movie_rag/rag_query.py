@@ -780,7 +780,11 @@ class QueryService:
             and active_recommendation_plan.person_name
         )
         static_movie_signal = has_static_movie_domain_signal(normalized)
-        if strong_ood or (
+        trusted_target_analysis = bool(
+            target_movie_ids
+            and (static_movie_signal or has_deep_analysis_intent(normalized))
+        )
+        if (strong_ood and not trusted_target_analysis) or (
             not target_movie_ids
             and not (
                 static_movie_signal
@@ -2153,7 +2157,7 @@ def _selected_qualitative_citation_ids(
     question: str,
     evidence: Sequence[EvidencePassage],
 ) -> tuple[str, ...]:
-    """Normalize harmless repeats and fall back only for an empty page selection."""
+    """Constrain Vertex's page choices to deterministic question-relevant authority."""
     if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ():
         return _deterministic_qualitative_citation_ids(question, evidence)
     if (
@@ -2168,7 +2172,18 @@ def _selected_qualitative_citation_ids(
             answer_markdown=generated.answer_markdown,
             citation_ids=tuple(dict.fromkeys(generated.citation_ids)),
         )
-    return _validated_selected_pdf_citation_ids(generated, evidence)
+    validated = _validated_selected_pdf_citation_ids(generated, evidence)
+    try:
+        deterministic = _deterministic_qualitative_citation_ids(question, evidence)
+    except GroundingError as exc:
+        if str(exc) == "qualitative answer requires a grounded PDF page":
+            return validated
+        raise
+    deterministic_set = set(deterministic)
+    selected = tuple(
+        citation_id for citation_id in validated if citation_id in deterministic_set
+    )
+    return selected or deterministic
 
 
 def _validate_recommendation_line_identity(
