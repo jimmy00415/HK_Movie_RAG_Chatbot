@@ -1929,6 +1929,41 @@ def test_exact_target_qualitative_adds_server_page_for_uncovered_intent_group() 
     ) == (action.passage_id, rhythm.passage_id)
 
 
+def test_exact_target_qualitative_covers_groups_in_the_segments_that_will_be_shown() -> None:
+    """Breaks if page-level coverage hides a requested facet from the final extract."""
+    movie = {
+        "movie_id": "1978_ZQ_001",
+        "chinese_title": "醉拳",
+        "english_title": "Drunken Master",
+    }
+    action_comedy = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p1",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body="武術設計讓錯誤動作引發笑點，並以雜耍小動作營造詼諧感。",
+        page_number=1,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    rhythm = replace(
+        action_comedy,
+        passage_id="pdf:drunken-master-deep-analysis-v1:p2",
+        body=(
+            "喜劇機制以表情動作笑點為主，依靠精準的動作編排。"
+            "聲畫關係上，喜劇動作的節拍與鑼鼓點精準對齊，將戲曲邏輯移植於電影。"
+        ),
+        page_number=2,
+    )
+    generated = GeneratedAnswer("模型只選了節奏頁。", (rhythm.passage_id,))
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (action_comedy, rhythm),
+    ) == (action_comedy.passage_id, rhythm.passage_id)
+
+
 def test_exact_target_qualitative_disagreement_starts_from_strongest_server_page() -> None:
     """Breaks if model/server disagreement expands to every ranked page."""
     movie = {

@@ -2194,14 +2194,17 @@ def _selected_qualitative_citation_ids(
     selected_ids = list(selected)
     for citation_id in deterministic:
         if _qualitative_groups_are_covered(
-            tuple(selected_ids), evidence, required_groups
+            question, tuple(selected_ids), evidence, required_groups
         ):
             break
         if citation_id not in selected_ids:
             selected_ids.append(citation_id)
         if len(selected_ids) == _MAX_QUALITATIVE_LINES:
             break
-    return tuple(selected_ids)
+    selected_set = set(selected_ids)
+    return tuple(
+        citation_id for citation_id in deterministic if citation_id in selected_set
+    )
 
 
 def _qualitative_intent_groups(
@@ -2222,36 +2225,46 @@ def _qualitative_intent_groups(
         normalized, _ = _remove_intent_phrase(
             normalized, normalize_query_text(raw_alias).casefold()
         )
-    return tuple(
-        tuple(normalize_query_text(term).casefold() for term in expansions)
-        for triggers, expansions in _QUALITATIVE_TERM_EXPANSIONS
-        if any(
+    groups: list[tuple[str, ...]] = []
+    for triggers, expansions in _QUALITATIVE_TERM_EXPANSIONS:
+        if not any(
             normalize_query_text(trigger).casefold() in normalized
             for trigger in triggers
+        ):
+            continue
+        active_expansions = expansions
+        if triggers == ("喜劇", "喜剧") and any(
+            marker in normalized for marker in _QUALITATIVE_COMEDY_MECHANISM_INTENTS
+        ):
+            active_expansions = tuple(
+                term for term in expansions if term not in {"喜劇", "喜剧"}
+            )
+        groups.append(
+            tuple(normalize_query_text(term).casefold() for term in active_expansions)
         )
-    )
+    return tuple(groups)
 
 
 def _qualitative_groups_are_covered(
+    question: str,
     citation_ids: tuple[str, ...],
     evidence: Sequence[EvidencePassage],
     required_groups: tuple[tuple[str, ...], ...],
 ) -> bool:
     evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    query_terms = _qualitative_query_terms(question, evidence)
     covered: set[int] = set()
     for citation_id in citation_ids:
         passage = evidence_by_id[citation_id]
-        normalized_source = _normalized_qualitative_source(passage.body)
-        for match in _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source):
-            segment = match.group(0).strip()
-            if not _safe_qualitative_segment(segment, normalized_source):
-                continue
-            normalized_segment = normalize_query_text(segment).casefold()
-            covered.update(
-                index
-                for index, group in enumerate(required_groups)
-                if any(term in normalized_segment for term in group)
-            )
+        segment = _best_qualitative_segment(passage.body, query_terms)
+        if segment is None:
+            continue
+        normalized_segment = normalize_query_text(segment).casefold()
+        covered.update(
+            index
+            for index, group in enumerate(required_groups)
+            if any(term in normalized_segment for term in group)
+        )
     return len(covered) == len(required_groups)
 
 
@@ -2906,6 +2919,16 @@ _QUALITATIVE_FIELD_ANALYSIS_SUFFIXES = (
     "後",
     "后",
 )
+_QUALITATIVE_COMEDY_MECHANISM_INTENTS = (
+    "喜劇節奏",
+    "喜剧节奏",
+    "喜劇風格",
+    "喜剧风格",
+    "喜劇機制",
+    "喜剧机制",
+    "喜劇創作",
+    "喜剧创作",
+)
 _QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
         ("動作", "动作", "武打", "功夫"),
@@ -3040,6 +3063,25 @@ def _canonical_metadata_values(body: str) -> dict[str, str]:
     return values
 
 
+def _best_qualitative_segment(
+    body: str, query_terms: Sequence[str]
+) -> str | None:
+    normalized_source = _normalized_qualitative_source(body)
+    candidates: list[tuple[int, int, str]] = []
+    for segment_index, match in enumerate(
+        _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source)
+    ):
+        segment = match.group(0).strip()
+        if not _safe_qualitative_segment(segment, normalized_source):
+            continue
+        normalized_segment = normalize_query_text(segment).casefold()
+        score = sum(len(term) for term in query_terms if term in normalized_segment)
+        candidates.append((-score, segment_index, segment))
+    if not candidates:
+        return None
+    return min(candidates)[2]
+
+
 def _extractive_qualitative_answer(
     question: str,
     citation_ids: Sequence[str],
@@ -3071,22 +3113,9 @@ def _extractive_qualitative_answer(
     selected_ids: list[str] = []
     for citation_id in citation_ids:
         passage = evidence_by_id[citation_id]
-        normalized_source = _normalized_qualitative_source(passage.body)
-        candidates: list[tuple[int, int, str]] = []
-        for segment_index, match in enumerate(
-            _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source)
-        ):
-            segment = match.group(0).strip()
-            if not _safe_qualitative_segment(segment, normalized_source):
-                continue
-            normalized_segment = normalize_query_text(segment).casefold()
-            score = sum(
-                len(term) for term in query_terms if term in normalized_segment
-            )
-            candidates.append((-score, segment_index, segment))
-        if not candidates:
+        selected = _best_qualitative_segment(passage.body, query_terms)
+        if selected is None:
             continue
-        _, _, selected = min(candidates)
         selected_lines.append(f"{selected}[{citation_id}]")
         selected_ids.append(citation_id)
         if len(selected_lines) == _MAX_QUALITATIVE_LINES:
