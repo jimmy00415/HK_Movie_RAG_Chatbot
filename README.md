@@ -552,3 +552,68 @@ on-disk `report.json` is the durable JSONL history.
 The original Phase 1 manifest still governs data eligibility and remains unchanged. The minimum
 RAG demo is the separately reviewed consumer implemented here; it does not authorize cleanup,
 public object publication, production SLOs, or integration with another frontend/backend.
+
+## R3: reusable five-document pipeline
+
+`v1.2-demo-r3` is an immutable RAG child overlay. It preserves all 4,658 rows in the governed
+v1.2 parent and explicitly adds `2001_SLZQ_001` (`少林足球`) as one supplemental, provenance-bound
+movie. Runtime records remain uniform: the resulting bundle has 4,659 movie metadata passages,
+five document bindings, 21 PDF passages and 4,680 expected embeddings.
+
+The external input directory must contain exactly these governed PDF bytes:
+
+- `S 級港⽚-醉拳.pdf` — 3 pages
+- `S 級港⽚-最佳拍檔.pdf` — 3 pages
+- `S 級港⽚-殭屍先生.pdf` — 4 pages
+- `S級港片-富貴逼人.pdf` — 6 pages
+- `S 級港⽚-少林足球.pdf` — 5 pages
+
+The supplemental poster source is retained beside those inputs for provenance. Its bounded WebP
+derivative is `assets/posters/derived/2001_SLZQ_001.webp` in the governed source root. The
+configuration binds both hashes; poster delivery remains authenticated and same-origin.
+
+Build twice from the same immutable inputs and verify byte equality before deployment:
+
+```powershell
+$SourceRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG'
+$DocumentRoot = 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG_INPUTS\v1.2-demo-r3'
+
+uv run hk-movie-rag build-rag-bundle `
+  --source-root $SourceRoot `
+  --document-source-root $DocumentRoot `
+  --config config/rag_demo_r3.yaml `
+  --output artifacts/rag-demo/v1.2-demo-r3-a
+
+uv run hk-movie-rag build-rag-bundle `
+  --source-root $SourceRoot `
+  --document-source-root $DocumentRoot `
+  --config config/rag_demo_r3.yaml `
+  --output artifacts/rag-demo/v1.2-demo-r3-b
+
+uv run hk-movie-rag verify-rag-bundle `
+  artifacts/rag-demo/v1.2-demo-r3-a/rag_release_manifest.json
+```
+
+The two `rag_bundle.jsonl` files and two manifests must be byte-identical. The verified contract is
+4,659 movies, 4,659 poster rows, 4,546 approved poster objects, 113 unavailable posters, 51/313/4,295
+S/A/B facets, 24 pilot movies, five documents and 21 PDF passages.
+
+Deploy from a clean code worktree. The deployment harness verifies the exact schema, source hashes,
+poster authority, relevance policy, R2 reuse objects and all counts before any mutation. It reuses
+4,670 R2 embeddings and allows exactly ten new embeddings:
+
+```powershell
+pwsh -NoProfile -File scripts/gcp/deploy-demo.ps1 `
+  -ExpectedRagReleaseId v1.2-demo-r3 `
+  -RagConfigPath config/rag_demo_r3.yaml `
+  -SourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG' `
+  -DocumentSourceRoot 'D:\VS_PROJECT\HK_Movie_KnowledgeGraph\RAG_INPUTS\v1.2-demo-r3' `
+  -ReuseFromReleaseId v1.2-demo-r2 `
+  -BundleDirectory artifacts/rag-demo/v1.2-demo-r3-deploy `
+  -Apply
+```
+
+Publication is create-only under `rag/v1.2-demo-r3/`. A no-traffic Cloud Run candidate must pass
+the ten immutable deep-answer cases, poster byte checks, title/person routing regressions and the
+generic movie/OOD golden gate before stable promotion. Rollback selects `v1.2-demo-r2` as the active
+database release and restores the last accepted Cloud Run revision; it never deletes R3 evidence.

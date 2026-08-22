@@ -1982,12 +1982,52 @@ def test_r2_deploy_parameters_keep_code_release_and_raw_documents_separate() -> 
     plan = json.loads(result.stdout)
     assert plan["inputs"] == {
         "document_source_root": str(ROOT),
+        "expected_rag_release_id": "v1.2-demo-r2",
         "rag_config_path": str(ROOT / "config" / "rag_demo_r2.yaml"),
         "reuse_from_release_id": "v1.2-demo",
     }
     assert plan["release_authority"] == "verify-rag-bundle JSON"
     assert "release_id" not in plan
     assert "bundle_counts" not in plan
+
+
+def test_r3_plan_declares_exact_overlay_release_and_r2_reuse_authority() -> None:
+    """Breaks if the reusable deploy cannot select R3 without weakening its source release."""
+    result = subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(DEPLOY),
+            "-ExpectedRagReleaseId",
+            "v1.2-demo-r3",
+            "-RagConfigPath",
+            str(ROOT / "config" / "rag_demo_r3.yaml"),
+            "-DocumentSourceRoot",
+            str(ROOT),
+            "-ReuseFromReleaseId",
+            "v1.2-demo-r2",
+            "-PlanOnly",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["inputs"] == {
+        "document_source_root": str(ROOT),
+        "expected_rag_release_id": "v1.2-demo-r3",
+        "rag_config_path": str(ROOT / "config" / "rag_demo_r3.yaml"),
+        "reuse_from_release_id": "v1.2-demo-r2",
+    }
+    assert plan["poster_upload"]["count"] == 4546
+    assert "require_4670_reusable_and_10_new_final_state" in plan["steps"]
 
 
 def test_r2_deploy_rejects_any_non_authoritative_reuse_release_before_mutation(
@@ -2002,7 +2042,7 @@ def test_r2_deploy_rejects_any_non_authoritative_reuse_release_before_mutation(
 
     assert result.returncode != 0
     assert not result.stdout.strip()
-    assert "exactly v1.2-demo" in result.stderr
+    assert "selected immutable deployment contract" in result.stderr
     assert not events
 
 

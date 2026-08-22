@@ -67,6 +67,16 @@ _R2_RELEVANCE_POLICY_SHA256 = (
 _R2_POSTER_AUTHORITY_SHA256 = (
     "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 )
+_R3_RELEASE_ID = "v1.2-demo-r3"
+_R3_DERIVED_INVENTORY_SHA256 = (
+    "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+)
+_R3_RELEVANCE_POLICY_SHA256 = (
+    "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
+)
+_R3_POSTER_AUTHORITY_SHA256 = (
+    "c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137"
+)
 _R2_RELEASE_TITLE_DEEP_QUESTION = "讲一下富贵逼人的喜剧创作"
 _R2_RELEASE_TITLE_DEEP_MOVIE_ID = "1987_FGBR_001"
 _R2_RELEASE_TITLE_DEEP_CITATION_ID = (
@@ -117,6 +127,31 @@ _R2_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
         "rights_status": "restricted",
         "quality_status": "manual_approved",
         "page_count": 6,
+    },
+}
+_R3_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
+    **_R2_DOCUMENT_AUTHORITIES,
+    "mr-vampire-deep-analysis-v1": {
+        "movie_id": "1985_JSXS_001",
+        "document_id": "mr-vampire-deep-analysis-v1",
+        "source_filename": "S 級港⽚-殭屍先生.pdf",
+        "source_sha256": (
+            "2dce5ec8a1459999c53e9a56f603225e3970061cc7d2f7a35b8d53388096e576"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 4,
+    },
+    "shaolin-soccer-deep-analysis-v1": {
+        "movie_id": "2001_SLZQ_001",
+        "document_id": "shaolin-soccer-deep-analysis-v1",
+        "source_filename": "S 級港⽚-少林足球.pdf",
+        "source_sha256": (
+            "c6f713e2f5c60381d7b8745829f89680ebcfcb631c24d86814a9c6dfcd49e863"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 5,
     },
 }
 _EXPECTED_RELEVANCE_POLICY_SHA256 = (
@@ -618,23 +653,10 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
     try:
         bundle = verify_rag_bundle(manifest_path)
         contract = bundle.contract
-        _assert_exact_r2_release_authorities(bundle)
+        _assert_exact_release_authorities(bundle)
         counts = contract.counts
         if (
-            contract.parent_release_manifest_sha256
-            != "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
-            or counts.movies != 4658
-            or counts.facet_count != 4658
-            or counts.tier_s_count != 50
-            or counts.tier_a_count != 313
-            or counts.tier_b_count != 4295
-            or counts.pilot_count != 24
-            or counts.poster_rows != 4658
-            or counts.primary_poster_rows != 4658
-            or counts.approved_poster_objects != 4545
-            or counts.unavailable_poster_rows != 113
-            or counts.metadata_passages != 4658
-            or contract.relevance_policy_sha256 is None
+            contract.relevance_policy_sha256 is None
             or contract.poster_authority_sha256 is None
         ):
             raise SmokeFailure("verified release authorities are invalid")
@@ -697,40 +719,88 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
         raise SmokeFailure("verified release authorities are invalid") from None
 
 
-def _assert_exact_r2_release_authorities(bundle: VerifiedRagBundle) -> None:
-    """Accept only the reviewed R2 child and its exact three document bindings."""
+def _assert_exact_release_authorities(bundle: VerifiedRagBundle) -> None:
+    """Accept only a reviewed immutable child and its exact document bindings."""
     contract = bundle.contract
     counts = contract.counts
+    if contract.rag_release_id == _R2_RELEASE_ID:
+        expected = (
+            "1.2",
+            _R2_DERIVED_INVENTORY_SHA256,
+            4658,
+            4658,
+            50,
+            4545,
+            3,
+            12,
+            4670,
+            _R2_RELEVANCE_POLICY_SHA256,
+            _R2_POSTER_AUTHORITY_SHA256,
+            _R2_DOCUMENT_AUTHORITIES,
+        )
+    elif contract.rag_release_id == _R3_RELEASE_ID:
+        expected = (
+            "1.3",
+            _R3_DERIVED_INVENTORY_SHA256,
+            4659,
+            4659,
+            51,
+            4546,
+            5,
+            21,
+            4680,
+            _R3_RELEVANCE_POLICY_SHA256,
+            _R3_POSTER_AUTHORITY_SHA256,
+            _R3_DOCUMENT_AUTHORITIES,
+        )
+    else:
+        raise SmokeFailure("verified release authorities are invalid")
+    (
+        expected_schema,
+        expected_inventory,
+        expected_movies,
+        expected_facets,
+        expected_tier_s,
+        expected_approved_posters,
+        expected_documents,
+        expected_pdf_passages,
+        expected_embeddings,
+        expected_relevance_policy,
+        expected_poster_authority,
+        expected_document_authorities,
+    ) = expected
+    expected_document_authorities = cast(
+        dict[str, dict[str, object]], expected_document_authorities
+    )
     if (
-        contract.schema_version != "1.2"
-        or contract.rag_release_id != _R2_RELEASE_ID
+        contract.schema_version != expected_schema
         or contract.parent_release_manifest_sha256
         != _R2_PARENT_RELEASE_MANIFEST_SHA256
         or re.fullmatch(r"[0-9a-f]{64}", contract.manifest_sha256) is None
         or re.fullmatch(r"[0-9a-f]{64}", contract.bundle_sha256) is None
-        or contract.derived_inventory_sha256 != _R2_DERIVED_INVENTORY_SHA256
-        or counts.movies != 4658
-        or counts.facet_count != 4658
-        or counts.tier_s_count != 50
+        or contract.derived_inventory_sha256 != expected_inventory
+        or counts.movies != expected_movies
+        or counts.facet_count != expected_facets
+        or counts.tier_s_count != expected_tier_s
         or counts.tier_a_count != 313
         or counts.tier_b_count != 4295
         or counts.pilot_count != 24
-        or counts.poster_rows != 4658
-        or counts.primary_poster_rows != 4658
-        or counts.approved_poster_objects != 4545
+        or counts.poster_rows != expected_movies
+        or counts.primary_poster_rows != expected_movies
+        or counts.approved_poster_objects != expected_approved_posters
         or counts.unavailable_poster_rows != 113
         or counts.derived_poster_bytes <= 0
-        or counts.metadata_passages != 4658
-        or counts.documents != 3
-        or counts.pdf_passages != 12
-        or contract.expected_embeddings != 4670
+        or counts.metadata_passages != expected_movies
+        or counts.documents != expected_documents
+        or counts.pdf_passages != expected_pdf_passages
+        or contract.expected_embeddings != expected_embeddings
         or contract.embedding_model != "gemini-embedding-2"
         or contract.embedding_dimension != 768
         or contract.generation_model != "gemini-3.5-flash-lite"
         or contract.text_extraction_profile != "cjk-layout-v1"
         or contract.document_embedding_profile != "vertex-title-text-v1"
-        or contract.relevance_policy_sha256 != _R2_RELEVANCE_POLICY_SHA256
-        or contract.poster_authority_sha256 != _R2_POSTER_AUTHORITY_SHA256
+        or contract.relevance_policy_sha256 != expected_relevance_policy
+        or contract.poster_authority_sha256 != expected_poster_authority
         or contract.access_mode != "restricted_demo"
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -771,11 +841,11 @@ def _assert_exact_r2_release_authorities(bundle: VerifiedRagBundle) -> None:
             document_id,
             page_number,
         )
-        for document_id, document in _R2_DOCUMENT_AUTHORITIES.items()
-        for page_number in range(1, int(document["page_count"]) + 1)
+        for document_id, document in expected_document_authorities.items()
+        for page_number in range(1, cast(int, document["page_count"]) + 1)
     }
     if (
-        observed_documents != _R2_DOCUMENT_AUTHORITIES
+        observed_documents != expected_document_authorities
         or observed_pdf_pages != expected_pdf_pages
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -785,7 +855,7 @@ def _deep_cases_match_verified_authorities(
     deep_cases: tuple[dict[str, object], ...],
     citations: Mapping[str, _CitationAuthority],
 ) -> bool:
-    if len(deep_cases) != 6:
+    if not deep_cases:
         return False
     for case in deep_cases:
         required_citations = case.get("required_citation_ids")
@@ -901,7 +971,7 @@ def _add_poster_expectation(
     if (
         not _valid_movie_id(movie_id)
         or movie_id in posters
-        or rights_status != "unknown"
+        or rights_status not in {"unknown", "restricted"}
         or record.get("is_primary") is not True
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -1414,7 +1484,13 @@ def _execute(
         checks["corpus_wide_recommendation"] = True
 
     expected_poster_ids = (
-        ("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001")
+        tuple(
+            dict.fromkeys(
+                authority.movie_id
+                for authority in authorities.citation_authorities.values()
+                if authority.source_kind == "pdf_page"
+            )
+        )
         if authorities is not None
         else ("1978_ZQ_001", "1982_ZJPD_001")
     )

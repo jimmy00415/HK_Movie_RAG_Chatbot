@@ -22,6 +22,10 @@ param(
     [string]$ReuseFromReleaseId = 'v1.2-demo',
 
     [Parameter()]
+    [ValidateSet('v1.2-demo-r2', 'v1.2-demo-r3')]
+    [string]$ExpectedRagReleaseId = 'v1.2-demo-r2',
+
+    [Parameter()]
     [string]$BundleDirectory = '',
 
     [Parameter(DontShow = $true)]
@@ -64,8 +68,74 @@ $posterVerifyJob = 'hk-movie-rag-poster-verify'
 $service = 'hk-movie-rag-demo'
 $posterPrefix = 'assets/posters/derived/'
 
-if ($ReuseFromReleaseId -cne 'v1.2-demo') {
-    throw 'reuse source release ID must be exactly v1.2-demo for the fixed legacy authority'
+$deploymentContract = if ($ExpectedRagReleaseId -ceq 'v1.2-demo-r3') {
+    [ordered]@{
+        release_id = 'v1.2-demo-r3'
+        reuse_from_release_id = 'v1.2-demo-r2'
+        rag_schema_version = '1.3'
+        parent_release_manifest_sha256 = 'e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c'
+        movie_count = 4659
+        facet_count = 4659
+        tier_s_count = 51
+        tier_a_count = 313
+        tier_b_count = 4295
+        pilot_count = 24
+        poster_count = 4546
+        unavailable_poster_count = 113
+        document_count = 5
+        pdf_passage_count = 21
+        reusable_count = 4670
+        reuse_release_embedding_count = 4670
+        new_embedding_count = 10
+        embedding_count = 4680
+        relevance_policy_sha256 = 'd6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba'
+        poster_authority_sha256 = 'c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137'
+        reuse_manifest_prefix = 'rag/v1.2-demo-r2'
+        reuse_manifest_sha256 = 'b12238477ad8fd4b78ffa94a579bdaa13bb778f32249c431dcc76437abad1efd'
+        reuse_manifest_generation = '1786355621564439'
+        reuse_manifest_size = 2706
+        reuse_bundle_sha256 = '3398d553d2d1032ee892584aefcb4f03720dfafd8e7b4d2f7bfc28f0fdd3b882'
+        reuse_bundle_generation = '1786355644271302'
+        reuse_bundle_size = 10939267
+        candidate_suffix = 'r3'
+        default_bundle_directory = 'artifacts/rag-demo/v1.2-demo-r3-deploy'
+    }
+}
+else {
+    [ordered]@{
+        release_id = 'v1.2-demo-r2'
+        reuse_from_release_id = 'v1.2-demo'
+        rag_schema_version = '1.2'
+        parent_release_manifest_sha256 = 'e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c'
+        movie_count = 4658
+        facet_count = 4658
+        tier_s_count = 50
+        tier_a_count = 313
+        tier_b_count = 4295
+        pilot_count = 24
+        poster_count = 4545
+        unavailable_poster_count = 113
+        document_count = 3
+        pdf_passage_count = 12
+        reusable_count = 4658
+        reuse_release_embedding_count = 4664
+        new_embedding_count = 12
+        embedding_count = 4670
+        relevance_policy_sha256 = 'a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba'
+        poster_authority_sha256 = '9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed'
+        reuse_manifest_prefix = 'rag/v1.2-demo-mvp1'
+        reuse_manifest_sha256 = '18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0'
+        reuse_manifest_generation = '1785741058239832'
+        reuse_manifest_size = 2523
+        reuse_bundle_sha256 = 'beb745fe0fa2944cff594c445b5bb7b7097c6d103aba02f4c8a762142d4cc30a'
+        reuse_bundle_generation = '1785741077175031'
+        reuse_bundle_size = 10926913
+        candidate_suffix = 'r2'
+        default_bundle_directory = 'artifacts/rag-demo/v1.2-demo-r2-deploy'
+    }
+}
+if ($ReuseFromReleaseId -cne $deploymentContract.reuse_from_release_id) {
+    throw 'reuse source release ID does not match the selected immutable deployment contract'
 }
 
 function New-DeployPlan {
@@ -79,11 +149,12 @@ function New-DeployPlan {
         inputs = [ordered]@{
             rag_config_path = $RagConfigPath
             document_source_root = $DocumentSourceRoot
+            expected_rag_release_id = $ExpectedRagReleaseId
             reuse_from_release_id = $ReuseFromReleaseId
         }
         release_authority = 'verify-rag-bundle JSON'
         poster_upload = [ordered]@{
-            count = 4545
+            count = $deploymentContract.poster_count
             content_type = 'image/webp'
             destination_prefix = $posterPrefix
             public = $false
@@ -106,7 +177,7 @@ function New-DeployPlan {
             'build_image',
             'deploy_ingest_job',
             'execute_and_wait_ingest_job',
-            'require_4658_reusable_and_12_new_final_state',
+            "require_$($deploymentContract.reusable_count)_reusable_and_$($deploymentContract.new_embedding_count)_new_final_state",
             'execute_and_wait_active_noop_rerun',
             'deploy_poster_verify_job',
             'execute_and_wait_poster_verify_job',
@@ -161,7 +232,7 @@ if (
     throw 'reuse source release ID is unsafe'
 }
 if ([string]::IsNullOrWhiteSpace($BundleDirectory)) {
-    $BundleDirectory = Join-Path $repoRoot 'artifacts/rag-demo/v1.2-demo-r2-deploy'
+    $BundleDirectory = Join-Path $repoRoot $deploymentContract.default_bundle_directory
 }
 $bundlePathCandidate = [System.IO.Path]::GetFullPath($BundleDirectory)
 $allowedBundleRoot = [System.IO.Path]::GetFullPath(
@@ -2369,40 +2440,40 @@ function Assert-ExactBundleContract {
         (Get-ObjectProperty -Object $Verification -Name 'valid') -isnot [bool] -or
         $Verification.valid -ne $true -or
         $Verification.schema_version -cne 'rag-bundle-verification/v2' -or
-        $Verification.rag_schema_version -cne '1.2' -or
-        $Verification.rag_release_id -cne 'v1.2-demo-r2' -or
+        $Verification.rag_schema_version -cne $deploymentContract.rag_schema_version -or
+        $Verification.rag_release_id -cne $deploymentContract.release_id -or
         $Verification.parent_release_manifest_sha256 -cne
-            'e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c' -or
+            $deploymentContract.parent_release_manifest_sha256 -or
         $Verification.movie_count -isnot [long] -or
-        $Verification.movie_count -ne 4658 -or
+        $Verification.movie_count -ne $deploymentContract.movie_count -or
         $Verification.facet_count -isnot [long] -or
-        $Verification.facet_count -ne 4658 -or
+        $Verification.facet_count -ne $deploymentContract.facet_count -or
         $Verification.tier_s_count -isnot [long] -or
-        $Verification.tier_s_count -ne 50 -or
+        $Verification.tier_s_count -ne $deploymentContract.tier_s_count -or
         $Verification.tier_a_count -isnot [long] -or
-        $Verification.tier_a_count -ne 313 -or
+        $Verification.tier_a_count -ne $deploymentContract.tier_a_count -or
         $Verification.tier_b_count -isnot [long] -or
-        $Verification.tier_b_count -ne 4295 -or
+        $Verification.tier_b_count -ne $deploymentContract.tier_b_count -or
         $Verification.pilot_count -isnot [long] -or
-        $Verification.pilot_count -ne 24 -or
+        $Verification.pilot_count -ne $deploymentContract.pilot_count -or
         $Verification.poster_row_count -isnot [long] -or
-        $Verification.poster_row_count -ne 4658 -or
+        $Verification.poster_row_count -ne $deploymentContract.movie_count -or
         $Verification.primary_poster_row_count -isnot [long] -or
-        $Verification.primary_poster_row_count -ne 4658 -or
+        $Verification.primary_poster_row_count -ne $deploymentContract.movie_count -or
         $Verification.approved_poster_object_count -isnot [long] -or
-        $Verification.approved_poster_object_count -ne 4545 -or
+        $Verification.approved_poster_object_count -ne $deploymentContract.poster_count -or
         $Verification.unavailable_poster_row_count -isnot [long] -or
-        $Verification.unavailable_poster_row_count -ne 113 -or
+        $Verification.unavailable_poster_row_count -ne $deploymentContract.unavailable_poster_count -or
         $Verification.derived_poster_bytes -isnot [long] -or
         $Verification.derived_poster_bytes -lt 1 -or
         $Verification.metadata_passage_count -isnot [long] -or
-        $Verification.metadata_passage_count -ne 4658 -or
+        $Verification.metadata_passage_count -ne $deploymentContract.movie_count -or
         $Verification.document_count -isnot [long] -or
-        $Verification.document_count -ne 3 -or
+        $Verification.document_count -ne $deploymentContract.document_count -or
         $Verification.pdf_passage_count -isnot [long] -or
-        $Verification.pdf_passage_count -ne 12 -or
+        $Verification.pdf_passage_count -ne $deploymentContract.pdf_passage_count -or
         $Verification.expected_embedding_count -isnot [long] -or
-        $Verification.expected_embedding_count -ne 4670 -or
+        $Verification.expected_embedding_count -ne $deploymentContract.embedding_count -or
         $Verification.embedding_dimension -isnot [long] -or
         $Verification.embedding_dimension -ne 768 -or
         $Verification.embedding_model -cne 'gemini-embedding-2' -or
@@ -2410,15 +2481,18 @@ function Assert-ExactBundleContract {
         $Verification.text_extraction_profile -cne 'cjk-layout-v1' -or
         $Verification.document_embedding_profile -cne 'vertex-title-text-v1' -or
         $Verification.relevance_policy_sha256 -cne
-            'a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba' -or
+            $deploymentContract.relevance_policy_sha256 -or
         $Verification.poster_authority_sha256 -cne
-            '9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed' -or
+            $deploymentContract.poster_authority_sha256 -or
         $Verification.access_mode -cne 'restricted_demo'
     ) {
-        throw 'verified RAG bundle does not match the exact R2 deployment contract'
+        throw 'verified RAG bundle does not match the selected exact deployment contract'
     }
-    if ($Verification.documents -isnot [System.Array] -or $Verification.documents.Count -ne 3) {
-        throw 'verified RAG bundle does not contain three exact document bindings'
+    if (
+        $Verification.documents -isnot [System.Array] -or
+        $Verification.documents.Count -ne $deploymentContract.document_count
+    ) {
+        throw 'verified RAG bundle does not contain the selected exact document bindings'
     }
     $expectedDocuments = @(
         [ordered]@{
@@ -2449,10 +2523,35 @@ function Assert-ExactBundleContract {
             source_sha256 = '5aef7f8684bc0d91d77ffb6d7f89cb323358e2804ef8eaacbc0a02cfeb3d3df4'
         }
     )
+    if ($ExpectedRagReleaseId -ceq 'v1.2-demo-r3') {
+        $expectedDocuments = @(
+            $expectedDocuments[0],
+            $expectedDocuments[1],
+            [ordered]@{
+                document_id = 'mr-vampire-deep-analysis-v1'
+                movie_id = '1985_JSXS_001'
+                page_count = 4
+                quality_status = 'manual_approved'
+                rights_status = 'restricted'
+                source_filename = 'S 級港⽚-殭屍先生.pdf'
+                source_sha256 = '2dce5ec8a1459999c53e9a56f603225e3970061cc7d2f7a35b8d53388096e576'
+            },
+            $expectedDocuments[2],
+            [ordered]@{
+                document_id = 'shaolin-soccer-deep-analysis-v1'
+                movie_id = '2001_SLZQ_001'
+                page_count = 5
+                quality_status = 'manual_approved'
+                rights_status = 'restricted'
+                source_filename = 'S 級港⽚-少林足球.pdf'
+                source_sha256 = 'c6f713e2f5c60381d7b8745829f89680ebcfcb631c24d86814a9c6dfcd49e863'
+            }
+        )
+    }
     $observedDocumentsJson = ConvertTo-Json -InputObject @($Verification.documents) -Depth 5 -Compress
     $expectedDocumentsJson = ConvertTo-Json -InputObject $expectedDocuments -Depth 5 -Compress
     if ($observedDocumentsJson -cne $expectedDocumentsJson) {
-        throw 'verified RAG bundle document bindings differ from the approved R2 sources'
+        throw 'verified RAG bundle document bindings differ from the selected approved sources'
     }
 }
 
@@ -2488,15 +2587,22 @@ function Assert-ExactPosterAllowlist {
             $approved.Add([string]$record.movie_id, $record)
         }
     }
-    if ($posterCount -ne 4658 -or $primaryCount -ne 4658 -or $approved.Count -ne 4545) {
+    if (
+        $posterCount -ne $deploymentContract.movie_count -or
+        $primaryCount -ne $deploymentContract.movie_count -or
+        $approved.Count -ne $deploymentContract.poster_count
+    ) {
         throw 'poster allowlist counts do not match the release contract'
     }
 
     $derivedRoot = Join-Path $resolvedSourceRoot 'assets/posters/derived'
     $resolvedDerivedRoot = (Resolve-Path -LiteralPath $derivedRoot).Path
     $files = @(Get-ChildItem -LiteralPath $resolvedDerivedRoot -Force)
-    if ($files.Count -ne 4545 -or $files.Where({ -not $_.PSIsContainer }).Count -ne 4545) {
-        throw 'derived poster directory is not the exact 4,545-file allowlist'
+    if (
+        $files.Count -ne $deploymentContract.poster_count -or
+        $files.Where({ -not $_.PSIsContainer }).Count -ne $deploymentContract.poster_count
+    ) {
+        throw 'derived poster directory is not the selected exact file allowlist'
     }
     foreach ($file in $files) {
         if (
@@ -2550,7 +2656,7 @@ else {
     # Cloud Run requires the service name and traffic tag to total at most 46
     # characters. Keep the immutable commit prefix plus a full 64-bit nonce.
     $candidateTag = "a-$($gitSha.Substring(0, 8))-$candidateNonce"
-    $candidateRevisionSuffix = "00000-r2-$gitSha-$candidateNonce"
+    $candidateRevisionSuffix = "00000-$($deploymentContract.candidate_suffix)-$gitSha-$candidateNonce"
 }
 $expectedCandidateRevision = "$service-$candidateRevisionSuffix"
 if (
@@ -2676,18 +2782,14 @@ if (
     throw 'release bucket is not the expected private, uniform-access bucket'
 }
 
-$legacyManifestUri = (
-    "gs://$bucket/rag/v1.2-demo-mvp1/rag_release_manifest.json"
-)
-$legacyBundleUri = (
-    "gs://$bucket/rag/v1.2-demo-mvp1/rag_bundle.jsonl"
-)
+$legacyManifestUri = "gs://$bucket/$($deploymentContract.reuse_manifest_prefix)/rag_release_manifest.json"
+$legacyBundleUri = "gs://$bucket/$($deploymentContract.reuse_manifest_prefix)/rag_bundle.jsonl"
 $legacyManifestDescription = Get-GcsObjectDescription -Uri $legacyManifestUri
 if (
     $null -eq $legacyManifestDescription -or
     (Get-ImmutableReleaseObjectSha256 -Description $legacyManifestDescription) -cne
-        '18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0' -or
-    [string]$legacyManifestDescription.generation -cne '1785741058239832' -or
+        $deploymentContract.reuse_manifest_sha256 -or
+    [string]$legacyManifestDescription.generation -cne $deploymentContract.reuse_manifest_generation -or
     [int64]$legacyManifestDescription.size -lt 1 -or
     $legacyManifestDescription.content_type -cne 'application/json' -or
     $legacyManifestDescription.cache_control -cne 'no-store'
@@ -2698,9 +2800,9 @@ $legacyBundleDescription = Get-GcsObjectDescription -Uri $legacyBundleUri
 if (
     $null -eq $legacyBundleDescription -or
     (Get-ImmutableReleaseObjectSha256 -Description $legacyBundleDescription) -cne
-        'beb745fe0fa2944cff594c445b5bb7b7097c6d103aba02f4c8a762142d4cc30a' -or
-    [string]$legacyBundleDescription.generation -cne '1785741077175031' -or
-    [int64]$legacyBundleDescription.size -ne 10926913 -or
+        $deploymentContract.reuse_bundle_sha256 -or
+    [string]$legacyBundleDescription.generation -cne $deploymentContract.reuse_bundle_generation -or
+    [int64]$legacyBundleDescription.size -ne $deploymentContract.reuse_bundle_size -or
     $legacyBundleDescription.content_type -cne 'application/x-ndjson' -or
     $legacyBundleDescription.cache_control -cne 'no-store'
 ) {
@@ -2738,8 +2840,8 @@ $remotePosterObjects = @(
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
         ForEach-Object { $_.Trim() }
 )
-if ($remotePosterObjects.Count -ne 4545) {
-    throw 'remote poster prefix does not contain exactly 4,545 total objects'
+if ($remotePosterObjects.Count -ne $deploymentContract.poster_count) {
+    throw 'remote poster prefix does not contain the selected exact object count'
 }
 $expectedPosterObjects = @(
     Get-ChildItem -LiteralPath $derivedRoot -File |
@@ -2803,17 +2905,21 @@ $jobEnvironment = @(
     'RAG_VERTEX_LOCATION=global'
 ) -join ','
 $manifestUri = "gs://$bucket/$manifestObject"
-$legacyClaimArguments = "ingest-rag-bundle,$legacyManifestUri,--require-existing-active,--require-embedded,0,--require-skipped,4664"
+$legacyClaimArguments = (
+    "ingest-rag-bundle,$legacyManifestUri," +
+    "--require-existing-active,--require-embedded,0," +
+    "--require-skipped,$($deploymentContract.reuse_release_embedding_count)"
+)
 $initialIngestArguments = (
     "ingest-rag-bundle,$manifestUri," +
     "--reuse-from-release-id,$ReuseFromReleaseId," +
-    '--require-source-eligible-total,4658,' +
-    '--require-non-reusable-embedded-total,12'
+    "--require-source-eligible-total,$($deploymentContract.reusable_count)," +
+    "--require-non-reusable-embedded-total,$($deploymentContract.new_embedding_count)"
 )
 $activeRerunArguments = (
     "$initialIngestArguments," +
     '--require-existing-active,' +
-    '--require-embedded,0,--require-skipped,4670'
+    "--require-embedded,0,--require-skipped,$($deploymentContract.embedding_count)"
 )
 $ingestJobDeploymentArguments = @(
     'run', 'jobs', 'deploy', $job,
@@ -3368,7 +3474,7 @@ $revision = $candidateRevision
     poster_verify_execution = $posterVerifyExecutionId
     bundle_sha256 = $bundleSha
     manifest_sha256 = $manifestSha
-    poster_object_count = 4545
+    poster_object_count = $deploymentContract.poster_count
     candidate_smoke_passed = $candidateSmokePassed
     stable_smoke_passed = $stableSmokePassed
     candidate_tag_removed = $tagCleanupPassed
