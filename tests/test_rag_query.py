@@ -1897,6 +1897,76 @@ def test_exact_target_qualitative_scores_analysis_fields_outside_metadata_envelo
     ) == (page_one.passage_id,)
 
 
+def test_exact_target_qualitative_adds_server_page_for_uncovered_intent_group() -> None:
+    """Breaks if one model-selected page can omit a requested qualitative facet."""
+    movie = {
+        "movie_id": "1978_ZQ_001",
+        "chinese_title": "醉拳",
+        "english_title": "Drunken Master",
+    }
+    action = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p1",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body="武術設計以廣角鏡頭和雜耍動作營造喜劇笑點。",
+        page_number=1,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    rhythm = replace(
+        action,
+        passage_id="pdf:drunken-master-deep-analysis-v1:p2",
+        body="聲畫關係以鑼鼓節拍配合喜劇動作與鏡頭運動。",
+        page_number=2,
+    )
+    generated = GeneratedAnswer("模型只選了動作頁。", (action.passage_id,))
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (action, rhythm),
+    ) == (action.passage_id, rhythm.passage_id)
+
+
+def test_exact_target_qualitative_disagreement_starts_from_strongest_server_page() -> None:
+    """Breaks if model/server disagreement expands to every ranked page."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    primary = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body="傳統武術與體育競技融合成漫畫化的功夫喜劇。",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    adjacent = replace(
+        primary,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="阿星示範功夫結合足球，建立核心命題。",
+        page_number=2,
+    )
+    model_only = replace(
+        primary,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer("模型只選了非權威頁。", (model_only.passage_id,))
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (primary, adjacent, model_only),
+    ) == (primary.passage_id,)
+
+
 @pytest.mark.parametrize(
     ("citation_ids", "error"),
     (

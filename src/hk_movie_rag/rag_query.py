@@ -2158,8 +2158,6 @@ def _selected_qualitative_citation_ids(
     evidence: Sequence[EvidencePassage],
 ) -> tuple[str, ...]:
     """Constrain Vertex's page choices to deterministic question-relevant authority."""
-    if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ():
-        return _deterministic_qualitative_citation_ids(question, evidence)
     if (
         isinstance(generated, GeneratedAnswer)
         and isinstance(generated.citation_ids, tuple)
@@ -2172,18 +2170,89 @@ def _selected_qualitative_citation_ids(
             answer_markdown=generated.answer_markdown,
             citation_ids=tuple(dict.fromkeys(generated.citation_ids)),
         )
-    validated = _validated_selected_pdf_citation_ids(generated, evidence)
+    validated = (
+        ()
+        if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ()
+        else _validated_selected_pdf_citation_ids(generated, evidence)
+    )
     try:
         deterministic = _deterministic_qualitative_citation_ids(question, evidence)
     except GroundingError as exc:
         if str(exc) == "qualitative answer requires a grounded PDF page":
             return validated
         raise
-    deterministic_set = set(deterministic)
+    validated_set = set(validated)
     selected = tuple(
-        citation_id for citation_id in validated if citation_id in deterministic_set
+        citation_id for citation_id in deterministic if citation_id in validated_set
     )
-    return selected or deterministic
+    if not selected:
+        selected = deterministic[:1]
+
+    required_groups = _qualitative_intent_groups(question, evidence)
+    if not required_groups:
+        return selected
+    selected_ids = list(selected)
+    for citation_id in deterministic:
+        if _qualitative_groups_are_covered(
+            tuple(selected_ids), evidence, required_groups
+        ):
+            break
+        if citation_id not in selected_ids:
+            selected_ids.append(citation_id)
+        if len(selected_ids) == _MAX_QUALITATIVE_LINES:
+            break
+    return tuple(selected_ids)
+
+
+def _qualitative_intent_groups(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[tuple[str, ...], ...]:
+    normalized = normalize_query_text(question).casefold()
+    target_aliases = {
+        alias
+        for passage in evidence
+        for alias in (
+            passage.movie_id,
+            _movie_text(passage.movie, "chinese_title"),
+            _movie_text(passage.movie, "english_title"),
+        )
+        if alias
+    }
+    for raw_alias in sorted(target_aliases, key=len, reverse=True):
+        normalized, _ = _remove_intent_phrase(
+            normalized, normalize_query_text(raw_alias).casefold()
+        )
+    return tuple(
+        tuple(normalize_query_text(term).casefold() for term in expansions)
+        for triggers, expansions in _QUALITATIVE_TERM_EXPANSIONS
+        if any(
+            normalize_query_text(trigger).casefold() in normalized
+            for trigger in triggers
+        )
+    )
+
+
+def _qualitative_groups_are_covered(
+    citation_ids: tuple[str, ...],
+    evidence: Sequence[EvidencePassage],
+    required_groups: tuple[tuple[str, ...], ...],
+) -> bool:
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    covered: set[int] = set()
+    for citation_id in citation_ids:
+        passage = evidence_by_id[citation_id]
+        normalized_source = _normalized_qualitative_source(passage.body)
+        for match in _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source):
+            segment = match.group(0).strip()
+            if not _safe_qualitative_segment(segment, normalized_source):
+                continue
+            normalized_segment = normalize_query_text(segment).casefold()
+            covered.update(
+                index
+                for index, group in enumerate(required_groups)
+                if any(term in normalized_segment for term in group)
+            )
+    return len(covered) == len(required_groups)
 
 
 def _validate_recommendation_line_identity(
