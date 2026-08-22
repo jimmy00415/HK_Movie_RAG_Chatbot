@@ -1302,29 +1302,49 @@ def resolve_explicit_movie_identity_context(
         tuple[str, str, str, list[tuple[int, int]], set[tuple[int, int]]]
     ] = []
     explicit_id_movie_ids: set[str] = set()
+    authoritative_spans_by_movie_id: dict[str, set[tuple[int, int]]] = {}
     for movie_id, chinese_title, english_title in candidates:
         if not all(
             isinstance(value, str)
             for value in (movie_id, chinese_title, english_title)
         ):
             continue
-        spans = _bounded_movie_id_spans(
+        movie_id_spans = _bounded_movie_id_spans(
             normalized_question, normalize_title_text(movie_id.strip())
         )
+        spans = list(movie_id_spans)
+        title_spans: list[tuple[int, int]] = []
+        authoritative_spans: set[tuple[int, int]] = set()
         literal_title_spans: set[tuple[int, int]] = set()
         if spans:
             explicit_id_movie_ids.add(movie_id)
         for title in (chinese_title, english_title):
             normalized_title = normalize_title_text(title.strip())
             if normalized_title:
-                spans.extend(
-                    _explicit_title_spans(normalized_question, normalized_title)
+                authoritative_spans.update(
+                    _delimited_title_spans(normalized_question, normalized_title)
                 )
+                matched_title_spans = _explicit_title_spans(
+                    normalized_question, normalized_title
+                )
+                title_spans.extend(matched_title_spans)
+                spans.extend(matched_title_spans)
                 literal_title_spans.update(
                     _literal_title_spans(raw_question, title.strip().casefold())
                 )
         if not spans:
             continue
+        authoritative_spans.update(
+            span
+            for span in movie_id_spans
+            if not any(
+                title_start <= span[0]
+                and span[1] <= title_end
+                and title_end - title_start > span[1] - span[0]
+                for title_start, title_end in title_spans
+            )
+        )
+        authoritative_spans_by_movie_id[movie_id] = authoritative_spans
         candidate_matches.append(
             (
                 movie_id,
@@ -1339,6 +1359,7 @@ def resolve_explicit_movie_identity_context(
         for _, _, _, spans, _ in candidate_matches
         for span in spans
     ]
+    has_authoritative_identity = any(authoritative_spans_by_movie_id.values())
     dominant_candidates: list[
         tuple[str, str, str, list[tuple[int, int]], set[tuple[int, int]]]
     ] = []
@@ -1353,6 +1374,10 @@ def resolve_explicit_movie_identity_context(
         dominant_spans = [
             (start, end)
             for start, end in spans
+            if (
+                not has_authoritative_identity
+                or (start, end) in authoritative_spans_by_movie_id[movie_id]
+            )
             if not any(
                 other_start <= start
                 and end <= other_end
@@ -1474,13 +1499,7 @@ def _explicit_title_spans(
         position = normalized_question.find(normalized_title)
         if position >= 0:
             spans.append((position, position + len(normalized_title)))
-    for left, right in TITLE_DELIMITERS:
-        delimited_title = f"{left}{normalized_title}{right}"
-        start = 0
-        while (position := normalized_question.find(delimited_title, start)) >= 0:
-            title_start = position + len(left)
-            spans.append((title_start, title_start + len(normalized_title)))
-            start = position + 1
+    spans.extend(_delimited_title_spans(normalized_question, normalized_title))
     has_title_specific_context = _has_title_specific_context(normalized_question)
     topic_independent_title = _supports_topic_independent_title_reference(
         normalized_title
@@ -1527,6 +1546,20 @@ def _explicit_title_spans(
             spans.append((position, end))
         start = position + 1
     return sorted(set(spans))
+
+
+def _delimited_title_spans(
+    normalized_question: str, normalized_title: str
+) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for left, right in TITLE_DELIMITERS:
+        delimited_title = f"{left}{normalized_title}{right}"
+        start = 0
+        while (position := normalized_question.find(delimited_title, start)) >= 0:
+            title_start = position + len(left)
+            spans.append((title_start, title_start + len(normalized_title)))
+            start = position + 1
+    return spans
 
 
 def _has_conversational_title_lead_in(prefix: str) -> bool:

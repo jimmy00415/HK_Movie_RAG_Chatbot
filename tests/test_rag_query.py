@@ -1846,6 +1846,57 @@ def test_exact_target_qualitative_prunes_a_valid_but_weaker_extra_page() -> None
     ) == (sound.passage_id,)
 
 
+def test_exact_target_qualitative_scores_analysis_fields_outside_metadata_envelope() -> None:
+    """Breaks if PDF field layout hides a reviewed analysis line behind metadata/URL."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    page_one = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body=(
+            "【影片基本資訊】\n"
+            "片名：少林足球\n"
+            "年份：2001\n"
+            "導演：周星馳\n"
+            "類型標籤：功夫喜劇、體育\n"
+            "開創性定位：首部將傳統武術、CG 特效與體育競技類型系統性融合的功夫喜劇\n"
+            "影片來源：https://example.invalid/source\n\n"
+            "【美學特徵分析】\n"
+            "視覺美學以非寫實漫畫化鏡頭統攝。"
+        ),
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    page_two = replace(
+        page_one,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="開場以阿星示範功夫結合足球建立核心命題。",
+        page_number=2,
+    )
+    page_three = replace(
+        page_one,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了首頁與相鄰頁。",
+        (page_one.passage_id, page_three.passage_id),
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (page_one, page_two, page_three),
+    ) == (page_one.passage_id,)
+
+
 @pytest.mark.parametrize(
     ("citation_ids", "error"),
     (
@@ -5639,6 +5690,20 @@ def test_short_ascii_titles_require_token_boundaries_in_python_policy() -> None:
         "av-movie",
         "ex-movie",
     )
+
+
+def test_delimited_movie_target_ignores_incidental_genre_title_collision() -> None:
+    """Breaks if a genre word that is also a title hijacks one quoted movie target."""
+    resolution = retrieval.resolve_explicit_movie_identity_context(
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (
+            ("2001_SLZQ_001", "少林足球", "Shaolin Soccer"),
+            ("2004_GF_001", "功夫", "Kung Fu Hustle"),
+        ),
+    )
+
+    assert resolution.movie_ids == ("2001_SLZQ_001",)
+    assert resolution.ambiguous is False
 
 
 def test_long_explicit_title_does_not_also_resolve_its_short_title_prefix() -> None:

@@ -3081,6 +3081,16 @@ def _deterministic_qualitative_citation_ids(
 
 def _normalized_qualitative_source(body: str) -> str:
     normalized_newlines = body.replace("\r\n", "\n").replace("\r", "\n")
+    layout_bounded = re.sub(
+        (
+            r"(?m)^(?=(?:片名|年份|導演|导演|主演|類型標籤|类型标签|"
+            r"開創性定位|开创性定位|影片來源|影片来源|視覺美學|视觉美学|"
+            r"敘事美學|叙事美学|聲音美學|声音美学|一級類型|一级类型|"
+            r"二級風格|二级风格|三級特徵|三级特征)\s*[：:])"
+        ),
+        "。",
+        normalized_newlines,
+    )
     # PDF text extraction can insert blank lines inside one English token (for
     # example ``zoom\n\nin``).  Treating every blank line as a sentence boundary
     # creates fabricated punctuation and lets an extract start mid-clause.  An
@@ -3089,7 +3099,7 @@ def _normalized_qualitative_source(body: str) -> str:
     section_bounded = re.sub(
         r"(?<![。！？!?；;])\n\s*\n+(?=\s*(?:【|#{1,6}(?:\s|$)))",
         "。",
-        normalized_newlines,
+        layout_bounded,
     )
     return _normalized_excerpt_text(section_bounded)
 
