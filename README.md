@@ -34,7 +34,9 @@ The static exporter is a separate publication boundary from the local-only FastA
 requires the exact active 100-film publication authority, the governed Release v1.2 manifest, and
 the approved source-poster digests. It copies the approved poster bytes unchanged, rewrites only
 the public catalog and HTML URLs to relative content-hashed paths, validates every staged file,
-and replaces the target only after the complete snapshot passes validation.
+and publishes a fresh target with one atomic directory rename only after the complete snapshot
+passes validation. The output path must not already exist; the exporter never deletes, overwrites,
+or temporarily removes an existing output. Callers must choose a fresh versioned or temporary path.
 
 ```powershell
 $sourceCommit = (git rev-parse HEAD).Trim()
@@ -42,9 +44,9 @@ uv run hk-movie-rag export-knowledge-gallery `
   --release-root data/release/v1.2 `
   --poster-root . `
   --authority src/hk_movie_rag/authorities/knowledge_gallery_publication_authority_v1.json `
-  --output dist/knowledge `
+  --output "dist/knowledge-$sourceCommit" `
   --source-commit $sourceCommit
-uv run python -c "from pathlib import Path; from hk_movie_rag.knowledge_export import validate_knowledge_snapshot; validate_knowledge_snapshot(Path('dist/knowledge'))"
+uv run python -c "from pathlib import Path; from hk_movie_rag.knowledge_export import validate_knowledge_snapshot; validate_knowledge_snapshot(Path('dist/knowledge-$sourceCommit'))"
 ```
 
 `snapshot-manifest.json` binds `index.html` and every JavaScript, CSS, catalog, and poster payload

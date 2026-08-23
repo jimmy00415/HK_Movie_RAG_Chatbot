@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -235,6 +236,7 @@ def _write_export_fixture(
     root: Path,
     *,
     poster_formats: tuple[tuple[str, str], ...] = ((".png", "PNG"),),
+    genres: tuple[str, ...] = ("動作", "喜劇", "愛情", "犯罪", "武俠", "劇情", "奇幻", "劇情"),
 ) -> tuple[Path, Path, Path, dict[str, object]]:
     release_root = root / "release"
     poster_root = root / "posters"
@@ -243,7 +245,6 @@ def _write_export_fixture(
     poster_root.mkdir(parents=True)
     movies: list[dict[str, Any]] = []
     tiers: list[dict[str, Any]] = []
-    genres = ("動作", "喜劇", "愛情", "犯罪", "武俠", "劇情", "奇幻", "劇情")
     for tier, count, offset in (("S", 50, 0), ("A", 60, 50)):
         for index in range(count):
             serial = index + offset
@@ -308,6 +309,53 @@ def _tree_bytes(root: Path) -> dict[str, bytes]:
     }
 
 
+def _stable_test_json(value: object) -> bytes:
+    return (
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+
+
+def _refresh_manifest_entry(output_root: Path, relative_path: str) -> None:
+    manifest_path = output_root / "snapshot-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    content = (output_root / relative_path).read_bytes()
+    entry = next(item for item in manifest["files"] if item["path"] == relative_path)
+    entry["bytes"] = len(content)
+    entry["sha256"] = sha256(content).hexdigest()
+    manifest_path.write_bytes(_stable_test_json(manifest))
+
+
+def _rewrite_catalog(output_root: Path, mutate: Any) -> None:
+    old_path = next(output_root.glob("catalog.*.json"))
+    old_name = old_path.name
+    catalog = json.loads(old_path.read_text(encoding="utf-8"))
+    mutate(catalog)
+    content = _stable_test_json(catalog)
+    new_name = f"catalog.{sha256(content).hexdigest()[:12]}.json"
+    new_path = output_root / new_name
+    old_path.unlink()
+    new_path.write_bytes(content)
+    index_path = output_root / "index.html"
+    index_path.write_text(
+        index_path.read_text(encoding="utf-8").replace(old_name, new_name),
+        encoding="utf-8",
+        newline="\n",
+    )
+    manifest_path = output_root / "snapshot-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    catalog_entry = next(item for item in manifest["files"] if item["path"] == old_name)
+    catalog_entry.update(
+        path=new_name,
+        bytes=len(content),
+        sha256=sha256(content).hexdigest(),
+    )
+    index_content = index_path.read_bytes()
+    index_entry = next(item for item in manifest["files"] if item["path"] == "index.html")
+    index_entry.update(bytes=len(index_content), sha256=sha256(index_content).hexdigest())
+    manifest["files"].sort(key=lambda item: item["path"])
+    manifest_path.write_bytes(_stable_test_json(manifest))
+
+
 def test_exports_exactly_fifty_s_and_fifty_a_with_safe_relative_hashed_assets(
     tmp_path: Path,
 ) -> None:
@@ -348,19 +396,32 @@ def test_exports_exactly_fifty_s_and_fifty_a_with_safe_relative_hashed_assets(
     assert validate_knowledge_snapshot(output_root) == manifest
 
 
-def test_rejects_missing_approved_poster_without_damaging_previous_output(
+def test_refuses_an_existing_output_before_staging_and_leaves_it_byte_identical(
     tmp_path: Path,
 ) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    output_root.mkdir()
+    (output_root / "existing.txt").write_bytes(b"do-not-replace")
+    before = _tree_bytes(output_root)
+    siblings_before = set(tmp_path.iterdir())
+
+    with pytest.raises(RuntimeError, match="already exists"):
+        export_knowledge_snapshot(
+            release_root=release_root,
+            poster_root=poster_root,
+            authority_path=authority_path,
+            output_root=output_root,
+            source_commit="second",
+        )
+
+    assert _tree_bytes(output_root) == before
+    assert set(tmp_path.iterdir()) == siblings_before
+
+
+def test_rejects_missing_approved_poster_without_publishing_output(tmp_path: Path) -> None:
     release_root, poster_root, authority_path, catalog = _write_export_fixture(tmp_path)
     output_root = tmp_path / "knowledge"
-    export_knowledge_snapshot(
-        release_root=release_root,
-        poster_root=poster_root,
-        authority_path=authority_path,
-        output_root=output_root,
-        source_commit="first",
-    )
-    before = _tree_bytes(output_root)
     missing_id = catalog["films"][0]["movie_id"]
     next(poster_root.glob(f"{missing_id}.*")).unlink()
 
@@ -373,7 +434,53 @@ def test_rejects_missing_approved_poster_without_damaging_previous_output(
             source_commit="second",
         )
 
-    assert _tree_bytes(output_root) == before
+    assert not output_root.exists()
+    assert not tuple(tmp_path.glob(".knowledge.staging-*"))
+
+
+def test_publishes_a_fresh_output_with_one_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    real_replace = os.replace
+    replacements: list[tuple[Path, Path]] = []
+
+    def recording_replace(source: str | Path, destination: str | Path) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(knowledge_export.os, "replace", recording_replace)
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    assert len(replacements) == 1
+    assert replacements[0][0].name.startswith(".knowledge.staging-")
+    assert replacements[0][1] == output_root
+    assert output_root.is_dir()
+
+
+def test_rejects_a_gallery_with_empty_declared_categories_before_publish(tmp_path: Path) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(
+        tmp_path, genres=("動作",)
+    )
+    output_root = tmp_path / "knowledge"
+
+    with pytest.raises(RuntimeError, match="manifest"):
+        export_knowledge_snapshot(
+            release_root=release_root,
+            poster_root=poster_root,
+            authority_path=authority_path,
+            output_root=output_root,
+            source_commit="abc123",
+        )
+
+    assert not output_root.exists()
 
 
 def test_rejects_image_magic_and_extension_mismatch(tmp_path: Path) -> None:
@@ -433,6 +540,135 @@ def test_repeated_clean_exports_are_byte_identical(tmp_path: Path) -> None:
         )
 
     assert _tree_bytes(first) == _tree_bytes(second)
+
+
+def test_snapshot_validation_rejects_wrong_fifty_fifty_tiers_and_duplicate_ids(
+    tmp_path: Path,
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    def drift_tiers(catalog: dict[str, Any]) -> None:
+        next(film for film in catalog["films"] if film["tier"] == "S")["tier"] = "A"
+
+    _rewrite_catalog(output_root, drift_tiers)
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
+
+    clean_root = tmp_path / "knowledge-clean"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=clean_root,
+        source_commit="abc123",
+    )
+
+    def duplicate_id(catalog: dict[str, Any]) -> None:
+        catalog["films"][99]["movie_id"] = catalog["films"][0]["movie_id"]
+
+    _rewrite_catalog(clean_root, duplicate_id)
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(clean_root)
+
+
+@pytest.mark.parametrize("drift", ("unknown-id", "zero-count", "wrong-count"))
+def test_snapshot_validation_rejects_category_contract_drift(tmp_path: Path, drift: str) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    def mutate(catalog: dict[str, Any]) -> None:
+        if drift == "unknown-id":
+            catalog["categories"][0]["category_id"] = "unreviewed"
+        elif drift == "zero-count":
+            catalog["categories"][0]["film_count"] = 0
+        else:
+            catalog["categories"][0]["film_count"] += 1
+
+    _rewrite_catalog(output_root, mutate)
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    (
+        "/posters/absolute.jpg",
+        "https://example.invalid/poster.jpg",
+        "../posters/traversal.jpg",
+        "posters/%2Fabsolute.jpg",
+        "posters/%2F%2Fexample.invalid/poster.jpg",
+        "posters/%2e%2e/traversal.jpg",
+    ),
+)
+def test_snapshot_validation_rejects_absolute_external_or_traversing_poster_urls(
+    tmp_path: Path, unsafe_url: str
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    _rewrite_catalog(
+        output_root,
+        lambda catalog: catalog["films"][0].update(poster_url=unsafe_url),
+    )
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
+
+
+@pytest.mark.parametrize(
+    "unsafe_markup",
+    (
+        '<script>alert("inline")</script>',
+        "<style>body{display:none}</style>",
+        '<div style="display:none"></div>',
+        '<button onclick="alert(1)">unsafe</button>',
+        '<script src="https://example.invalid/evil.js"></script>',
+        '<script src="missing.js"></script>',
+    ),
+)
+def test_snapshot_validation_rejects_inline_or_unbound_html_resources(
+    tmp_path: Path, unsafe_markup: str
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+    index_path = output_root / "index.html"
+    index_path.write_text(
+        index_path.read_text(encoding="utf-8").replace("</body>", f"{unsafe_markup}</body>"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _refresh_manifest_entry(output_root, "index.html")
+
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
 
 
 @pytest.mark.parametrize("drift", ("digest", "length"))

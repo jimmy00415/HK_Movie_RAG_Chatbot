@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -44,6 +45,16 @@ _EXPECTED_VALUES = {
     "status": "active",
 }
 _SNAPSHOT_SCHEMA = "knowledge-gallery-snapshot/v1"
+_EXPECTED_CATEGORY_IDS = (
+    "wuxia",
+    "action",
+    "crime",
+    "comedy",
+    "romance",
+    "fantasy",
+    "new_century",
+    "city",
+)
 _IMAGE_TYPES = {
     "jpeg": ({".jpg", ".jpeg"}, "image/jpeg"),
     "png": ({".png"}, "image/png"),
@@ -145,10 +156,13 @@ def export_knowledge_snapshot(
     output_root: Path,
     source_commit: str,
 ) -> dict[str, object]:
-    """Build, validate, and atomically replace a deterministic public snapshot."""
+    """Build, validate, and atomically publish a fresh deterministic public snapshot."""
 
     if not source_commit or not source_commit.strip():
         raise RuntimeError("knowledge gallery source commit is required")
+    output_root = output_root.resolve()
+    if output_root.exists() or output_root.is_symlink():
+        raise RuntimeError("knowledge gallery snapshot output already exists")
     release_manifest_path = release_root / "release_manifest.json"
     if not release_manifest_path.is_file():
         raise RuntimeError("knowledge gallery release manifest is unavailable")
@@ -179,7 +193,6 @@ def export_knowledge_snapshot(
         poster_digests=poster_digests,
     )
 
-    output_root = output_root.resolve()
     output_root.parent.mkdir(parents=True, exist_ok=True)
     staging_root = Path(
         tempfile.mkdtemp(prefix=f".{output_root.name}.staging-", dir=output_root.parent)
@@ -197,7 +210,9 @@ def export_knowledge_snapshot(
         validated = validate_knowledge_snapshot(staging_root)
         if validated != manifest:
             raise RuntimeError("knowledge gallery snapshot manifest validation failed")
-        _replace_directory(staging_root, output_root)
+        if output_root.exists() or output_root.is_symlink():
+            raise RuntimeError("knowledge gallery snapshot output already exists")
+        os.replace(staging_root, output_root)
         return manifest
     finally:
         if staging_root.exists():
@@ -263,14 +278,18 @@ def validate_knowledge_snapshot(snapshot_root: Path) -> dict[str, object]:
             if re.fullmatch(r"catalog\.[0-9a-f]{12}\.json", entry["path"])
         )
         catalog = json.loads((root / catalog_entry["path"]).read_text(encoding="utf-8"))
-        if catalog.get("total") != 100 or len(catalog.get("films", [])) != 100:
+        _validate_catalog_contract(catalog)
+        html_references = _validate_html_urls(
+            (root / "index.html").read_text(encoding="utf-8"),
+            allowed_paths=listed_paths,
+        )
+        expected_html_references = {
+            catalog_entry["path"],
+            next(entry["path"] for entry in entries if entry["path"].endswith(".css")),
+            next(entry["path"] for entry in entries if entry["path"].endswith(".js")),
+        }
+        if html_references != expected_html_references:
             raise failure
-        poster_urls = [film.get("poster_url") for film in catalog["films"]]
-        if len(set(poster_urls)) != 100 or any(
-            not isinstance(url, str) or not _is_safe_relative_url(url) for url in poster_urls
-        ):
-            raise failure
-        _validate_html_urls((root / "index.html").read_text(encoding="utf-8"))
         return manifest
     except RuntimeError:
         raise
@@ -350,6 +369,60 @@ def _manifest_entry(path: Path, root: Path) -> dict[str, object]:
     }
 
 
+def _validate_catalog_contract(catalog: object) -> None:
+    failure = RuntimeError("knowledge gallery snapshot manifest validation failed")
+    if not isinstance(catalog, dict) or catalog.get("total") != 100:
+        raise failure
+    films = catalog.get("films")
+    categories = catalog.get("categories")
+    if not isinstance(films, list) or len(films) != 100:
+        raise failure
+    if not isinstance(categories, list) or len(categories) != len(_EXPECTED_CATEGORY_IDS):
+        raise failure
+    if not all(isinstance(film, dict) for film in films) or not all(
+        isinstance(category, dict) for category in categories
+    ):
+        raise failure
+
+    movie_ids = [film.get("movie_id") for film in films]
+    if any(not isinstance(movie_id, str) or not movie_id for movie_id in movie_ids):
+        raise failure
+    if len(set(movie_ids)) != 100:
+        raise failure
+    if Counter(film.get("tier") for film in films) != Counter({"S": 50, "A": 50}):
+        raise failure
+
+    category_ids = [category.get("category_id") for category in categories]
+    if len(set(category_ids)) != len(_EXPECTED_CATEGORY_IDS) or set(category_ids) != set(
+        _EXPECTED_CATEGORY_IDS
+    ):
+        raise failure
+    actual_counts = Counter(film.get("category_id") for film in films)
+    if set(actual_counts) != set(_EXPECTED_CATEGORY_IDS):
+        raise failure
+    for category in categories:
+        category_id = category["category_id"]
+        declared_count = category.get("film_count")
+        if (
+            not isinstance(declared_count, int)
+            or isinstance(declared_count, bool)
+            or declared_count <= 0
+            or declared_count != actual_counts[category_id]
+        ):
+            raise failure
+    for film, movie_id in zip(films, movie_ids, strict=True):
+        poster_url = film.get("poster_url")
+        if (
+            not isinstance(poster_url, str)
+            or re.fullmatch(
+                rf"posters/{re.escape(movie_id)}\.[0-9a-f]{{12}}\.(?:jpg|jpeg|png|webp)",
+                poster_url,
+            )
+            is None
+        ):
+            raise failure
+
+
 def _mime_for(relative: str, content: bytes) -> str:
     suffix = Path(relative).suffix.lower()
     if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
@@ -389,42 +462,57 @@ def _validated_image_type(path: Path, content: bytes) -> tuple[str, str]:
     return extension, mime
 
 
-def _replace_directory(staging_root: Path, output_root: Path) -> None:
-    backup_root = output_root.with_name(f".{output_root.name}.backup")
-    if backup_root.exists():
-        raise RuntimeError("knowledge gallery snapshot backup already exists")
-    had_output = output_root.exists()
-    if had_output and not output_root.is_dir():
-        raise RuntimeError("knowledge gallery snapshot output is not a directory")
-    try:
-        if had_output:
-            os.replace(output_root, backup_root)
-        os.replace(staging_root, output_root)
-    except Exception:
-        if had_output and backup_root.exists() and not output_root.exists():
-            os.replace(backup_root, output_root)
-        raise
-    if backup_root.exists():
-        shutil.rmtree(backup_root)
-
-
 class _UrlContractParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.references: set[str] = set()
+        self._script_depth = 0
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attribute_names = [name.casefold() for name, _value in attrs]
+        if len(attribute_names) != len(set(attribute_names)):
+            raise RuntimeError("knowledge gallery snapshot manifest validation failed")
         values = dict(attrs)
+        if tag.casefold() == "style" or any(
+            name == "style" or name.startswith("on") for name in attribute_names
+        ):
+            raise RuntimeError("knowledge gallery snapshot manifest validation failed")
+        if tag.casefold() == "script":
+            self._script_depth += 1
+            if not values.get("src"):
+                raise RuntimeError("knowledge gallery snapshot manifest validation failed")
         for attribute in ("href", "src"):
             value = values.get(attribute)
             if value is not None and not _is_safe_relative_url(value):
-                raise RuntimeError("knowledge gallery snapshot contains an unsafe URL")
+                raise RuntimeError("knowledge gallery snapshot manifest validation failed")
+            if value is not None:
+                self.references.add(value)
         if tag == "meta" and values.get("name") == "knowledge-catalog":
             value = values.get("content")
             if value is None or not _is_safe_relative_url(value):
-                raise RuntimeError("knowledge gallery snapshot contains an unsafe URL")
+                raise RuntimeError("knowledge gallery snapshot manifest validation failed")
+            self.references.add(value)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "script" and self._script_depth:
+            self._script_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._script_depth and data.strip():
+            raise RuntimeError("knowledge gallery snapshot manifest validation failed")
 
 
-def _validate_html_urls(html: str) -> None:
+def _validate_html_urls(html: str, *, allowed_paths: set[str] | None = None) -> set[str]:
     parser = _UrlContractParser()
     parser.feed(html)
     parser.close()
+    if allowed_paths is not None and not parser.references <= allowed_paths:
+        raise RuntimeError("knowledge gallery snapshot manifest validation failed")
+    return parser.references
 
 
 def _is_safe_relative_url(value: str) -> bool:
