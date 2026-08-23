@@ -23,8 +23,12 @@ const css = await readFile(
   new URL("../src/hk_movie_rag/static/knowledge.css", import.meta.url),
   "utf8",
 );
+const javascript = await readFile(
+  new URL("../src/hk_movie_rag/static/knowledge.js", import.meta.url),
+  "utf8",
+);
 
-function catalogFixture() {
+function catalogFixture({ localPosters = false } = {}) {
   const categoryIds = [
     "wuxia",
     "action",
@@ -50,7 +54,9 @@ function catalogFixture() {
     production_company: "測試片廠",
     tier: index < 50 ? "S" : "A",
     category_id: categoryIds[index % categoryIds.length],
-    poster_url: `/api/knowledge/posters/movie_${index}`,
+    poster_url: localPosters
+      ? `/api/knowledge/posters/movie_${index}`
+      : `posters/movie_${index}.0123456789ab.jpg`,
   }));
   return {
     title: "香港電影，如何被看見？",
@@ -136,6 +142,48 @@ test("the shared gallery script loads the catalog URL from HTML metadata", async
     },
   });
   assert.deepEqual(requestedUrls, ["catalog.abc123.json"]);
+});
+
+test("poster URL policy follows local or public catalog context without API literals", () => {
+  const localCatalogUrl = "/api/knowledge/catalog";
+  assert.match(
+    html,
+    new RegExp(`<meta\\s+name="knowledge-catalog"\\s+content="${localCatalogUrl}">`),
+  );
+  assert.doesNotMatch(javascript, /\/api\/knowledge/);
+  assert.doesNotMatch(javascript, /\b(?:https?|ftp):\/\//i);
+  assert.doesNotMatch(javascript, /["'`]\/\/[^"'`\r\n]/);
+  assert.doesNotMatch(javascript, /["'`][^"'`\r\n]*\/\.\.\//);
+
+  const local = catalogFixture({ localPosters: true });
+  assert.equal(validateCatalog(local, { catalogUrl: localCatalogUrl }), local);
+  assert.throws(
+    () => validateCatalog(local, { catalogUrl: "catalog.0123456789ab.json" }),
+    /poster path/i,
+  );
+});
+
+test("public catalog mode accepts hashed posters and rejects unsafe poster URLs", () => {
+  const catalogUrl = "catalog.0123456789ab.json";
+  for (const extension of ["jpg", "png", "webp"]) {
+    const catalog = catalogFixture();
+    catalog.films[0].poster_url = `posters/movie_0.0123456789ab.${extension}`;
+    assert.equal(validateCatalog(catalog, { catalogUrl }), catalog);
+  }
+
+  for (const unsafeUrl of [
+    "/api/knowledge/posters/movie_0",
+    "/posters/movie_0.0123456789ab.jpg",
+    "https://example.invalid/movie_0.0123456789ab.jpg",
+    "//example.invalid/movie_0.0123456789ab.jpg",
+    "../posters/movie_0.0123456789ab.jpg",
+    "posters/../movie_0.0123456789ab.jpg",
+    "posters/movie_0.0123456789ab.jpeg",
+  ]) {
+    const catalog = catalogFixture();
+    catalog.films[0].poster_url = unsafeUrl;
+    assert.throws(() => validateCatalog(catalog, { catalogUrl }), /poster path/i);
+  }
 });
 
 test("catalog validation rejects count drift, duplicate IDs, and tier drift", () => {

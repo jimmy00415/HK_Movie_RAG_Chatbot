@@ -44,8 +44,10 @@ const CATEGORY_IDS = Object.freeze([
   "new_century",
   "city",
 ]);
+const MOVIE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-export function validateCatalog(catalog) {
+export function validateCatalog(catalog, { catalogUrl } = {}) {
+  const posterPathIsCanonical = createPosterPathPolicy(catalogUrl);
   if (!catalog || catalog.total !== 100 || !Array.isArray(catalog.films) || catalog.films.length !== 100) {
     throw new Error("Knowledge Gallery requires exactly 100 films");
   }
@@ -53,7 +55,9 @@ export function validateCatalog(catalog) {
     throw new Error("Knowledge Gallery requires all eight categories");
   }
   const ids = new Set(catalog.films.map((film) => film?.movie_id));
-  if (ids.has(undefined) || ids.size !== 100) {
+  if (ids.size !== 100 || [...ids].some(
+    (movieId) => typeof movieId !== "string" || !MOVIE_ID.test(movieId),
+  )) {
     throw new Error("Knowledge Gallery film IDs must be unique");
   }
   const sCount = catalog.films.filter((film) => film.tier === "S").length;
@@ -69,17 +73,46 @@ export function validateCatalog(catalog) {
     if (!categories.has(film.category_id)) {
       throw new Error("Knowledge Gallery film category is unknown");
     }
-    const localPoster = `/api/knowledge/posters/${film.movie_id}`;
-    const publicPoster = new RegExp(`^posters/${film.movie_id}\\.[0-9a-f]{12}\\.(?:jpg|jpeg|png|webp)$`);
-    if (film.poster_url !== localPoster && !publicPoster.test(film.poster_url)) {
+    if (!posterPathIsCanonical(film)) {
       throw new Error("Knowledge Gallery poster path is not canonical");
     }
   }
   return catalog;
 }
 
-export function createConstellationLayout(catalog) {
-  validateCatalog(catalog);
+function createPosterPathPolicy(catalogUrl) {
+  if (catalogUrl === undefined) {
+    return publicPosterPathIsCanonical;
+  }
+  if (!pathIsSafe(catalogUrl)) {
+    throw new Error("Knowledge Gallery catalog path is not canonical");
+  }
+  if (catalogUrl[0] !== "/") {
+    return publicPosterPathIsCanonical;
+  }
+  const catalogBase = catalogUrl.slice(0, catalogUrl.lastIndexOf("/"));
+  return (film) => film.poster_url === `${catalogBase}/posters/${film.movie_id}`;
+}
+
+function publicPosterPathIsCanonical(film) {
+  return new RegExp(
+    `^posters/${film.movie_id}\\.[0-9a-f]{12}\\.(?:jpg|png|webp)$`,
+  ).test(film.poster_url);
+}
+
+function pathIsSafe(value) {
+  if (typeof value !== "string" || value === "" || value.includes("\\")) return false;
+  const rootRelative = value[0] === "/";
+  if (rootRelative && value[1] === "/") return false;
+  const path = rootRelative ? value.slice(1) : value;
+  return path.split("/").every(
+    (segment) => segment !== "" && segment !== "." && segment !== ".."
+      && !segment.includes(":") && !segment.includes("?") && !segment.includes("#"),
+  );
+}
+
+export function createConstellationLayout(catalog, validationOptions = {}) {
+  validateCatalog(catalog, validationOptions);
   const categoryIndex = new Map(
     catalog.categories.map((category, index) => [category.category_id, index]),
   );
@@ -254,13 +287,14 @@ export async function bootstrapKnowledgeGallery({
     detail: documentRef.querySelector("#film-detail"),
   };
   let catalog;
+  let catalogUrl;
   try {
     const catalogMeta = documentRef.querySelector('meta[name="knowledge-catalog"]');
-    const catalogUrl = catalogMeta?.getAttribute("content")?.trim();
+    catalogUrl = catalogMeta?.getAttribute("content")?.trim();
     if (!catalogUrl) throw new Error("catalog URL unavailable");
     const response = await fetchImpl(catalogUrl, { headers: { Accept: "application/json" } });
     if (!response.ok) throw new Error("catalog unavailable");
-    catalog = validateCatalog(await response.json());
+    catalog = validateCatalog(await response.json(), { catalogUrl });
   } catch {
     elements.status.textContent = "目前無法載入策展資料，請確認本地資料與海報路徑。";
     elements.status.classList.add("is-error");
@@ -268,7 +302,7 @@ export async function bootstrapKnowledgeGallery({
     return { ready: false };
   }
 
-  const layout = createConstellationLayout(catalog);
+  const layout = createConstellationLayout(catalog, { catalogUrl });
   const filmsById = new Map(catalog.films.map((film) => [film.movie_id, film]));
   const layoutById = new Map(layout.films.map((film) => [film.movie_id, film]));
   const categoryElements = new Map();

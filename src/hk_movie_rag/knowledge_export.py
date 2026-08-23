@@ -320,7 +320,8 @@ def _write_snapshot(
             raise TypeError("knowledge gallery catalog is invalid")
         movie_id = str(film["movie_id"])
         _source, content, extension, _mime = poster_assets[movie_id]
-        poster_name = f"{movie_id}.{poster_digests[movie_id][:12]}{extension}"
+        public_extension = ".jpg" if extension == ".jpeg" else extension
+        poster_name = f"{movie_id}.{poster_digests[movie_id][:12]}{public_extension}"
         (posters_root / poster_name).write_bytes(content)
         film["poster_url"] = f"posters/{poster_name}"
 
@@ -426,7 +427,7 @@ def _validate_catalog_contract(catalog: object, *, listed_paths: set[str], root:
             or not _is_safe_relative_url(poster_url)
             or poster_url not in manifest_poster_paths
             or re.fullmatch(
-                rf"posters/{re.escape(movie_id)}\.[0-9a-f]{{12}}\.(?:jpg|jpeg|png|webp)",
+                rf"posters/{re.escape(movie_id)}\.[0-9a-f]{{12}}\.(?:jpg|png|webp)",
                 poster_url,
             )
             is None

@@ -558,6 +558,32 @@ def test_preserves_approved_jpeg_png_and_webp_bytes_and_extensions(tmp_path: Pat
         assert sha256(exported.read_bytes()).hexdigest() == expected_digest
 
 
+def test_canonicalizes_public_jpeg_suffix_without_changing_approved_bytes(
+    tmp_path: Path,
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(
+        tmp_path,
+        poster_formats=((".jpeg", "JPEG"),),
+    )
+    output_root = tmp_path / "knowledge"
+
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    authority = json.loads(authority_path.read_text(encoding="utf-8"))
+    for movie_id, expected_digest in authority["poster_sha256"].items():
+        exported = next((output_root / "posters").glob(f"{movie_id}.*"))
+        source = next(poster_root.glob(f"{movie_id}.*"))
+        assert exported.suffix == ".jpg"
+        assert exported.read_bytes() == source.read_bytes()
+        assert sha256(exported.read_bytes()).hexdigest() == expected_digest
+
+
 def test_repeated_clean_exports_are_byte_identical(tmp_path: Path) -> None:
     release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
     first = tmp_path / "first"
