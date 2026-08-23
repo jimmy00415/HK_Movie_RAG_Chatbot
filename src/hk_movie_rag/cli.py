@@ -58,6 +58,7 @@ from .kg_ingest import (
     load_packaged_graph_authority,
     verified_graph_projection_source,
 )
+from .knowledge_export import export_knowledge_snapshot
 from .poster_fleet import (
     POSTER_FLEET_RELEASE_ID,
     GcsPosterFleetStorage,
@@ -113,7 +114,7 @@ def _emit_poster_fleet_cli_failure(reason: str) -> None:
     print(json.dumps(report.to_dict(), sort_keys=True, separators=(",", ":")))
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = _RedactedArgumentParser(prog="hk-movie-rag")
     subparsers = parser.add_subparsers(dest="command")
     inventory_parser = subparsers.add_parser("inventory")
@@ -177,10 +178,36 @@ def main() -> None:
     cleanup_execute_parser.add_argument("--plan", required=True, type=Path)
     cleanup_execute_parser.add_argument("--confirm-release", required=True)
     cleanup_execute_parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
+    knowledge_export_parser = subparsers.add_parser("export-knowledge-gallery")
+    knowledge_export_parser.add_argument("--release-root", required=True, type=Path)
+    knowledge_export_parser.add_argument("--poster-root", required=True, type=Path)
+    knowledge_export_parser.add_argument("--authority", required=True, type=Path)
+    knowledge_export_parser.add_argument("--output", required=True, type=Path)
+    knowledge_export_parser.add_argument("--source-commit", required=True)
+    args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
-        return
+        return 0
+    if args.command == "export-knowledge-gallery":
+        try:
+            snapshot_manifest = export_knowledge_snapshot(
+                release_root=args.release_root,
+                poster_root=args.poster_root,
+                authority_path=args.authority,
+                output_root=args.output,
+                source_commit=args.source_commit,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(
+            json.dumps(
+                snapshot_manifest,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return 0
     if args.command == "verify-release":
         try:
             result = verify_release_manifest(args.path)
@@ -198,7 +225,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "build-rag-bundle":
         try:
             rag_build_result = build_rag_bundle(args.source_root, args.config, args.output)
@@ -228,7 +255,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "verify-rag-bundle":
         try:
             rag_verify_result = verify_rag_bundle(args.path)
@@ -263,7 +290,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "build-kg-projection":
         try:
             built_projection = build_graph_projection(
@@ -290,7 +317,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "verify-kg-projection":
         try:
             verified_projection = verify_graph_projection(args.path)
@@ -311,7 +338,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "bind-kg-projection-authority":
         try:
             bind_graph_projection_authority(args.manifest, args.authority, check=args.check)
@@ -327,7 +354,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "ingest-rag-bundle":
         from . import rag_ingest as rag_ingest_runtime
         from . import vertex_clients as vertex_runtime
@@ -390,7 +417,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     if args.command == "ingest-kg-projection":
         try:
             graph_authority = load_packaged_graph_authority(PACKAGED_GRAPH_AUTHORITY)
@@ -416,7 +443,7 @@ def main() -> None:
         except Exception:  # noqa: BLE001 - this command is a strict redaction boundary
             _emit_graph_ingestion_cli_failure()
         print(json.dumps(graph_ingestion.to_dict(), sort_keys=True, separators=(",", ":")))
-        return
+        return 0
     if args.command == "verify-poster-fleet":
         if args.release_id != POSTER_FLEET_RELEASE_ID:
             _emit_poster_fleet_cli_failure("cli_arguments_invalid")
@@ -443,7 +470,7 @@ def main() -> None:
         print(json.dumps(fleet.to_dict(), sort_keys=True, separators=(",", ":")))
         if not fleet.passed:
             raise SystemExit(1)
-        return
+        return 0
     if args.command == "rag-db-stats":
         try:
             with _repository_from_env() as repository:
@@ -469,7 +496,7 @@ def main() -> None:
                 separators=(",", ":"),
             )
         )
-        return
+        return 0
     try:
         settings = Settings.load(Path.cwd())
     except ConfigError as exc:
@@ -679,6 +706,7 @@ def main() -> None:
         except (StagingError, ValueError) as exc:
             parser.error(str(exc))
         print(json.dumps(staging_report, sort_keys=True, separators=(",", ":")))
+    return 0
 
 
 def _resolve_output(repo_root: Path, output: Path, inventory_roots: Sequence[Path]) -> Path:

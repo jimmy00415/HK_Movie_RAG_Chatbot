@@ -28,6 +28,32 @@ The slice proves these exact boundaries:
 This is a minimum verifiable product slice, not a production-readiness, public-CDN, end-user auth,
 or 768-vs-1,536 evaluation claim.
 
+## Export the public Knowledge Gallery snapshot
+
+The static exporter is a separate publication boundary from the local-only FastAPI Gallery. It
+requires the exact active 100-film publication authority, the governed Release v1.2 manifest, and
+the approved source-poster digests. It copies the approved poster bytes unchanged, rewrites only
+the public catalog and HTML URLs to relative content-hashed paths, validates every staged file,
+and replaces the target only after the complete snapshot passes validation.
+
+```powershell
+$sourceCommit = (git rev-parse HEAD).Trim()
+uv run hk-movie-rag export-knowledge-gallery `
+  --release-root data/release/v1.2 `
+  --poster-root . `
+  --authority src/hk_movie_rag/authorities/knowledge_gallery_publication_authority_v1.json `
+  --output dist/knowledge `
+  --source-commit $sourceCommit
+uv run python -c "from pathlib import Path; from hk_movie_rag.knowledge_export import validate_knowledge_snapshot; validate_knowledge_snapshot(Path('dist/knowledge'))"
+```
+
+`snapshot-manifest.json` binds `index.html` and every JavaScript, CSS, catalog, and poster payload
+by relative path, SHA-256, byte length, and MIME. It records the source commit plus authority and
+Release-manifest digests, contains no timestamp, and intentionally does not hash itself. To check
+reproducibility, export twice from the same clean commit and inputs to two empty target directories;
+their complete file-path and byte maps must be identical. Regeneration does not broaden the
+authority or prove hosting/deployment readiness.
+
 ## Build and verify the RAG bundle
 
 The source workspace must contain the immutable Release artifacts, the two hash-bound PDFs, and

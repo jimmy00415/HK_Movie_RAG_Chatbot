@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  bootstrapKnowledgeGallery,
   clampTransform,
   closeCategoryMenu,
   createCategoryEdges,
@@ -107,6 +108,34 @@ test("standalone markup exposes the complete gallery journey without chat or art
   assert.match(css, /@media\s*\(max-width:\s*720px\)/);
   assert.match(css, /prefers-reduced-motion/);
   assert.match(css, /:focus-visible/);
+});
+
+test("the shared gallery script loads the catalog URL from HTML metadata", async () => {
+  assert.match(
+    html,
+    /<meta\s+name="knowledge-catalog"\s+content="\/api\/knowledge\/catalog">/,
+  );
+  const requestedUrls = [];
+  const meta = { getAttribute: (name) => name === "content" ? "catalog.abc123.json" : null };
+  const status = { textContent: "", classList: { add() {} } };
+  const stage = { setAttribute() {} };
+  const documentRef = {
+    querySelector(selector) {
+      if (selector === 'meta[name="knowledge-catalog"]') return meta;
+      if (selector === "#gallery-status") return status;
+      if (selector === "#knowledge-stage") return stage;
+      return null;
+    },
+  };
+  await bootstrapKnowledgeGallery({
+    documentRef,
+    windowRef: {},
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      return { ok: false };
+    },
+  });
+  assert.deepEqual(requestedUrls, ["catalog.abc123.json"]);
 });
 
 test("catalog validation rejects count drift, duplicate IDs, and tier drift", () => {

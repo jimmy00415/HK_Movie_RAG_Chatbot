@@ -69,7 +69,9 @@ export function validateCatalog(catalog) {
     if (!categories.has(film.category_id)) {
       throw new Error("Knowledge Gallery film category is unknown");
     }
-    if (film.poster_url !== `/api/knowledge/posters/${film.movie_id}`) {
+    const localPoster = `/api/knowledge/posters/${film.movie_id}`;
+    const publicPoster = new RegExp(`^posters/${film.movie_id}\\.[0-9a-f]{12}\\.(?:jpg|jpeg|png|webp)$`);
+    if (film.poster_url !== localPoster && !publicPoster.test(film.poster_url)) {
       throw new Error("Knowledge Gallery poster path is not canonical");
     }
   }
@@ -253,7 +255,10 @@ export async function bootstrapKnowledgeGallery({
   };
   let catalog;
   try {
-    const response = await fetchImpl("/api/knowledge/catalog", { headers: { Accept: "application/json" } });
+    const catalogMeta = documentRef.querySelector('meta[name="knowledge-catalog"]');
+    const catalogUrl = catalogMeta?.getAttribute("content")?.trim();
+    if (!catalogUrl) throw new Error("catalog URL unavailable");
+    const response = await fetchImpl(catalogUrl, { headers: { Accept: "application/json" } });
     if (!response.ok) throw new Error("catalog unavailable");
     catalog = validateCatalog(await response.json());
   } catch {
