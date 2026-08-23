@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#f4f0e7">
+    <title>香港電影 Knowledge Gallery</title>
+    <link rel="stylesheet" href="/static/knowledge.css">
+    <script src="/static/knowledge.js" type="module"></script>
+  </head>
+  <body>
+    <header class="gallery-header">
+      <div class="gallery-identity">
+        <p>Hong Kong Movie Knowledge Gallery</p>
+        <span id="catalog-count">100 FILMS · S + A SELECTION</span>
+      </div>
+      <button
+        id="category-menu-button"
+        class="header-button"
+        type="button"
+        aria-controls="category-menu"
+        aria-expanded="false"
+      >分類索引</button>
+      <nav id="category-menu" class="category-menu" aria-label="影片分類" hidden></nav>
+    </header>
+
+    <main id="knowledge-viewport" class="knowledge-viewport" aria-label="香港電影知識展覽">
+      <p id="gallery-status" class="gallery-status" role="status" aria-live="polite">正在整理 100 部電影…</p>
+      <div id="knowledge-stage" class="knowledge-stage" aria-busy="true">
+        <p class="stage-word stage-word-first" aria-hidden="true">香港電影，</p>
+        <p class="stage-word stage-word-last" aria-hidden="true">仍在發光。</p>
+        <div id="gallery-layer" class="gallery-layer"></div>
+      </div>
+    </main>
+
+    <aside class="gallery-hint" aria-label="操作提示">
+      <span>拖曳探索 · 點選海報看資料</span>
+    </aside>
+
+    <div class="viewport-controls" aria-label="畫布縮放">
+      <button id="zoom-in" type="button">放大</button>
+      <button id="zoom-out" type="button">縮小</button>
+      <button id="reset-view" type="button">全景</button>
+    </div>
+
+    <dialog id="film-dialog" class="film-dialog" aria-labelledby="film-title">
+      <div class="film-dialog-shell">
+        <header class="film-dialog-header">
+          <p>Film record</p>
+          <button id="film-dialog-close" type="button">關閉</button>
+        </header>
+        <div id="film-detail" class="film-detail"></div>
+      </div>
+    </dialog>
+  </body>
+</html>

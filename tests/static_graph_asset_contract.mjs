@@ -65,7 +65,7 @@ test("package and lock resolve Cytoscape exactly once at the reviewed npm identi
     type: "module",
     scripts: {
       "test:static":
-        "node --test tests/static_app_ui_contract.mjs tests/static_graph_asset_contract.mjs tests/graph_state_contract.mjs tests/graph_atlas_ui_contract.mjs",
+        "node --test tests/static_app_ui_contract.mjs tests/static_graph_asset_contract.mjs tests/graph_state_contract.mjs tests/graph_atlas_ui_contract.mjs tests/knowledge_gallery_ui_contract.mjs",
       "vendor:check": "node scripts/vendor-cytoscape.mjs --check",
       "vendor:sync": "node scripts/vendor-cytoscape.mjs --write",
     },
