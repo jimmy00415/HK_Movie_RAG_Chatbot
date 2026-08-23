@@ -4,8 +4,11 @@ import test from "node:test";
 
 import {
   clampTransform,
+  closeCategoryMenu,
   createConstellationLayout,
+  focusMobileCategory,
   normalizeFilmForDisplay,
+  restoreDialogOpener,
   validateCatalog,
 } from "../src/hk_movie_rag/static/knowledge.js";
 
@@ -96,6 +99,51 @@ test("catalog validation rejects count drift, duplicate IDs, and tier drift", ()
   const tierDrift = structuredClone(valid);
   tierDrift.films[0].tier = "A";
   assert.throws(() => validateCatalog(tierDrift), /50 S.*50 A/i);
+
+  const missingCategory = structuredClone(valid);
+  missingCategory.categories.pop();
+  assert.throws(() => validateCatalog(missingCategory), /eight categories/i);
+});
+
+test("mobile category focus scrolls and focuses the selected semantic cluster", () => {
+  const calls = [];
+  const cluster = {
+    setAttribute(name, value) { calls.push(["attribute", name, value]); },
+    scrollIntoView(options) { calls.push(["scroll", options]); },
+    focus(options) { calls.push(["focus", options]); },
+  };
+
+  focusMobileCategory(cluster);
+
+  assert.deepEqual(calls, [
+    ["attribute", "tabindex", "-1"],
+    ["scroll", { block: "start", behavior: "smooth" }],
+    ["focus", { preventScroll: true }],
+  ]);
+});
+
+test("overlay focus restoration is conditional and returns to the film opener", () => {
+  let menuFocuses = 0;
+  const elements = {
+    menu: { hidden: true },
+    menuButton: {
+      setAttribute() {},
+      focus() { menuFocuses += 1; },
+    },
+  };
+
+  assert.equal(closeCategoryMenu(elements), false);
+  assert.equal(menuFocuses, 0);
+  elements.menu.hidden = false;
+  assert.equal(closeCategoryMenu(elements), true);
+  assert.equal(menuFocuses, 1);
+
+  let openerFocuses = 0;
+  restoreDialogOpener({ focus(options) {
+    openerFocuses += 1;
+    assert.deepEqual(options, { preventScroll: true });
+  } });
+  assert.equal(openerFocuses, 1);
 });
 
 test("constellation layout is deterministic, complete, and remains inside the authored stage", () => {

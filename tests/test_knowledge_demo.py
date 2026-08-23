@@ -108,7 +108,17 @@ def test_catalog_is_exactly_fifty_s_and_fifty_a_with_traditional_metadata(
     assert all(set(film) == _TRADITIONAL_FILM_FIELDS for film in films)
     assert all(film["poster_url"] == f"/api/knowledge/posters/{film['movie_id']}" for film in films)
     assert all(film["category_id"] for film in films)
-    assert len(payload["categories"]) >= 6
+    assert len(payload["categories"]) == 8
+    assert {category["category_id"] for category in payload["categories"]} == {
+        "wuxia",
+        "action",
+        "crime",
+        "comedy",
+        "romance",
+        "fantasy",
+        "new_century",
+        "city",
+    }
     assert sum(category["film_count"] for category in payload["categories"]) == 100
 
 
@@ -131,6 +141,34 @@ def test_app_fails_closed_without_explicit_local_demo_settings(tmp_path: Path) -
 
     with pytest.raises(RuntimeError, match="required"):
         create_knowledge_app({"HK_MOVIE_KNOWLEDGE_DEMO": "1"})
+
+
+def test_app_rejects_non_loopback_clients(knowledge_client: TestClient) -> None:
+    remote_client = TestClient(knowledge_client.app, client=("192.0.2.10", 50000))
+    loopback_client = TestClient(knowledge_client.app, client=("127.0.0.1", 50000))
+
+    assert remote_client.get("/api/knowledge/catalog").status_code == 403
+    assert loopback_client.get("/api/knowledge/catalog").status_code == 200
+
+
+@pytest.mark.parametrize("table_name", ["movies.parquet", "movie_tiers.parquet"])
+def test_catalog_rejects_duplicate_governed_movie_ids(tmp_path: Path, table_name: str) -> None:
+    release_root = tmp_path / "release"
+    poster_root = tmp_path / "posters"
+    _write_release(release_root, poster_root)
+    table_path = release_root / table_name
+    rows = pq.read_table(table_path).to_pylist()
+    rows.append(dict(rows[0]))
+    pq.write_table(pa.Table.from_pylist(rows), table_path)
+
+    with pytest.raises(RuntimeError, match="duplicate movie_id"):
+        create_knowledge_app(
+            {
+                "HK_MOVIE_KNOWLEDGE_DEMO": "1",
+                "HK_MOVIE_RELEASE_ROOT": str(release_root),
+                "HK_MOVIE_POSTER_ROOT": str(poster_root),
+            }
+        )
 
 
 def test_catalog_resolves_the_reviewed_archive_subdirectories_without_recursive_search(
@@ -188,3 +226,15 @@ def test_real_release_contains_every_s_film_fifty_a_films_and_one_hundred_poster
     assert {film["movie_id"] for film in films if film["tier"] == "S"} == expected_s_ids
     assert Counter(film["tier"] for film in films) == {"S": 50, "A": 50}
     assert all(client.get(film["poster_url"]).status_code == 200 for film in films)
+
+
+def test_governed_release_has_exactly_fifty_unique_s_ids() -> None:
+    release_root = Path(
+        os.environ.get("HK_MOVIE_REAL_RELEASE_ROOT", "data/release/v1.2")
+    ).resolve()
+    tier_rows = pq.read_table(release_root / "movie_tiers.parquet", columns=["movie_id", "tier"]).to_pylist()
+    tier_ids = [str(row["movie_id"]) for row in tier_rows]
+    s_ids = [str(row["movie_id"]) for row in tier_rows if str(row["tier"]).upper() == "S"]
+
+    assert len(tier_ids) == len(set(tier_ids))
+    assert len(s_ids) == len(set(s_ids)) == 50

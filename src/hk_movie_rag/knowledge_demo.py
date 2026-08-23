@@ -6,13 +6,14 @@ import mimetypes
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from importlib import resources
+from ipaddress import ip_address
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, RedirectResponse
 
@@ -138,6 +139,16 @@ def create_knowledge_app(environ: Mapping[str, str] | None = None) -> FastAPI:
         openapi_url=None,
     )
 
+    @application.middleware("http")
+    async def require_loopback(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        client_host = request.client.host if request.client is not None else ""
+        if not _is_loopback_client(client_host):
+            return Response(status_code=403, content="Knowledge Gallery is loopback-only")
+        return await call_next(request)
+
     @application.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
         return RedirectResponse("/knowledge", status_code=307)
@@ -191,7 +202,10 @@ def _load_catalog(settings: _KnowledgeSettings) -> _KnowledgeCatalog:
 
     movie_rows = pq.read_table(movies_path, columns=list(_TRADITIONAL_FIELDS)).to_pylist()
     tier_rows = pq.read_table(tiers_path, columns=["movie_id", "tier"]).to_pylist()
+    _require_unique_movie_ids(movie_rows, "movies.parquet")
+    _require_unique_movie_ids(tier_rows, "movie_tiers.parquet")
     tiers = {str(row["movie_id"]): str(row["tier"]).upper() for row in tier_rows}
+    governed_s_ids = {movie_id for movie_id, tier in tiers.items() if tier == "S"}
 
     candidates: list[dict[str, object]] = []
     poster_paths: dict[str, Path] = {}
@@ -212,7 +226,13 @@ def _load_catalog(settings: _KnowledgeSettings) -> _KnowledgeCatalog:
         poster_paths[movie_id] = poster_path
 
     selected = _curate(candidates)
-    selected_ids = {str(film["movie_id"]) for film in selected}
+    selected_id_list = [str(film["movie_id"]) for film in selected]
+    selected_ids = set(selected_id_list)
+    selected_s_ids = {str(film["movie_id"]) for film in selected if film["tier"] == "S"}
+    if len(selected) != 100 or len(selected_ids) != 100:
+        raise RuntimeError("Knowledge Gallery requires exactly 100 unique selected movie IDs")
+    if selected_s_ids != governed_s_ids:
+        raise RuntimeError("Knowledge Gallery must include the exact governed S movie ID set")
     selected_posters = {
         movie_id: path for movie_id, path in poster_paths.items() if movie_id in selected_ids
     }
@@ -225,7 +245,6 @@ def _load_catalog(settings: _KnowledgeSettings) -> _KnowledgeCatalog:
             "film_count": counts[category.category_id],
         }
         for category in _CATEGORIES
-        if counts[category.category_id]
     ]
     return _KnowledgeCatalog(
         payload={
@@ -255,6 +274,28 @@ def _clean_value(value: object) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _require_unique_movie_ids(rows: list[dict[str, object]], source: str) -> None:
+    seen: set[str] = set()
+    for row in rows:
+        movie_id = str(row.get("movie_id") or "")
+        if movie_id in seen:
+            raise RuntimeError(f"{source} contains duplicate movie_id: {movie_id}")
+        seen.add(movie_id)
+
+
+def _is_loopback_client(host: str) -> bool:
+    if host == "testclient":
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped is not None and mapped.is_loopback
 
 
 def _release_year(release_date: str, movie_id: str) -> str:

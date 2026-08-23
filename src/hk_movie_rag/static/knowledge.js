@@ -34,13 +34,23 @@ const DISPLAY_FIELDS = Object.freeze([
   "category_id",
   "poster_url",
 ]);
+const CATEGORY_IDS = Object.freeze([
+  "wuxia",
+  "action",
+  "crime",
+  "comedy",
+  "romance",
+  "fantasy",
+  "new_century",
+  "city",
+]);
 
 export function validateCatalog(catalog) {
   if (!catalog || catalog.total !== 100 || !Array.isArray(catalog.films) || catalog.films.length !== 100) {
     throw new Error("Knowledge Gallery requires exactly 100 films");
   }
-  if (!Array.isArray(catalog.categories) || catalog.categories.length < 6) {
-    throw new Error("Knowledge Gallery categories are incomplete");
+  if (!Array.isArray(catalog.categories) || catalog.categories.length !== CATEGORY_IDS.length) {
+    throw new Error("Knowledge Gallery requires all eight categories");
   }
   const ids = new Set(catalog.films.map((film) => film?.movie_id));
   if (ids.has(undefined) || ids.size !== 100) {
@@ -52,6 +62,9 @@ export function validateCatalog(catalog) {
     throw new Error("Knowledge Gallery requires 50 S films and 50 A films");
   }
   const categories = new Set(catalog.categories.map((category) => category.category_id));
+  if (categories.size !== CATEGORY_IDS.length || CATEGORY_IDS.some((categoryId) => !categories.has(categoryId))) {
+    throw new Error("Knowledge Gallery requires all eight categories");
+  }
   for (const film of catalog.films) {
     if (!categories.has(film.category_id)) {
       throw new Error("Knowledge Gallery film category is unknown");
@@ -177,6 +190,7 @@ export async function bootstrapKnowledgeGallery({
   const categoryElements = new Map();
   const transform = { x: 0, y: 0, scale: MIN_SCALE };
   let drag = null;
+  let dialogOpener = null;
 
   elements.count.textContent = `${catalog.total} FILMS · 50 S + 50 A`;
   elements.stage.style.width = `${layout.stage.width}px`;
@@ -213,9 +227,15 @@ export async function bootstrapKnowledgeGallery({
     menuCount.textContent = `${category.film_count} 部`;
     menuItem.append(menuTitle, menuCount);
     menuItem.addEventListener("click", () => {
-      focusCategory(category, elements.viewport, layout.stage, transform);
-      applyTransform(elements.stage, transform);
-      closeMenu(elements);
+      const target = categoryElements.get(category.category_id).cluster;
+      if (isMobile(windowRef)) {
+        closeCategoryMenu(elements, { restoreFocus: false });
+        focusMobileCategory(target);
+      } else {
+        focusCategory(category, elements.viewport, layout.stage, transform);
+        applyTransform(elements.stage, transform);
+        closeCategoryMenu(elements);
+      }
     });
     elements.menu.append(menuItem);
   }
@@ -244,7 +264,10 @@ export async function bootstrapKnowledgeGallery({
     fallback.textContent = film.chinese_title || film.english_title || "海報未能顯示";
     image.addEventListener("error", () => button.classList.add("poster-missing"), { once: true });
     button.append(image, fallback);
-    button.addEventListener("click", () => openFilm(film, elements, documentRef));
+    button.addEventListener("click", () => {
+      dialogOpener = button;
+      openFilm(film, elements, documentRef);
+    });
     categoryElements.get(film.category_id).row.append(button);
   }
 
@@ -259,6 +282,10 @@ export async function bootstrapKnowledgeGallery({
   elements.dialogClose.addEventListener("click", () => elements.dialog.close());
   elements.dialog.addEventListener("click", (event) => {
     if (event.target === elements.dialog) elements.dialog.close();
+  });
+  elements.dialog.addEventListener("close", () => {
+    restoreDialogOpener(dialogOpener);
+    dialogOpener = null;
   });
   elements.viewport.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || event.target.closest?.(".film-button")) return;
@@ -291,8 +318,15 @@ export async function bootstrapKnowledgeGallery({
   windowRef.addEventListener("resize", resetView);
   windowRef.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (elements.dialog.open) elements.dialog.close();
-    closeMenu(elements);
+    if (elements.dialog.open) {
+      event.preventDefault();
+      elements.dialog.close();
+      return;
+    }
+    if (!elements.menu.hidden) {
+      event.preventDefault();
+      closeCategoryMenu(elements);
+    }
   });
 
   resetView();
@@ -414,10 +448,22 @@ function toggleMenu(elements) {
   if (willOpen) elements.menu.querySelector("button")?.focus();
 }
 
-function closeMenu(elements) {
+export function focusMobileCategory(cluster) {
+  cluster.setAttribute("tabindex", "-1");
+  cluster.scrollIntoView({ block: "start", behavior: "smooth" });
+  cluster.focus({ preventScroll: true });
+}
+
+export function restoreDialogOpener(opener) {
+  opener?.focus?.({ preventScroll: true });
+}
+
+export function closeCategoryMenu(elements, { restoreFocus = true } = {}) {
+  if (elements.menu.hidden) return false;
   elements.menu.hidden = true;
   elements.menuButton.setAttribute("aria-expanded", "false");
-  elements.menuButton.focus();
+  if (restoreFocus) elements.menuButton.focus();
+  return true;
 }
 
 function isMobile(windowRef) {
