@@ -62,7 +62,6 @@ $bucket = "$ProjectId-$projectNumber-hk-movie-rag-release"
 $repository = 'hk-movie-rag'
 $serviceAccount = "hk-rag-runtime@$ProjectId.iam.gserviceaccount.com"
 $dbSecret = 'hk-rag-db-password'
-$demoSecret = 'hk-rag-demo-key'
 $job = 'hk-movie-rag-ingest'
 $posterVerifyJob = 'hk-movie-rag-poster-verify'
 $service = 'hk-movie-rag-demo'
@@ -570,8 +569,7 @@ function New-LocalStartInfo {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
-        [switch]$InheritDemoAccessKey
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
     )
     $command = Get-Command $Executable -ErrorAction Stop
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -590,9 +588,7 @@ function New-LocalStartInfo {
         $startInfo.ArgumentList.Add($argument)
     }
     $startInfo.WorkingDirectory = $WorkingDirectory
-    if (-not $InheritDemoAccessKey) {
-        $null = $startInfo.Environment.Remove('RAG_DEMO_ACCESS_KEY')
-    }
+    $null = $startInfo.Environment.Remove('RAG_DEMO_ACCESS_KEY')
     $startInfo.UseShellExecute = $false
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
@@ -605,15 +601,13 @@ function Invoke-Local {
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [Parameter(Mandatory = $true)][string]$WorkingDirectory,
-        [switch]$InheritDemoAccessKey,
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1800
     )
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = New-LocalStartInfo `
         -Executable $Executable `
         -Arguments $Arguments `
-        -WorkingDirectory $WorkingDirectory `
-        -InheritDemoAccessKey:$InheritDemoAccessKey
+        -WorkingDirectory $WorkingDirectory
     try {
         if (-not $process.Start()) {
             throw "$Executable process did not start"
@@ -647,12 +641,6 @@ function Invoke-LiveSmoke {
         [Parameter(Mandatory = $true)][string]$ManifestPath,
         [Parameter(Mandatory = $true)][ValidateSet('candidate', 'stable')][string]$Phase
     )
-    if (
-        $env:RAG_DEMO_ACCESS_KEY -isnot [string] -or
-        [string]::IsNullOrWhiteSpace($env:RAG_DEMO_ACCESS_KEY)
-    ) {
-        throw 'RAG_DEMO_ACCESS_KEY must be preloaded for authenticated acceptance'
-    }
     if (-not (Test-Path -LiteralPath $liveSmokeReportDirectory -PathType Container)) {
         throw 'live smoke report directory does not exist'
     }
@@ -670,14 +658,13 @@ function Invoke-LiveSmoke {
         '--expected-revision', $ExpectedRevision,
         '--expected-image-digest', $ExpectedImageDigest,
         '--manifest', $ManifestPath,
-        '--access-code-env', 'RAG_DEMO_ACCESS_KEY',
+        '--public-access',
         '--output', $script:LiveSmokeReportPath
     ) -WorkingDirectory $repoRoot `
-        -InheritDemoAccessKey `
         -TimeoutSeconds 1800
     $smoke = ConvertFrom-ExactJsonObject `
         -Text $smokeText `
-        -Context 'authenticated live smoke report'
+        -Context 'public live smoke report'
     if (
         -not (Test-ExactString `
             -Actual (Get-ObjectProperty -Object $smoke -Name 'schema_version') `
@@ -686,9 +673,12 @@ function Invoke-LiveSmoke {
         (Get-ObjectProperty -Object $smoke -Name 'passed') -ne $true -or
         -not (Test-ExactString `
             -Actual (Get-ObjectProperty -Object $smoke -Name 'base_url') `
-            -Expected $BaseUrl)
+            -Expected $BaseUrl) -or
+        -not (Test-ExactString `
+            -Actual (Get-ObjectProperty -Object $smoke -Name 'access_mode') `
+            -Expected 'public_tech_demo')
     ) {
-        throw 'authenticated live smoke did not pass the exact deployment identity'
+        throw 'public live smoke did not pass the exact deployment identity'
     }
 }
 
@@ -909,12 +899,12 @@ function Test-CurrentLiveSmokeFailureReport {
             -Context 'persisted live smoke failure report'
         Assert-ExactObjectProperties `
             -Object $report `
-            -Names @('access_code', 'base_url', 'checks', 'error', 'passed', 'schema_version') `
+            -Names @('access_mode', 'base_url', 'checks', 'error', 'passed', 'schema_version') `
             -Context 'persisted live smoke failure report'
         if (
             $report.schema_version -cne 'rag-demo-live-smoke/v1' -or
             $report.base_url -cne $script:LiveSmokeExpectedBaseUrl -or
-            $report.access_code -cne '[REDACTED]' -or
+            $report.access_mode -cne 'public_tech_demo' -or
             $report.passed -isnot [bool] -or
             $report.passed -ne $false -or
             $report.checks -isnot [pscustomobject] -or
@@ -2040,8 +2030,7 @@ function Assert-CandidateRevision {
         [Parameter(Mandatory = $true)][string]$Revision,
         [Parameter(Mandatory = $true)][string]$ImmutableImage,
         [Parameter(Mandatory = $true)][string]$InstanceConnection,
-        [Parameter(Mandatory = $true)][string]$DbSecretVersion,
-        [Parameter(Mandatory = $true)][string]$DemoSecretVersion
+        [Parameter(Mandatory = $true)][string]$DbSecretVersion
     )
     $observation = Assert-ObservedResource `
         -Description $Description `
@@ -2157,7 +2146,6 @@ function Assert-CandidateRevision {
     }
     $expectedSecrets = [ordered]@{
         DB_PASSWORD = [ordered]@{ name = $dbSecret; key = $DbSecretVersion }
-        RAG_DEMO_ACCESS_KEY = [ordered]@{ name = $demoSecret; key = $DemoSecretVersion }
     }
     $environment = Get-ObjectProperty -Object $container -Name 'env'
     if ($environment -isnot [System.Array]) {
@@ -2768,7 +2756,6 @@ else {
         -ExpectedUrl $priorServiceUrl
 }
 $dbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
-$demoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
 
 # Fail closed if provisioning drifted before any release upload.
 $bucketDescription = Invoke-GcloudJson -Arguments @(
@@ -3062,7 +3049,7 @@ try {
         "--service-account=$serviceAccount",
         '--set-cloudsql-instances', $instanceConnection,
         '--set-env-vars', $serviceEnvironment,
-        '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion,RAG_DEMO_ACCESS_KEY=$demoSecret`:$demoSecretVersion",
+        '--set-secrets', "DB_PASSWORD=$dbSecret`:$dbSecretVersion",
         '--no-invoker-iam-check',
         '--port=8080',
         '--cpu=1',
@@ -3167,16 +3154,11 @@ try {
         -Revision $candidateRevision `
         -ImmutableImage $immutableImage `
         -InstanceConnection $instanceConnection `
-        -DbSecretVersion $dbSecretVersion `
-        -DemoSecretVersion $demoSecretVersion
+        -DbSecretVersion $dbSecretVersion
 
     $acceptanceStage = 'pre_smoke_secret_validation'
     $preSmokeDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
-    $preSmokeDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
-    if (
-        $preSmokeDbSecretVersion -cne $dbSecretVersion -or
-        $preSmokeDemoSecretVersion -cne $demoSecretVersion
-    ) {
+    if ($preSmokeDbSecretVersion -cne $dbSecretVersion) {
         throw 'deployment secret versions changed before candidate smoke'
     }
 
@@ -3199,15 +3181,11 @@ try {
         -Phase 'candidate'
     $candidateSmokePassed = $true
 
-    # The smoke may take up to 1,800 seconds. Resolve both numeric versions
+    # The smoke may take up to 1,800 seconds. Resolve the DB secret version
     # again after it and immediately before the conditional promotion.
     $acceptanceStage = 'pre_promotion_secret_validation'
     $freshDbSecretVersion = Get-EnabledSecretVersion -Name $dbSecret
-    $freshDemoSecretVersion = Get-EnabledSecretVersion -Name $demoSecret
-    if (
-        $freshDbSecretVersion -cne $dbSecretVersion -or
-        $freshDemoSecretVersion -cne $demoSecretVersion
-    ) {
+    if ($freshDbSecretVersion -cne $dbSecretVersion) {
         throw 'deployment secret versions changed after candidate smoke'
     }
 
@@ -3303,8 +3281,7 @@ try {
         -Revision $candidateRevision `
         -ImmutableImage $immutableImage `
         -InstanceConnection $instanceConnection `
-        -DbSecretVersion $dbSecretVersion `
-        -DemoSecretVersion $demoSecretVersion
+        -DbSecretVersion $dbSecretVersion
     $null = Get-CloudRunV2ServiceState `
         -ExpectedTrafficRevision $candidateRevision `
         -ExpectedLatestCreatedRevision $candidateRevision `

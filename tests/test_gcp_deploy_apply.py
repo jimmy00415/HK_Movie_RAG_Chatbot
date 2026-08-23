@@ -794,6 +794,7 @@ elif args[:2] == ["run", "python"] and "live-smoke.py" in args[2]:
     )
     print(json.dumps({
         "schema_version": "rag-demo-live-smoke/v1",
+        "access_mode": "public_tech_demo",
         "passed": not stable_failure,
         "base_url": base_url,
     }))
@@ -1473,7 +1474,6 @@ elif key[:3] == ("run", "revisions", "describe"):
     }
     secret_env = {
         "DB_PASSWORD": {"name": "hk-rag-db-password", "key": "5"},
-        "RAG_DEMO_ACCESS_KEY": {"name": "hk-rag-demo-key", "key": "3"},
     }
     if scenario == "revision-name-mismatch":
         revision_name = old_revision
@@ -1858,7 +1858,7 @@ def test_deploy_processes_have_bounded_redacted_deadlines() -> None:
     assert "failed without exposing command output" in source
 
 
-def test_access_code_is_only_inherited_by_the_local_authenticated_smoke(
+def test_public_deploy_never_inherits_or_binds_the_removed_access_code(
     deploy_fixture: dict[str, object],
 ) -> None:
     result, events = _run_apply(deploy_fixture, "fresh")
@@ -1875,12 +1875,15 @@ def test_access_code_is_only_inherited_by_the_local_authenticated_smoke(
         and "live-smoke.py" in event["args"][2]
     ]
     assert len(smoke_events) == 2
-    assert all(event["demo_access_key_present"] is True for event in smoke_events)
-    assert all(
-        event["demo_access_key_present"] is False
-        for event in uv_events
-        if event not in smoke_events
+    assert all(event["demo_access_key_present"] is False for event in uv_events)
+    assert all("--public-access" in event["args"] for event in smoke_events)
+    service_deploy = next(
+        event["args"]
+        for event in gcloud_events
+        if event["args"][:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
+    secret_bindings = service_deploy[service_deploy.index("--set-secrets") + 1]
+    assert secret_bindings == "DB_PASSWORD=hk-rag-db-password:5"
 
 
 def test_current_sdk_accepts_immutable_storage_preconditions() -> None:
@@ -2061,8 +2064,9 @@ def test_r2_candidate_acceptance_orders_tagged_smoke_cas_and_cleanup() -> None:
     assert "'--no-traffic'" in deploy_block
     assert "'--tag', $candidateTag" in deploy_block
     assert "'--revision-suffix', $candidateRevisionSuffix" in deploy_block
-    assert "'--access-code-env', 'RAG_DEMO_ACCESS_KEY'" in source
-    assert "access_code =" not in source
+    assert "'--public-access'" in source
+    assert "'--access-code-env', 'RAG_DEMO_ACCESS_KEY'" not in source
+    assert "RAG_DEMO_ACCESS_KEY=$demoSecret" not in source
 
 
 def test_r2_candidate_tag_respects_cloud_run_combined_name_limit() -> None:
@@ -2084,7 +2088,7 @@ def test_r2_deploy_persists_the_redacted_live_smoke_report() -> None:
     assert "'--output', $script:LiveSmokeReportPath" in source
     assert "function Test-CurrentLiveSmokeFailureReport" in source
     assert "$report.base_url -cne $script:LiveSmokeExpectedBaseUrl" in source
-    assert "$report.access_code -cne '[REDACTED]'" in source
+    assert "$report.access_mode -cne 'public_tech_demo'" in source
     assert "redacted_report=$($script:LiveSmokeReportRelativePath)" in source
     assert "Remove-Item -LiteralPath $liveSmokeReportPath" not in source
 
@@ -2458,11 +2462,8 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
     assert [call[3] for call in version_lists] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
 
     job_deploys = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
@@ -2477,7 +2478,7 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
-        "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3",
+        "DB_PASSWORD=hk-rag-db-password:5",
     ]
     assert not any("latest" in binding.lower() for binding in secret_bindings)
     service_env = service_deploy[service_deploy.index("--set-env-vars") + 1]
@@ -3166,7 +3167,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             f"INSTANCE_CONNECTION_NAME={connection}"
         ),
         "--set-secrets": (
-            "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"
+            "DB_PASSWORD=hk-rag-db-password:5"
         ),
     }
 
@@ -3186,7 +3187,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     assert "--project=motionexpaiweb" in service_call
 
 
-def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_payload_access(
+def test_deploy_resolves_one_enabled_numeric_db_secret_version_without_payload_access(
     deploy_fixture: dict[str, object],
 ) -> None:
     """Breaks if deployment binds latest, reads the code, or skips enabled-version ambiguity."""
@@ -3196,11 +3197,8 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
     assert [call[3] for call in version_lists] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
     assert all("--filter=state=ENABLED" in call for call in version_lists)
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
@@ -3212,7 +3210,7 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
     )
     bindings = service[service.index("--set-secrets") + 1]
     assert "DB_PASSWORD=hk-rag-db-password:5" in bindings.split(",")
-    assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3" in bindings.split(",")
+    assert "RAG_DEMO_ACCESS_KEY" not in bindings
     assert "latest" not in bindings.lower()
 
 
@@ -3225,12 +3223,6 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
         "db-secret-version-object",
         "db-secret-version-scalar",
         "db-secret-version-null",
-        "secret-version-ambiguous",
-        "secret-version-disabled",
-        "secret-version-malformed",
-        "secret-version-object",
-        "secret-version-scalar",
-        "secret-version-null",
     ],
 )
 def test_deploy_fails_closed_before_mutation_on_ambiguous_disabled_or_malformed_secret_version(
@@ -3244,13 +3236,7 @@ def test_deploy_fails_closed_before_mutation_on_ambiguous_disabled_or_malformed_
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "db-secret-version-changed-before-promotion",
-        "demo-secret-version-changed-before-promotion",
-    ],
-)
+@pytest.mark.parametrize("scenario", ["db-secret-version-changed-before-promotion"])
 def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
@@ -3263,11 +3249,8 @@ def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
         call[3] for call in calls if call[:3] == ["secrets", "versions", "list"]
     ] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
     assert not _traffic_calls(calls)
     live_smoke_index = next(

@@ -1129,6 +1129,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     accept_any_access_code: ClassVar[bool] = False
     wrong_code_sets_session_cookie: ClassVar[bool] = False
     accept_any_session_cookie: ClassVar[bool] = False
+    public_access: ClassVar[bool] = False
     accept_tampered_config_cookie: ClassVar[bool] = False
     accept_tampered_chat_cookie: ClassVar[bool] = False
     accept_tampered_poster_cookie: ClassVar[bool] = False
@@ -1201,7 +1202,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             config: dict[str, Any] = {
-                    "access_mode": "restricted_demo",
+                    "access_mode": "public_tech_demo" if self.public_access else "restricted_demo",
                     "rag_release_id": "v1.2-demo",
                     "status": "active",
                     "embedding_model": "gemini-embedding-2",
@@ -1282,6 +1283,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         payload = json.loads(body or b"{}")
         if self.path == "/api/session":
+            if self.public_access:
+                self._json(404, {"detail": "not found"})
+                return
             if (
                 not self.accept_any_access_code
                 and payload.get("access_code") != self.access_code
@@ -1876,6 +1880,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
+            if self.public_access:
+                self._json(404, {"detail": "not found"})
+                return
             self.send_response(204)
             attributes = (
                 "Max-Age=0; Path=/; HttpOnly"
@@ -1890,6 +1897,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         self._json(404, {"detail": "not found"})
 
     def _authenticated(self) -> bool:
+        if self.public_access:
+            return True
         raw_cookie = self.headers.get("Cookie", "")
         assignments = [
             part.partition("=")
@@ -4105,6 +4114,62 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
     assert exit_code == 1
     assert report["passed"] is False
     assert "contract failed" in report["error"]
+
+
+def test_live_smoke_public_mode_needs_no_access_code_and_sends_no_session_cookie(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if public deployment acceptance silently retains the removed code gate."""
+    module_spec = importlib.util.spec_from_file_location("public_access_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    monkeypatch.delenv("RAG_DEMO_ACCESS_KEY", raising=False)
+    _SmokeHandler.public_access = True
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
+                    "--public-access",
+                ],
+            )
+            exit_code = module.main()
+    finally:
+        _SmokeHandler.public_access = False
+
+    report = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert report["passed"] is True
+    assert report["access_mode"] == "public_tech_demo"
+    assert "access_code" not in report
+    assert report["checks"]["public_config"] is True
+    assert report["checks"]["public_chat"] is True
+    assert report["checks"]["public_poster"] is True
+    assert report["checks"]["legacy_session_removed"] is True
+    assert all(not cookie for cookie, _user_agent in _SmokeHandler.poster_request_headers)
 
 
 @pytest.mark.parametrize(
