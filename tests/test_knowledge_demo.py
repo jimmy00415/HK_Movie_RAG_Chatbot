@@ -198,15 +198,13 @@ def test_catalog_resolves_the_reviewed_archive_subdirectories_without_recursive_
     assert response.json()["total"] == 100
 
 
-@pytest.mark.skipif(
-    not os.environ.get("HK_MOVIE_REAL_POSTER_ROOT"),
-    reason="real poster archive is an explicit local-only validation input",
-)
 def test_real_release_contains_every_s_film_fifty_a_films_and_one_hundred_posters() -> None:
+    poster_root_value = os.environ.get("HK_MOVIE_REAL_POSTER_ROOT")
+    assert poster_root_value, "HK_MOVIE_REAL_POSTER_ROOT is required for the Knowledge Gallery gate"
     release_root = Path(
         os.environ.get("HK_MOVIE_REAL_RELEASE_ROOT", "data/release/v1.2")
     ).resolve()
-    poster_root = Path(os.environ["HK_MOVIE_REAL_POSTER_ROOT"]).resolve()
+    poster_root = Path(poster_root_value).resolve()
     app = create_knowledge_app(
         {
             "HK_MOVIE_KNOWLEDGE_DEMO": "1",

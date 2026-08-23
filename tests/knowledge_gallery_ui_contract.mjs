@@ -120,6 +120,11 @@ test("mobile category focus scrolls and focuses the selected semantic cluster", 
     ["scroll", { block: "start", behavior: "smooth" }],
     ["focus", { preventScroll: true }],
   ]);
+
+  calls.length = 0;
+  focusMobileCategory(cluster, { reducedMotion: true });
+  assert.deepEqual(calls[1], ["scroll", { block: "start", behavior: "auto" }]);
+  assert.match(css, /\.category-cluster\s*\{[^}]*scroll-margin-top:\s*80px/s);
 });
 
 test("overlay focus restoration is conditional and returns to the film opener", () => {

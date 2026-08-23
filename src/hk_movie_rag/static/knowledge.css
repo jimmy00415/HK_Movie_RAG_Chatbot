@@ -529,6 +529,7 @@ button:focus-visible,
     display: flex;
     flex-direction: column;
     margin: 72px 0 0;
+    scroll-margin-top: 80px;
   }
 
   .category-copy {

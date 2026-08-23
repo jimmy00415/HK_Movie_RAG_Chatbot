@@ -230,7 +230,9 @@ export async function bootstrapKnowledgeGallery({
       const target = categoryElements.get(category.category_id).cluster;
       if (isMobile(windowRef)) {
         closeCategoryMenu(elements, { restoreFocus: false });
-        focusMobileCategory(target);
+        focusMobileCategory(target, {
+          reducedMotion: Boolean(windowRef.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+        });
       } else {
         focusCategory(category, elements.viewport, layout.stage, transform);
         applyTransform(elements.stage, transform);
@@ -448,9 +450,9 @@ function toggleMenu(elements) {
   if (willOpen) elements.menu.querySelector("button")?.focus();
 }
 
-export function focusMobileCategory(cluster) {
+export function focusMobileCategory(cluster, { reducedMotion = false } = {}) {
   cluster.setAttribute("tabindex", "-1");
-  cluster.scrollIntoView({ block: "start", behavior: "smooth" });
+  cluster.scrollIntoView({ block: "start", behavior: reducedMotion ? "auto" : "smooth" });
   cluster.focus({ preventScroll: true });
 }
 
