@@ -86,6 +86,10 @@ button:focus-visible,
   cursor: pointer;
 }
 
+.header-button {
+  white-space: nowrap;
+}
+
 .header-button:hover,
 .viewport-controls button:hover,
 .film-dialog-header button:hover {
@@ -151,8 +155,8 @@ button:focus-visible,
   position: absolute;
   top: 0;
   left: 0;
-  width: 2600px;
-  height: 1500px;
+  width: 3360px;
+  height: 2200px;
   transform-origin: 0 0;
   will-change: transform;
 }
@@ -161,6 +165,14 @@ button:focus-visible,
 .category-cluster {
   position: absolute;
   inset: 0;
+}
+
+.edge-layer {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  display: block;
+  pointer-events: none;
 }
 
 .stage-word {
@@ -176,19 +188,24 @@ button:focus-visible,
 }
 
 .stage-word-first {
-  top: 80px;
+  top: 55px;
   left: 70px;
 }
 
 .stage-word-last {
-  right: 80px;
-  bottom: 54px;
+  right: 70px;
+  bottom: 55px;
 }
 
 .category-copy {
   position: absolute;
   z-index: 5;
-  width: 360px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 400px;
+  padding: 18px 20px;
+  background: rgba(244, 240, 231, 0.96);
   text-align: center;
   pointer-events: none;
 }
@@ -479,6 +496,7 @@ button:focus-visible,
   }
 
   .header-button {
+    flex: 0 0 auto;
     min-width: 74px;
     min-height: 44px;
     padding: 0 11px;
@@ -512,6 +530,10 @@ button:focus-visible,
     position: static;
   }
 
+  .edge-layer {
+    display: none;
+  }
+
   .stage-word {
     position: static;
     margin: 0 18px;
@@ -534,9 +556,12 @@ button:focus-visible,
 
   .category-copy {
     position: static !important;
+    display: block;
     order: 0;
     width: auto;
+    min-height: 0 !important;
     padding: 0 24px;
+    background: transparent;
     text-align: left;
   }
 

@@ -5,9 +5,11 @@ import test from "node:test";
 import {
   clampTransform,
   closeCategoryMenu,
+  createCategoryEdges,
   createConstellationLayout,
   focusMobileCategory,
   normalizeFilmForDisplay,
+  renderCategoryEdges,
   restoreDialogOpener,
   validateCatalog,
 } from "../src/hk_movie_rag/static/knowledge.js";
@@ -63,10 +65,33 @@ function catalogFixture() {
   };
 }
 
+function realDistributionFixture() {
+  const catalog = catalogFixture();
+  const counts = [11, 21, 13, 13, 13, 4, 13, 12];
+  let cursor = 0;
+  for (let categoryIndex = 0; categoryIndex < catalog.categories.length; categoryIndex += 1) {
+    const category = catalog.categories[categoryIndex];
+    category.film_count = counts[categoryIndex];
+    for (let count = 0; count < counts[categoryIndex]; count += 1) {
+      catalog.films[cursor].category_id = category.category_id;
+      cursor += 1;
+    }
+  }
+  return catalog;
+}
+
+function rectanglesOverlap(left, right, gap = 0) {
+  return left.x < right.x + right.width + gap
+    && left.x + left.width + gap > right.x
+    && left.y < right.y + right.height + gap
+    && left.y + left.height + gap > right.y;
+}
+
 test("standalone markup exposes the complete gallery journey without chat or article controls", () => {
   for (const marker of [
     'id="knowledge-viewport"',
     'id="knowledge-stage"',
+    'id="edge-layer"',
     'id="category-menu"',
     'id="zoom-in"',
     'id="zoom-out"',
@@ -127,6 +152,11 @@ test("mobile category focus scrolls and focuses the selected semantic cluster", 
   assert.match(css, /\.category-cluster\s*\{[^}]*scroll-margin-top:\s*80px/s);
 });
 
+test("mobile category index stays legible on one line", () => {
+  assert.match(css, /\.header-button\s*\{[^}]*white-space:\s*nowrap/s);
+  assert.match(css, /@media\s*\(max-width:\s*720px\)[\s\S]*?\.header-button\s*\{[^}]*flex:\s*0\s+0\s+auto/s);
+});
+
 test("overlay focus restoration is conditional and returns to the film opener", () => {
   let menuFocuses = 0;
   const elements = {
@@ -157,8 +187,8 @@ test("constellation layout is deterministic, complete, and remains inside the au
   const second = createConstellationLayout(structuredClone(catalog));
 
   assert.deepEqual(first, second);
-  assert.equal(first.stage.width, 2600);
-  assert.equal(first.stage.height, 1500);
+  assert.equal(first.stage.width, 3360);
+  assert.equal(first.stage.height, 2200);
   assert.equal(first.categories.length, 8);
   assert.equal(first.films.length, 100);
   for (const film of first.films) {
@@ -168,6 +198,123 @@ test("constellation layout is deterministic, complete, and remains inside the au
     assert.equal(film.height > film.width, true);
   }
 });
+
+test("real category distribution has no poster or theme-copy collisions", () => {
+  const layout = createConstellationLayout(realDistributionFixture());
+
+  for (let leftIndex = 0; leftIndex < layout.films.length; leftIndex += 1) {
+    const left = layout.films[leftIndex];
+    for (let rightIndex = leftIndex + 1; rightIndex < layout.films.length; rightIndex += 1) {
+      const right = layout.films[rightIndex];
+      assert.equal(
+        rectanglesOverlap(left, right, 8),
+        false,
+        `poster collision: ${left.movie_id} with ${right.movie_id}`,
+      );
+    }
+    const category = layout.categories.find((candidate) => candidate.category_id === left.category_id);
+    assert.equal(
+      rectanglesOverlap(left, {
+        x: category.x,
+        y: category.y,
+        width: category.copyWidth ?? 360,
+        height: category.copyHeight ?? 200,
+      }, 12),
+      false,
+      `theme-copy collision: ${left.movie_id} with ${left.category_id}`,
+    );
+  }
+});
+
+test("hero words occupy explicit safe zones outside every movie node", () => {
+  const layout = createConstellationLayout(realDistributionFixture());
+
+  assert.deepEqual(layout.landmarks.map((landmark) => landmark.id), [
+    "stage-word-first",
+    "stage-word-last",
+  ]);
+  for (const film of layout.films) {
+    for (const landmark of layout.landmarks) {
+      assert.equal(
+        rectanglesOverlap(film, landmark, 16),
+        false,
+        `hero-word collision: ${film.movie_id} with ${landmark.id}`,
+      );
+    }
+  }
+});
+
+test("every movie node has one finite edge clipped between its theme and poster", () => {
+  const layout = createConstellationLayout(realDistributionFixture());
+  const edges = createCategoryEdges(layout);
+
+  assert.equal(edges.length, 100);
+  assert.equal(new Set(edges.map((edge) => edge.movie_id)).size, 100);
+  for (const edge of edges) {
+    const film = layout.films.find((candidate) => candidate.movie_id === edge.movie_id);
+    const category = layout.categories.find((candidate) => candidate.category_id === edge.category_id);
+    assert.equal(film.category_id, category.category_id);
+    assert.equal(
+      [edge.startX, edge.startY, edge.endX, edge.endY].every(Number.isFinite),
+      true,
+    );
+    assert.equal(
+      pointTouchesRectangle(edge.startX, edge.startY, {
+        x: category.x,
+        y: category.y,
+        width: category.copyWidth,
+        height: category.copyHeight,
+      }),
+      true,
+      `theme edge is not clipped: ${edge.movie_id}`,
+    );
+    assert.equal(
+      pointTouchesRectangle(edge.endX, edge.endY, film),
+      true,
+      `poster edge is not clipped: ${edge.movie_id}`,
+    );
+  }
+});
+
+test("edge highlighting redraws without reallocating the full canvas", () => {
+  const layout = createConstellationLayout(realDistributionFixture());
+  let widthWrites = 0;
+  let heightWrites = 0;
+  const context = {
+    beginPath() {},
+    clearRect() {},
+    lineTo() {},
+    moveTo() {},
+    stroke() {},
+  };
+  const canvas = {
+    _width: 0,
+    _height: 0,
+    style: {},
+    get width() { return this._width; },
+    set width(value) { this._width = value; widthWrites += 1; },
+    get height() { return this._height; },
+    set height(value) { this._height = value; heightWrites += 1; },
+    getContext() { return context; },
+  };
+
+  renderCategoryEdges(canvas, layout);
+  renderCategoryEdges(canvas, layout, layout.films[0].movie_id);
+
+  assert.equal(widthWrites, 1);
+  assert.equal(heightWrites, 1);
+});
+
+function pointTouchesRectangle(x, y, rectangle) {
+  const epsilon = 0.01;
+  const withinX = x >= rectangle.x - epsilon && x <= rectangle.x + rectangle.width + epsilon;
+  const withinY = y >= rectangle.y - epsilon && y <= rectangle.y + rectangle.height + epsilon;
+  const onHorizontal = Math.abs(y - rectangle.y) <= epsilon
+    || Math.abs(y - (rectangle.y + rectangle.height)) <= epsilon;
+  const onVertical = Math.abs(x - rectangle.x) <= epsilon
+    || Math.abs(x - (rectangle.x + rectangle.width)) <= epsilon;
+  return withinX && withinY && (onHorizontal || onVertical);
+}
 
 test("transform clamping preserves usable zoom bounds and prevents losing the stage", () => {
   assert.deepEqual(

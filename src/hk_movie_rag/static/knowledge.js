@@ -1,21 +1,21 @@
-const STAGE = Object.freeze({ width: 2600, height: 1500 });
+const STAGE = Object.freeze({ width: 3360, height: 2200 });
 const MIN_SCALE = 0.28;
 const MAX_SCALE = 1.6;
 const CATEGORY_ANCHORS = Object.freeze([
-  { x: 360, y: 405 },
-  { x: 985, y: 360 },
-  { x: 1625, y: 410 },
-  { x: 2255, y: 360 },
-  { x: 405, y: 1060 },
-  { x: 1035, y: 1025 },
-  { x: 1665, y: 1080 },
-  { x: 2270, y: 1020 },
+  { x: 460, y: 650 },
+  { x: 1280, y: 650 },
+  { x: 2100, y: 650 },
+  { x: 2920, y: 650 },
+  { x: 460, y: 1510 },
+  { x: 1280, y: 1510 },
+  { x: 2100, y: 1510 },
+  { x: 2920, y: 1510 },
 ]);
-const POSTER_OFFSETS = Object.freeze([
-  [-285, -250], [-178, -300], [-58, -316], [74, -308], [194, -284],
-  [284, -198], [300, -44], [286, 126], [218, 248], [98, 300],
-  [-34, 314], [-170, 288], [-276, 208], [-306, 52],
-  [302, 210], [-286, -116], [176, 324], [-160, 332],
+const CATEGORY_COPY = Object.freeze({ width: 400, height: 224 });
+const CATEGORY_ORBIT = Object.freeze({ radiusX: 375, radiusY: 375 });
+const STAGE_LANDMARKS = Object.freeze([
+  Object.freeze({ id: "stage-word-first", x: 70, y: 55, width: 920, height: 140 }),
+  Object.freeze({ id: "stage-word-last", x: 2220, y: 2010, width: 1070, height: 135 }),
 ]);
 const DISPLAY_FIELDS = Object.freeze([
   "movie_id",
@@ -85,33 +85,32 @@ export function createConstellationLayout(catalog) {
     const anchor = CATEGORY_ANCHORS[index % CATEGORY_ANCHORS.length];
     return {
       ...category,
-      x: anchor.x - 180,
-      y: anchor.y - 66,
+      x: anchor.x - CATEGORY_COPY.width / 2,
+      y: anchor.y - CATEGORY_COPY.height / 2,
       anchorX: anchor.x,
       anchorY: anchor.y,
+      copyWidth: CATEGORY_COPY.width,
+      copyHeight: CATEGORY_COPY.height,
     };
   });
+  const categoryTotals = new Map(
+    catalog.categories.map((category) => [
+      category.category_id,
+      catalog.films.filter((film) => film.category_id === category.category_id).length,
+    ]),
+  );
   const categorySlots = new Map(catalog.categories.map((category) => [category.category_id, 0]));
   const films = catalog.films.map((film) => {
     const index = categoryIndex.get(film.category_id);
     const anchor = CATEGORY_ANCHORS[index % CATEGORY_ANCHORS.length];
     const slot = categorySlots.get(film.category_id);
     categorySlots.set(film.category_id, slot + 1);
-    const ring = Math.floor(slot / POSTER_OFFSETS.length);
-    const offset = POSTER_OFFSETS[slot % POSTER_OFFSETS.length];
-    const hash = stableHash(film.movie_id);
-    const width = 52 + (hash % 33);
-    const height = Math.round(width * 1.46);
-    const x = clamp(
-      Math.round(anchor.x + offset[0] * (1 + ring * 0.34) + ((hash >> 4) % 15) - 7),
-      0,
-      STAGE.width - width,
-    );
-    const y = clamp(
-      Math.round(anchor.y + offset[1] * (1 + ring * 0.28) + ((hash >> 8) % 15) - 7),
-      0,
-      STAGE.height - height,
-    );
+    const total = categoryTotals.get(film.category_id);
+    const orbit = orbitPosition(slot, total);
+    const width = film.tier === "S" ? 60 : 52;
+    const height = film.tier === "S" ? 88 : 76;
+    const x = Math.round(anchor.x + orbit.x - width / 2);
+    const y = Math.round(anchor.y + orbit.y - height / 2);
     return {
       movie_id: film.movie_id,
       category_id: film.category_id,
@@ -119,10 +118,89 @@ export function createConstellationLayout(catalog) {
       y,
       width,
       height,
-      rotation: ((hash % 9) - 4) * 0.45,
+      rotation: 0,
     };
   });
-  return { stage: { ...STAGE }, categories, films };
+  return {
+    stage: { ...STAGE },
+    landmarks: STAGE_LANDMARKS.map((landmark) => ({ ...landmark })),
+    categories,
+    films,
+  };
+}
+
+export function createCategoryEdges(layout) {
+  const categories = new Map(
+    layout.categories.map((category) => [category.category_id, category]),
+  );
+  return layout.films.map((film) => {
+    const category = categories.get(film.category_id);
+    const categoryRectangle = {
+      x: category.x,
+      y: category.y,
+      width: category.copyWidth,
+      height: category.copyHeight,
+    };
+    const filmCenterX = film.x + film.width / 2;
+    const filmCenterY = film.y + film.height / 2;
+    const categoryCenterX = category.x + category.copyWidth / 2;
+    const categoryCenterY = category.y + category.copyHeight / 2;
+    const start = rectangleBoundaryPoint(categoryRectangle, filmCenterX, filmCenterY);
+    const end = rectangleBoundaryPoint(film, categoryCenterX, categoryCenterY);
+    return {
+      movie_id: film.movie_id,
+      category_id: film.category_id,
+      startX: round(start.x),
+      startY: round(start.y),
+      endX: round(end.x),
+      endY: round(end.y),
+    };
+  });
+}
+
+function orbitPosition(slot, total) {
+  const angle = -Math.PI / 2 + (slot * Math.PI * 2) / total;
+  return {
+    x: Math.cos(angle) * CATEGORY_ORBIT.radiusX,
+    y: Math.sin(angle) * CATEGORY_ORBIT.radiusY,
+  };
+}
+
+function rectangleBoundaryPoint(rectangle, towardX, towardY) {
+  const centerX = rectangle.x + rectangle.width / 2;
+  const centerY = rectangle.y + rectangle.height / 2;
+  const deltaX = towardX - centerX;
+  const deltaY = towardY - centerY;
+  const scale = 1 / Math.max(
+    Math.abs(deltaX) / (rectangle.width / 2),
+    Math.abs(deltaY) / (rectangle.height / 2),
+  );
+  return {
+    x: centerX + deltaX * scale,
+    y: centerY + deltaY * scale,
+  };
+}
+
+export function renderCategoryEdges(canvas, layout, activeMovieId = null) {
+  const context = canvas.getContext("2d");
+  if (canvas.width !== layout.stage.width) canvas.width = layout.stage.width;
+  if (canvas.height !== layout.stage.height) canvas.height = layout.stage.height;
+  canvas.style.width = `${layout.stage.width}px`;
+  canvas.style.height = `${layout.stage.height}px`;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  for (const edge of createCategoryEdges(layout)) {
+    const isActive = edge.movie_id === activeMovieId;
+    context.beginPath();
+    context.moveTo(edge.startX, edge.startY);
+    context.lineTo(edge.endX, edge.endY);
+    context.lineWidth = isActive ? 2.2 : 1.15;
+    context.strokeStyle = isActive
+      ? "rgba(140, 47, 31, 0.76)"
+      : activeMovieId
+        ? "rgba(80, 75, 67, 0.11)"
+        : "rgba(80, 75, 67, 0.28)";
+    context.stroke();
+  }
 }
 
 export function clampTransform(transform, viewport, stage = STAGE) {
@@ -160,6 +238,7 @@ export async function bootstrapKnowledgeGallery({
   const elements = {
     viewport: documentRef.querySelector("#knowledge-viewport"),
     stage: documentRef.querySelector("#knowledge-stage"),
+    edgeCanvas: documentRef.querySelector("#edge-layer"),
     layer: documentRef.querySelector("#gallery-layer"),
     status: documentRef.querySelector("#gallery-status"),
     count: documentRef.querySelector("#catalog-count"),
@@ -195,6 +274,7 @@ export async function bootstrapKnowledgeGallery({
   elements.count.textContent = `${catalog.total} FILMS · 50 S + 50 A`;
   elements.stage.style.width = `${layout.stage.width}px`;
   elements.stage.style.height = `${layout.stage.height}px`;
+  renderCategoryEdges(elements.edgeCanvas, layout);
   elements.layer.replaceChildren();
   elements.menu.replaceChildren();
 
@@ -206,6 +286,8 @@ export async function bootstrapKnowledgeGallery({
     copy.className = "category-copy";
     copy.style.left = `${category.x}px`;
     copy.style.top = `${category.y}px`;
+    copy.style.width = `${category.copyWidth}px`;
+    copy.style.minHeight = `${category.copyHeight}px`;
     const heading = documentRef.createElement("h2");
     heading.textContent = category.title;
     const description = documentRef.createElement("p");
@@ -269,6 +351,18 @@ export async function bootstrapKnowledgeGallery({
     button.addEventListener("click", () => {
       dialogOpener = button;
       openFilm(film, elements, documentRef);
+    });
+    button.addEventListener("pointerenter", () => {
+      renderCategoryEdges(elements.edgeCanvas, layout, film.movie_id);
+    });
+    button.addEventListener("pointerleave", () => {
+      renderCategoryEdges(elements.edgeCanvas, layout);
+    });
+    button.addEventListener("focus", () => {
+      renderCategoryEdges(elements.edgeCanvas, layout, film.movie_id);
+    });
+    button.addEventListener("blur", () => {
+      renderCategoryEdges(elements.edgeCanvas, layout);
     });
     categoryElements.get(film.category_id).row.append(button);
   }
@@ -335,15 +429,6 @@ export async function bootstrapKnowledgeGallery({
   elements.stage.setAttribute("aria-busy", "false");
   elements.status.textContent = "";
   return { ready: true, catalog, filmsById, resetView };
-}
-
-function stableHash(value) {
-  let hash = 2166136261;
-  for (const character of value) {
-    hash ^= character.codePointAt(0);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
 }
 
 function axisBounds(viewportSizeValue, contentSize, allowance) {
