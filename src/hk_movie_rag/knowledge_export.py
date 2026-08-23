@@ -54,6 +54,7 @@ def _reject_json_constant(_value: str) -> None:
 def _valid_film_ids(film_ids: object) -> bool:
     return (
         isinstance(film_ids, list)
+        and len(film_ids) == 100
         and all(isinstance(film_id, str) and film_id for film_id in film_ids)
         and len(film_ids) == len(set(film_ids))
     )
