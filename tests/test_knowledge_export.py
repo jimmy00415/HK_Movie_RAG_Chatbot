@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 from hashlib import sha256
@@ -419,6 +420,38 @@ def test_refuses_an_existing_output_before_staging_and_leaves_it_byte_identical(
     assert set(tmp_path.iterdir()) == siblings_before
 
 
+def test_refuses_a_broken_output_symlink_before_resolving_it(tmp_path: Path) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    missing_target = tmp_path / "missing-target"
+    try:
+        output_root.symlink_to(missing_target, target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        unavailable = isinstance(exc, NotImplementedError) or (
+            isinstance(exc, OSError)
+            and (
+                exc.errno in {errno.EACCES, errno.EPERM, errno.ENOSYS}
+                or (os.name == "nt" and exc.winerror in {5, 1314})
+            )
+        )
+        if not unavailable:
+            raise
+        pytest.skip(f"directory symlink creation is unavailable: {exc}")
+
+    assert output_root.is_symlink()
+    with pytest.raises(RuntimeError, match="already exists"):
+        export_knowledge_snapshot(
+            release_root=release_root,
+            poster_root=poster_root,
+            authority_path=authority_path,
+            output_root=output_root,
+            source_commit="abc123",
+        )
+
+    assert output_root.is_symlink()
+    assert not missing_target.exists()
+
+
 def test_rejects_missing_approved_poster_without_publishing_output(tmp_path: Path) -> None:
     release_root, poster_root, authority_path, catalog = _write_export_fixture(tmp_path)
     output_root = tmp_path / "knowledge"
@@ -632,6 +665,50 @@ def test_snapshot_validation_rejects_absolute_external_or_traversing_poster_urls
         output_root,
         lambda catalog: catalog["films"][0].update(poster_url=unsafe_url),
     )
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
+
+
+def test_snapshot_validation_rejects_combined_movie_id_and_poster_path_traversal(
+    tmp_path: Path,
+) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    def mutate(catalog: dict[str, Any]) -> None:
+        catalog["films"][0].update(
+            movie_id="../escape",
+            poster_url="posters/../escape.000000000000.jpg",
+        )
+
+    _rewrite_catalog(output_root, mutate)
+    with pytest.raises(RuntimeError, match="manifest"):
+        validate_knowledge_snapshot(output_root)
+
+
+def test_snapshot_validation_rejects_manifest_unlisted_poster_url(tmp_path: Path) -> None:
+    release_root, poster_root, authority_path, _catalog = _write_export_fixture(tmp_path)
+    output_root = tmp_path / "knowledge"
+    export_knowledge_snapshot(
+        release_root=release_root,
+        poster_root=poster_root,
+        authority_path=authority_path,
+        output_root=output_root,
+        source_commit="abc123",
+    )
+
+    def mutate(catalog: dict[str, Any]) -> None:
+        film = catalog["films"][0]
+        film["poster_url"] = f"posters/{film['movie_id']}.000000000000.jpg"
+
+    _rewrite_catalog(output_root, mutate)
     with pytest.raises(RuntimeError, match="manifest"):
         validate_knowledge_snapshot(output_root)
 

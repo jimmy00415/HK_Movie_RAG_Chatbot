@@ -19,7 +19,7 @@ from typing import Any
 
 from PIL import Image
 
-from .knowledge_demo import _KnowledgeSettings, _load_catalog
+from .knowledge_demo import _MOVIE_ID, _KnowledgeSettings, _load_catalog
 
 _INVALID_AUTHORITY = "knowledge gallery publication authority is invalid"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -160,6 +160,8 @@ def export_knowledge_snapshot(
 
     if not source_commit or not source_commit.strip():
         raise RuntimeError("knowledge gallery source commit is required")
+    if output_root.is_symlink() or output_root.exists():
+        raise RuntimeError("knowledge gallery snapshot output already exists")
     output_root = output_root.resolve()
     if output_root.exists() or output_root.is_symlink():
         raise RuntimeError("knowledge gallery snapshot output already exists")
@@ -278,7 +280,7 @@ def validate_knowledge_snapshot(snapshot_root: Path) -> dict[str, object]:
             if re.fullmatch(r"catalog\.[0-9a-f]{12}\.json", entry["path"])
         )
         catalog = json.loads((root / catalog_entry["path"]).read_text(encoding="utf-8"))
-        _validate_catalog_contract(catalog)
+        _validate_catalog_contract(catalog, listed_paths=listed_paths, root=root)
         html_references = _validate_html_urls(
             (root / "index.html").read_text(encoding="utf-8"),
             allowed_paths=listed_paths,
@@ -369,7 +371,7 @@ def _manifest_entry(path: Path, root: Path) -> dict[str, object]:
     }
 
 
-def _validate_catalog_contract(catalog: object) -> None:
+def _validate_catalog_contract(catalog: object, *, listed_paths: set[str], root: Path) -> None:
     failure = RuntimeError("knowledge gallery snapshot manifest validation failed")
     if not isinstance(catalog, dict) or catalog.get("total") != 100:
         raise failure
@@ -385,7 +387,10 @@ def _validate_catalog_contract(catalog: object) -> None:
         raise failure
 
     movie_ids = [film.get("movie_id") for film in films]
-    if any(not isinstance(movie_id, str) or not movie_id for movie_id in movie_ids):
+    if any(
+        not isinstance(movie_id, str) or _MOVIE_ID.fullmatch(movie_id) is None
+        for movie_id in movie_ids
+    ):
         raise failure
     if len(set(movie_ids)) != 100:
         raise failure
@@ -410,10 +415,16 @@ def _validate_catalog_contract(catalog: object) -> None:
             or declared_count != actual_counts[category_id]
         ):
             raise failure
+    manifest_poster_paths = {
+        relative for relative in listed_paths if relative.startswith("posters/")
+    }
+    catalog_poster_paths: set[str] = set()
     for film, movie_id in zip(films, movie_ids, strict=True):
         poster_url = film.get("poster_url")
         if (
             not isinstance(poster_url, str)
+            or not _is_safe_relative_url(poster_url)
+            or poster_url not in manifest_poster_paths
             or re.fullmatch(
                 rf"posters/{re.escape(movie_id)}\.[0-9a-f]{{12}}\.(?:jpg|jpeg|png|webp)",
                 poster_url,
@@ -421,6 +432,12 @@ def _validate_catalog_contract(catalog: object) -> None:
             is None
         ):
             raise failure
+        poster_path = (root / Path(poster_url)).resolve(strict=True)
+        if not poster_path.is_relative_to(root) or not poster_path.is_file():
+            raise failure
+        catalog_poster_paths.add(poster_url)
+    if catalog_poster_paths != manifest_poster_paths:
+        raise failure
 
 
 def _mime_for(relative: str, content: bytes) -> str:
