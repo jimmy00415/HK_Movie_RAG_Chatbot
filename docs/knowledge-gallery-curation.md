@@ -49,4 +49,6 @@ Observed result:
 
 ## Rights and deployment boundary
 
-The poster files are real local source assets, but this demo does not claim public publication rights. The Knowledge Gallery factory requires an explicit local-demo flag plus explicit release and poster roots, rejects Cloud Run (`K_SERVICE`) execution, and serves posters with no-store and nosniff headers. This snapshot is a complete local stakeholder demo, not a publicly authorized or production-ready deployment.
+The project owner confirmed on 2026-08-23 that the exact curated 100-film Gallery and its reviewed posters may be published anonymously at `https://motionexpai.com/knowledge/`. That approval is recorded without secrets or legal-document contents in `src/hk_movie_rag/authorities/knowledge_gallery_publication_authority_v1.json`. The strict loader accepts only an active `public_anonymous` authority for that exact surface, selected film-ID list, and SHA-256 poster mapping; any missing, stale, mismatched, or malformed authority fails closed.
+
+This public publication authority neither rewrites the source release nor changes its source rights status. The existing local Gallery runtime boundary remains: its factory requires an explicit local-demo flag plus explicit release and poster roots, rejects Cloud Run (`K_SERVICE`) execution, and serves posters with no-store and nosniff headers. Public routing and deployment remain separate work from this persisted authority.
