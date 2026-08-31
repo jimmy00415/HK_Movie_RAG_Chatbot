@@ -377,13 +377,30 @@ def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestCl
     assert health.json() == {"status": "ok"}
     assert reserved_legacy_health.status_code == 404
     assert page.status_code == 200
-    assert "restricted technical demo" in page.text
-    assert "poster rights not cleared for public publication" in page.text
+    assert "MotionExpert beta" in page.text
+    assert "可追溯引用" in page.text
     assert 'for="access-code"' in page.text
     combined = health.text + page.text
     assert _ACCESS_CODE not in combined
     assert "private-demo-bucket" not in combined
     assert "motionexpaiweb" not in combined
+
+
+def test_ui_uses_the_motionexpert_light_palette_without_changing_static_routes(
+    client: TestClient,
+) -> None:
+    page = client.get("/")
+    stylesheet = client.get("/static/styles.css")
+
+    assert page.status_code == 200
+    assert stylesheet.status_code == 200
+    assert '<meta name="color-scheme" content="light">' in page.text
+    assert "--primary-red: #e63946;" in stylesheet.text
+    assert "--primary-red-dark: #c42834;" in stylesheet.text
+    assert "--main-bg: #f5f5f5;" in stylesheet.text
+    assert "--card-bg: #fff;" in stylesheet.text
+    assert "color-scheme: light;" in stylesheet.text
+    assert "#0d1111" not in stylesheet.text
 
 
 def test_ui_scope_is_a_placeholder_until_authenticated_config_populates_counts(
