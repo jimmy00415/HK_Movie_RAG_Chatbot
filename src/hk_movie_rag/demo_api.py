@@ -9,25 +9,24 @@ import re
 import tempfile
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from importlib.resources import files
 from io import BytesIO
 from typing import IO, Literal, Protocol, cast
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Request, Response, status
+from fastapi import FastAPI, HTTPException, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.cloud import storage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .cloud_run_identity import is_cloud_run_revision_name
-from .demo_auth import SessionAuth
 from .poster_authority import (
     POSTER_SERVING_AUTHORITY_SHA256,
     load_poster_serving_authority,
 )
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
-from .rag_bundle import RagReleaseContract
+from .rag_bundle import RagReleaseContract, RagReleaseCounts
 from .rag_db import (
     DatabaseSettings,
     FacetStats,
@@ -49,7 +48,6 @@ from .relevance import GENERAL_RELEVANCE_POLICY_SHA256, load_general_relevance_p
 from .retrieval import ConversationExchange
 from .vertex_clients import VertexEmbeddingClient, VertexGenerationClient
 
-_COOKIE_NAME = "rag_demo_session"
 _POSTER_CHUNK_BYTES = 64 * 1024
 _APPROVED_POSTER_STATES = frozenset({"machine_passed", "manual_approved"})
 _MOVIE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -78,7 +76,7 @@ def _log_stage_failure(stage: _FailureStage, exc: Exception) -> None:
 
 @dataclass(frozen=True)
 class DemoSettings:
-    """Non-secret app settings plus a repr-protected access code."""
+    """Non-secret public-demo settings bound to one immutable RAG release."""
 
     project_id: str
     vertex_location: str
@@ -92,8 +90,6 @@ class DemoSettings:
     poster_authority_sha256: str
     serving_revision: str
     image_digest: str
-    access_key: str = field(repr=False)
-    session_ttl_seconds: int = 3600
 
     def __post_init__(self) -> None:
         text_values = {
@@ -108,7 +104,6 @@ class DemoSettings:
             "RAG_POSTER_AUTHORITY_SHA256": self.poster_authority_sha256,
             "K_REVISION": self.serving_revision,
             "RAG_IMAGE_DIGEST": self.image_digest,
-            "RAG_DEMO_ACCESS_KEY": self.access_key,
         }
         missing = [name for name, value in text_values.items() if not isinstance(value, str) or not value]
         if missing:
@@ -129,8 +124,6 @@ class DemoSettings:
             raise DemoConfigurationError("relevance policy digest is invalid")
         if _SHA256.fullmatch(self.poster_authority_sha256) is None:
             raise DemoConfigurationError("poster authority digest is invalid")
-        if self.session_ttl_seconds < 1:
-            raise DemoConfigurationError("session TTL must be positive")
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,221}[a-z0-9]", self.poster_bucket):
             raise DemoConfigurationError("release bucket name is invalid")
 
@@ -150,7 +143,6 @@ class DemoSettings:
             "RAG_POSTER_AUTHORITY_SHA256",
             "K_REVISION",
             "RAG_IMAGE_DIGEST",
-            "RAG_DEMO_ACCESS_KEY",
         )
         missing = [name for name in required if not values.get(name)]
         if missing:
@@ -165,7 +157,6 @@ class DemoSettings:
             raise DemoConfigurationError(f"missing required demo settings: {', '.join(missing)}")
         try:
             dimension = int(values["RAG_EMBEDDING_DIMENSION"])
-            ttl = int(values.get("RAG_SESSION_TTL_SECONDS", "3600"))
         except ValueError as exc:
             raise DemoConfigurationError("numeric demo setting is invalid") from exc
         return cls(
@@ -181,8 +172,6 @@ class DemoSettings:
             poster_authority_sha256=values["RAG_POSTER_AUTHORITY_SHA256"],
             serving_revision=values["K_REVISION"],
             image_digest=values["RAG_IMAGE_DIGEST"],
-            access_key=values["RAG_DEMO_ACCESS_KEY"],
-            session_ttl_seconds=ttl,
         )
 
 
@@ -204,6 +193,8 @@ class DemoQueryService(Protocol):
 
 
 class DemoRepository(Protocol):
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract: ...
+
     def assert_query_ready(self, release_id: str) -> None: ...
 
     def release_state(self, release_id: str) -> ReleaseState: ...
@@ -301,7 +292,6 @@ class GcsPosterStorage:
 @dataclass
 class _DemoServices:
     settings: DemoSettings
-    auth: SessionAuth
     query_service: DemoQueryService
     repository: DemoRepository
     poster_storage: PosterStorage
@@ -311,12 +301,6 @@ class _DemoServices:
         close = getattr(self.closeable, "close", None)
         if callable(close):
             close()
-
-
-class _SessionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    access_code: str = Field(min_length=1, max_length=4096)
 
 
 class _HistoryExchangeRequest(BaseModel):
@@ -385,7 +369,7 @@ def create_app(
     poster_storage: PosterStorage | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> FastAPI:
-    """Build the ASGI app; tests inject external boundaries but never bypass auth."""
+    """Build the public ASGI app while preserving release and poster authority gates."""
     injected = (settings, query_service, repository, poster_storage)
     if any(item is not None for item in injected) and not all(item is not None for item in injected):
         raise DemoConfigurationError("all injected demo dependencies are required")
@@ -399,10 +383,6 @@ def create_app(
             assert poster_storage is not None
             services = _DemoServices(
                 settings=settings,
-                auth=SessionAuth(
-                    settings.access_key,
-                    ttl_seconds=settings.session_ttl_seconds,
-                ),
                 query_service=query_service,
                 repository=repository,
                 poster_storage=poster_storage,
@@ -420,7 +400,7 @@ def create_app(
             services.close()
 
     application = FastAPI(
-        title="HK Movie RAG restricted demo",
+        title="HK Movie RAG public technical demo",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -449,54 +429,23 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @application.post("/api/session", status_code=status.HTTP_204_NO_CONTENT)
-    def create_session(request: Request, payload: _SessionRequest) -> Response:
-        services = _services(request)
-        if not services.auth.matches_access_code(payload.access_code):
-            raise HTTPException(status_code=401, detail="invalid demo code")
-        response = Response(status_code=status.HTTP_204_NO_CONTENT)
-        response.set_cookie(
-            key=_COOKIE_NAME,
-            value=services.auth.issue_token(),
-            max_age=services.settings.session_ttl_seconds,
-            secure=True,
-            httponly=True,
-            samesite="strict",
-            path="/",
-        )
-        return response
-
-    @application.delete("/api/session", status_code=status.HTTP_204_NO_CONTENT)
-    def delete_session() -> Response:
-        response = Response(status_code=status.HTTP_204_NO_CONTENT)
-        response.delete_cookie(
-            key=_COOKIE_NAME,
-            secure=True,
-            httponly=True,
-            samesite="strict",
-            path="/",
-        )
-        return response
-
-    def require_session(
-        request: Request,
-        token: str | None = Cookie(default=None, alias=_COOKIE_NAME),
-    ) -> _DemoServices:
-        services = _services(request)
-        if not services.auth.is_valid_token(token):
-            raise HTTPException(status_code=401, detail="authentication required")
-        return services
-
-    session_dependency = Depends(require_session)
     movie_id_path = Path(min_length=1, max_length=128, pattern=_MOVIE_ID.pattern)
 
     @application.get("/api/config")
-    def config(services: _DemoServices = session_dependency) -> dict[str, object]:
+    def config(request: Request) -> dict[str, object]:
+        services = _services(request)
         try:
-            services.repository.assert_query_ready(services.settings.release_id)
+            contract = services.repository.query_ready_contract(services.settings.release_id)
             release = services.repository.release_state(services.settings.release_id)
             counts = services.repository.release_stats(services.settings.release_id)
             facets = services.repository.facet_stats(services.settings.release_id)
+            expected_facets = FacetStats(
+                contract.counts.facet_count,
+                contract.counts.tier_s_count,
+                contract.counts.tier_a_count,
+                contract.counts.tier_b_count,
+                contract.counts.pilot_count,
+            )
             if (
                 release.status != "active"
                 or release.embedding_model != services.settings.embedding_model
@@ -505,14 +454,14 @@ def create_app(
                 != services.settings.release_manifest_sha256
                 or release.embeddings != counts.embeddings
                 or not isinstance(facets, FacetStats)
-                or facets != _REQUIRED_FACET_COUNTS
+                or facets != expected_facets
             ):
                 raise DemoConfigurationError("active release contract is unavailable")
         except Exception as exc:
             _log_stage_failure("config_db", exc)
             raise HTTPException(status_code=503, detail="configuration temporarily unavailable") from exc
         return {
-            "access_mode": "restricted_demo",
+            "access_mode": "public_tech_demo",
             "rag_release_id": services.settings.release_id,
             "manifest_sha256": release.manifest_sha256,
             "status": release.status,
@@ -543,8 +492,9 @@ def create_app(
     @application.post("/api/chat")
     def chat(
         payload: _ChatRequest,
-        services: _DemoServices = session_dependency,
+        request: Request,
     ) -> dict[str, object]:
+        services = _services(request)
         try:
             answer = services.query_service.answer(payload.question, payload.as_history())
         except QueryValidationError as exc:
@@ -556,9 +506,10 @@ def create_app(
 
     @application.get("/api/posters/{movie_id}")
     def poster(
+        request: Request,
         movie_id: str = movie_id_path,
-        services: _DemoServices = session_dependency,
     ) -> StreamingResponse:
+        services = _services(request)
         try:
             asset = services.repository.get_poster_asset(services.settings.release_id, movie_id)
         except Exception as exc:
@@ -609,7 +560,7 @@ def _assert_runtime_contract(
     settings: DemoSettings, contract: RagReleaseContract
 ) -> None:
     if (
-        contract.schema_version != "1.2"
+        contract.schema_version not in {"1.2", "1.3"}
         or contract.rag_release_id != settings.release_id
         or contract.manifest_sha256 != settings.release_manifest_sha256
         or contract.embedding_model != settings.embedding_model
@@ -661,7 +612,6 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
             != contract.counts.unavailable_poster_rows
             or authority.operator_permission_confirmed is not True
             or authority.source_rights_mutation != "forbidden"
-            or authority.source_rights_status != "unknown"
         ):
             raise DemoConfigurationError("selected release authority is unavailable")
         query_service = QueryService(
@@ -683,7 +633,6 @@ def _runtime_services(environ: Mapping[str, str] | None) -> _DemoServices:
         )
         return _DemoServices(
             settings=settings,
-            auth=SessionAuth(settings.access_key, ttl_seconds=settings.session_ttl_seconds),
             query_service=query_service,
             repository=repository,
             poster_storage=GcsPosterStorage(storage.Client(project=settings.project_id)),
@@ -791,7 +740,7 @@ def _approved_poster_identity(
     if (
         asset_movie_id != requested_movie_id
         or quality_status not in _APPROVED_POSTER_STATES
-        or rights_status != "unknown"
+        or rights_status not in {"unknown", "restricted"}
         or not isinstance(derived_content_sha256, str)
         or _SHA256.fullmatch(derived_content_sha256) is None
         or not isinstance(derived_byte_length, int)
@@ -903,6 +852,42 @@ class _OfflineQueryService:
 
 
 class _OfflineRepository:
+    def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+        if release_id != "v1.2-demo":
+            raise RagDatabaseError("active release contract is unavailable")
+        return RagReleaseContract(
+            schema_version="1.2",
+            rag_release_id=release_id,
+            parent_release_manifest_sha256="0" * 64,
+            manifest_sha256="0" * 64,
+            bundle_sha256="0" * 64,
+            derived_inventory_sha256="0" * 64,
+            counts=RagReleaseCounts(
+                movies=4658,
+                facet_count=4658,
+                tier_s_count=50,
+                tier_a_count=313,
+                tier_b_count=4295,
+                pilot_count=24,
+                poster_rows=4658,
+                primary_poster_rows=4658,
+                approved_poster_objects=4545,
+                unavailable_poster_rows=113,
+                derived_poster_bytes=1,
+                metadata_passages=4658,
+                documents=2,
+                pdf_passages=6,
+            ),
+            embedding_model="gemini-embedding-2",
+            embedding_dimension=768,
+            generation_model="gemini-3.5-flash-lite",
+            text_extraction_profile="cjk-layout-v1",
+            document_embedding_profile="vertex-title-text-v1",
+            relevance_policy_sha256=GENERAL_RELEVANCE_POLICY_SHA256,
+            poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
+            access_mode="restricted_demo",
+        )
+
     def assert_query_ready(self, release_id: str) -> None:
         if release_id != "v1.2-demo":
             raise RagDatabaseError("active release contract is unavailable")
@@ -974,9 +959,6 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
     values = os.environ if environ is None else environ
     if values.get("RAG_DEMO_OFFLINE") != "1" or values.get("K_SERVICE"):
         raise DemoConfigurationError("offline demo is local-only")
-    access_key = values.get("RAG_DEMO_ACCESS_KEY")
-    if not access_key:
-        raise DemoConfigurationError("missing required demo settings: RAG_DEMO_ACCESS_KEY")
     return create_app(
         settings=DemoSettings(
             project_id="offline-local",
@@ -991,7 +973,6 @@ def create_offline_app(environ: Mapping[str, str] | None = None) -> FastAPI:
             poster_authority_sha256=POSTER_SERVING_AUTHORITY_SHA256,
             serving_revision="hk-movie-rag-demo-00000-offline",
             image_digest=f"sha256:{hashlib.sha256(b'offline-image').hexdigest()}",
-            access_key=access_key,
         ),
         query_service=_OfflineQueryService(),
         repository=_OfflineRepository(),

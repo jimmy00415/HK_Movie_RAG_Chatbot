@@ -13,7 +13,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -67,6 +67,16 @@ _R2_RELEVANCE_POLICY_SHA256 = (
 _R2_POSTER_AUTHORITY_SHA256 = (
     "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 )
+_R3_RELEASE_ID = "v1.2-demo-r3"
+_R3_DERIVED_INVENTORY_SHA256 = (
+    "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+)
+_R3_RELEVANCE_POLICY_SHA256 = (
+    "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
+)
+_R3_POSTER_AUTHORITY_SHA256 = (
+    "c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137"
+)
 _R2_RELEASE_TITLE_DEEP_QUESTION = "讲一下富贵逼人的喜剧创作"
 _R2_RELEASE_TITLE_DEEP_MOVIE_ID = "1987_FGBR_001"
 _R2_RELEASE_TITLE_DEEP_CITATION_ID = (
@@ -117,6 +127,31 @@ _R2_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
         "rights_status": "restricted",
         "quality_status": "manual_approved",
         "page_count": 6,
+    },
+}
+_R3_DOCUMENT_AUTHORITIES: dict[str, dict[str, object]] = {
+    **_R2_DOCUMENT_AUTHORITIES,
+    "mr-vampire-deep-analysis-v1": {
+        "movie_id": "1985_JSXS_001",
+        "document_id": "mr-vampire-deep-analysis-v1",
+        "source_filename": "S 級港⽚-殭屍先生.pdf",
+        "source_sha256": (
+            "2dce5ec8a1459999c53e9a56f603225e3970061cc7d2f7a35b8d53388096e576"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 4,
+    },
+    "shaolin-soccer-deep-analysis-v1": {
+        "movie_id": "2001_SLZQ_001",
+        "document_id": "shaolin-soccer-deep-analysis-v1",
+        "source_filename": "S 級港⽚-少林足球.pdf",
+        "source_sha256": (
+            "c6f713e2f5c60381d7b8745829f89680ebcfcb631c24d86814a9c6dfcd49e863"
+        ),
+        "rights_status": "restricted",
+        "quality_status": "manual_approved",
+        "page_count": 5,
     },
 }
 _EXPECTED_RELEVANCE_POLICY_SHA256 = (
@@ -618,23 +653,10 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
     try:
         bundle = verify_rag_bundle(manifest_path)
         contract = bundle.contract
-        _assert_exact_r2_release_authorities(bundle)
+        _assert_exact_release_authorities(bundle)
         counts = contract.counts
         if (
-            contract.parent_release_manifest_sha256
-            != "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
-            or counts.movies != 4658
-            or counts.facet_count != 4658
-            or counts.tier_s_count != 50
-            or counts.tier_a_count != 313
-            or counts.tier_b_count != 4295
-            or counts.pilot_count != 24
-            or counts.poster_rows != 4658
-            or counts.primary_poster_rows != 4658
-            or counts.approved_poster_objects != 4545
-            or counts.unavailable_poster_rows != 113
-            or counts.metadata_passages != 4658
-            or contract.relevance_policy_sha256 is None
+            contract.relevance_policy_sha256 is None
             or contract.poster_authority_sha256 is None
         ):
             raise SmokeFailure("verified release authorities are invalid")
@@ -697,40 +719,88 @@ def _load_smoke_authorities(manifest_path: Path) -> _SmokeAuthorities:
         raise SmokeFailure("verified release authorities are invalid") from None
 
 
-def _assert_exact_r2_release_authorities(bundle: VerifiedRagBundle) -> None:
-    """Accept only the reviewed R2 child and its exact three document bindings."""
+def _assert_exact_release_authorities(bundle: VerifiedRagBundle) -> None:
+    """Accept only a reviewed immutable child and its exact document bindings."""
     contract = bundle.contract
     counts = contract.counts
+    if contract.rag_release_id == _R2_RELEASE_ID:
+        expected = (
+            "1.2",
+            _R2_DERIVED_INVENTORY_SHA256,
+            4658,
+            4658,
+            50,
+            4545,
+            3,
+            12,
+            4670,
+            _R2_RELEVANCE_POLICY_SHA256,
+            _R2_POSTER_AUTHORITY_SHA256,
+            _R2_DOCUMENT_AUTHORITIES,
+        )
+    elif contract.rag_release_id == _R3_RELEASE_ID:
+        expected = (
+            "1.3",
+            _R3_DERIVED_INVENTORY_SHA256,
+            4659,
+            4659,
+            51,
+            4546,
+            5,
+            21,
+            4680,
+            _R3_RELEVANCE_POLICY_SHA256,
+            _R3_POSTER_AUTHORITY_SHA256,
+            _R3_DOCUMENT_AUTHORITIES,
+        )
+    else:
+        raise SmokeFailure("verified release authorities are invalid")
+    (
+        expected_schema,
+        expected_inventory,
+        expected_movies,
+        expected_facets,
+        expected_tier_s,
+        expected_approved_posters,
+        expected_documents,
+        expected_pdf_passages,
+        expected_embeddings,
+        expected_relevance_policy,
+        expected_poster_authority,
+        expected_document_authorities,
+    ) = expected
+    expected_document_authorities = cast(
+        dict[str, dict[str, object]], expected_document_authorities
+    )
     if (
-        contract.schema_version != "1.2"
-        or contract.rag_release_id != _R2_RELEASE_ID
+        contract.schema_version != expected_schema
         or contract.parent_release_manifest_sha256
         != _R2_PARENT_RELEASE_MANIFEST_SHA256
         or re.fullmatch(r"[0-9a-f]{64}", contract.manifest_sha256) is None
         or re.fullmatch(r"[0-9a-f]{64}", contract.bundle_sha256) is None
-        or contract.derived_inventory_sha256 != _R2_DERIVED_INVENTORY_SHA256
-        or counts.movies != 4658
-        or counts.facet_count != 4658
-        or counts.tier_s_count != 50
+        or contract.derived_inventory_sha256 != expected_inventory
+        or counts.movies != expected_movies
+        or counts.facet_count != expected_facets
+        or counts.tier_s_count != expected_tier_s
         or counts.tier_a_count != 313
         or counts.tier_b_count != 4295
         or counts.pilot_count != 24
-        or counts.poster_rows != 4658
-        or counts.primary_poster_rows != 4658
-        or counts.approved_poster_objects != 4545
+        or counts.poster_rows != expected_movies
+        or counts.primary_poster_rows != expected_movies
+        or counts.approved_poster_objects != expected_approved_posters
         or counts.unavailable_poster_rows != 113
         or counts.derived_poster_bytes <= 0
-        or counts.metadata_passages != 4658
-        or counts.documents != 3
-        or counts.pdf_passages != 12
-        or contract.expected_embeddings != 4670
+        or counts.metadata_passages != expected_movies
+        or counts.documents != expected_documents
+        or counts.pdf_passages != expected_pdf_passages
+        or contract.expected_embeddings != expected_embeddings
         or contract.embedding_model != "gemini-embedding-2"
         or contract.embedding_dimension != 768
         or contract.generation_model != "gemini-3.5-flash-lite"
         or contract.text_extraction_profile != "cjk-layout-v1"
         or contract.document_embedding_profile != "vertex-title-text-v1"
-        or contract.relevance_policy_sha256 != _R2_RELEVANCE_POLICY_SHA256
-        or contract.poster_authority_sha256 != _R2_POSTER_AUTHORITY_SHA256
+        or contract.relevance_policy_sha256 != expected_relevance_policy
+        or contract.poster_authority_sha256 != expected_poster_authority
         or contract.access_mode != "restricted_demo"
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -771,11 +841,11 @@ def _assert_exact_r2_release_authorities(bundle: VerifiedRagBundle) -> None:
             document_id,
             page_number,
         )
-        for document_id, document in _R2_DOCUMENT_AUTHORITIES.items()
-        for page_number in range(1, int(document["page_count"]) + 1)
+        for document_id, document in expected_document_authorities.items()
+        for page_number in range(1, cast(int, document["page_count"]) + 1)
     }
     if (
-        observed_documents != _R2_DOCUMENT_AUTHORITIES
+        observed_documents != expected_document_authorities
         or observed_pdf_pages != expected_pdf_pages
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -785,7 +855,7 @@ def _deep_cases_match_verified_authorities(
     deep_cases: tuple[dict[str, object], ...],
     citations: Mapping[str, _CitationAuthority],
 ) -> bool:
-    if len(deep_cases) != 6:
+    if not deep_cases:
         return False
     for case in deep_cases:
         required_citations = case.get("required_citation_ids")
@@ -901,7 +971,7 @@ def _add_poster_expectation(
     if (
         not _valid_movie_id(movie_id)
         or movie_id in posters
-        or rights_status != "unknown"
+        or rights_status not in {"unknown", "restricted"}
         or record.get("is_primary") is not True
     ):
         raise SmokeFailure("verified release authorities are invalid")
@@ -943,26 +1013,32 @@ def main() -> int:
     parser.add_argument("--expected-image-digest", required=True)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--access-code-env", default="RAG_DEMO_ACCESS_KEY")
+    parser.add_argument("--public-access", action="store_true")
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    checks = _empty_checks()
+    checks = _empty_checks(public_access=args.public_access)
     report: dict[str, object] = {
-        "access_code": "[REDACTED]",
         "base_url": "[UNVALIDATED]",
         "checks": checks,
         "passed": False,
         "schema_version": "rag-demo-live-smoke/v1",
     }
+    if args.public_access:
+        report["access_mode"] = "public_tech_demo"
+    else:
+        report["access_code"] = "[REDACTED]"
     exit_code = 0
     try:
         report["base_url"] = _validated_base_url(args.base_url)
-        if not _ENV_NAME.fullmatch(args.access_code_env):
-            raise SmokeFailure("access-code environment variable name is invalid")
-        access_code = os.environ.get(args.access_code_env)
-        if not access_code:
-            raise SmokeFailure("access-code environment variable is missing")
+        access_code: str | None = None
+        if not args.public_access:
+            if not _ENV_NAME.fullmatch(args.access_code_env):
+                raise SmokeFailure("access-code environment variable name is invalid")
+            access_code = os.environ.get(args.access_code_env)
+            if not access_code:
+                raise SmokeFailure("access-code environment variable is missing")
         if not 0 < args.timeout_seconds <= 120:
             raise SmokeFailure("timeout must be between 0 and 120 seconds")
         if (
@@ -979,6 +1055,7 @@ def main() -> int:
             expected_revision=args.expected_revision,
             expected_image_digest=args.expected_image_digest,
             authorities=authorities,
+            public_access=args.public_access,
         )
         report["passed"] = True
     except SmokeFailure as exc:
@@ -999,13 +1076,14 @@ def main() -> int:
 
 def _execute(
     base_url: object,
-    access_code: str,
+    access_code: str | None,
     timeout: float,
     checks: dict[str, bool | int],
     *,
     expected_revision: str,
     expected_image_digest: str,
     authorities: _SmokeAuthorities | None = None,
+    public_access: bool = False,
 ) -> None:
     if not isinstance(base_url, str):  # pragma: no cover - constructed locally
         raise SmokeFailure("base URL is invalid")
@@ -1015,62 +1093,79 @@ def _execute(
         raise SmokeFailure("public health check failed")
     checks["public_health"] = True
 
-    rejected_chat = _request(
-        public,
-        base_url,
-        "POST",
-        "/api/chat",
-        payload={"question": "醉拳是哪一年上映？"},
-        timeout=timeout,
-    )
-    if rejected_chat.status != 401:
-        raise SmokeFailure("unauthenticated chat was not rejected")
-    checks["unauthenticated_chat_rejected"] = True
+    if public_access:
+        legacy_session = _request(
+            public,
+            base_url,
+            "POST",
+            "/api/session",
+            payload={"access_code": "removed-public-demo-probe"},
+            timeout=timeout,
+        )
+        if legacy_session.status != 404 or _sets_session_cookie(legacy_session):
+            raise SmokeFailure("legacy session endpoint is still available")
+        checks["legacy_session_removed"] = True
+        authenticated = public
+        session_cookie = ""
+    else:
+        if access_code is None:  # pragma: no cover - guarded by main
+            raise SmokeFailure("access-code environment variable is missing")
+        rejected_chat = _request(
+            public,
+            base_url,
+            "POST",
+            "/api/chat",
+            payload={"question": "醉拳是哪一年上映？"},
+            timeout=timeout,
+        )
+        if rejected_chat.status != 401:
+            raise SmokeFailure("unauthenticated chat was not rejected")
+        checks["unauthenticated_chat_rejected"] = True
 
-    rejected_poster = _request(
-        public,
-        base_url,
-        "GET",
-        "/api/posters/1978_ZQ_001",
-        timeout=timeout,
-    )
-    if rejected_poster.status != 401:
-        raise SmokeFailure("unauthenticated poster was not rejected")
-    checks["unauthenticated_poster_rejected"] = True
+        rejected_poster = _request(
+            public,
+            base_url,
+            "GET",
+            "/api/posters/1978_ZQ_001",
+            timeout=timeout,
+        )
+        if rejected_poster.status != 401:
+            raise SmokeFailure("unauthenticated poster was not rejected")
+        checks["unauthenticated_poster_rejected"] = True
 
-    wrong_login = _request(
-        public,
-        base_url,
-        "POST",
-        "/api/session",
-        payload={"access_code": _deterministic_wrong_access_code(access_code)},
-        timeout=timeout,
-    )
-    if wrong_login.status != 401 or _sets_session_cookie(wrong_login):
-        raise SmokeFailure("incorrect access code was accepted")
-    checks["incorrect_access_code_rejected"] = True
+        wrong_login = _request(
+            public,
+            base_url,
+            "POST",
+            "/api/session",
+            payload={"access_code": _deterministic_wrong_access_code(access_code)},
+            timeout=timeout,
+        )
+        if wrong_login.status != 401 or _sets_session_cookie(wrong_login):
+            raise SmokeFailure("incorrect access code was accepted")
+        checks["incorrect_access_code_rejected"] = True
 
-    cookies = http.cookiejar.CookieJar()
-    authenticated = _no_redirect_opener(urllib.request.HTTPCookieProcessor(cookies))
-    login = _request(
-        authenticated,
-        base_url,
-        "POST",
-        "/api/session",
-        payload={"access_code": access_code},
-        timeout=timeout,
-    )
-    if login.status != 204:
-        raise SmokeFailure("demo login failed")
-    session_cookie = _validated_session_cookie(login, cookies, access_code)
-    checks["login"] = True
+        cookies = http.cookiejar.CookieJar()
+        authenticated = _no_redirect_opener(urllib.request.HTTPCookieProcessor(cookies))
+        login = _request(
+            authenticated,
+            base_url,
+            "POST",
+            "/api/session",
+            payload={"access_code": access_code},
+            timeout=timeout,
+        )
+        if login.status != 204:
+            raise SmokeFailure("demo login failed")
+        session_cookie = _validated_session_cookie(login, cookies, access_code)
+        checks["login"] = True
 
     config = _request(
         authenticated,
         base_url,
         "GET",
         "/api/config",
-        headers={"Cookie": session_cookie},
+        headers={"Cookie": session_cookie} if session_cookie else None,
         timeout=timeout,
     )
     _assert_config(
@@ -1078,11 +1173,13 @@ def _execute(
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
         authorities=authorities,
+        expected_access_mode="public_tech_demo" if public_access else "restricted_demo",
     )
-    checks["authenticated_config"] = True
+    checks["public_config" if public_access else "authenticated_config"] = True
 
-    _assert_tampered_session_rejected(public, base_url, session_cookie, timeout)
-    checks["tampered_session_cookie_rejected"] = True
+    if not public_access:
+        _assert_tampered_session_rejected(public, base_url, session_cookie, timeout)
+        checks["tampered_session_cookie_rejected"] = True
 
     movie_case_count, ood_case_count = _run_general_relevance_gate(
         authenticated,
@@ -1106,6 +1203,8 @@ def _execute(
     _assert_citation(metadata, "metadata:1978_ZQ_001", "1978_ZQ_001", "movie_metadata")
     _assert_known_metadata_answer(metadata)
     checks["metadata_answer"] = True
+    if public_access:
+        checks["public_chat"] = True
 
     unavailable = _chat(
         authenticated,
@@ -1224,8 +1323,9 @@ def _execute(
             session_cookie,
             authorities,
         )
-        if checks["deep_document_cases"] != 6:
-            raise SmokeFailure("deep answer case authority is invalid")
+        _assert_completed_deep_case_count(
+            checks["deep_document_cases"], authorities.deep_cases
+        )
 
     comedy = _chat(
         authenticated,
@@ -1515,7 +1615,13 @@ def _execute(
         checks["corpus_wide_recommendation"] = True
 
     expected_poster_ids = (
-        ("1978_ZQ_001", "1982_ZJPD_001", "1987_FGBR_001")
+        tuple(
+            dict.fromkeys(
+                authority.movie_id
+                for authority in authorities.citation_authorities.values()
+                if authority.source_kind == "pdf_page"
+            )
+        )
         if authorities is not None
         else ("1978_ZQ_001", "1982_ZJPD_001")
     )
@@ -1530,13 +1636,15 @@ def _execute(
     )
     checks["poster_drunken_master"] = True
     checks["poster_aces_go_places"] = True
+    if public_access:
+        checks["public_poster"] = True
 
     final_config = _request(
         authenticated,
         base_url,
         "GET",
         "/api/config",
-        headers={"Cookie": session_cookie},
+        headers={"Cookie": session_cookie} if session_cookie else None,
         timeout=timeout,
     )
     _assert_config(
@@ -1544,35 +1652,37 @@ def _execute(
         expected_revision=expected_revision,
         expected_image_digest=expected_image_digest,
         authorities=authorities,
+        expected_access_mode="public_tech_demo" if public_access else "restricted_demo",
     )
 
-    logout = _request(
-        authenticated,
-        base_url,
-        "DELETE",
-        "/api/session",
-        headers={"Cookie": session_cookie},
-        timeout=timeout,
-    )
-    if logout.status != 204:
-        raise SmokeFailure("demo logout failed")
-    _assert_logout_cookie(logout)
-    checks["logout"] = True
-    post_logout_config = _request(public, base_url, "GET", "/api/config", timeout=timeout)
-    if post_logout_config.status != 401:
-        raise SmokeFailure("logout did not revoke config access")
-    checks["post_logout_config_rejected"] = True
-    post_logout_chat = _request(
-        public,
-        base_url,
-        "POST",
-        "/api/chat",
-        payload={"question": "醉拳是哪一年上映？"},
-        timeout=timeout,
-    )
-    if post_logout_chat.status != 401:
-        raise SmokeFailure("logout did not revoke chat access")
-    checks["post_logout_chat_rejected"] = True
+    if not public_access:
+        logout = _request(
+            authenticated,
+            base_url,
+            "DELETE",
+            "/api/session",
+            headers={"Cookie": session_cookie},
+            timeout=timeout,
+        )
+        if logout.status != 204:
+            raise SmokeFailure("demo logout failed")
+        _assert_logout_cookie(logout)
+        checks["logout"] = True
+        post_logout_config = _request(public, base_url, "GET", "/api/config", timeout=timeout)
+        if post_logout_config.status != 401:
+            raise SmokeFailure("logout did not revoke config access")
+        checks["post_logout_config_rejected"] = True
+        post_logout_chat = _request(
+            public,
+            base_url,
+            "POST",
+            "/api/chat",
+            payload={"question": "醉拳是哪一年上映？"},
+            timeout=timeout,
+        )
+        if post_logout_chat.status != 401:
+            raise SmokeFailure("logout did not revoke chat access")
+        checks["post_logout_chat_rejected"] = True
 
 
 def _run_deep_answer_gate(
@@ -1600,6 +1710,13 @@ def _run_deep_answer_gate(
         _assert_deep_answer_case(case, answer)
         completed += 1
     return completed
+
+
+def _assert_completed_deep_case_count(
+    completed: int, deep_cases: Sequence[Mapping[str, object]]
+) -> None:
+    if not deep_cases or completed != len(deep_cases):
+        raise SmokeFailure("deep answer case authority is invalid")
 
 
 def _run_release_title_deep_query_gate(
@@ -2245,12 +2362,18 @@ def _assert_config(
     expected_revision: str,
     expected_image_digest: str,
     authorities: _SmokeAuthorities | None = None,
+    expected_access_mode: str | None = None,
 ) -> None:
     if result.status != 200:
-        raise SmokeFailure("authenticated config request failed")
+        request_scope = (
+            "public" if expected_access_mode == "public_tech_demo" else "authenticated"
+        )
+        raise SmokeFailure(f"{request_scope} config request failed")
     value = result.json()
     expected_release_id = authorities.release_id if authorities else "v1.2-demo"
-    expected_access_mode = authorities.access_mode if authorities else "restricted_demo"
+    configured_access_mode = expected_access_mode or (
+        authorities.access_mode if authorities else "restricted_demo"
+    )
     expected_embedding_model = authorities.embedding_model if authorities else "gemini-embedding-2"
     expected_embedding_dimension = authorities.embedding_dimension if authorities else 768
     expected_generation_model = authorities.generation_model if authorities else "gemini-3.5-flash-lite"
@@ -2269,7 +2392,7 @@ def _assert_config(
     expected_config_keys = _R2_CONFIG_KEYS if authorities else _CONFIG_KEYS
     if (
         set(value) != expected_config_keys
-        or value.get("access_mode") != expected_access_mode
+        or value.get("access_mode") != configured_access_mode
         or value.get("rag_release_id") != expected_release_id
         or value.get("status") != "active"
         or value.get("embedding_model") != expected_embedding_model
@@ -2310,7 +2433,7 @@ def _chat(
         timeout=timeout,
     )
     if result.status != 200:
-        raise SmokeFailure("authenticated chat request failed")
+        raise SmokeFailure("chat request failed")
     value = result.json()
     if not isinstance(value.get("answer_markdown"), str) or not value["answer_markdown"].strip():
         raise SmokeFailure("chat answer is empty")
@@ -2514,7 +2637,12 @@ def _assert_returned_posters(
     )
     for (expected, available), result in zip(expected_posters, results, strict=True):
         if available:
-            _assert_webp_response(result)
+            _assert_webp_response(
+                result,
+                expected_rights_status=(
+                    expected.rights_status if expected is not None else "unknown"
+                ),
+            )
             if expected is not None and (
                 len(result.body) != expected.size
                 or hashlib.sha256(result.body).hexdigest() != expected.sha256
@@ -2536,17 +2664,18 @@ def _parallel_mobile_poster_requests(
 ) -> list[HttpResult]:
     if not poster_paths:
         return []
-    if not session_cookie:
-        raise SmokeFailure("demo session cookie is invalid")
 
     def fetch(path: str) -> HttpResult:
         opener = _no_redirect_opener()
+        headers = {"User-Agent": _IPHONE_USER_AGENT}
+        if session_cookie:
+            headers["Cookie"] = session_cookie
         result = _request(
             opener,
             base_url,
             "GET",
             path,
-            headers={"Cookie": session_cookie, "User-Agent": _IPHONE_USER_AGENT},
+            headers=headers,
             timeout=timeout,
             max_body_bytes=_POSTER_RESPONSE_BODY_LIMIT,
         )
@@ -2729,7 +2858,9 @@ def _assert_citation_prefix(answer: Mapping[str, Any], prefix: str, movie_id: st
         raise SmokeFailure("expected page-addressed PDF citation was not returned")
 
 
-def _assert_webp_response(result: HttpResult) -> None:
+def _assert_webp_response(
+    result: HttpResult, *, expected_rights_status: str
+) -> None:
     content_type = result.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     cache_directives = {
         directive.strip().lower()
@@ -2738,13 +2869,14 @@ def _assert_webp_response(result: HttpResult) -> None:
     }
     rights_status = result.headers.get("x-rag-rights-status", "")
     if (
-        result.status != 200
+        expected_rights_status not in {"restricted", "unknown"}
+        or result.status != 200
         or content_type != "image/webp"
         or not 12 <= len(result.body) <= _POSTER_RESPONSE_BODY_LIMIT
         or result.body[:4] != b"RIFF"
         or result.body[8:12] != b"WEBP"
         or cache_directives != {"private", "no-store"}
-        or rights_status != "unknown"
+        or rights_status != expected_rights_status
     ):
         raise SmokeFailure("returned poster proxy contract failed")
 
@@ -2776,7 +2908,6 @@ def _assert_expected_posters(
             raise SmokeFailure("poster expectation is missing")
         if isinstance(expected, _PosterExpectation) and not expected.available:
             raise SmokeFailure("poster expectation is missing")
-        _assert_webp_response(result)
         rights_status = result.headers.get("x-rag-rights-status", "")
         expected_size = expected.size if isinstance(expected, _PosterExpectation) else expected["size"]
         expected_sha256 = (
@@ -2786,6 +2917,11 @@ def _assert_expected_posters(
             expected.rights_status
             if isinstance(expected, _PosterExpectation)
             else expected["rights_status"]
+        )
+        if not isinstance(expected_rights, str):
+            raise SmokeFailure("poster rights expectation is invalid")
+        _assert_webp_response(
+            result, expected_rights_status=expected_rights
         )
         if (
             len(result.body) != expected_size
@@ -2814,9 +2950,8 @@ def _validated_base_url(raw: str) -> str:
     return raw.strip().rstrip("/")
 
 
-def _empty_checks() -> dict[str, bool | int]:
-    return {
-        "authenticated_config": False,
+def _empty_checks(*, public_access: bool = False) -> dict[str, bool | int]:
+    checks: dict[str, bool | int] = {
         "comedy_exact_three": False,
         "corpus_wide_recommendation": False,
         "deep_aces_go_places": False,
@@ -2825,9 +2960,6 @@ def _empty_checks() -> dict[str, bool | int]:
         "followup_inherits_comedy_and_excludes_prior": False,
         "general_relevance_movie_cases": 0,
         "general_relevance_ood_cases": 0,
-        "incorrect_access_code_rejected": False,
-        "login": False,
-        "logout": False,
         "metadata_answer": False,
         "mixed_script_multi_person_rejected": False,
         "known_unavailable_poster": False,
@@ -2846,15 +2978,34 @@ def _empty_checks() -> dict[str, bool | int]:
         "release_title_deep_query": False,
         "returned_posters": False,
         "out_of_domain_rejected": False,
-        "post_logout_chat_rejected": False,
-        "post_logout_config_rejected": False,
         "public_health": False,
         "s_tier_only_excludes_b_tier": False,
-        "tampered_session_cookie_rejected": False,
         "title_routing_regressions": False,
-        "unauthenticated_chat_rejected": False,
-        "unauthenticated_poster_rejected": False,
     }
+    if public_access:
+        checks.update(
+            {
+                "legacy_session_removed": False,
+                "public_chat": False,
+                "public_config": False,
+                "public_poster": False,
+            }
+        )
+    else:
+        checks.update(
+            {
+                "authenticated_config": False,
+                "incorrect_access_code_rejected": False,
+                "login": False,
+                "logout": False,
+                "post_logout_chat_rejected": False,
+                "post_logout_config_rejected": False,
+                "tampered_session_cookie_rejected": False,
+                "unauthenticated_chat_rejected": False,
+                "unauthenticated_poster_rejected": False,
+            }
+        )
+    return checks
 
 
 def _encoded_report(report: Mapping[str, object]) -> str:

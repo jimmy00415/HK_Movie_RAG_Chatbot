@@ -866,6 +866,7 @@ def test_deploy_plan_is_deterministic_and_covers_the_release_contract(tmp_path: 
     assert first["project_id"] == "motionexpaiweb"
     assert first["region"] == "us-central1"
     assert first["inputs"] == {
+        "expected_rag_release_id": "v1.2-demo-r2",
         "rag_config_path": "config/rag_demo_r2.yaml",
         "document_source_root": "",
         "reuse_from_release_id": "v1.2-demo",
@@ -1142,6 +1143,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
     accept_any_access_code: ClassVar[bool] = False
     wrong_code_sets_session_cookie: ClassVar[bool] = False
     accept_any_session_cookie: ClassVar[bool] = False
+    public_access: ClassVar[bool] = False
     accept_tampered_config_cookie: ClassVar[bool] = False
     accept_tampered_chat_cookie: ClassVar[bool] = False
     accept_tampered_poster_cookie: ClassVar[bool] = False
@@ -1219,7 +1221,7 @@ class _SmokeHandler(BaseHTTPRequestHandler):
                 self._json(401, {"detail": "authentication required"})
                 return
             config: dict[str, Any] = {
-                    "access_mode": "restricted_demo",
+                    "access_mode": "public_tech_demo" if self.public_access else "restricted_demo",
                     "rag_release_id": "v1.2-demo",
                     "status": "active",
                     "embedding_model": "gemini-embedding-2",
@@ -1300,6 +1302,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         payload = json.loads(body or b"{}")
         if self.path == "/api/session":
+            if self.public_access:
+                self._json(404, {"detail": "not found"})
+                return
             if (
                 not self.accept_any_access_code
                 and payload.get("access_code") != self.access_code
@@ -1987,6 +1992,9 @@ class _SmokeHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         if self.path == "/api/session":
+            if self.public_access:
+                self._json(404, {"detail": "not found"})
+                return
             self.send_response(204)
             attributes = (
                 "Max-Age=0; Path=/; HttpOnly"
@@ -2001,6 +2009,8 @@ class _SmokeHandler(BaseHTTPRequestHandler):
         self._json(404, {"detail": "not found"})
 
     def _authenticated(self) -> bool:
+        if self.public_access:
+            return True
         raw_cookie = self.headers.get("Cookie", "")
         assignments = [
             part.partition("=")
@@ -2603,6 +2613,109 @@ def _verified_r2_smoke_bundle(module: Any) -> object:
     return Bundle()
 
 
+def _verified_r3_smoke_bundle(module: Any) -> object:
+    from dataclasses import replace
+
+    bundle = _verified_r2_smoke_bundle(module)
+    new_documents = (
+        {
+            "movie_id": "1985_JSXS_001",
+            "document_id": "mr-vampire-deep-analysis-v1",
+            "source_filename": "S 級港⽚-殭屍先生.pdf",
+            "source_sha256": (
+                "2dce5ec8a1459999c53e9a56f603225e3970061cc7d2f7a35b8d53388096e576"
+            ),
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+            "page_count": 4,
+        },
+        {
+            "movie_id": "2001_SLZQ_001",
+            "document_id": "shaolin-soccer-deep-analysis-v1",
+            "source_filename": "S 級港⽚-少林足球.pdf",
+            "source_sha256": (
+                "c6f713e2f5c60381d7b8745829f89680ebcfcb631c24d86814a9c6dfcd49e863"
+            ),
+            "rights_status": "restricted",
+            "quality_status": "manual_approved",
+            "page_count": 5,
+        },
+    )
+    metadata_body = "movie_id: 2001_SLZQ_001\nchinese_title: 少林足球"
+    bundle._records.extend(
+        (
+            {
+                "record_kind": "facet",
+                "movie_id": "2001_SLZQ_001",
+                "pilot_movie": False,
+            },
+            {
+                "record_kind": "passage",
+                "passage_kind": "metadata",
+                "passage_id": "metadata:2001_SLZQ_001",
+                "movie_id": "2001_SLZQ_001",
+                "document_id": "",
+                "page_number": 0,
+                "body": metadata_body,
+                "content_sha256": hashlib.sha256(metadata_body.encode()).hexdigest(),
+            },
+            {
+                "record_kind": "poster",
+                "movie_id": "2001_SLZQ_001",
+                "is_primary": True,
+                "quality_status": "manual_approved",
+                "rights_status": "restricted",
+                "derived_content_sha256": "9" * 64,
+                "derived_byte_length": 162212,
+                "derived_mime_type": "image/webp",
+            },
+        )
+    )
+    for document in new_documents:
+        bundle._records.append({"record_kind": "document", **document})
+        for page_number in range(1, int(document["page_count"]) + 1):
+            body = f"{document['document_id']} page {page_number}"
+            bundle._records.append(
+                {
+                    "record_kind": "passage",
+                    "passage_kind": "pdf",
+                    "passage_id": f"pdf:{document['document_id']}:p{page_number}",
+                    "movie_id": document["movie_id"],
+                    "document_id": document["document_id"],
+                    "page_number": page_number,
+                    "body": body,
+                    "content_sha256": hashlib.sha256(body.encode()).hexdigest(),
+                }
+            )
+    bundle.contract = replace(
+        bundle.contract,
+        schema_version="1.3",
+        rag_release_id="v1.2-demo-r3",
+        derived_inventory_sha256=(
+            "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+        ),
+        counts=replace(
+            bundle.contract.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+        relevance_policy_sha256=(
+            "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
+        ),
+        poster_authority_sha256=(
+            "c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137"
+        ),
+    )
+    return bundle
+
+
 def test_live_smoke_accepts_only_the_exact_r2_contract_and_document_authorities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2695,6 +2808,39 @@ def test_live_smoke_accepts_only_the_exact_r2_contract_and_document_authorities(
     with pytest.raises(module.SmokeFailure, match="verified release authorities") as exc:
         module._load_smoke_authorities(Path("wrong-document.json"))
     assert "substituted-secret-document" not in str(exc.value)
+
+
+def test_live_smoke_accepts_exact_r3_authorities_and_both_new_document_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if deployment smoke remains R2-only or omits either newly governed PDF."""
+    module_spec = importlib.util.spec_from_file_location("exact_r3_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    bundle = _verified_r3_smoke_bundle(module)
+    monkeypatch.setattr(module, "verify_rag_bundle", lambda _path: bundle)
+
+    authorities = module._load_smoke_authorities(Path("verified-r3.json"))
+
+    assert authorities.release_id == "v1.2-demo-r3"
+    assert authorities.counts == {
+        "movies": 4659,
+        "media_assets": 4659,
+        "metadata_passages": 4659,
+        "movie_documents": 5,
+        "pdf_passages": 21,
+        "embeddings": 4680,
+    }
+    assert len(authorities.deep_cases) == 10
+    assert authorities.citation_authorities[
+        "pdf:mr-vampire-deep-analysis-v1:p4"
+    ].movie_id == "1985_JSXS_001"
+    assert authorities.citation_authorities[
+        "pdf:shaolin-soccer-deep-analysis-v1:p5"
+    ].movie_id == "2001_SLZQ_001"
+    assert authorities.poster_expectations["2001_SLZQ_001"].available is True
 
 
 @pytest.mark.parametrize(
@@ -2979,6 +3125,20 @@ def test_live_smoke_runs_governed_deep_cases_with_typed_history(
         == 1
     )
     assert seen == [history]
+
+
+def test_live_smoke_accepts_the_verified_release_deep_case_count() -> None:
+    """Breaks if an R2 case-count constant rejects a larger immutable R3 authority."""
+    module_spec = importlib.util.spec_from_file_location("deep_count_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    cases = tuple({"case_id": f"case-{index}"} for index in range(10))
+
+    module._assert_completed_deep_case_count(10, cases)
+    with pytest.raises(module.SmokeFailure, match="deep answer case authority"):
+        module._assert_completed_deep_case_count(6, cases)
 
 
 def _release_title_deep_answer() -> dict[str, object]:
@@ -3711,7 +3871,11 @@ def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
     body = b"RIFF" + b"\x04\x00\x00\x00" + b"WEBP"
     expected = {
         "1987_FGBR_001": module._PosterExpectation(
-            True, hashlib.sha256(body).hexdigest(), len(body), "image/webp", "unknown"
+            True,
+            hashlib.sha256(body).hexdigest(),
+            len(body),
+            "image/webp",
+            "restricted",
         ),
         "1970_MTXD_001": module._PosterExpectation(
             False, None, None, None, "unknown"
@@ -3723,7 +3887,7 @@ def test_live_smoke_checks_every_returned_poster_against_bundle_identity(
             {
                 "content-type": "image/webp",
                 "cache-control": "private, no-store",
-                "x-rag-rights-status": "unknown",
+                "x-rag-rights-status": "restricted",
             },
             body,
         ),
@@ -4062,6 +4226,62 @@ def test_live_smoke_requires_exactly_three_results_for_every_recommendation_turn
     assert exit_code == 1
     assert report["passed"] is False
     assert "contract failed" in report["error"]
+
+
+def test_live_smoke_public_mode_needs_no_access_code_and_sends_no_session_cookie(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Breaks if public deployment acceptance silently retains the removed code gate."""
+    module_spec = importlib.util.spec_from_file_location("public_access_live_smoke", SMOKE)
+    assert module_spec is not None and module_spec.loader is not None
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    module_spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_load_smoke_authorities", lambda _path: None)
+    module._EXPECTED_POSTERS = {
+        movie_id: {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body),
+            "mime_type": "image/webp",
+            "rights_status": "unknown",
+        }
+        for movie_id, body in _SmokeHandler.posters.items()
+    }
+    monkeypatch.delenv("RAG_DEMO_ACCESS_KEY", raising=False)
+    _SmokeHandler.public_access = True
+    try:
+        with _smoke_server() as base_url:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    str(SMOKE),
+                    "--base-url",
+                    base_url,
+                    "--expected-revision",
+                    _SmokeHandler.serving_revision,
+                    "--expected-image-digest",
+                    _SmokeHandler.image_digest,
+                    "--manifest",
+                    "verified-manifest.json",
+                    "--public-access",
+                ],
+            )
+            exit_code = module.main()
+    finally:
+        _SmokeHandler.public_access = False
+
+    report = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert report["passed"] is True
+    assert report["access_mode"] == "public_tech_demo"
+    assert "access_code" not in report
+    assert report["checks"]["public_config"] is True
+    assert report["checks"]["public_chat"] is True
+    assert report["checks"]["public_poster"] is True
+    assert report["checks"]["legacy_session_removed"] is True
+    assert all(not cookie for cookie, _user_agent in _SmokeHandler.poster_request_headers)
 
 
 @pytest.mark.parametrize(

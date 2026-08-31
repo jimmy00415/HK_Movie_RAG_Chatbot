@@ -794,6 +794,7 @@ elif args[:2] == ["run", "python"] and "live-smoke.py" in args[2]:
     )
     print(json.dumps({
         "schema_version": "rag-demo-live-smoke/v1",
+        "access_mode": "public_tech_demo",
         "passed": not stable_failure,
         "base_url": base_url,
     }))
@@ -1473,7 +1474,6 @@ elif key[:3] == ("run", "revisions", "describe"):
     }
     secret_env = {
         "DB_PASSWORD": {"name": "hk-rag-db-password", "key": "5"},
-        "RAG_DEMO_ACCESS_KEY": {"name": "hk-rag-demo-key", "key": "3"},
     }
     if scenario == "revision-name-mismatch":
         revision_name = old_revision
@@ -1858,7 +1858,7 @@ def test_deploy_processes_have_bounded_redacted_deadlines() -> None:
     assert "failed without exposing command output" in source
 
 
-def test_access_code_is_only_inherited_by_the_local_authenticated_smoke(
+def test_public_deploy_never_inherits_or_binds_the_removed_access_code(
     deploy_fixture: dict[str, object],
 ) -> None:
     result, events = _run_apply(deploy_fixture, "fresh")
@@ -1875,12 +1875,15 @@ def test_access_code_is_only_inherited_by_the_local_authenticated_smoke(
         and "live-smoke.py" in event["args"][2]
     ]
     assert len(smoke_events) == 2
-    assert all(event["demo_access_key_present"] is True for event in smoke_events)
-    assert all(
-        event["demo_access_key_present"] is False
-        for event in uv_events
-        if event not in smoke_events
+    assert all(event["demo_access_key_present"] is False for event in uv_events)
+    assert all("--public-access" in event["args"] for event in smoke_events)
+    service_deploy = next(
+        event["args"]
+        for event in gcloud_events
+        if event["args"][:3] == ["run", "deploy", "hk-movie-rag-demo"]
     )
+    secret_bindings = service_deploy[service_deploy.index("--set-secrets") + 1]
+    assert secret_bindings == "DB_PASSWORD=hk-rag-db-password:5"
 
 
 def test_current_sdk_accepts_immutable_storage_preconditions() -> None:
@@ -1982,12 +1985,52 @@ def test_r2_deploy_parameters_keep_code_release_and_raw_documents_separate() -> 
     plan = json.loads(result.stdout)
     assert plan["inputs"] == {
         "document_source_root": str(ROOT),
+        "expected_rag_release_id": "v1.2-demo-r2",
         "rag_config_path": str(ROOT / "config" / "rag_demo_r2.yaml"),
         "reuse_from_release_id": "v1.2-demo",
     }
     assert plan["release_authority"] == "verify-rag-bundle JSON"
     assert "release_id" not in plan
     assert "bundle_counts" not in plan
+
+
+def test_r3_plan_declares_exact_overlay_release_and_r2_reuse_authority() -> None:
+    """Breaks if the reusable deploy cannot select R3 without weakening its source release."""
+    result = subprocess.run(
+        [
+            _powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(DEPLOY),
+            "-ExpectedRagReleaseId",
+            "v1.2-demo-r3",
+            "-RagConfigPath",
+            str(ROOT / "config" / "rag_demo_r3.yaml"),
+            "-DocumentSourceRoot",
+            str(ROOT),
+            "-ReuseFromReleaseId",
+            "v1.2-demo-r2",
+            "-PlanOnly",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["inputs"] == {
+        "document_source_root": str(ROOT),
+        "expected_rag_release_id": "v1.2-demo-r3",
+        "rag_config_path": str(ROOT / "config" / "rag_demo_r3.yaml"),
+        "reuse_from_release_id": "v1.2-demo-r2",
+    }
+    assert plan["poster_upload"]["count"] == 4546
+    assert "require_4670_reusable_and_10_new_final_state" in plan["steps"]
 
 
 def test_r2_deploy_rejects_any_non_authoritative_reuse_release_before_mutation(
@@ -2002,7 +2045,7 @@ def test_r2_deploy_rejects_any_non_authoritative_reuse_release_before_mutation(
 
     assert result.returncode != 0
     assert not result.stdout.strip()
-    assert "exactly v1.2-demo" in result.stderr
+    assert "selected immutable deployment contract" in result.stderr
     assert not events
 
 
@@ -2021,8 +2064,9 @@ def test_r2_candidate_acceptance_orders_tagged_smoke_cas_and_cleanup() -> None:
     assert "'--no-traffic'" in deploy_block
     assert "'--tag', $candidateTag" in deploy_block
     assert "'--revision-suffix', $candidateRevisionSuffix" in deploy_block
-    assert "'--access-code-env', 'RAG_DEMO_ACCESS_KEY'" in source
-    assert "access_code =" not in source
+    assert "'--public-access'" in source
+    assert "'--access-code-env', 'RAG_DEMO_ACCESS_KEY'" not in source
+    assert "RAG_DEMO_ACCESS_KEY=$demoSecret" not in source
 
 
 def test_r2_candidate_tag_respects_cloud_run_combined_name_limit() -> None:
@@ -2044,50 +2088,61 @@ def test_r2_deploy_persists_the_redacted_live_smoke_report() -> None:
     assert "'--output', $script:LiveSmokeReportPath" in source
     assert "function Test-CurrentLiveSmokeFailureReport" in source
     assert "$report.base_url -cne $script:LiveSmokeExpectedBaseUrl" in source
-    assert "$report.access_code -cne '[REDACTED]'" in source
+    assert "$report.access_mode -cne 'public_tech_demo'" in source
     assert "redacted_report=$($script:LiveSmokeReportRelativePath)" in source
     assert "Remove-Item -LiteralPath $liveSmokeReportPath" not in source
 
 
-def test_r2_ingestion_accepts_resume_final_state_then_proves_active_noop() -> None:
-    """Breaks if deployment requires clean deltas or omits the 4,670-row active rerun."""
+def test_selected_ingestion_contract_accepts_resume_then_proves_active_noop() -> None:
+    """Breaks if R2/R3 deploys stop deriving exact counts from the selected contract."""
     source = DEPLOY.read_text(encoding="utf-8")
     initial = source.index("$initialIngestArguments")
     rerun = source.index("$activeRerunArguments")
 
     assert initial < rerun
-    assert "--require-source-eligible-total,4658" in source
-    assert "--require-non-reusable-embedded-total,12" in source
-    assert "--require-embedded,0,--require-skipped,4670" in source
+    assert "--require-source-eligible-total,$($deploymentContract.reusable_count)" in source
+    assert (
+        "--require-non-reusable-embedded-total,"
+        "$($deploymentContract.new_embedding_count)"
+    ) in source
+    assert (
+        "--require-embedded,0,--require-skipped,"
+        "$($deploymentContract.embedding_count)"
+    ) in source
     assert "active_rerun_execution" in source
 
 
-def test_r2_claims_the_verified_legacy_source_before_any_reuse() -> None:
-    """Breaks if R2 asks PostgreSQL to reuse vectors from an unbound legacy row."""
+def test_selected_contract_claims_verified_source_before_any_reuse() -> None:
+    """Breaks if R2/R3 asks PostgreSQL to reuse vectors from an unbound row."""
     source = DEPLOY.read_text(encoding="utf-8")
     legacy = source.index("$legacyClaimArguments")
     target = source.index("$initialIngestArguments")
 
     assert legacy < target
-    assert "rag/v1.2-demo-mvp1/rag_release_manifest.json" in source
-    assert "18be34d0c36d0d010fceb1b3ff4c2dea734479f899f8ef28ae7541d8f43fc9a0" in source
-    assert "--require-existing-active,--require-embedded,0,--require-skipped,4664" in source
+    assert (
+        '"gs://$bucket/$($deploymentContract.reuse_manifest_prefix)/'
+        'rag_release_manifest.json"'
+    ) in source
+    assert "$deploymentContract.reuse_manifest_sha256" in source
+    assert (
+        "--require-skipped,$($deploymentContract.reuse_release_embedding_count)"
+    ) in source
     assert "legacy_claim_execution" in source
 
 
-def test_r2_binds_both_legacy_objects_before_claiming_reuse_identity() -> None:
-    """Breaks if the old manifest can name a replaced or drifted source bundle."""
+def test_selected_contract_binds_both_source_objects_before_reuse() -> None:
+    """Breaks if a selected manifest can name a replaced or drifted source bundle."""
     source = DEPLOY.read_text(encoding="utf-8")
     legacy_start = source.index("$legacyManifestUri")
     legacy_gate = source[
         legacy_start : source.index("Assert-ImmutableReleaseObject", legacy_start)
     ]
 
-    assert "rag/v1.2-demo-mvp1/rag_bundle.jsonl" in legacy_gate
-    assert "1785741058239832" in legacy_gate
-    assert "beb745fe0fa2944cff594c445b5bb7b7097c6d103aba02f4c8a762142d4cc30a" in legacy_gate
-    assert "1785741077175031" in legacy_gate
-    assert "10926913" in legacy_gate
+    assert "$deploymentContract.reuse_manifest_prefix" in legacy_gate
+    assert "$deploymentContract.reuse_manifest_generation" in legacy_gate
+    assert "$deploymentContract.reuse_bundle_sha256" in legacy_gate
+    assert "$deploymentContract.reuse_bundle_generation" in legacy_gate
+    assert "$deploymentContract.reuse_bundle_size" in legacy_gate
     assert "application/x-ndjson" in legacy_gate
 
 
@@ -2239,10 +2294,10 @@ def test_full_poster_gate_rejects_missing_and_extra_files_before_gcp(
         extra.unlink()
 
     assert missing_result.returncode != 0
-    assert "exact 4,545-file allowlist" in missing_result.stderr
+    assert "selected exact file allowlist" in missing_result.stderr
     assert not any(event["tool"] == "gcloud" for event in missing_events)
     assert extra_result.returncode != 0
-    assert "exact 4,545-file allowlist" in extra_result.stderr
+    assert "selected exact file allowlist" in extra_result.stderr
     assert not any(event["tool"] == "gcloud" for event in extra_events)
 
 
@@ -2418,11 +2473,8 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
     assert [call[3] for call in version_lists] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
 
     job_deploys = [call for call in calls if call[:3] == ["run", "jobs", "deploy"]]
@@ -2437,7 +2489,7 @@ def test_deploy_validates_candidate_before_exact_revision_promotion(
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
         "DB_PASSWORD=hk-rag-db-password:5",
-        "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3",
+        "DB_PASSWORD=hk-rag-db-password:5",
     ]
     assert not any("latest" in binding.lower() for binding in secret_bindings)
     service_env = service_deploy[service_deploy.index("--set-env-vars") + 1]
@@ -3126,7 +3178,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
             f"INSTANCE_CONNECTION_NAME={connection}"
         ),
         "--set-secrets": (
-            "DB_PASSWORD=hk-rag-db-password:5,RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3"
+            "DB_PASSWORD=hk-rag-db-password:5"
         ),
     }
 
@@ -3146,7 +3198,7 @@ def test_colon_bearing_cloud_build_and_cloud_run_values_use_separate_windows_arg
     assert "--project=motionexpaiweb" in service_call
 
 
-def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_payload_access(
+def test_deploy_resolves_one_enabled_numeric_db_secret_version_without_payload_access(
     deploy_fixture: dict[str, object],
 ) -> None:
     """Breaks if deployment binds latest, reads the code, or skips enabled-version ambiguity."""
@@ -3156,11 +3208,8 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
     version_lists = [call for call in calls if call[:3] == ["secrets", "versions", "list"]]
     assert [call[3] for call in version_lists] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
     assert all("--filter=state=ENABLED" in call for call in version_lists)
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
@@ -3172,7 +3221,7 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
     )
     bindings = service[service.index("--set-secrets") + 1]
     assert "DB_PASSWORD=hk-rag-db-password:5" in bindings.split(",")
-    assert "RAG_DEMO_ACCESS_KEY=hk-rag-demo-key:3" in bindings.split(",")
+    assert "RAG_DEMO_ACCESS_KEY" not in bindings
     assert "latest" not in bindings.lower()
 
 
@@ -3185,12 +3234,6 @@ def test_deploy_resolves_one_enabled_numeric_version_for_both_secrets_without_pa
         "db-secret-version-object",
         "db-secret-version-scalar",
         "db-secret-version-null",
-        "secret-version-ambiguous",
-        "secret-version-disabled",
-        "secret-version-malformed",
-        "secret-version-object",
-        "secret-version-scalar",
-        "secret-version-null",
     ],
 )
 def test_deploy_fails_closed_before_mutation_on_ambiguous_disabled_or_malformed_secret_version(
@@ -3204,13 +3247,7 @@ def test_deploy_fails_closed_before_mutation_on_ambiguous_disabled_or_malformed_
     assert not any(call[:3] == ["secrets", "versions", "access"] for call in calls)
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "db-secret-version-changed-before-promotion",
-        "demo-secret-version-changed-before-promotion",
-    ],
-)
+@pytest.mark.parametrize("scenario", ["db-secret-version-changed-before-promotion"])
 def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
     deploy_fixture: dict[str, object], scenario: str
 ) -> None:
@@ -3223,11 +3260,8 @@ def test_deploy_rechecks_numeric_secret_versions_immediately_before_promotion(
         call[3] for call in calls if call[:3] == ["secrets", "versions", "list"]
     ] == [
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
         "hk-rag-db-password",
-        "hk-rag-demo-key",
     ]
     assert not _traffic_calls(calls)
     live_smoke_index = next(

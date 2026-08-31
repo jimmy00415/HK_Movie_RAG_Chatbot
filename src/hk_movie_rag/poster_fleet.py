@@ -12,7 +12,11 @@ from typing import IO, Protocol
 
 from google.cloud import storage as google_storage
 
-from .poster_authority import PosterServingAuthority
+from .poster_authority import (
+    PosterAuthorityError,
+    PosterServingAuthority,
+    load_poster_serving_authority,
+)
 from .poster_policy import MAX_POSTER_BYTES as _MAX_POSTER_BYTES
 from .rag_bundle import RagReleaseContract
 
@@ -226,14 +230,17 @@ def _selected_fleet_contract(
         release_id = release.rag_release_id
         contract = release.contract
         counts = contract.counts
+        selected_authority = load_poster_serving_authority(
+            release_id,
+            contract.poster_authority_sha256,
+            contract=contract,
+        )
         if (
             not isinstance(release_id, str)
             or _RELEASE_ID.fullmatch(release_id) is None
             or contract.rag_release_id != release_id
             or authority is None
-            or authority.schema_version != "poster-serving-authority/v2"
-            or authority.rag_release_id is not None
-            or authority.dataset_id != "v1.2"
+            or authority != selected_authority
             or authority.artifact_sha256 != contract.poster_authority_sha256
             or authority.parent_release_manifest_sha256
             != contract.parent_release_manifest_sha256
@@ -250,7 +257,7 @@ def _selected_fleet_contract(
             authority.approved_poster_objects,
             authority.unavailable_poster_rows,
         )
-    except (AttributeError, TypeError):
+    except (AttributeError, PosterAuthorityError, TypeError):
         return None
 
 

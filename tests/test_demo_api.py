@@ -5,9 +5,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,6 +24,7 @@ from hk_movie_rag.demo_api import (
 from hk_movie_rag.demo_auth import SessionAuth
 from hk_movie_rag.poster_authority import (
     POSTER_SERVING_AUTHORITY_V2_SHA256,
+    POSTER_SERVING_AUTHORITY_V3_SHA256,
     PosterAuthorityError,
 )
 from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
@@ -42,6 +42,13 @@ _RELEASE_MANIFEST_SHA256 = "ab" * 32
 _R2_RELEASE_ID = "v1.2-demo-r2"
 _R2_RELEVANCE_POLICY_SHA256 = (
     "a4ecce727a469689a2a08c6d42e0d7d1eb975761173e3b6e4d1eaf34db7b2aba"
+)
+_R3_RELEASE_ID = "v1.2-demo-r3"
+_R3_RELEASE_MANIFEST_SHA256 = (
+    "97a8ca8f431f4904e967f0646fc6bb99387c4944dddea2570d816874a4f0478a"
+)
+_R3_RELEVANCE_POLICY_SHA256 = (
+    "d6db5e118aeea5dc0484f3c591baac666952f78f4d41bfdcdbbb58693f4f6bba"
 )
 
 
@@ -84,6 +91,36 @@ def _r2_release_contract(**overrides: object) -> RagReleaseContract:
     }
     values.update(overrides)
     return RagReleaseContract(**values)  # type: ignore[arg-type]
+
+
+def _r3_release_contract() -> RagReleaseContract:
+    parent = _r2_release_contract()
+    return replace(
+        parent,
+        schema_version="1.3",
+        rag_release_id=_R3_RELEASE_ID,
+        manifest_sha256=_R3_RELEASE_MANIFEST_SHA256,
+        bundle_sha256=(
+            "43659833b915167857cfde1b603cf8e73ac3fd21f43cce1a35713a8e38061aef"
+        ),
+        derived_inventory_sha256=(
+            "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+        ),
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+        relevance_policy_sha256=_R3_RELEVANCE_POLICY_SHA256,
+        poster_authority_sha256=POSTER_SERVING_AUTHORITY_V3_SHA256,
+    )
 
 
 @dataclass(frozen=True)
@@ -185,8 +222,7 @@ class FakeRepository:
         self.readiness_calls.append(release_id)
         if self.readiness_failure is not None:
             raise self.readiness_failure
-        assert release_id == _R2_RELEASE_ID
-        return _r2_release_contract()
+        return _r2_release_contract(rag_release_id=release_id)
 
     def release_state(self, release_id: str) -> ReleaseState:
         self.operation_order.append("release_state")
@@ -260,8 +296,6 @@ def settings() -> DemoSettings:
         poster_authority_sha256=_POSTER_AUTHORITY_SHA256,
         serving_revision="hk-movie-rag-demo-00010-abc",
         image_digest=f"sha256:{'1' * 64}",
-        access_key=_ACCESS_CODE,
-        session_ttl_seconds=3600,
     )
 
 
@@ -359,14 +393,6 @@ def client(
         yield test_client
 
 
-@pytest.fixture
-def login(client: TestClient) -> Any:
-    def perform(code: str = _ACCESS_CODE) -> Any:
-        return client.post("/api/session", json={"access_code": code})
-
-    return perform
-
-
 def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestClient) -> None:
     """Breaks if liveness or static UI leaks project, bucket, model, or demo secrets."""
     health = client.get("/health")
@@ -379,7 +405,7 @@ def test_public_health_and_ui_do_not_expose_runtime_configuration(client: TestCl
     assert page.status_code == 200
     assert "MotionExpert beta" in page.text
     assert "可追溯引用" in page.text
-    assert 'for="access-code"' in page.text
+    assert 'for="access-code"' not in page.text
     combined = health.text + page.text
     assert _ACCESS_CODE not in combined
     assert "private-demo-bucket" not in combined
@@ -401,6 +427,36 @@ def test_ui_uses_the_motionexpert_light_palette_without_changing_static_routes(
     assert "--card-bg: #fff;" in stylesheet.text
     assert "color-scheme: light;" in stylesheet.text
     assert "#0d1111" not in stylesheet.text
+    brand_content = stylesheet.text.split(".brand-lockup > div {", 1)
+    assert len(brand_content) == 2
+    assert "min-width: 0;" in brand_content[1].split("}", 1)[0]
+
+
+def test_public_demo_exposes_grounded_routes_without_a_session_and_serves_approved_copy(
+    client: TestClient,
+) -> None:
+    """Breaks if the public demo regains a code gate or publishes stale access copy."""
+    page = client.get("/")
+    config = client.get("/api/config")
+    chat = client.post("/api/chat", json={"question": "醉拳是哪一年上映？"})
+    poster = client.get("/api/posters/1978_ZQ_001")
+    legacy_session = client.post("/api/session", json={"access_code": _ACCESS_CODE})
+
+    assert page.status_code == 200
+    assert "MotionExpert · Hong Kong Movie RAG" in page.text
+    assert "1970‑2026 香港電影元數據｜垂類 AI 基座" in page.text
+    assert "MotionExpert beta" in page.text
+    assert "可追溯引用" in page.text
+    assert "一起來研究香港電影吧，請隨意提問" in page.text
+    assert "答案會在這裡顯示，並附上資料庫引用。" in page.text
+    assert "依托第一階段元數據基座；遇到缺少參考資料的議題，系統不會生成沒有依據的答案。" in page.text
+    assert "輸入演示碼" not in page.text
+    assert 'id="logout-button"' not in page.text
+    assert config.status_code == 200
+    assert config.json()["access_mode"] == "public_tech_demo"
+    assert chat.status_code == 200
+    assert poster.status_code == 200
+    assert legacy_session.status_code == 404
 
 
 def test_ui_scope_is_a_placeholder_until_authenticated_config_populates_counts(
@@ -427,28 +483,22 @@ def test_quick_prompts_cover_general_rag_canonical_deep_and_comparison_paths(
     page = client.get("/")
 
     assert 'data-question="有沒有好的香港喜劇推薦？">喜劇推薦<' in page.text
-    assert 'data-question="醉拳的導演是誰？"' in page.text
-    assert 'data-question="《富貴逼人》的視覺風格與空間設計？"' in page.text
-    assert 'data-question="比較《醉拳》和《富貴逼人》的喜劇風格。"' in page.text
+    assert 'data-question="請查詢《少林足球》的影片資料。">影片資料查詢<' in page.text
+    assert 'data-question="《醉拳》的視覺美學有甚麼特色？">視覺美學分析<' in page.text
+    assert 'data-question="比較《醉拳》和《少林足球》的視覺與喜劇風格。">跨作品風格對比<' in page.text
 
 
-def test_session_cookie_is_signed_secure_http_only_strict_and_path_scoped(
+def test_legacy_session_routes_are_absent_and_never_set_a_cookie(
     client: TestClient,
 ) -> None:
-    """Breaks if browser credentials become script-readable, cross-site, or unsigned."""
-    rejected = client.post("/api/session", json={"access_code": "wrong"})
-    accepted = client.post("/api/session", json={"access_code": _ACCESS_CODE})
+    """Breaks if the removed code-login surface is accidentally restored."""
+    post = client.post("/api/session", json={"access_code": _ACCESS_CODE})
+    delete = client.delete("/api/session")
 
-    assert rejected.status_code == 401
-    assert accepted.status_code == 204
-    cookie = accepted.headers["set-cookie"]
-    assert "rag_demo_session=" in cookie
-    assert "Secure" in cookie
-    assert "HttpOnly" in cookie
-    assert "SameSite=strict" in cookie
-    assert "Path=/" in cookie
-    assert _ACCESS_CODE not in cookie
-    assert _ACCESS_CODE not in accepted.text
+    assert post.status_code == 404
+    assert delete.status_code == 404
+    assert "set-cookie" not in post.headers
+    assert "set-cookie" not in delete.headers
 
 
 def test_expired_and_tampered_session_tokens_are_rejected() -> None:
@@ -474,28 +524,26 @@ def test_malformed_unicode_session_token_is_rejected_without_an_exception() -> N
     assert not auth.is_valid_token(f"☃.{signature}")
 
 
-def test_chat_config_and_poster_require_demo_session(
+def test_chat_config_and_approved_poster_are_public_without_skipping_authority_checks(
     client: TestClient, repository: FakeRepository
 ) -> None:
-    """Breaks if any data-bearing route becomes reachable without the access gate."""
-    assert client.get("/api/config").status_code == 401
-    assert client.post("/api/chat", json={"question": "醉拳導演是誰？"}).status_code == 401
-    assert client.get("/api/posters/1978_ZQ_001").status_code == 401
-    assert repository.readiness_calls == []
-    assert repository.operation_order == []
+    """Breaks if public access bypasses release readiness or governed poster identity."""
+    assert client.get("/api/config").status_code == 200
+    assert client.post("/api/chat", json={"question": "醉拳導演是誰？"}).status_code == 200
+    assert client.get("/api/posters/1978_ZQ_001").status_code == 200
+    assert repository.readiness_calls != []
+    assert "get_poster_asset" in repository.operation_order
 
 
-def test_authenticated_config_returns_active_counts_without_infrastructure_or_secrets(
-    client: TestClient, login: Any, repository: FakeRepository
+def test_public_config_returns_active_counts_without_infrastructure_or_secrets(
+    client: TestClient, repository: FakeRepository
 ) -> None:
     """Breaks if config omits the active release proof or serializes deployment secrets."""
-    assert login().status_code == 204
-
     response = client.get("/api/config")
 
     assert response.status_code == 200
     assert response.json() == {
-        "access_mode": "restricted_demo",
+        "access_mode": "public_tech_demo",
         "rag_release_id": "v1.2-demo",
         "manifest_sha256": _RELEASE_MANIFEST_SHA256,
         "status": "active",
@@ -527,7 +575,7 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
     assert "motionexpaiweb" not in response.text
     assert repository.readiness_calls == ["v1.2-demo"]
     assert repository.operation_order == [
-        "assert_query_ready",
+        "query_ready_contract",
         "release_state",
         "release_stats",
         "facet_stats",
@@ -536,15 +584,12 @@ def test_authenticated_config_returns_active_counts_without_infrastructure_or_se
 
 def test_config_shared_readiness_failure_is_controlled_and_redacted(
     client: TestClient,
-    login: Any,
     repository: FakeRepository,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Breaks if config skips the query gate or exposes repository failure details."""
     secret = "postgresql://rag_user:secret@private-host/rag"
     repository.readiness_failure = RagDatabaseError(secret)
-    login()
-
     with caplog.at_level(logging.WARNING):
         response = client.get("/api/config")
 
@@ -575,7 +620,6 @@ def test_config_refuses_an_inactive_or_model_mismatched_release(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/config")
 
     assert response.status_code == 503
@@ -608,7 +652,6 @@ def test_config_accepts_dynamic_complete_release_counts_from_database_contract(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/config")
 
     assert response.status_code == 200
@@ -622,12 +665,8 @@ def test_config_accepts_dynamic_complete_release_counts_from_database_contract(
     }
 
 
-def test_authenticated_chat_returns_citations_and_same_origin_poster(
-    client: TestClient, login: Any
-) -> None:
+def test_public_chat_returns_citations_and_same_origin_poster(client: TestClient) -> None:
     """Breaks if grounded service output loses citations or lets the model choose a poster URL."""
-    login()
-
     response = client.post("/api/chat", json={"question": "醉拳的視覺美學？"})
 
     assert response.status_code == 200
@@ -648,11 +687,9 @@ def test_authenticated_chat_returns_citations_and_same_origin_poster(
 
 
 def test_chat_passes_bounded_history_and_returns_facet_cards(
-    client: TestClient, login: Any, query_service: FakeQueryService
+    client: TestClient, query_service: FakeQueryService
 ) -> None:
     """Breaks if the chat route drops typed history or hides governed card facets."""
-    login()
-
     response = client.post(
         "/api/chat",
         json={
@@ -671,9 +708,8 @@ def test_chat_passes_bounded_history_and_returns_facet_cards(
     assert response.json()["movies"][0]["pilot_movie"] is True
 
 
-def test_chat_rejects_fifth_history_exchange(client: TestClient, login: Any) -> None:
+def test_chat_rejects_fifth_history_exchange(client: TestClient) -> None:
     """Breaks if the API silently truncates a client history beyond the four-turn contract."""
-    login()
     exchanges = [
         {"question": f"問題 {index}", "answer": "答案", "movie_ids": [f"movie_{index}"]}
         for index in range(5)
@@ -695,11 +731,9 @@ def test_chat_rejects_fifth_history_exchange(client: TestClient, login: Any) -> 
     ],
 )
 def test_chat_rejects_history_outside_the_strict_public_contract(
-    client: TestClient, login: Any, history: list[dict[str, object]]
+    client: TestClient, history: list[dict[str, object]]
 ) -> None:
     """Breaks if oversized or unrecognized anonymous history reaches the query service."""
-    login()
-
     response = client.post("/api/chat", json={"question": "下一部", "history": history})
 
     assert response.status_code == 422
@@ -726,7 +760,6 @@ def test_config_refuses_incomplete_facet_health(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        assert test_client.post("/api/session", json={"access_code": _ACCESS_CODE}).status_code == 204
         response = test_client.get("/api/config")
 
     assert response.status_code == 503
@@ -747,7 +780,6 @@ def _runtime_environ() -> dict[str, str]:
         "RAG_POSTER_AUTHORITY_SHA256": POSTER_SERVING_AUTHORITY_V2_SHA256,
         "K_REVISION": "hk-movie-rag-demo-00010-abc",
         "RAG_IMAGE_DIGEST": f"sha256:{'1' * 64}",
-        "RAG_DEMO_ACCESS_KEY": _ACCESS_CODE,
         "DB_NAME": "rag",
         "DB_USER": "rag_user",
         "DB_PASSWORD": "runtime-db-secret",
@@ -1055,6 +1087,99 @@ def test_r2_runtime_binds_persisted_contract_before_authorities_or_remote_client
     assert calls[-1] == "pool_close"
 
 
+def test_runtime_contract_accepts_the_exact_r3_schema_and_bound_authorities(
+    settings: DemoSettings,
+) -> None:
+    """Breaks if an ingested R3 release still cannot start the Cloud Run service."""
+    manifest_sha256 = "3" * 64
+    relevance_sha256 = "4" * 64
+    poster_sha256 = "5" * 64
+    r3_settings = replace(
+        settings,
+        release_id="v1.2-demo-r3",
+        release_manifest_sha256=manifest_sha256,
+        relevance_policy_sha256=relevance_sha256,
+        poster_authority_sha256=poster_sha256,
+    )
+    r3_contract = replace(
+        _r2_release_contract(),
+        schema_version="1.3",
+        rag_release_id="v1.2-demo-r3",
+        manifest_sha256=manifest_sha256,
+        relevance_policy_sha256=relevance_sha256,
+        poster_authority_sha256=poster_sha256,
+    )
+
+    demo_api._assert_runtime_contract(r3_settings, r3_contract)
+
+
+def test_r3_runtime_accepts_release_scoped_restricted_poster_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaks if startup re-imposes the R2-only source-rights shape."""
+    calls: list[str] = []
+    contract = _r3_release_contract()
+    environ = _runtime_environ()
+    environ.update(
+        {
+            "RAG_RELEASE_ID": _R3_RELEASE_ID,
+            "RAG_RELEASE_MANIFEST_SHA256": _R3_RELEASE_MANIFEST_SHA256,
+            "RAG_RELEVANCE_POLICY_SHA256": _R3_RELEVANCE_POLICY_SHA256,
+            "RAG_POSTER_AUTHORITY_SHA256": POSTER_SERVING_AUTHORITY_V3_SHA256,
+        }
+    )
+
+    class Pool:
+        def close(self) -> None:
+            calls.append("pool_close")
+
+    class ContractRepository(FakeRepository):
+        def query_ready_contract(self, release_id: str) -> RagReleaseContract:
+            calls.append("query_ready_contract")
+            assert release_id == _R3_RELEASE_ID
+            return contract
+
+    pool = Pool()
+    monkeypatch.setattr(demo_api, "create_db_pool", lambda _settings: pool)
+    monkeypatch.setattr(
+        demo_api.RagRepository,
+        "from_pool",
+        classmethod(lambda _cls, _pool: ContractRepository()),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexEmbeddingClient",
+        lambda *_args: calls.append("embedding") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "VertexGenerationClient",
+        lambda *_args: calls.append("generation") or object(),
+    )
+    monkeypatch.setattr(
+        demo_api,
+        "QueryService",
+        lambda *_args, **_kwargs: calls.append("query_service") or FakeQueryService(),
+    )
+    monkeypatch.setattr(
+        demo_api.storage,
+        "Client",
+        lambda **_kwargs: calls.append("gcs") or object(),
+    )
+
+    services = demo_api._runtime_services(environ)
+
+    assert calls == [
+        "query_ready_contract",
+        "embedding",
+        "generation",
+        "query_service",
+        "gcs",
+    ]
+    services.closeable.close()
+    assert calls[-1] == "pool_close"
+
+
 @pytest.mark.parametrize(
     "field_name",
     ("RAG_RELEVANCE_POLICY_SHA256", "RAG_POSTER_AUTHORITY_SHA256"),
@@ -1336,7 +1461,6 @@ def test_pool_checkout_timeout_is_controlled_503_with_redacted_config_db_log(
     )
     caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/config")
 
     assert response.status_code == 503
@@ -1362,7 +1486,6 @@ def test_chat_backend_failure_logs_only_stage_and_exception_type(
     )
     caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.post("/api/chat", json={"question": "醉拳的美學？"})
 
     assert response.status_code == 503
@@ -1394,7 +1517,6 @@ def test_poster_database_failure_logs_only_stage_and_exception_type(
     )
     caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/posters/1978_ZQ_001")
 
     assert response.status_code == 503
@@ -1423,7 +1545,6 @@ def test_poster_storage_failure_logs_only_stage_and_exception_type(
     )
     caplog.set_level(logging.WARNING, logger="hk_movie_rag.demo_api")
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/posters/1978_ZQ_001")
 
     assert response.status_code == 503
@@ -1445,11 +1566,9 @@ def test_poster_storage_failure_logs_only_stage_and_exception_type(
     ],
 )
 def test_chat_rejects_malformed_or_out_of_bounds_input_with_controlled_error(
-    client: TestClient, login: Any, body: dict[str, object]
+    client: TestClient, body: dict[str, object]
 ) -> None:
     """Breaks if malformed JSON reaches Vertex or framework validation details escape."""
-    login()
-
     response = client.post("/api/chat", json=body)
 
     assert response.status_code == 422
@@ -1470,7 +1589,6 @@ def test_chat_dependency_failure_does_not_leak_stack_or_dependency_message(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.post("/api/chat", json={"question": "醉拳的美學？"})
 
     assert response.status_code == 503
@@ -1527,7 +1645,6 @@ def test_chat_rejects_non_same_origin_movie_media_even_if_a_dependency_regresses
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.post("/api/chat", json={"question": "電影資料？"})
 
     assert response.status_code == 503
@@ -1538,14 +1655,11 @@ def test_chat_rejects_non_same_origin_movie_media_even_if_a_dependency_regresses
 @pytest.mark.parametrize("movie_id", ["1978_ZQ_001", "1982_ZJPD_001", "manual_movie"])
 def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers(
     client: TestClient,
-    login: Any,
     storage: FakePosterStorage,
     repository: FakeRepository,
     movie_id: str,
 ) -> None:
     """Breaks if approved private poster bytes, MIME, ETag, rights, or exact key drift."""
-    login()
-
     response = client.get(f"/api/posters/{movie_id}")
 
     assert response.status_code == 200
@@ -1571,22 +1685,31 @@ def test_poster_proxy_streams_only_approved_exact_db_object_with_private_headers
 
 
 @pytest.mark.parametrize(
-    "rights_status", ["missing", "empty", "restricted", "cleared", "forbidden"]
+    "rights_status", ["missing", "empty", "cleared", "forbidden"]
 )
 def test_poster_proxy_rejects_every_non_unknown_rights_status_before_storage(
     client: TestClient,
-    login: Any,
     storage: FakePosterStorage,
     rights_status: str,
 ) -> None:
     """Breaks if a header-safe but unauthorized source-rights state can serve bytes."""
-    login()
-
     response = client.get(f"/api/posters/rights_{rights_status}")
 
     assert response.status_code == 404
     assert response.json() == {"detail": "poster not found"}
     assert storage.calls == []
+
+
+def test_public_poster_proxy_serves_operator_approved_restricted_rights_through_hash_gate(
+    client: TestClient,
+) -> None:
+    """Breaks if public exposure bypasses or rejects the governed R3 poster identity."""
+    response = client.get("/api/posters/rights_restricted")
+
+    assert response.status_code == 200
+    assert response.content == _POSTER_BYTES
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-rag-rights-status"] == "restricted"
 
 
 @pytest.mark.parametrize(
@@ -1611,11 +1734,9 @@ def test_poster_proxy_rejects_every_non_unknown_rights_status_before_storage(
     ],
 )
 def test_poster_proxy_rejects_conflict_missing_tampering_and_never_accepts_object_path(
-    client: TestClient, login: Any, path: str
+    client: TestClient, path: str
 ) -> None:
     """Breaks if a caller can select an object path or bypass governed poster state."""
-    login()
-
     response = client.get(path)
 
     assert response.status_code in {404, 422}
@@ -1642,7 +1763,6 @@ def test_all_113_nonapproved_release_rows_are_unavailable_without_storage_reads(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         statuses_seen = [
             test_client.get(f"/api/posters/{movie_id}").status_code for movie_id in assets
         ]
@@ -1671,7 +1791,6 @@ def test_incomplete_derived_identity_is_rejected_before_storage(
         poster_storage=storage,
     )
     with TestClient(application, base_url="https://testserver") as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/posters/incomplete_movie")
 
     assert response.status_code == 404
@@ -1698,36 +1817,27 @@ def test_invalid_storage_adapter_result_returns_controlled_poster_error(
     with TestClient(
         application, base_url="https://testserver", raise_server_exceptions=False
     ) as test_client:
-        test_client.post("/api/session", json={"access_code": _ACCESS_CODE})
         response = test_client.get("/api/posters/1978_ZQ_001")
 
     assert response.status_code == 404
     assert response.json() == {"detail": "poster not found"}
 
 
-def test_logout_deletes_session_and_relocks_data_routes(client: TestClient, login: Any) -> None:
-    """Breaks if logout leaves a usable session cookie in the browser."""
-    login()
+def test_removed_logout_route_cannot_relock_public_data_routes(client: TestClient) -> None:
+    """Breaks if a stale logout surface can change the public serving contract."""
     assert client.get("/api/config").status_code == 200
 
     response = client.delete("/api/session")
 
-    assert response.status_code == 204
-    assert "Max-Age=0" in response.headers["set-cookie"]
-    assert client.get("/api/config").status_code == 401
+    assert response.status_code == 404
+    assert "set-cookie" not in response.headers
+    assert client.get("/api/config").status_code == 200
 
 
-def test_explicit_offline_factory_runs_same_auth_chat_and_poster_contract_without_cloud() -> None:
+def test_explicit_offline_factory_runs_same_public_chat_and_poster_contract_without_cloud() -> None:
     """Breaks if local browser smoke needs DB, GCS, or Vertex credentials."""
-    application = create_offline_app(
-        environ={"RAG_DEMO_OFFLINE": "1", "RAG_DEMO_ACCESS_KEY": "local-only-code"}
-    )
+    application = create_offline_app(environ={"RAG_DEMO_OFFLINE": "1"})
     with TestClient(application, base_url="https://testserver") as test_client:
-        assert test_client.post("/api/chat", json={"question": "醉拳？"}).status_code == 401
-        assert (
-            test_client.post("/api/session", json={"access_code": "local-only-code"}).status_code
-            == 204
-        )
         answer = test_client.post("/api/chat", json={"question": "醉拳的視覺美學？"})
         config = test_client.get("/api/config")
         drunken_poster = test_client.get("/api/posters/1978_ZQ_001")
@@ -1751,7 +1861,6 @@ def test_offline_factory_refuses_cloud_run_environment() -> None:
         create_offline_app(
             environ={
                 "RAG_DEMO_OFFLINE": "1",
-                "RAG_DEMO_ACCESS_KEY": "local-only-code",
                 "K_SERVICE": "hk-movie-rag-demo",
             }
         )

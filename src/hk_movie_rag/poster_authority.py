@@ -17,8 +17,12 @@ POSTER_SERVING_AUTHORITY_SHA256 = (
 POSTER_SERVING_AUTHORITY_V2_SHA256 = (
     "9e56adda2a1fdfa648869c53d7e60a085db5d1c6d11db90dbec13bfe12f0eeed"
 )
+POSTER_SERVING_AUTHORITY_V3_SHA256 = (
+    "c50ff06a88f91296b63bd74a1e4a6485785bdc4c07e73d09b407a126927c8137"
+)
 _AUTHORITY_FILENAME = "poster_serving_authority_v1.json"
 _AUTHORITY_V2_FILENAME = "poster_serving_authority_v2.json"
+_AUTHORITY_V3_FILENAME = "poster_serving_authority_v3.json"
 _INVALID_AUTHORITY = "poster serving authority is invalid"
 _EXPECTED_PAYLOAD: dict[str, object] = {
     "access_mode": "restricted_demo",
@@ -58,6 +62,26 @@ _EXPECTED_V2_PAYLOAD: dict[str, object] = {
     "source_rights_status": "unknown",
     "unavailable_poster_rows": 113,
 }
+_EXPECTED_V3_PAYLOAD: dict[str, object] = {
+    "access_mode": "restricted_demo",
+    "approved_poster_objects": 4546,
+    "dataset_id": "v1.2+rag-r3-supplemental-1",
+    "decision": "authorized",
+    "delivery_scope": "authenticated_same_origin_private_proxy",
+    "derived_inventory_sha256": (
+        "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+    ),
+    "operator_permission_confirmed": True,
+    "parent_release_manifest_sha256": (
+        "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
+    ),
+    "primary_poster_rows": 4659,
+    "rag_release_id": "v1.2-demo-r3",
+    "schema_version": "poster-serving-authority/v3",
+    "source_rights_mutation": "forbidden",
+    "source_rights_status": "unknown_or_restricted",
+    "unavailable_poster_rows": 113,
+}
 _AUTHORITY_SELECTIONS: dict[
     tuple[str, str], tuple[str, dict[str, object]]
 ] = {
@@ -68,6 +92,10 @@ _AUTHORITY_SELECTIONS: dict[
     ("v1.2-demo-r2", POSTER_SERVING_AUTHORITY_V2_SHA256): (
         _AUTHORITY_V2_FILENAME,
         _EXPECTED_V2_PAYLOAD,
+    ),
+    ("v1.2-demo-r3", POSTER_SERVING_AUTHORITY_V3_SHA256): (
+        _AUTHORITY_V3_FILENAME,
+        _EXPECTED_V3_PAYLOAD,
     ),
 }
 
@@ -171,12 +199,18 @@ def load_poster_serving_authority(
         canonical = _canonical_bytes(parsed)
         if raw != canonical + b"\n":
             raise PosterAuthorityError(_INVALID_AUTHORITY)
-        digest_source = raw if expected_payload is _EXPECTED_V2_PAYLOAD else canonical
+        digest_source = (
+            raw
+            if expected_payload in (_EXPECTED_V2_PAYLOAD, _EXPECTED_V3_PAYLOAD)
+            else canonical
+        )
         digest = hashlib.sha256(digest_source).hexdigest()
         if digest != expected_artifact_sha256:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
-        if expected_payload is _EXPECTED_V2_PAYLOAD:
-            _assert_v2_contract(contract, release_id, expected_artifact_sha256, parsed)
+        if expected_payload in (_EXPECTED_V2_PAYLOAD, _EXPECTED_V3_PAYLOAD):
+            _assert_scoped_contract(
+                contract, release_id, expected_artifact_sha256, parsed
+            )
         elif contract is not None:
             raise PosterAuthorityError(_INVALID_AUTHORITY)
         normalized = {
@@ -194,7 +228,7 @@ def load_poster_serving_authority(
         raise PosterAuthorityError(_INVALID_AUTHORITY) from None
 
 
-def _assert_v2_contract(
+def _assert_scoped_contract(
     contract: RagReleaseContract | None,
     release_id: str,
     expected_artifact_sha256: str,

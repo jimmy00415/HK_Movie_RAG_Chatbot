@@ -293,6 +293,64 @@ def test_bundle_is_parent_bound_and_byte_deterministic(
     assert first.manifest_bytes == second.manifest_bytes
 
 
+def test_v13_bundle_merges_one_auditable_supplemental_movie_into_normal_records(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if an approved overlay is omitted or routed through a runtime-only side path."""
+    _configure_v13_with_supplemental_movie(rag_source)
+
+    result = build_rag_bundle(
+        rag_source.root,
+        rag_source.config,
+        tmp_path / "r3",
+        document_source_root=rag_source.root / "deep",
+    )
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    records = [
+        json.loads(line)
+        for line in result.bundle_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert result.movie_count == 4
+    assert result.metadata_passage_count == 4
+    assert result.poster_row_count == 4
+    assert result.approved_poster_object_count == 3
+    assert result.facet_count == 4
+    assert result.tier_s_count == 2
+    assert manifest["parent_rag_release_id"] == "vtest-demo-r2"
+    assert manifest["supplemental_movies"] == [_supplemental_movie()]
+    assert manifest["supplemental_facets"] == [_supplemental_facet()]
+    assert manifest["supplemental_posters"] == [_supplemental_poster()]
+    assert any(
+        record.get("record_kind") == "passage"
+        and record.get("passage_id") == "metadata:2001_SLZQ_001"
+        and "chinese_title: 少林足球" in str(record.get("body"))
+        for record in records
+    )
+
+
+def test_v13_bundle_rejects_supplemental_movie_id_collision(
+    rag_source: RagSource, tmp_path: Path
+) -> None:
+    """Breaks if an overlay can silently replace a governed parent movie."""
+    _configure_v13_with_supplemental_movie(rag_source)
+    config = yaml.safe_load(rag_source.config.read_text(encoding="utf-8"))
+    config["supplemental_movies"][0]["movie_id"] = "1978_ZQ_001"
+    config["supplemental_facets"][0]["movie_id"] = "1978_ZQ_001"
+    config["supplemental_posters"][0]["movie_id"] = "1978_ZQ_001"
+    rag_source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    with pytest.raises(RagBundleError, match="supplemental movie ID collides"):
+        build_rag_bundle(
+            rag_source.root,
+            rag_source.config,
+            tmp_path / "out",
+            document_source_root=rag_source.root / "deep",
+        )
+
+
 def test_prepare_pdf_binding_emits_config_ready_identity_without_mutation(
     rag_source: RagSource,
 ) -> None:
@@ -1343,6 +1401,74 @@ def _make_reusable_config(source: RagSource) -> None:
         yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+
+
+def _configure_v13_with_supplemental_movie(source: RagSource) -> None:
+    _make_reusable_config(source)
+    supplemental_id = "2001_SLZQ_001"
+    Image.new("RGB", (2, 2), (120, 80, 40)).save(
+        source.root / "assets" / "posters" / "derived" / f"{supplemental_id}.webp",
+        format="WEBP",
+        lossless=True,
+    )
+    config = yaml.safe_load(source.config.read_text(encoding="utf-8"))
+    for document in config["deep_documents"]:
+        document["source_filename"] = Path(document["source_filename"]).name
+    config.update(
+        {
+            "schema_version": "1.3",
+            "rag_release_id": "vtest-demo-r3",
+            "parent_rag_release_id": "vtest-demo-r2",
+            "expected_movies": 4,
+            "expected_poster_rows": 4,
+            "expected_approved_poster_objects": 3,
+            "expected_unavailable_poster_rows": 1,
+            "expected_facet_count": 4,
+            "expected_tier_s_count": 2,
+            "supplemental_movies": [_supplemental_movie()],
+            "supplemental_facets": [_supplemental_facet()],
+            "supplemental_posters": [_supplemental_poster()],
+        }
+    )
+    config["expected_derived_inventory_sha256"] = _fixture_inventory_sha256(
+        source.root,
+        {"1978_ZQ_001", "1982_ZJPD_001", supplemental_id},
+    )
+    source.config.write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+
+def _supplemental_movie() -> dict[str, str]:
+    return {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+        "release_date": "2001-07-12",
+        "production_region": "香港",
+        "director": "周星馳",
+        "screenwriter": "周星馳、曾謹昌、馮勉恆、馮志強",
+        "cast": "周星馳、趙薇、吳孟達、黃一飛",
+        "genre": "動作、喜劇、運動",
+        "runtime_minutes": "112",
+        "production_company": "星輝海外有限公司、寰宇娛樂有限公司",
+        "data_source": "Wikidata + 香港電影資料館 + R3 operator approval",
+    }
+
+
+def _supplemental_facet() -> dict[str, object]:
+    return {
+        "movie_id": "2001_SLZQ_001",
+        "tier": "S",
+        "tier_reason": "R3 operator-approved supplemental S-tier deep document",
+        "human_review": "manual_approved",
+        "pilot_movie": False,
+        "pilot_evidence": None,
+    }
+
+
+def _supplemental_poster() -> dict[str, object]:
+    return _poster("2001_SLZQ_001", approved=True)
 
 
 def _rewrite_tier_fixture_without_last_movie(source: RagSource) -> None:

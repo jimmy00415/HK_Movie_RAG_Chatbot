@@ -6,13 +6,14 @@ import json
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
 from hk_movie_rag import poster_fleet
 from hk_movie_rag.poster_authority import (
     POSTER_SERVING_AUTHORITY_V2_SHA256,
+    POSTER_SERVING_AUTHORITY_V3_SHA256,
     load_poster_serving_authority,
 )
 from hk_movie_rag.poster_fleet import PosterObject, verify_poster_fleet
@@ -22,6 +23,7 @@ from hk_movie_rag.rag_db import RagRepository
 _RELEASE = "v1.2-demo"
 _BUCKET = "private-bucket"
 _R2_RELEASE = "v1.2-demo-r2"
+_R3_RELEASE = "v1.2-demo-r3"
 
 
 def _r2_contract() -> RagReleaseContract:
@@ -60,6 +62,31 @@ def _r2_contract() -> RagReleaseContract:
         relevance_policy_sha256="c" * 64,
         poster_authority_sha256=POSTER_SERVING_AUTHORITY_V2_SHA256,
         access_mode="restricted_demo",
+    )
+
+
+def _r3_contract() -> RagReleaseContract:
+    parent = _r2_contract()
+    return replace(
+        parent,
+        schema_version="1.3",
+        rag_release_id=_R3_RELEASE,
+        derived_inventory_sha256=(
+            "3e3cedee507c3017821de1081bc70bbb01d0c73f8683ab484a464d1fc1f7c1db"
+        ),
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+        poster_authority_sha256=POSTER_SERVING_AUTHORITY_V3_SHA256,
     )
 
 
@@ -255,6 +282,44 @@ def test_r2_fleet_consumes_verified_bundle_and_dataset_authority_without_child_l
     assert report.passed is True
     assert report.release_id == _R2_RELEASE
     assert repository.reads == [_R2_RELEASE]
+
+
+def test_r3_fleet_consumes_release_scoped_authority_and_contract_counts(
+    fleet_fixture: tuple[list[dict[str, object]], dict[str, bytes]],
+) -> None:
+    """Breaks if fleet verification admits only the R2 authority shape."""
+    parent_rows, parent_bodies = fleet_fixture
+    supplemental_row, supplemental_body = _approved_row(4545)
+    rows = [*parent_rows, supplemental_row]
+    bodies = {
+        **parent_bodies,
+        str(supplemental_row["derived_object_uri"]): supplemental_body,
+    }
+    contract = _r3_contract()
+    authority = load_poster_serving_authority(
+        _R3_RELEASE,
+        POSTER_SERVING_AUTHORITY_V3_SHA256,
+        contract=contract,
+    )
+    repository = _Repository(rows)
+
+    report = verify_poster_fleet(
+        repository,
+        _Storage(bodies),
+        _VerifiedBundle(contract),
+        _BUCKET,
+        workers=4,
+        authority=authority,
+    )
+
+    assert report.passed is True
+    assert (report.primary_rows, report.approved, report.unavailable) == (
+        4659,
+        4546,
+        113,
+    )
+    assert report.verified == 4546
+    assert repository.reads == [_R3_RELEASE]
 
 
 def test_r2_fleet_rejects_missing_authority_before_database_or_storage_reads() -> None:

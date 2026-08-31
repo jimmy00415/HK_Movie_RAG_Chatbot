@@ -572,6 +572,17 @@ class _ExactTargetAuthority:
     blocked: bool = False
 
 
+@dataclass(frozen=True)
+class _QualitativeSegmentCandidate:
+    citation_id: str
+    passage_order: int
+    segment_order: int
+    text: str
+    score: int
+    matched_terms: frozenset[str]
+    covered_groups: frozenset[int]
+
+
 class QueryRepository(Protocol):
     """Read boundary required by :class:`QueryService`."""
 
@@ -1175,7 +1186,7 @@ class QueryService:
             if explicit_resolution.movie_ids
             else normalized
         )
-        if strong_ood:
+        if strong_ood and not target_movie_ids:
             return ChatAnswer(
                 answer_markdown=_DOMAIN_REJECTION,
                 citations=(),
@@ -1535,7 +1546,11 @@ class QueryService:
             and active_recommendation_plan.person_name
         )
         static_movie_signal = has_static_movie_domain_signal(normalized)
-        if (
+        trusted_target_analysis = bool(
+            target_movie_ids
+            and (static_movie_signal or has_deep_analysis_intent(normalized))
+        )
+        if (strong_ood and not trusted_target_analysis) or (
             not target_movie_ids
             and not (
                 static_movie_signal
@@ -3027,9 +3042,7 @@ def _selected_qualitative_citation_ids(
     question: str,
     evidence: Sequence[EvidencePassage],
 ) -> tuple[str, ...]:
-    """Normalize harmless repeats and fall back only for an empty page selection."""
-    if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ():
-        return _deterministic_qualitative_citation_ids(question, evidence)
+    """Constrain Vertex's page choices to deterministic question-relevant authority."""
     if (
         isinstance(generated, GeneratedAnswer)
         and isinstance(generated.citation_ids, tuple)
@@ -3042,7 +3055,77 @@ def _selected_qualitative_citation_ids(
             answer_markdown=generated.answer_markdown,
             citation_ids=tuple(dict.fromkeys(generated.citation_ids)),
         )
-    return _validated_selected_pdf_citation_ids(generated, evidence)
+    validated = (
+        ()
+        if isinstance(generated, GeneratedAnswer) and generated.citation_ids == ()
+        else _validated_selected_pdf_citation_ids(generated, evidence)
+    )
+    try:
+        deterministic = _deterministic_qualitative_citation_ids(question, evidence)
+    except GroundingError as exc:
+        if str(exc) == "qualitative answer requires a grounded PDF page":
+            return validated
+        raise
+    validated_set = set(validated)
+    selected = tuple(
+        citation_id for citation_id in deterministic if citation_id in validated_set
+    )
+    if not selected:
+        selected = deterministic[:1]
+
+    required_groups = _qualitative_intent_groups(question, evidence)
+    if not required_groups:
+        return selected
+    segments, covers_all = _best_qualitative_segment_combination(
+        question,
+        deterministic,
+        evidence,
+        required_groups=required_groups,
+    )
+    if not covers_all:
+        return selected
+    selected_set = {segment.citation_id for segment in segments}
+    return tuple(
+        citation_id for citation_id in deterministic if citation_id in selected_set
+    )
+
+
+def _qualitative_intent_groups(
+    question: str, evidence: Sequence[EvidencePassage]
+) -> tuple[tuple[str, ...], ...]:
+    normalized = normalize_query_text(question).casefold()
+    target_aliases = {
+        alias
+        for passage in evidence
+        for alias in (
+            passage.movie_id,
+            _movie_text(passage.movie, "chinese_title"),
+            _movie_text(passage.movie, "english_title"),
+        )
+        if alias
+    }
+    for raw_alias in sorted(target_aliases, key=len, reverse=True):
+        normalized, _ = _remove_intent_phrase(
+            normalized, normalize_query_text(raw_alias).casefold()
+        )
+    groups: list[tuple[str, ...]] = []
+    for triggers, expansions in _QUALITATIVE_TERM_EXPANSIONS:
+        if not any(
+            normalize_query_text(trigger).casefold() in normalized
+            for trigger in triggers
+        ):
+            continue
+        active_expansions = expansions
+        if triggers == ("喜劇", "喜剧") and any(
+            marker in normalized for marker in _QUALITATIVE_COMEDY_MECHANISM_INTENTS
+        ):
+            active_expansions = tuple(
+                term for term in expansions if term not in {"喜劇", "喜剧"}
+            )
+        groups.append(
+            tuple(normalize_query_text(term).casefold() for term in active_expansions)
+        )
+    return tuple(groups)
 
 
 def _validate_recommendation_line_identity(
@@ -3696,6 +3779,16 @@ _QUALITATIVE_FIELD_ANALYSIS_SUFFIXES = (
     "後",
     "后",
 )
+_QUALITATIVE_COMEDY_MECHANISM_INTENTS = (
+    "喜劇節奏",
+    "喜剧节奏",
+    "喜劇風格",
+    "喜剧风格",
+    "喜劇機制",
+    "喜剧机制",
+    "喜劇創作",
+    "喜剧创作",
+)
 _QUALITATIVE_TERM_EXPANSIONS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
         ("動作", "动作", "武打", "功夫"),
@@ -3830,6 +3923,169 @@ def _canonical_metadata_values(body: str) -> dict[str, str]:
     return values
 
 
+def _qualitative_segment_candidates(
+    question: str,
+    citation_ids: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+    required_groups: tuple[tuple[str, ...], ...],
+) -> tuple[_QualitativeSegmentCandidate, ...]:
+    evidence_by_id = {passage.passage_id: passage for passage in evidence}
+    query_terms = _qualitative_query_terms(question, evidence)
+    candidates: list[_QualitativeSegmentCandidate] = []
+    for passage_order, citation_id in enumerate(citation_ids):
+        passage = evidence_by_id[citation_id]
+        normalized_source = _normalized_qualitative_source(passage.body)
+        for segment_order, match in enumerate(
+            _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source)
+        ):
+            segment = match.group(0).strip()
+            if not _safe_qualitative_segment(segment, normalized_source):
+                continue
+            normalized_segment = normalize_query_text(segment).casefold()
+            matched_terms = frozenset(
+                term for term in query_terms if term in normalized_segment
+            )
+            candidates.append(
+                _QualitativeSegmentCandidate(
+                    citation_id=citation_id,
+                    passage_order=passage_order,
+                    segment_order=segment_order,
+                    text=segment,
+                    score=sum(len(term) for term in matched_terms),
+                    matched_terms=matched_terms,
+                    covered_groups=frozenset(
+                        index
+                        for index, group in enumerate(required_groups)
+                        if any(term in normalized_segment for term in group)
+                    ),
+                )
+            )
+    return tuple(candidates)
+
+
+def _best_qualitative_segment_combination(
+    question: str,
+    citation_ids: Sequence[str],
+    evidence: Sequence[EvidencePassage],
+    *,
+    required_groups: tuple[tuple[str, ...], ...] | None = None,
+) -> tuple[tuple[_QualitativeSegmentCandidate, ...], bool]:
+    groups = (
+        _qualitative_intent_groups(question, evidence)
+        if required_groups is None
+        else required_groups
+    )
+    candidates = _qualitative_segment_candidates(
+        question, citation_ids, evidence, groups
+    )
+    if not candidates:
+        return (), False
+    literal_anchors = frozenset(
+        term
+        for term in _qualitative_query_terms(question, evidence)
+        if re.fullmatch(r"[a-z0-9_]+", term)
+    )
+    anchored = [
+        candidate
+        for candidate in candidates
+        if literal_anchors
+        and literal_anchors.issubset(candidate.matched_terms)
+    ]
+    if anchored:
+        selected_anchor = min(
+            anchored,
+            key=lambda candidate: (
+                -candidate.score,
+                candidate.passage_order,
+                candidate.segment_order,
+            ),
+        )
+        return (selected_anchor,), True
+    options: list[tuple[_QualitativeSegmentCandidate, ...]] = [
+        (candidate,) for candidate in candidates
+    ]
+    options.extend(
+        (left, right)
+        for left_index, left in enumerate(candidates)
+        for right in candidates[left_index + 1 :]
+    )
+    required_group_indexes = frozenset(range(len(groups)))
+
+    def covered(option: tuple[_QualitativeSegmentCandidate, ...]) -> bool:
+        present = frozenset(
+            group
+            for candidate in option
+            for group in candidate.covered_groups
+        )
+        return required_group_indexes.issubset(present)
+
+    complete = [option for option in options if covered(option)]
+
+    if not complete:
+        ranked_candidates = sorted(
+            candidates,
+            key=lambda candidate: (
+                -candidate.score,
+                candidate.passage_order,
+                candidate.segment_order,
+            ),
+        )
+        selected_fallback: list[_QualitativeSegmentCandidate] = []
+        selected_citations: set[str] = set()
+        for candidate in ranked_candidates:
+            if candidate.citation_id in selected_citations:
+                continue
+            selected_fallback.append(candidate)
+            selected_citations.add(candidate.citation_id)
+            if len(selected_fallback) == _MAX_QUALITATIVE_LINES:
+                break
+        for candidate in ranked_candidates:
+            if len(selected_fallback) == _MAX_QUALITATIVE_LINES:
+                break
+            if candidate not in selected_fallback:
+                selected_fallback.append(candidate)
+        return (
+            tuple(
+                sorted(
+                    selected_fallback,
+                    key=lambda candidate: (
+                        candidate.passage_order,
+                        candidate.segment_order,
+                    ),
+                )
+            ),
+            False,
+        )
+
+    def rank(
+        option: tuple[_QualitativeSegmentCandidate, ...],
+    ) -> tuple[object, ...]:
+        matched_terms = {
+            term for candidate in option for term in candidate.matched_terms
+        }
+        return (
+            len({candidate.citation_id for candidate in option}),
+            -sum(len(term) for term in matched_terms),
+            len(option),
+            tuple(
+                (candidate.passage_order, candidate.segment_order)
+                for candidate in option
+            ),
+        )
+
+    selected = min(complete, key=rank)
+    selected = tuple(
+        sorted(
+            selected,
+            key=lambda candidate: (
+                candidate.passage_order,
+                candidate.segment_order,
+            ),
+        )
+    )
+    return selected, bool(complete)
+
+
 def _extractive_qualitative_answer(
     question: str,
     citation_ids: Sequence[str],
@@ -3856,31 +4112,15 @@ def _extractive_qualitative_answer(
     ):
         raise GroundingError("qualitative PDF selection must bind one exact movie")
 
-    query_terms = _qualitative_query_terms(question, evidence)
+    segments, _ = _best_qualitative_segment_combination(
+        question, citation_ids, evidence
+    )
     selected_lines: list[str] = []
     selected_ids: list[str] = []
-    for citation_id in citation_ids:
-        passage = evidence_by_id[citation_id]
-        normalized_source = _normalized_qualitative_source(passage.body)
-        candidates: list[tuple[int, int, str]] = []
-        for segment_index, match in enumerate(
-            _QUALITATIVE_SEGMENT_PATTERN.finditer(normalized_source)
-        ):
-            segment = match.group(0).strip()
-            if not _safe_qualitative_segment(segment, normalized_source):
-                continue
-            normalized_segment = normalize_query_text(segment).casefold()
-            score = sum(
-                len(term) for term in query_terms if term in normalized_segment
-            )
-            candidates.append((-score, segment_index, segment))
-        if not candidates:
-            continue
-        _, _, selected = min(candidates)
-        selected_lines.append(f"{selected}[{citation_id}]")
-        selected_ids.append(citation_id)
-        if len(selected_lines) == _MAX_QUALITATIVE_LINES:
-            break
+    for segment in segments:
+        selected_lines.append(f"{segment.text}[{segment.citation_id}]")
+        if segment.citation_id not in selected_ids:
+            selected_ids.append(segment.citation_id)
 
     if not selected_lines:
         return _QUALITATIVE_INSUFFICIENCY, ()
@@ -3940,6 +4180,16 @@ def _deterministic_qualitative_citation_ids(
 
 def _normalized_qualitative_source(body: str) -> str:
     normalized_newlines = body.replace("\r\n", "\n").replace("\r", "\n")
+    layout_bounded = re.sub(
+        (
+            r"(?m)^(?=(?:片名|年份|導演|导演|主演|類型標籤|类型标签|"
+            r"開創性定位|开创性定位|影片來源|影片来源|視覺美學|视觉美学|"
+            r"敘事美學|叙事美学|聲音美學|声音美学|一級類型|一级类型|"
+            r"二級風格|二级风格|三級特徵|三级特征)\s*[：:])"
+        ),
+        "。",
+        normalized_newlines,
+    )
     # PDF text extraction can insert blank lines inside one English token (for
     # example ``zoom\n\nin``).  Treating every blank line as a sentence boundary
     # creates fabricated punctuation and lets an extract start mid-clause.  An
@@ -3948,7 +4198,7 @@ def _normalized_qualitative_source(body: str) -> str:
     section_bounded = re.sub(
         r"(?<![。！？!?；;])\n\s*\n+(?=\s*(?:【|#{1,6}(?:\s|$)))",
         "。",
-        normalized_newlines,
+        layout_bounded,
     )
     return _normalized_excerpt_text(section_bounded)
 

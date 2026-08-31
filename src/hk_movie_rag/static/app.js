@@ -1,11 +1,5 @@
 "use strict";
 
-const accessPanel = document.querySelector("#access-panel");
-const accessForm = document.querySelector("#access-form");
-const accessCode = document.querySelector("#access-code");
-const accessError = document.querySelector("#access-error");
-const chatPanel = document.querySelector("#chat-panel");
-const logoutButton = document.querySelector("#logout-button");
 const newChatButton = document.querySelector("#new-chat-button");
 const questionForm = document.querySelector("#question-form");
 const questionInput = document.querySelector("#question");
@@ -19,17 +13,6 @@ const scopeDocuments = document.querySelector("#scope-documents");
 const scopePages = document.querySelector("#scope-pages");
 const POSTER_RETRY_DELAYS_MS = [200, 500];
 let successfulHistory = [];
-
-function showAuthenticated(authenticated) {
-  accessPanel.hidden = authenticated;
-  chatPanel.hidden = !authenticated;
-  logoutButton.hidden = !authenticated;
-  if (authenticated) {
-    questionInput.focus();
-  } else {
-    accessCode.focus();
-  }
-}
 
 async function requestJson(path, options = {}) {
   const response = await fetch(path, {
@@ -54,47 +37,12 @@ async function requestJson(path, options = {}) {
 async function loadConfig() {
   const config = await requestJson("/api/config");
   const counts = config.counts;
-  releaseSummary.textContent = `${counts.movies.toLocaleString()} 部電影 · ${counts.movie_documents} 份深度文檔 · ${config.embedding_dimension}D`;
+  releaseSummary.textContent = `${counts.movies.toLocaleString()}部電影｜1970‑2026元數據集 · ${counts.movie_documents}份深度文檔`;
   scopeMovies.textContent = counts.movies.toLocaleString();
   scopeDocuments.textContent = counts.movie_documents.toLocaleString();
   scopePages.textContent = counts.pdf_passages.toLocaleString();
   return config;
 }
-
-accessForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  accessError.textContent = "";
-  const submittedCode = accessCode.value;
-  try {
-    await requestJson("/api/session", {
-      method: "POST",
-      body: JSON.stringify({ access_code: submittedCode }),
-    });
-    accessCode.value = "";
-    await loadConfig();
-    resetConversation();
-    showAuthenticated(true);
-  } catch (error) {
-    accessCode.value = "";
-    accessError.textContent = error.status === 401 ? "演示碼不正確。" : "暫時無法登入，請稍後再試。";
-    accessCode.focus();
-  }
-});
-
-logoutButton.addEventListener("click", async () => {
-  logoutButton.disabled = true;
-  chatError.textContent = "";
-  try {
-    await requestJson("/api/session", { method: "DELETE" });
-    resetConversation();
-    releaseSummary.textContent = "";
-    showAuthenticated(false);
-  } catch (error) {
-    chatError.textContent = "暫時無法登出，請再試一次。";
-  } finally {
-    logoutButton.disabled = false;
-  }
-});
 
 newChatButton.addEventListener("click", () => {
   chatError.textContent = "";
@@ -136,11 +84,7 @@ questionForm.addEventListener("submit", async (event) => {
     ].slice(-4);
     questionInput.value = "";
   } catch (error) {
-    if (error.status === 401) {
-      resetConversation();
-      showAuthenticated(false);
-      accessError.textContent = "工作階段已結束，請重新登入。";
-    } else if (error.status === 422) {
+    if (error.status === 422) {
       chatError.textContent = "問題格式不正確，請縮短後再試。";
     } else {
       chatError.textContent = "目前無法產生受引用支持的答案，請稍後再試。";
@@ -205,7 +149,7 @@ function renderMovie(movie) {
     const posterPath = movie.poster_url;
     const image = document.createElement("img");
     image.src = posterPath;
-    image.alt = `${movie.chinese_title || movie.movie_id} 海報（受限演示）`;
+    image.alt = `${movie.chinese_title || movie.movie_id} 海報（技術測試展示）`;
     image.loading = "lazy";
     let retryCount = 0;
     let retryScheduled = false;
@@ -315,8 +259,7 @@ function paragraph(text, className = "") {
 (async () => {
   try {
     await loadConfig();
-    showAuthenticated(true);
   } catch (error) {
-    showAuthenticated(false);
+    chatError.textContent = "目前無法讀取資料庫範圍，請稍後再試。";
   }
 })();

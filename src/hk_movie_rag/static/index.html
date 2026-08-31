@@ -17,9 +17,9 @@
           <div>
             <p class="eyebrow">MotionExpert · Hong Kong Movie RAG</p>
             <h1>從電影資料，找到有出處的答案。</h1>
+            <p class="masthead-subtitle">1970‑2026 香港電影元數據｜垂類 AI 基座</p>
           </div>
         </div>
-        <button id="logout-button" class="quiet-button" type="button" hidden>登出</button>
       </header>
 
       <aside class="rights-notice" aria-label="演示限制">
@@ -27,28 +27,12 @@
         <span>回答以受管治的香港電影資料庫為基礎，並顯示可追溯引用。</span>
       </aside>
 
-      <section id="access-panel" class="panel access-panel" aria-labelledby="access-title">
-        <div>
-          <p class="section-kicker">Access</p>
-          <h2 id="access-title">輸入演示碼</h2>
-          <p class="supporting-copy">這是最小可驗證版本；登入後會顯示當前已驗證資料庫的範圍。</p>
-        </div>
-        <form id="access-form" class="access-form">
-          <label for="access-code">演示碼</label>
-          <div class="input-row">
-            <input id="access-code" name="access_code" type="password" autocomplete="current-password" required>
-            <button type="submit">進入</button>
-          </div>
-          <p id="access-error" class="error" role="alert" aria-live="polite"></p>
-        </form>
-      </section>
-
-      <section id="chat-panel" class="chat-layout" aria-labelledby="chat-title" hidden>
+      <section id="chat-panel" class="chat-layout" aria-labelledby="chat-title">
         <div class="chat-column">
           <div class="section-heading">
             <div>
-              <p class="section-kicker">Grounded chat</p>
-              <h2 id="chat-title">問一個香港電影問題</h2>
+              <p class="section-kicker">GROUNDED CHAT</p>
+              <h2 id="chat-title">一起來研究香港電影</h2>
             </div>
             <div class="chat-controls">
               <p id="release-summary" class="release-summary" aria-live="polite"></p>
@@ -58,10 +42,9 @@
 
           <div class="examples" aria-label="示例問題">
             <button type="button" data-question="有沒有好的香港喜劇推薦？">喜劇推薦</button>
-            <button type="button" data-question="醉拳的導演是誰？">醉拳的導演是誰？</button>
-            <button type="button" data-question="醉拳的視覺美學有甚麼特色？">醉拳的視覺美學</button>
-            <button type="button" data-question="《富貴逼人》的視覺風格與空間設計？">富貴逼人的視覺與空間</button>
-            <button type="button" data-question="比較《醉拳》和《富貴逼人》的喜劇風格。">比較兩片喜劇風格</button>
+            <button type="button" data-question="請查詢《少林足球》的影片資料。">影片資料查詢</button>
+            <button type="button" data-question="《醉拳》的視覺美學有甚麼特色？">視覺美學分析</button>
+            <button type="button" data-question="比較《醉拳》和《少林足球》的視覺與喜劇風格。">跨作品風格對比</button>
           </div>
 
           <div id="conversation" class="conversation" aria-live="polite" aria-label="對話結果">
@@ -70,7 +53,7 @@
 
           <form id="question-form" class="question-form">
             <label for="question">你的問題</label>
-            <textarea id="question" name="question" rows="3" maxlength="1000" required placeholder="例如：醉拳的視覺美學有甚麼特色？"></textarea>
+            <textarea id="question" name="question" rows="3" maxlength="1000" required placeholder="一起來研究香港電影吧，請隨意提問"></textarea>
             <div class="form-footer">
               <p id="chat-status" class="status" role="status"></p>
               <button id="ask-button" type="submit">查找並回答</button>
@@ -87,7 +70,7 @@
             <div><dt>深度文檔</dt><dd id="scope-documents">—</dd></div>
             <div><dt>深度頁面</dt><dd id="scope-pages">—</dd></div>
           </dl>
-          <p>沒有深度文檔支持的美學或敘事問題，系統會明確拒絕推測。</p>
+          <p>依托第一階段元數據基座；遇到缺少參考資料的議題，系統不會生成沒有依據的答案。</p>
         </aside>
       </section>
     </main>

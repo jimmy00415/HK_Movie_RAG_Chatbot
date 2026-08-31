@@ -9,6 +9,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 
@@ -58,12 +59,14 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DIRECT_FILENAME = re.compile(r"(?!\.{1,2}$)[^/\\:*?\"<>|]+$")
 _HISTORICAL_SCHEMA_VERSION = "1.1"
 _REUSABLE_SCHEMA_VERSION = "1.2"
+_SUPPLEMENTAL_SCHEMA_VERSION = "1.3"
 _HISTORICAL_TEXT_EXTRACTION_PROFILE = "historical-v1"
 _REUSABLE_TEXT_EXTRACTION_PROFILE = "cjk-layout-v1"
 _REUSABLE_DOCUMENT_EMBEDDING_PROFILE = "vertex-title-text-v1"
 _MANIFEST_SCHEMAS = {
     _HISTORICAL_SCHEMA_VERSION: "rag_release_manifest.schema.json",
     _REUSABLE_SCHEMA_VERSION: "rag_release_manifest_v1_2.schema.json",
+    _SUPPLEMENTAL_SCHEMA_VERSION: "rag_release_manifest_v1_3.schema.json",
 }
 _V12_PARENT_MANIFEST_SHA256 = (
     "e9842db33208e7146d78d86689b13f81fffcf41288d79d84e599b93050445e2c"
@@ -390,6 +393,15 @@ def build_rag_bundle(
     movies = _read_movies(root, release_dir, parent)
     posters = _read_posters(root, release_dir, parent)
     facets, facet_artifacts = _read_facets(root, release_dir, parent, movies)
+    supplemental_movies, supplemental_posters, supplemental_facets = (
+        _supplemental_overlay(config, schema_version, movies)
+    )
+    movies.update(supplemental_movies)
+    posters.update(supplemental_posters)
+    facets.update(supplemental_facets)
+    movies = dict(sorted(movies.items()))
+    posters = dict(sorted(posters.items()))
+    facets = dict(sorted(facets.items()))
     expected_movies = _required_int(config, "expected_movies")
     expected_posters = _required_int(config, "expected_poster_rows")
     expected_approved = _required_int(config, "expected_approved_poster_objects")
@@ -439,7 +451,14 @@ def build_rag_bundle(
         raise RagBundleError("facet semantic counts do not match configuration")
     _require_v12_facet_semantics(_required_text(config, "rag_release_id"), counts)
     _require_facet_artifacts(
-        facet_artifacts, counts, _required_text(config, "rag_release_id")
+        facet_artifacts,
+        counts,
+        _required_text(config, "rag_release_id"),
+        schema_version=schema_version,
+        supplemental_facet_count=len(supplemental_facets),
+        supplemental_pilot_count=sum(
+            facet["pilot_movie"] is True for facet in supplemental_facets.values()
+        ),
     )
     derived_inventory_sha256 = _derived_inventory_sha256(records)
     if derived_inventory_sha256 != expected_derived_inventory_sha256:
@@ -471,7 +490,7 @@ def build_rag_bundle(
         "access_mode": _required_text(config, "access_mode"),
         "documents": [document.binding for document in documents],
     }
-    if schema_version == _REUSABLE_SCHEMA_VERSION:
+    if _is_reusable_schema(schema_version):
         manifest.update(
             {
                 "text_extraction_profile": _required_text(
@@ -486,6 +505,17 @@ def build_rag_bundle(
                 "poster_authority_sha256": _required_text(
                     config, "poster_authority_sha256"
                 ),
+            }
+        )
+    if schema_version == _SUPPLEMENTAL_SCHEMA_VERSION:
+        manifest.update(
+            {
+                "parent_rag_release_id": _required_text(
+                    config, "parent_rag_release_id"
+                ),
+                "supplemental_movies": list(supplemental_movies.values()),
+                "supplemental_facets": list(supplemental_facets.values()),
+                "supplemental_posters": list(supplemental_posters.values()),
             }
         )
     _validate_manifest(manifest)
@@ -538,6 +568,7 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
     _require_order(records)
     _require_document_bindings(manifest, records)
     _require_document_pages(manifest, records)
+    _require_supplemental_records(manifest, records)
     _require_poster_derivation(records)
     _require_facet_derivation(records)
     observed = _record_counts(records)
@@ -568,7 +599,20 @@ def verify_rag_bundle(manifest_path: Path) -> VerifiedRagBundle:
         raise RagBundleError("v1.2 poster semantics mismatch")
     _require_v12_inventory(rag_release_id, derived_inventory_sha256)
     _require_v12_facet_semantics(rag_release_id, observed)
-    _require_facet_artifacts(_mapping(manifest, "facet_artifacts"), observed, rag_release_id)
+    supplemental_facets = manifest.get("supplemental_facets", [])
+    if not isinstance(supplemental_facets, list):
+        raise RagBundleError("supplemental facets must be an array")
+    _require_facet_artifacts(
+        _mapping(manifest, "facet_artifacts"),
+        observed,
+        rag_release_id,
+        schema_version=_required_text(manifest, "schema_version"),
+        supplemental_facet_count=len(supplemental_facets),
+        supplemental_pilot_count=sum(
+            isinstance(facet, dict) and facet.get("pilot_movie") is True
+            for facet in supplemental_facets
+        ),
+    )
     models = _mapping(manifest, "models")
     contract = _release_contract(manifest_sha256, manifest)
     return VerifiedRagBundle(
@@ -681,6 +725,88 @@ def _read_facets(
     )
 
 
+def _supplemental_overlay(
+    config: Mapping[str, object],
+    schema_version: str,
+    parent_movies: Mapping[str, object],
+) -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, dict[str, object]],
+    dict[str, dict[str, object]],
+]:
+    if schema_version != _SUPPLEMENTAL_SCHEMA_VERSION:
+        return {}, {}, {}
+    raw_movies = config.get("supplemental_movies")
+    raw_posters = config.get("supplemental_posters")
+    raw_facets = config.get("supplemental_facets")
+    if not isinstance(raw_movies, list) or not raw_movies:
+        raise RagBundleError("one or more supplemental movies are required")
+    if not isinstance(raw_posters, list) or not isinstance(raw_facets, list):
+        raise RagBundleError("supplemental poster and facet declarations are required")
+
+    movies: dict[str, dict[str, str]] = {}
+    for raw in raw_movies:
+        if not isinstance(raw, Mapping):
+            raise RagBundleError("supplemental movie must be an object")
+        movie = {field: _required_text(raw, field) for field in _MOVIE_FIELDS}
+        movie_id = movie["movie_id"]
+        if movie_id in parent_movies:
+            raise RagBundleError(f"supplemental movie ID collides with parent: {movie_id}")
+        if movie_id in movies:
+            raise RagBundleError(f"duplicate supplemental movie ID: {movie_id}")
+        try:
+            date.fromisoformat(movie["release_date"])
+            runtime = int(movie["runtime_minutes"])
+        except ValueError as exc:
+            raise RagBundleError("supplemental movie date or runtime is invalid") from exc
+        if runtime <= 0:
+            raise RagBundleError("supplemental movie date or runtime is invalid")
+        movies[movie_id] = movie
+
+    posters: dict[str, dict[str, object]] = {}
+    for raw in raw_posters:
+        if not isinstance(raw, Mapping):
+            raise RagBundleError("supplemental poster must be an object")
+        poster = dict(raw)
+        movie_id = _required_text(poster, "movie_id")
+        if movie_id in posters:
+            raise RagBundleError(f"duplicate supplemental poster ID: {movie_id}")
+        posters[movie_id] = poster
+
+    facets: dict[str, dict[str, object]] = {}
+    for raw in raw_facets:
+        if not isinstance(raw, Mapping):
+            raise RagBundleError("supplemental facet must be an object")
+        movie_id = _required_text(raw, "movie_id")
+        tier = _required_text(raw, "tier")
+        if tier not in _TIERS:
+            raise RagBundleError("supplemental facet tier vocabulary is invalid")
+        pilot_movie = raw.get("pilot_movie")
+        if not isinstance(pilot_movie, bool):
+            raise RagBundleError("supplemental facet pilot flag must be boolean")
+        if movie_id in facets:
+            raise RagBundleError(f"duplicate supplemental facet ID: {movie_id}")
+        facets[movie_id] = {
+            "movie_id": movie_id,
+            "tier": tier,
+            "tier_reason": _required_text(raw, "tier_reason"),
+            "human_review": _required_text(raw, "human_review"),
+            "pilot_movie": pilot_movie,
+            "pilot_evidence": raw.get("pilot_evidence"),
+        }
+
+    supplemental_ids = set(movies)
+    if set(posters) != supplemental_ids or set(facets) != supplemental_ids:
+        raise RagBundleError(
+            "supplemental movie, poster and facet memberships must match"
+        )
+    return (
+        dict(sorted(movies.items())),
+        dict(sorted(posters.items())),
+        dict(sorted(facets.items())),
+    )
+
+
 def _declared_documents(
     document_root: Path,
     config: Mapping[str, object],
@@ -692,7 +818,7 @@ def _declared_documents(
         not isinstance(raw_documents, list) or len(raw_documents) != 2
     ):
         raise RagBundleError("exactly two deep documents are required")
-    if schema_version == _REUSABLE_SCHEMA_VERSION and (
+    if _is_reusable_schema(schema_version) and (
         not isinstance(raw_documents, list) or not raw_documents
     ):
         raise RagBundleError("one or more deep documents are required")
@@ -731,10 +857,10 @@ def _declared_documents(
         source_hashes.add(source_hash)
         profile = (
             _required_text(config, "text_extraction_profile")
-            if schema_version == _REUSABLE_SCHEMA_VERSION
+            if _is_reusable_schema(schema_version)
             else _HISTORICAL_TEXT_EXTRACTION_PROFILE
         )
-        if schema_version == _REUSABLE_SCHEMA_VERSION:
+        if _is_reusable_schema(schema_version):
             path = _resolve_regular_pdf_source(document_root, source_filename)
             observed_sha256, pages = _extract_stable_pdf_pages(path, profile=profile)
             if observed_sha256 != binding["source_sha256"]:
@@ -752,7 +878,7 @@ def _declared_documents(
                 pages = extract_pdf_pages(path, profile=profile)
             except PdfExtractError as exc:
                 raise RagBundleError(str(exc)) from exc
-        if schema_version == _REUSABLE_SCHEMA_VERSION:
+        if _is_reusable_schema(schema_version):
             page_count = _required_positive_int(raw, "page_count")
             expected_page_numbers = list(range(1, page_count + 1))
             observed_page_numbers = [page.page_number for page in pages]
@@ -1013,7 +1139,13 @@ def _require_facet_derivation(records: Sequence[Mapping[str, object]]) -> None:
 
 
 def _require_facet_artifacts(
-    artifacts: Mapping[str, object], counts: Mapping[str, int], rag_release_id: str
+    artifacts: Mapping[str, object],
+    counts: Mapping[str, int],
+    rag_release_id: str,
+    *,
+    schema_version: str = _REUSABLE_SCHEMA_VERSION,
+    supplemental_facet_count: int = 0,
+    supplemental_pilot_count: int = 0,
 ) -> None:
     if set(artifacts) != set(_FACET_ARTIFACT_FILENAMES):
         raise RagBundleError("facet artifact identities are invalid")
@@ -1029,9 +1161,14 @@ def _require_facet_artifacts(
             "sha256": sha256,
             "row_count": _required_int(artifact, "row_count"),
         }
+    expected_facet_artifact_rows = counts["facet_count"]
+    expected_pilot_artifact_rows = counts["pilot_count"]
+    if schema_version == _SUPPLEMENTAL_SCHEMA_VERSION:
+        expected_facet_artifact_rows -= supplemental_facet_count
+        expected_pilot_artifact_rows -= supplemental_pilot_count
     if (
-        normalized["movie_tiers"]["row_count"] != counts["facet_count"]
-        or normalized["pilot_movies"]["row_count"] != counts["pilot_count"]
+        normalized["movie_tiers"]["row_count"] != expected_facet_artifact_rows
+        or normalized["pilot_movies"]["row_count"] != expected_pilot_artifact_rows
     ):
         raise RagBundleError("facet artifact counts do not match bundle facets")
     if rag_release_id == _V12_RAG_RELEASE_ID and normalized != _V12_FACET_ARTIFACTS:
@@ -1248,6 +1385,13 @@ def _validate_manifest(manifest: Mapping[str, object]) -> None:
     _require_manifest_cross_fields(manifest)
 
 
+def _is_reusable_schema(schema_version: str) -> bool:
+    return schema_version in {
+        _REUSABLE_SCHEMA_VERSION,
+        _SUPPLEMENTAL_SCHEMA_VERSION,
+    }
+
+
 def _require_manifest_cross_fields(manifest: Mapping[str, object]) -> None:
     documents = manifest.get("documents")
     if not isinstance(documents, list):
@@ -1255,7 +1399,7 @@ def _require_manifest_cross_fields(manifest: Mapping[str, object]) -> None:
     counts = _mapping(manifest, "counts")
     if _required_int(counts, "documents") != len(documents):
         raise RagBundleError("manifest document count mismatch")
-    if manifest["schema_version"] != _REUSABLE_SCHEMA_VERSION:
+    if not _is_reusable_schema(_required_text(manifest, "schema_version")):
         return
     document_ids: set[str] = set()
     source_filenames: set[str] = set()
@@ -1282,7 +1426,8 @@ def _require_manifest_cross_fields(manifest: Mapping[str, object]) -> None:
 def _require_document_pages(
     manifest: Mapping[str, object], records: Sequence[Mapping[str, object]]
 ) -> None:
-    if manifest.get("schema_version") != _REUSABLE_SCHEMA_VERSION:
+    schema_version = manifest.get("schema_version")
+    if not isinstance(schema_version, str) or not _is_reusable_schema(schema_version):
         return
     documents = manifest.get("documents")
     assert isinstance(documents, list)
@@ -1341,7 +1486,7 @@ def _require_document_bindings(
     schema_version = _required_text(manifest, "schema_version")
     fields = (
         (*_DOCUMENT_BINDING_FIELDS, "page_count")
-        if schema_version == _REUSABLE_SCHEMA_VERSION
+        if _is_reusable_schema(schema_version)
         else _DOCUMENT_BINDING_FIELDS
     )
     documents = manifest.get("documents")
@@ -1364,7 +1509,7 @@ def _require_document_bindings(
             for field in _DOCUMENT_BINDING_FIELDS
         ):
             raise RagBundleError("bundle document bindings do not match manifest")
-        if schema_version == _REUSABLE_SCHEMA_VERSION:
+        if _is_reusable_schema(schema_version):
             page_count = binding["page_count"]
             if (
                 not isinstance(page_count, int)
@@ -1376,6 +1521,70 @@ def _require_document_bindings(
     key = lambda item: (str(item["movie_id"]), str(item["document_id"]))
     if sorted(observed, key=key) != sorted(declared, key=key):
         raise RagBundleError("bundle document bindings do not match manifest")
+
+
+def _require_supplemental_records(
+    manifest: Mapping[str, object], records: Sequence[Mapping[str, object]]
+) -> None:
+    if manifest.get("schema_version") != _SUPPLEMENTAL_SCHEMA_VERSION:
+        return
+    raw_movies = manifest.get("supplemental_movies")
+    raw_facets = manifest.get("supplemental_facets")
+    raw_posters = manifest.get("supplemental_posters")
+    if not all(isinstance(value, list) for value in (raw_movies, raw_facets, raw_posters)):
+        raise RagBundleError("supplemental manifest declarations must be arrays")
+    assert isinstance(raw_movies, list)
+    assert isinstance(raw_facets, list)
+    assert isinstance(raw_posters, list)
+    movies = {
+        _required_text(movie, "movie_id"): movie
+        for movie in raw_movies
+        if isinstance(movie, dict)
+    }
+    facets = {
+        _required_text(facet, "movie_id"): facet
+        for facet in raw_facets
+        if isinstance(facet, dict)
+    }
+    posters = {
+        _required_text(poster, "movie_id"): poster
+        for poster in raw_posters
+        if isinstance(poster, dict)
+    }
+    if not movies or set(movies) != set(facets) or set(movies) != set(posters):
+        raise RagBundleError("supplemental manifest memberships do not match")
+    by_kind_and_movie = {
+        (str(record.get("record_kind")), str(record.get("movie_id"))): record
+        for record in records
+        if record.get("movie_id") in movies
+    }
+    for movie_id, movie in movies.items():
+        if by_kind_and_movie.get(("movie", movie_id)) != {
+            "record_kind": "movie",
+            **movie,
+        }:
+            raise RagBundleError("supplemental movie record does not match manifest")
+        facet = facets[movie_id]
+        expected_facet = {"record_kind": "facet", **facet}
+        expected_facet["content_sha256"] = hashlib.sha256(
+            _canonical_json(facet)
+        ).hexdigest()
+        if by_kind_and_movie.get(("facet", movie_id)) != expected_facet:
+            raise RagBundleError("supplemental facet record does not match manifest")
+        poster = posters[movie_id]
+        observed_poster = by_kind_and_movie.get(("poster", movie_id))
+        if observed_poster is None:
+            raise RagBundleError("supplemental poster record does not match manifest")
+        for key, value in poster.items():
+            if key == "is_primary":
+                continue
+            if observed_poster.get(key) != value:
+                raise RagBundleError("supplemental poster record does not match manifest")
+        if (
+            observed_poster.get("source_is_primary") != poster.get("is_primary")
+            or observed_poster.get("is_primary") is not True
+        ):
+            raise RagBundleError("supplemental poster record does not match manifest")
 
 
 def _release_contract(
@@ -1402,7 +1611,7 @@ def _release_contract(
         documents=_required_int(counts, "documents"),
         pdf_passages=_required_int(counts, "pdf_passages"),
     )
-    reusable = schema_version == _REUSABLE_SCHEMA_VERSION
+    reusable = _is_reusable_schema(schema_version)
     contract = RagReleaseContract(
         schema_version=schema_version,
         rag_release_id=_required_text(manifest, "rag_release_id"),

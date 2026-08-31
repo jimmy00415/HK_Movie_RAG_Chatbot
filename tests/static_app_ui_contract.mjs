@@ -22,6 +22,7 @@ class FakeElement {
     this.replacement = null;
     this._src = "";
     this.srcAssignments = [];
+    this.focusCount = 0;
   }
 
   get src() {
@@ -53,7 +54,9 @@ class FakeElement {
     this.attributes.set(name, value);
   }
 
-  focus() {}
+  focus() {
+    this.focusCount += 1;
+  }
 
   async dispatch(type) {
     const listener = this.listeners.get(type);
@@ -72,14 +75,9 @@ function response(status, payload = {}) {
   };
 }
 
-async function boot() {
+async function boot(initialResponder = async () => response(401)) {
   const selectors = [
-    "#access-panel",
-    "#access-form",
-    "#access-code",
-    "#access-error",
     "#chat-panel",
-    "#logout-button",
     "#new-chat-button",
     "#question-form",
     "#question",
@@ -88,11 +86,14 @@ async function boot() {
     "#chat-error",
     "#conversation",
     "#release-summary",
+    "#scope-movies",
+    "#scope-documents",
+    "#scope-pages",
   ];
   const elements = Object.fromEntries(selectors.map((selector) => [selector, new FakeElement()]));
   const timers = [];
   const timerDelays = [];
-  let responder = async () => response(401);
+  let responder = initialResponder;
   const context = vm.createContext({
     console,
     setTimeout(callback, delay) {
@@ -140,7 +141,19 @@ async function boot() {
   };
 }
 
-test("expired chat session shows the message on the now-visible login panel", async () => {
+test("public boot does not steal focus and scroll past the mobile header", async () => {
+  const app = await boot(async (path) => {
+    assert.equal(path, "/api/config");
+    return response(200, {
+      counts: { movies: 4658, movie_documents: 2, pdf_passages: 6 },
+    });
+  });
+
+  assert.equal(app.elements["#question"].focusCount, 0);
+  assert.equal(app.elements["#chat-error"].textContent, "");
+});
+
+test("public chat failure keeps the workspace visible with a controlled error", async () => {
   const app = await boot();
   app.elements["#question"].value = "醉拳的導演是誰？";
   app.respondWith(async (path) => {
@@ -150,26 +163,21 @@ test("expired chat session shows the message on the now-visible login panel", as
 
   await app.elements["#question-form"].dispatch("submit");
 
-  assert.equal(app.elements["#access-panel"].hidden, false);
-  assert.equal(app.elements["#chat-panel"].hidden, true);
-  assert.equal(app.elements["#access-error"].textContent, "工作階段已結束，請重新登入。");
+  assert.equal(app.elements["#chat-panel"].hidden, false);
+  assert.equal(
+    app.elements["#chat-error"].textContent,
+    "目前無法產生受引用支持的答案，請稍後再試。",
+  );
 });
 
-test("failed logout keeps the authenticated UI visible", async () => {
+test("public config failure keeps the chat workspace available", async () => {
   const app = await boot();
-  app.elements["#access-panel"].hidden = true;
-  app.elements["#chat-panel"].hidden = false;
-  app.elements["#logout-button"].hidden = false;
-  app.respondWith(async (path) => {
-    assert.equal(path, "/api/session");
-    return response(503);
-  });
 
-  await app.elements["#logout-button"].dispatch("click");
-
-  assert.equal(app.elements["#access-panel"].hidden, true);
   assert.equal(app.elements["#chat-panel"].hidden, false);
-  assert.equal(app.elements["#chat-error"].textContent, "暫時無法登出，請再試一次。");
+  assert.equal(
+    app.elements["#chat-error"].textContent,
+    "目前無法讀取資料庫範圍，請稍後再試。",
+  );
 });
 
 test("poster load retries the exact governed path and can then succeed", async () => {

@@ -6,12 +6,13 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
 
 from hk_movie_rag import retrieval
+from hk_movie_rag.rag_bundle import RagReleaseContract, RagReleaseCounts
 from hk_movie_rag.rag_db import RagDatabaseError, RagRepository, ReleaseState
 from hk_movie_rag.rag_query import (
     ChatAnswer,
@@ -28,6 +29,7 @@ from hk_movie_rag.rag_query import (
     _extractive_qualitative_answer,
     _relevant_excerpt,
     _selected_deep_recommendation_evidence,
+    _selected_qualitative_citation_ids,
     _selected_recommendation_evidence,
     _validated_bounded_analysis_bindings,
     _validated_selected_pdf_citation_ids,
@@ -1721,7 +1723,8 @@ def test_exact_target_qualitative_handles_real_pdf_line_breaks_and_rhythm() -> N
     assert any(term in answer for term in ("武術", "功夫", "武打", "鏡頭"))
     assert any(term in answer for term in ("笑點", "詼諧", "諧趣"))
     assert "鑼鼓" in answer
-    assert citation_ids == (page_one.passage_id, page_two.passage_id)
+    assert len(lines) == 2
+    assert citation_ids == (page_two.passage_id,)
 
     page_three = replace(
         page_two,
@@ -1810,6 +1813,295 @@ def test_exact_target_qualitative_empty_model_selection_uses_grounded_page_fallb
         "pdf_page",
         "pdf_page",
     ]
+
+
+def test_exact_target_qualitative_prunes_a_valid_but_weaker_extra_page() -> None:
+    """Breaks if Vertex can over-cite a generic adjacent page beyond lexical page authority."""
+    movie = {
+        "movie_id": "1985_JSXS_001",
+        "chinese_title": "殭屍先生",
+        "english_title": "Mr. Vampire",
+    }
+    sound = EvidencePassage(
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p3",
+        movie_id="1985_JSXS_001",
+        source_kind="pdf_page",
+        body=(
+            "聲音美學以電子合成器低頻長音為恐怖基底，殭屍出場時疊加木魚與銅鈴，"
+            "喜劇段落則切入輕快揚琴，音效在恐怖與喜劇之間果決轉換。"
+        ),
+        page_number=3,
+        source_filename="S 級港片-殭屍先生.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    adjacent = replace(
+        sound,
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p4",
+        body="本片將殭屍從純粹恐怖象徵改造為可被喜劇消解的類型元素。",
+        page_number=4,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了兩頁。",
+        (sound.passage_id, adjacent.passage_id),
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        (sound, adjacent),
+    ) == (sound.passage_id,)
+
+
+def test_exact_target_qualitative_scores_analysis_fields_outside_metadata_envelope() -> None:
+    """Breaks if PDF field layout hides a reviewed analysis line behind metadata/URL."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    page_one = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body=(
+            "【影片基本資訊】\n"
+            "片名：少林足球\n"
+            "年份：2001\n"
+            "導演：周星馳\n"
+            "類型標籤：功夫喜劇、體育\n"
+            "開創性定位：首部將傳統武術、CG 特效與體育競技類型系統性融合的功夫喜劇\n"
+            "影片來源：https://example.invalid/source\n\n"
+            "【美學特徵分析】\n"
+            "視覺美學以非寫實漫畫化鏡頭統攝。"
+        ),
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    page_two = replace(
+        page_one,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="開場以阿星示範功夫結合足球建立核心命題。",
+        page_number=2,
+    )
+    page_three = replace(
+        page_one,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了首頁與相鄰頁。",
+        (page_one.passage_id, page_three.passage_id),
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (page_one, page_two, page_three),
+    ) == (page_one.passage_id,)
+
+
+def test_exact_target_qualitative_adds_server_page_for_uncovered_intent_group() -> None:
+    """Breaks if one model-selected page can omit a requested qualitative facet."""
+    movie = {
+        "movie_id": "1978_ZQ_001",
+        "chinese_title": "醉拳",
+        "english_title": "Drunken Master",
+    }
+    action = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p1",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body="武術設計以廣角鏡頭和雜耍動作營造喜劇笑點。",
+        page_number=1,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    rhythm = replace(
+        action,
+        passage_id="pdf:drunken-master-deep-analysis-v1:p2",
+        body="聲畫關係以鑼鼓節拍配合喜劇動作與鏡頭運動。",
+        page_number=2,
+    )
+    generated = GeneratedAnswer("模型只選了動作頁。", (action.passage_id,))
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (action, rhythm),
+    ) == (action.passage_id, rhythm.passage_id)
+
+
+def test_exact_target_qualitative_uses_two_segments_from_one_complete_page() -> None:
+    """Breaks if sentence coverage is incorrectly expanded into extra page citations."""
+    movie = {
+        "movie_id": "1978_ZQ_001",
+        "chinese_title": "醉拳",
+        "english_title": "Drunken Master",
+    }
+    action_comedy = EvidencePassage(
+        passage_id="pdf:drunken-master-deep-analysis-v1:p1",
+        movie_id="1978_ZQ_001",
+        source_kind="pdf_page",
+        body="武術設計讓錯誤動作引發笑點，並以雜耍小動作營造詼諧感。",
+        page_number=1,
+        source_filename="S 級港片-醉拳.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    rhythm = replace(
+        action_comedy,
+        passage_id="pdf:drunken-master-deep-analysis-v1:p2",
+        body=(
+            "喜劇機制以表情動作笑點為主，依靠精準的動作編排。"
+            "聲畫關係上，喜劇動作的節拍與鑼鼓點精準對齊，將戲曲邏輯移植於電影。"
+        ),
+        page_number=2,
+    )
+    generated = GeneratedAnswer("模型只選了節奏頁。", (rhythm.passage_id,))
+
+    selected = _selected_qualitative_citation_ids(
+        generated,
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        (action_comedy, rhythm),
+    )
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《醉拳》的動作美學如何結合喜劇節奏？",
+        selected,
+        (action_comedy, rhythm),
+    )
+
+    assert selected == (rhythm.passage_id,)
+    assert "笑點" in answer
+    assert "鑼鼓" in answer
+    assert citation_ids == (rhythm.passage_id,)
+
+
+def test_exact_target_qualitative_keeps_sound_transition_on_its_one_source_page() -> None:
+    """Breaks if two complementary sentences on one page pull in an adjacent page."""
+    movie = {
+        "movie_id": "1985_JSXS_001",
+        "chinese_title": "殭屍先生",
+        "english_title": "Mr. Vampire",
+    }
+    adjacent = EvidencePassage(
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p1",
+        movie_id="1985_JSXS_001",
+        source_kind="pdf_page",
+        body="九叔的嚴肅科普與文才的笨拙失誤建立喜劇基調。",
+        page_number=1,
+        source_filename="S 級港片-殭屍先生.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    sound = replace(
+        adjacent,
+        passage_id="pdf:mr-vampire-deep-analysis-v1:p3",
+        body=(
+            "聲音美學以電子合成器低頻長音為恐怖基底，配樂疊加木魚與銅鈴。"
+            "喜劇段落則切入輕快揚琴與笛子，切換果決。"
+        ),
+        page_number=3,
+    )
+    generated = GeneratedAnswer("模型只選了聲音頁。", (sound.passage_id,))
+
+    selected = _selected_qualitative_citation_ids(
+        generated,
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        (adjacent, sound),
+    )
+    answer, citation_ids = _extractive_qualitative_answer(
+        "《殭屍先生》如何用聲音在恐怖與喜劇之間轉換？",
+        selected,
+        (adjacent, sound),
+    )
+
+    assert selected == (sound.passage_id,)
+    assert "木魚" in answer
+    assert "揚琴" in answer
+    assert citation_ids == (sound.passage_id,)
+
+
+def test_exact_target_qualitative_prefers_one_fusion_page_over_two_partial_pages() -> None:
+    """Breaks if exact phrase overlap defeats the smallest complete citation set."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    complete = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body="首部將傳統武術、CG 特效與體育競技系統性融合的功夫喜劇。",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    action = replace(
+        complete,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="阿星示範功夫結合足球，建立核心命題。",
+        page_number=2,
+    )
+    comedy = replace(
+        complete,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer(
+        "模型同時選了兩頁。", (action.passage_id, complete.passage_id)
+    )
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (complete, action, comedy),
+    ) == (complete.passage_id,)
+
+
+def test_exact_target_qualitative_disagreement_starts_from_strongest_server_page() -> None:
+    """Breaks if model/server disagreement expands to every ranked page."""
+    movie = {
+        "movie_id": "2001_SLZQ_001",
+        "chinese_title": "少林足球",
+        "english_title": "Shaolin Soccer",
+    }
+    primary = EvidencePassage(
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p1",
+        movie_id="2001_SLZQ_001",
+        source_kind="pdf_page",
+        body="傳統武術與體育競技融合成漫畫化的功夫喜劇。",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        movie=movie,
+        poster_available=True,
+    )
+    adjacent = replace(
+        primary,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p2",
+        body="阿星示範功夫結合足球，建立核心命題。",
+        page_number=2,
+    )
+    model_only = replace(
+        primary,
+        passage_id="pdf:shaolin-soccer-deep-analysis-v1:p3",
+        body="喜劇機制以動作笑點與情境笑點並重。",
+        page_number=3,
+    )
+    generated = GeneratedAnswer("模型只選了非權威頁。", (model_only.passage_id,))
+
+    assert _selected_qualitative_citation_ids(
+        generated,
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (primary, adjacent, model_only),
+    ) == (primary.passage_id,)
 
 
 @pytest.mark.parametrize(
@@ -2804,6 +3096,34 @@ def test_strong_ood_text_outside_exact_title_remains_rejected() -> None:
     assert repository.calls == []
     assert embedder.calls == []
     assert generator.calls == []
+
+
+def test_exact_release_movie_analysis_can_use_an_ood_subject_as_film_content() -> None:
+    """Breaks if a film about sport is rejected merely because its subject is football."""
+    passage = _passage(
+        "pdf:shaolin-soccer-deep-analysis-v1:p1",
+        "2001_SLZQ_001",
+        chinese_title="少林足球",
+        english_title="Shaolin Soccer",
+        passage_kind="pdf",
+        page_number=1,
+        source_filename="S 級港片-少林足球.pdf",
+        genre="喜劇、動作",
+    )
+    passage["body"] = "廣角鏡頭與漫畫式 CG 把足球、功夫和喜劇動作結合。"
+    citation_id = "pdf:shaolin-soccer-deep-analysis-v1:p1"
+    question = "《少林足球》如何把足球、功夫和喜劇結合？"
+    assert has_strong_out_of_domain_signal(question) is True
+    service, repository, embedder, _ = _service(
+        [passage], f"受控回答。[{citation_id}]", (citation_id,)
+    )
+
+    result = service.answer(question)
+
+    assert result.answer_markdown != "我目前只能回答这个 Release 内的香港电影问题。"
+    assert repository.calls[0]["target_movie_ids"] == ("2001_SLZQ_001",)
+    assert [citation.citation_id for citation in result.citations] == [citation_id]
+    assert len(embedder.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -7750,6 +8070,20 @@ def test_short_ascii_titles_require_token_boundaries_in_python_policy() -> None:
     )
 
 
+def test_delimited_movie_target_ignores_incidental_genre_title_collision() -> None:
+    """Breaks if a genre word that is also a title hijacks one quoted movie target."""
+    resolution = retrieval.resolve_explicit_movie_identity_context(
+        "《少林足球》如何把足球、功夫和喜劇結合？",
+        (
+            ("2001_SLZQ_001", "少林足球", "Shaolin Soccer"),
+            ("2004_GF_001", "功夫", "Kung Fu Hustle"),
+        ),
+    )
+
+    assert resolution.movie_ids == ("2001_SLZQ_001",)
+    assert resolution.ambiguous is False
+
+
 def test_long_explicit_title_does_not_also_resolve_its_short_title_prefix() -> None:
     evidence = (
         EvidencePassage(
@@ -8155,6 +8489,41 @@ class _SearchConnection:
         yield _SearchCursor(self)
 
 
+def _search_release_contract() -> RagReleaseContract:
+    return RagReleaseContract(
+        schema_version="1.2",
+        rag_release_id=RELEASE_ID,
+        parent_release_manifest_sha256="c" * 64,
+        manifest_sha256=RELEASE_MANIFEST_SHA256,
+        bundle_sha256="b" * 64,
+        derived_inventory_sha256="d" * 64,
+        counts=RagReleaseCounts(
+            movies=4658,
+            facet_count=4658,
+            tier_s_count=50,
+            tier_a_count=313,
+            tier_b_count=4295,
+            pilot_count=24,
+            poster_rows=4658,
+            primary_poster_rows=4658,
+            approved_poster_objects=4545,
+            unavailable_poster_rows=113,
+            derived_poster_bytes=1,
+            metadata_passages=4658,
+            documents=2,
+            pdf_passages=6,
+        ),
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        generation_model="gemini-3.5-flash-lite",
+        text_extraction_profile="cjk-layout-v1",
+        document_embedding_profile="vertex-title-text-v1",
+        relevance_policy_sha256=RELEVANCE_POLICY_SHA256,
+        poster_authority_sha256="e" * 64,
+        access_mode="restricted_demo",
+    )
+
+
 class _SearchCursor:
     def __init__(self, connection: _SearchConnection) -> None:
         self.connection = connection
@@ -8167,6 +8536,26 @@ class _SearchCursor:
     def fetchone(self) -> tuple[object, ...] | None:
         if "FROM movie_facets" in self.sql:
             return self.connection.facet_stats
+        if "release.expected_movies" in self.sql and "FOR SHARE" in self.sql:
+            if not self.connection.contract_matches:
+                return None
+            contract = _search_release_contract()
+            return (
+                "active",
+                4658,
+                4658,
+                4658,
+                2,
+                6,
+                contract.embedding_model,
+                contract.embedding_dimension,
+                contract.generation_model,
+                contract.access_mode,
+                contract.manifest_sha256,
+                contract.document_embedding_profile,
+                asdict(contract),
+                4664,
+            )
         return (RELEASE_ID,) if self.connection.contract_matches else None
 
     def fetchall(self) -> list[tuple[object, ...]]:
@@ -8220,7 +8609,8 @@ def test_repository_question_search_returns_grounding_records_and_target_id_sql(
     assert result[0]["poster_available"] is True
     contract_call = connection.calls[0]
     assert "FOR SHARE" in contract_call.sql
-    assert contract_call.params == (RELEASE_ID, "gemini-embedding-2", 768)
+    assert "release.contract_json" in contract_call.sql
+    assert contract_call.params == (RELEASE_ID,)
     assert "FROM movie_facets" in connection.calls[1].sql
     call = connection.calls[2]
     assert "exact_position" in call.sql

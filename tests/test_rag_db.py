@@ -52,6 +52,13 @@ RELEASE_IDENTITY_MIGRATION_PATH = (
     / "migrations"
     / "0004_release_manifest_identity.sql"
 )
+CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "hk_movie_rag"
+    / "migrations"
+    / "0005_contract_driven_release_identity.sql"
+)
 
 
 def _normalized_migration_function_source(migration: str, function_name: str) -> str:
@@ -65,15 +72,20 @@ def _normalized_migration_function_source(migration: str, function_name: str) ->
     return " ".join(match.group(1).split())
 
 
-_RELEASE_IDENTITY_MIGRATION = RELEASE_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+_LEGACY_RELEASE_IDENTITY_MIGRATION = RELEASE_IDENTITY_MIGRATION_PATH.read_text(
+    encoding="utf-8"
+)
+_RELEASE_IDENTITY_MIGRATION = CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH.read_text(
+    encoding="utf-8"
+)
 EXPECTED_IDENTITY_CHECK_DEFINITION = (
-    "CHECK (rag_release_manifest_identity_v3_is_valid(release_id, expected_movies, "
+    "CHECK (rag_release_manifest_identity_v4_is_valid(release_id, expected_movies, "
     "expected_assets, expected_metadata_passages, expected_documents, "
     "expected_pdf_passages, embedding_model, embedding_dimension, generation_model, "
     "access_mode, manifest_sha256, document_embedding_profile, contract_json) IS TRUE)"
 )
 EXPECTED_IDENTITY_VALIDATOR_SOURCE = _normalized_migration_function_source(
-    _RELEASE_IDENTITY_MIGRATION, "rag_release_manifest_identity_v3_is_valid"
+    _RELEASE_IDENTITY_MIGRATION, "rag_release_manifest_identity_v4_is_valid"
 )
 EXPECTED_IDENTITY_TRIGGER_SOURCE = _normalized_migration_function_source(
     _RELEASE_IDENTITY_MIGRATION, "enforce_release_manifest_identity"
@@ -148,6 +160,11 @@ def connection() -> RecordingConnection:
 @pytest.fixture
 def repository(connection: RecordingConnection) -> RagRepository:
     return RagRepository(connection)
+
+
+def _configure_recommendation_ready(connection: RecordingConnection) -> None:
+    """Expose the fixture release through the same active-contract gate as production."""
+    connection.release_status = "active"
 
 
 def test_migration_creates_vector_768_hnsw_and_all_six_tables(
@@ -310,7 +327,10 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
         _normalized_migration_function_source(
             migration, "rag_release_manifest_identity_v3_is_valid"
         )
-        == EXPECTED_IDENTITY_VALIDATOR_SOURCE
+        == _normalized_migration_function_source(
+            _LEGACY_RELEASE_IDENTITY_MIGRATION,
+            "rag_release_manifest_identity_v3_is_valid",
+        )
     )
     assert (
         "CHECK ( public.rag_release_manifest_identity_v3_is_valid( release_id, "
@@ -324,7 +344,10 @@ def test_release_identity_migration_models_the_edc6ae6_transitional_upgrade() ->
         _normalized_migration_function_source(
             migration, "enforce_release_manifest_identity"
         )
-        == EXPECTED_IDENTITY_TRIGGER_SOURCE
+        == _normalized_migration_function_source(
+            _LEGACY_RELEASE_IDENTITY_MIGRATION,
+            "enforce_release_manifest_identity",
+        )
     )
 
 
@@ -881,6 +904,7 @@ def test_person_recommendation_sql_uses_parameterized_exact_split_token_predicat
     passage_kind: str,
 ) -> None:
     """Breaks if either recommendation path uses substring matching or omits the person AND."""
+    _configure_recommendation_ready(connection)
     exact_names = ("廖啓智", "廖啟智")
     plan = replace(
         RecommendationPlan(1, ("喜劇",), None, None, None, False, False, (), "廖啟智喜劇"),
@@ -913,6 +937,7 @@ def test_recommendation_sql_preserves_regex_quantifiers_inside_f_string(
     method_name: str,
 ) -> None:
     """Breaks if Python consumes SQL regex quantifiers while formatting fragments."""
+    _configure_recommendation_ready(connection)
     plan = RecommendationPlan(
         1, ("喜劇",), None, None, None, False, False, (), "推薦喜劇"
     )
@@ -936,6 +961,7 @@ def test_typed_genre_and_title_proxy_sql_uses_parameterized_all_any_and_strpos(
     method_name: str,
 ) -> None:
     """Breaks if typed semantics collapse to genre OR or interpolate query prose."""
+    _configure_recommendation_ready(connection)
     raw_genre_question = "哪些電影適合喜歡武打喜劇的觀眾？"
     genre_plan = replace(
         RecommendationPlan(
@@ -994,6 +1020,7 @@ def test_controlled_credit_group_sql_is_separate_from_specific_person(
     method_name: str,
 ) -> None:
     """Breaks if a demographic phrase is treated as one fuzzy person name."""
+    _configure_recommendation_ready(connection)
     exact_names = (
         "許鞍華",
         "張婉婷",
@@ -1083,6 +1110,7 @@ def test_recommendation_sql_filters_tier_genre_year_and_exclusions(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if structured recommendations infer no matches from a short top-K result."""
+    _configure_recommendation_ready(connection)
     connection.recommendation_rows = [
         (
             "metadata:1984_XJ_001",
@@ -1137,6 +1165,7 @@ def test_recommendation_search_counts_unique_movies_and_normalizes_genre_whitesp
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if two metadata chunks inflate the movie total or whitespace blocks a genre match."""
+    _configure_recommendation_ready(connection)
     first = (
         "metadata:1984_XJ_001:a", "1984_XJ_001", "metadata", "first body", 0, None, None,
         {"movie_id": "1984_XJ_001", "genre": "喜劇, 愛情", "release_date": "1984-01-01"},
@@ -1167,6 +1196,7 @@ def test_deep_recommendation_sql_filters_pdf_before_limit_and_preserves_plan(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if generic top-K crowding or lost constraints can select deep evidence."""
+    _configure_recommendation_ready(connection)
     connection.recommendation_rows = [
         (
             "pdf:1984_XJ_001:p1",
@@ -1227,6 +1257,7 @@ def test_deep_recommendation_search_returns_one_pdf_per_movie_and_unique_total(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if multiple PDF pages inflate either candidates or availability."""
+    _configure_recommendation_ready(connection)
     first = (
         "pdf:movie-1:p1", "movie-1", "pdf", "first page", 1, "doc-1", "one.pdf",
         {"movie_id": "movie-1", "genre": "喜劇", "release_date": "1981-01-01"},
@@ -1457,6 +1488,7 @@ def test_recommendation_search_fails_before_join_when_facet_health_is_not_exact(
     repository: RagRepository, connection: RecordingConnection
 ) -> None:
     """Breaks if a facet join silently narrows recommendations after one row disappears."""
+    _configure_recommendation_ready(connection)
     connection.facet_stats_row = (4657, 50, 313, 4294, 24)
     plan = RecommendationPlan(3, ("喜劇",), None, None, None, False, False, (), "喜劇")
 
@@ -1683,6 +1715,25 @@ def test_ensure_schema_applies_missing_release_identity_forward_migration(
     assert connection.release_identity_ready is True
 
 
+def test_ensure_schema_upgrades_the_existing_v3_identity_gate_to_v4(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if the deployed R2 database cannot accept a contract-driven R3 child."""
+    connection.release_identity_ready = False
+
+    repository.ensure_schema()
+
+    migration_calls = [
+        call.sql
+        for call in connection.calls
+        if "rag_release_manifest_identity_v4_is_valid" in call.sql
+        and "CREATE OR REPLACE FUNCTION" in call.sql
+    ]
+    assert len(migration_calls) == 1
+    assert connection.release_identity_ready is True
+
+
 def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trigger_shape(
     repository: RagRepository,
     connection: RecordingConnection,
@@ -1718,7 +1769,7 @@ def test_release_identity_schema_readiness_verifies_catalog_definitions_and_trig
     assert "identity_validator.proconfig =" in status_sql
     assert "trigger_function.proconfig =" in status_sql
     assert status_sql.count("ARRAY['search_path=pg_catalog']::text[]") == 2
-    assert "'rag_release_manifest_identity_v3_is_valid'" in status_sql
+    assert "'rag_release_manifest_identity_v4_is_valid'" in status_sql
     assert "identity_validator.pronargs = 13" in status_sql
     assert "identity_validator.pronargdefaults = 0" in status_sql
     assert "identity_validator.prosupport = 0" in status_sql
@@ -1850,9 +1901,44 @@ def test_begin_release_rejects_contract_outside_the_parent_dataset_invariants(
         pdf_passage_count=0,
     )
 
-    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 0"):
+    with pytest.raises(RagDatabaseError, match="verified release counts"):
         repository.begin_release(empty.contract)
     assert connection.calls == []
+
+
+def test_release_contract_accepts_a_verified_supplemental_overlay_census() -> None:
+    """Breaks if runtime persistence stays pinned to the 4,658-row R2 parent."""
+    base = _bundle().contract
+    r3 = replace(
+        base,
+        schema_version="1.3",
+        rag_release_id="v1.2-demo-r3",
+        counts=replace(
+            base.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+
+    RagRepository._validate_release_contract(r3)
+
+
+def test_contract_driven_identity_migration_has_no_parent_census_literal() -> None:
+    """Breaks if PostgreSQL accepts R2 but rejects a manifest-bound child overlay."""
+    migration = CONTRACT_DRIVEN_IDENTITY_MIGRATION_PATH.read_text(encoding="utf-8")
+
+    assert "rag_release_manifest_identity_v4_is_valid" in migration
+    assert "= 4658" not in migration
+    assert "'counts' ->> 'movies'" in migration
+    assert "'counts' ->> 'poster_rows'" in migration
+    assert "'counts' ->> 'metadata_passages'" in migration
 
 
 def test_begin_release_rejects_internally_inconsistent_poster_semantics(
@@ -2644,7 +2730,7 @@ def test_assert_query_ready_rejects_selected_release_parent_count_contract_drift
     connection.expected_counts = (4657, 4658, 4658, 2, 6)
     connection.actual_counts = (4657, 4658, 4658, 2, 6, 4664)
 
-    with pytest.raises(RagDatabaseError, match="movies: expected 4658, got 4657"):
+    with pytest.raises(RagDatabaseError, match="release contract is immutable"):
         repository.assert_query_ready(EXPECTED_RELEASE)
 
 
@@ -2680,6 +2766,92 @@ def test_query_ready_contract_returns_the_exact_persisted_active_authority(
     expected = _bundle().contract
 
     assert repository.query_ready_contract(EXPECTED_RELEASE) == expected
+
+
+def test_question_search_uses_persisted_contract_facet_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+) -> None:
+    """Breaks if runtime search silently reverts to the R2 facet census."""
+    parent = _bundle().contract
+    selected = replace(
+        parent,
+        schema_version="1.3",
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+    connection.release_status = "active"
+    connection.expected_counts = (4659, 4659, 4659, 5, 21)
+    connection.release_contract_json = asdict(selected)
+    connection.release_embeddings = 4680
+    connection.facet_stats_row = (4659, 51, 313, 4295, 24)
+
+    results = repository.search(
+        EXPECTED_RELEASE,
+        [0.1] * 768,
+        question="香港動作喜劇有什麼代表特色？",
+        embedding_model="gemini-embedding-2",
+        embedding_dimension=768,
+        target_movie_ids=("1985_JSXS_001",),
+    )
+
+    assert results == []
+    assert any("FOR SHARE" in call.sql for call in connection.calls)
+    assert any("FROM movie_facets" in call.sql for call in connection.calls)
+
+
+@pytest.mark.parametrize(
+    "method_name", ("search_recommendations", "search_deep_recommendations")
+)
+def test_recommendation_search_uses_persisted_contract_facet_expectations(
+    repository: RagRepository,
+    connection: RecordingConnection,
+    method_name: str,
+) -> None:
+    """Breaks if either recommendation path silently reverts to the R2 facet census."""
+    parent = _bundle().contract
+    selected = replace(
+        parent,
+        schema_version="1.3",
+        counts=replace(
+            parent.counts,
+            movies=4659,
+            facet_count=4659,
+            tier_s_count=51,
+            poster_rows=4659,
+            primary_poster_rows=4659,
+            approved_poster_objects=4546,
+            metadata_passages=4659,
+            documents=5,
+            pdf_passages=21,
+        ),
+    )
+    connection.release_status = "active"
+    connection.expected_counts = (4659, 4659, 4659, 5, 21)
+    connection.release_contract_json = asdict(selected)
+    connection.release_embeddings = 4680
+    connection.facet_stats_row = (4659, 51, 313, 4295, 24)
+    plan = RecommendationPlan(
+        3, ("喜劇",), None, None, None, False, False, (), "推薦香港喜劇"
+    )
+
+    search = getattr(repository, method_name)
+    result = search(EXPECTED_RELEASE, [0.1] * 768, plan)
+
+    assert result.records == ()
+    assert result.total_matches == 0
+    assert any("FOR SHARE" in call.sql for call in connection.calls)
+    assert any("FROM movie_facets" in call.sql for call in connection.calls)
 
 
 def test_assert_query_ready_locks_before_one_aggregate_snapshot_in_one_transaction(
@@ -3034,7 +3206,7 @@ def test_poster_lookup_returns_only_governed_approved_identity_fields(
     assert "derived_byte_length > 0" in call.sql
     assert "derived_mime_type = 'image/webp'" in call.sql
     assert "payload ->> 'rights_status' AS rights_status" in call.sql
-    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+    assert "rights_status" in call.sql and "('unknown', 'restricted')" in call.sql
     assert "COALESCE" not in call.sql
 
 
@@ -3081,7 +3253,7 @@ def test_approved_poster_batch_is_ordered_bounded_and_endpoint_shared(
     assert "release.status = 'active'" in call.sql
     assert "derived_content_sha256 ~ '^[0-9a-f]{64}$'" in call.sql
     assert "asset.derived_byte_length <= 16777216" in call.sql
-    assert "payload ->> 'rights_status' = 'unknown'" in call.sql
+    assert "rights_status" in call.sql and "('unknown', 'restricted')" in call.sql
 
     connection.poster_rows = [first]
     assert repository.get_poster_asset(EXPECTED_RELEASE, "1978_ZQ_001") == assets[
