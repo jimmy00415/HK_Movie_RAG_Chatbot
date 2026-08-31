@@ -1047,7 +1047,14 @@ def test_container_context_excludes_data_pdfs_and_credentials() -> None:
     assert "!uv.lock" in dockerignore
     assert all("data" not in line.lower() for line in dockerignore[1:])
     assert all(".env" not in line.lower() for line in dockerignore[1:])
-    assert "python:3.13-slim" in dockerfile
+    assert dockerfile.count(
+        "python:3.13-slim@sha256:ffb752e139c0a19692a43af8d8523b274222dd68eebad5d583b45c2201c6e30a"
+    ) == 2
+    assert (
+        "ghcr.io/astral-sh/uv:0.8.15@sha256:"
+        "a5727064a0de127bdb7c9d3c1383f3a9ac307d9f2d8a391edc7896c54289ced0"
+        in dockerfile
+    )
     assert "uv sync --frozen --no-dev --no-editable" in dockerfile
     assert "USER app" in dockerfile
     assert "${PORT:-8080}" in dockerfile
