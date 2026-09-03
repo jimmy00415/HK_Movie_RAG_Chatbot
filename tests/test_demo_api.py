@@ -449,6 +449,7 @@ def test_public_demo_exposes_grounded_routes_without_a_session_and_serves_approv
     assert "可追溯引用" in page.text
     assert "一起來研究香港電影吧，請隨意提問" in page.text
     assert "答案會在這裡顯示，並附上資料庫引用。" in page.text
+    assert "先證明垂直閉環" not in page.text
     assert "依托第一階段元數據基座；遇到缺少參考資料的議題，系統不會生成沒有依據的答案。" in page.text
     assert "輸入演示碼" not in page.text
     assert 'id="logout-button"' not in page.text
